@@ -29,11 +29,9 @@ impl Encode for TxKey {
 
 impl Decode for TxKey {
     fn decode(bytes: &[u8]) -> Result<Self, CodecError> {
-        let txid = bytes.try_into().map_err(|_| {
-            CodecError::InvalidLength {
-                expected: 32,
-                actual: bytes.len(),
-            }
+        let txid = bytes.try_into().map_err(|_| CodecError::InvalidLength {
+            expected: 32,
+            actual: bytes.len(),
         })?;
 
         Ok(Self { txid })

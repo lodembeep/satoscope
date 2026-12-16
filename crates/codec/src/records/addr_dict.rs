@@ -26,11 +26,9 @@ impl Encode for AddrDictKey {
 
 impl Decode for AddrDictKey {
     fn decode(bytes: &[u8]) -> Result<Self, CodecError> {
-        let script_hash = bytes.try_into().map_err(|_| {
-            CodecError::InvalidLength {
-                expected: 32,
-                actual: bytes.len(),
-            }
+        let script_hash = bytes.try_into().map_err(|_| CodecError::InvalidLength {
+            expected: 32,
+            actual: bytes.len(),
         })?;
 
         Ok(Self { script_hash })

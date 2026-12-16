@@ -57,9 +57,7 @@ impl Decode for BlockValue {
 
         let hash = bytes[..32].try_into().unwrap();
 
-        let header_time = u32::from_be_bytes(
-            bytes[32..36].try_into().unwrap()
-        );
+        let header_time = u32::from_be_bytes(bytes[32..36].try_into().unwrap());
 
         Ok(Self { hash, header_time })
     }

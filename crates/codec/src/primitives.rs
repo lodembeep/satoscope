@@ -15,6 +15,10 @@ pub struct TxIndex(pub u32);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct AddrId(pub u64);
 
+/// Represents a raw 32-byte hash digest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Hash32(pub [u8; 32]);
+
 impl Encode for Height {
     fn encode(&self) -> Vec<u8> {
         self.0.to_be_bytes().to_vec()
@@ -23,11 +27,9 @@ impl Encode for Height {
 
 impl Decode for Height {
     fn decode(bytes: &[u8]) -> Result<Self, CodecError> {
-        let bytes: [u8; 4] = bytes.try_into().map_err(|_| {
-            CodecError::InvalidLength {
-                expected: 4,
-                actual: bytes.len(),
-            }
+        let bytes: [u8; 4] = bytes.try_into().map_err(|_| CodecError::InvalidLength {
+            expected: 4,
+            actual: bytes.len(),
         })?;
 
         Ok(Self(u32::from_be_bytes(bytes)))
@@ -42,11 +44,9 @@ impl Encode for TxIndex {
 
 impl Decode for TxIndex {
     fn decode(bytes: &[u8]) -> Result<Self, CodecError> {
-        let bytes: [u8; 4] = bytes.try_into().map_err(|_| {
-            CodecError::InvalidLength {
-                expected: 4,
-                actual: bytes.len(),
-            }
+        let bytes: [u8; 4] = bytes.try_into().map_err(|_| CodecError::InvalidLength {
+            expected: 4,
+            actual: bytes.len(),
         })?;
 
         Ok(Self(u32::from_be_bytes(bytes)))
@@ -61,13 +61,28 @@ impl Encode for AddrId {
 
 impl Decode for AddrId {
     fn decode(bytes: &[u8]) -> Result<Self, CodecError> {
-        let bytes: [u8; 8] = bytes.try_into().map_err(|_| {
-            CodecError::InvalidLength {
-                expected: 8,
-                actual: bytes.len(),
-            }
+        let bytes: [u8; 8] = bytes.try_into().map_err(|_| CodecError::InvalidLength {
+            expected: 8,
+            actual: bytes.len(),
         })?;
 
         Ok(Self(u64::from_be_bytes(bytes)))
+    }
+}
+
+impl Encode for Hash32 {
+    fn encode(&self) -> Vec<u8> {
+        self.0.to_vec()
+    }
+}
+
+impl Decode for Hash32 {
+    fn decode(bytes: &[u8]) -> Result<Self, CodecError> {
+        let bytes: [u8; 32] = bytes.try_into().map_err(|_| CodecError::InvalidLength {
+            expected: 32,
+            actual: bytes.len(),
+        })?;
+
+        Ok(Self(bytes))
     }
 }

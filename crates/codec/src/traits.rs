@@ -11,5 +11,9 @@ pub trait Encode {
 /// Reconstructs a value from its binary representation.
 pub trait Decode: Sized {
     /// Decodes a value from bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CodecError`] if the input cannot be decoded.
     fn decode(bytes: &[u8]) -> Result<Self, CodecError>;
 }
