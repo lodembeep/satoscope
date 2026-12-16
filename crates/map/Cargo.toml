@@ -1,0 +1,9 @@
+[lints]
+workspace = true
+
+[package]
+name = "map"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
