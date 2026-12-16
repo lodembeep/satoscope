@@ -1,0 +1,73 @@
+//! Primitive types shared by database record definitions.
+
+use crate::error::CodecError;
+use crate::traits::{Decode, Encode};
+
+/// Represents a Bitcoin block height.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Height(pub u32);
+
+/// Represents a transaction index within a block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TxIndex(pub u32);
+
+/// Represents an internal script identifier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct AddrId(pub u64);
+
+impl Encode for Height {
+    fn encode(&self) -> Vec<u8> {
+        self.0.to_be_bytes().to_vec()
+    }
+}
+
+impl Decode for Height {
+    fn decode(bytes: &[u8]) -> Result<Self, CodecError> {
+        let bytes: [u8; 4] = bytes.try_into().map_err(|_| {
+            CodecError::InvalidLength {
+                expected: 4,
+                actual: bytes.len(),
+            }
+        })?;
+
+        Ok(Self(u32::from_be_bytes(bytes)))
+    }
+}
+
+impl Encode for TxIndex {
+    fn encode(&self) -> Vec<u8> {
+        self.0.to_be_bytes().to_vec()
+    }
+}
+
+impl Decode for TxIndex {
+    fn decode(bytes: &[u8]) -> Result<Self, CodecError> {
+        let bytes: [u8; 4] = bytes.try_into().map_err(|_| {
+            CodecError::InvalidLength {
+                expected: 4,
+                actual: bytes.len(),
+            }
+        })?;
+
+        Ok(Self(u32::from_be_bytes(bytes)))
+    }
+}
+
+impl Encode for AddrId {
+    fn encode(&self) -> Vec<u8> {
+        self.0.to_be_bytes().to_vec()
+    }
+}
+
+impl Decode for AddrId {
+    fn decode(bytes: &[u8]) -> Result<Self, CodecError> {
+        let bytes: [u8; 8] = bytes.try_into().map_err(|_| {
+            CodecError::InvalidLength {
+                expected: 8,
+                actual: bytes.len(),
+            }
+        })?;
+
+        Ok(Self(u64::from_be_bytes(bytes)))
+    }
+}
