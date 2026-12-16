@@ -12,3 +12,10 @@ unsafe_code = "forbid"
 [workspace.lints.clippy]
 all = "deny"
 pedantic = "deny"
+
+[alias]
+format = "fmt --all"
+format-check = "fmt --all -- --check"
+check-workspace = "check --workspace"
+test-workspace = "test --workspace"
+clippy = "clippy --workspace --all-targets -- -D warnings"
