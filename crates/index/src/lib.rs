@@ -25,6 +25,9 @@ pub enum IndexError {
 
     /// LMDB returned an error.
     Lmdb(heed::Error),
+
+    /// A stored record's bytes could not be decoded.
+    Codec(codec::error::CodecError),
 }
 
 impl std::fmt::Display for IndexError {
@@ -37,6 +40,7 @@ impl std::fmt::Display for IndexError {
                 )
             }
             Self::Lmdb(error) => write!(f, "LMDB error: {error}"),
+            Self::Codec(error) => write!(f, "could not decode record: {error}"),
         }
     }
 }
@@ -116,3 +120,6 @@ pub fn open_env(path: impl AsRef<Path>) -> Result<heed::Env, IndexError> {
 
     Ok(env)
 }
+
+/// The `blocks` database: block height to (hash, time).
+pub mod blocks;

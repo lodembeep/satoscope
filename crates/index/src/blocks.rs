@@ -1,0 +1,73 @@
+//! The `blocks` database: block height maps to (hash, time).
+
+use codec::records::blocks::{BlockKey, BlockValue};
+use codec::traits::{Decode, Encode};
+use heed::types::Bytes;
+use heed::{CommitOrAbort, Database, Env, RoTxn, RwTxn};
+
+use crate::IndexError;
+
+/// Name of the LMDB database holding block height to (hash, time).
+pub const DB_NAME: &str = "blocks";
+
+/// Typed handle to the `blocks` database.
+#[derive(Debug, Clone, Copy)]
+pub struct BlocksDb<'env>(Database<'env, Bytes, Bytes>);
+
+impl<'env> BlocksDb<'env> {
+    /// Opens the `blocks` database, creating it if it does not exist.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if LMDB operations fail.
+    pub fn open(env: &'env Env) -> Result<Self, IndexError> {
+        let wtxn = env.write_txn().map_err(IndexError::Lmdb)?;
+
+        let db = env
+            .create_databases_and_commit(wtxn, |opener, wtxn| {
+                let db = opener.create_database::<Bytes, Bytes>(wtxn, Some(DB_NAME))?;
+
+                Ok(CommitOrAbort::<_, ()>::Commit(db))
+            })
+            .map_err(IndexError::Lmdb)?
+            .unwrap_commit();
+
+        Ok(Self(db))
+    }
+
+    /// Writes a block's (hash, time), keyed by height.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the LMDB write fails.
+    pub fn put(
+        &self,
+        wtxn: &mut RwTxn<'env>,
+        key: &BlockKey,
+        value: &BlockValue,
+    ) -> Result<(), IndexError> {
+        self.0
+            .put(wtxn, &key.encode(), &value.encode())
+            .map_err(IndexError::Lmdb)
+    }
+
+    /// Reads a block's (hash, time) by height, or `None` if absent.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the LMDB read fails or the stored bytes cannot
+    /// be decoded.
+    pub fn get(
+        &self,
+        rtxn: &RoTxn<'env>,
+        key: &BlockKey,
+    ) -> Result<Option<BlockValue>, IndexError> {
+        let Some(bytes) = self.0.get(rtxn, &key.encode()).map_err(IndexError::Lmdb)? else {
+            return Ok(None);
+        };
+
+        BlockValue::decode(bytes)
+            .map(Some)
+            .map_err(IndexError::Codec)
+    }
+}

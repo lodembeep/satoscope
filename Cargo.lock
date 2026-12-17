@@ -490,6 +490,7 @@ dependencies = [
 name = "index"
 version = "0.0.0"
 dependencies = [
+ "codec",
  "heed",
  "tempfile",
 ]
@@ -510,6 +511,10 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "bitcoin",
+ "codec",
+ "heed",
+ "index",
+ "tempfile",
  "thiserror",
 ]
 
