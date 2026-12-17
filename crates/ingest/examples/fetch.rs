@@ -1,7 +1,9 @@
 //! Syncs headers, then pipelines a full block fetch, logging throughput.
 //!
-//! Usage: `cargo run -p ingest --example fetch -- [addr] [window]`
-//! Defaults to a local regtest node at `127.0.0.1:18444`, window 16.
+//! Usage: `cargo run -p ingest --example fetch -- [addr] [window] [db-dir]`
+//! Defaults to a local regtest node at `127.0.0.1:18444`, window 16, and a
+//! throwaway directory deleted on exit. Pass `db-dir` to keep the LMDB env
+//! on disk afterward (e.g. to inspect it with `dump_blocks`).
 
 use std::time::Instant;
 
@@ -34,8 +36,22 @@ fn main() -> anyhow::Result<()> {
     let magic = Magic::REGTEST;
     let genesis = bitcoin::constants::genesis_block(bitcoin::Network::Regtest);
 
-    let dir = tempfile::tempdir().context("creating a scratch LMDB dir")?;
-    let env = index::open_env(dir.path()).context("opening the LMDB env")?;
+    // Kept alive for the whole run if we create one, so it isn't deleted
+    // before we're done with it.
+    let mut _tempdir_guard: Option<tempfile::TempDir> = None;
+
+    let db_dir = if let Some(dir) = args.next() {
+        std::path::PathBuf::from(dir)
+    } else {
+        let tempdir = tempfile::tempdir().context("creating a scratch LMDB dir")?;
+        let path = tempdir.path().to_path_buf();
+        _tempdir_guard = Some(tempdir);
+        path
+    };
+
+    std::fs::create_dir_all(&db_dir).with_context(|| format!("creating {}", db_dir.display()))?;
+
+    let env = index::open_env(&db_dir).context("opening the LMDB env")?;
     let blocks_db = BlocksDb::open(&env).context("opening the blocks database")?;
 
     let (mut header_stream, _version) = ingest::handshake::connect(addr, magic)
@@ -75,6 +91,7 @@ fn main() -> anyhow::Result<()> {
     println!(
         "Fetched {fetched} blocks in {elapsed:.2?} ({throughput:.1} blocks/s), window {window}"
     );
+    println!("LMDB env at {}", db_dir.display());
 
     Ok(())
 }

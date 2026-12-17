@@ -114,7 +114,22 @@ header-sync test compares the final height written against the peer's
 own `start_height`, reported during its `version` message; the fetch
 test fetches the real chain and logs real throughput.
 
-## 9. Current status
+## 9. Inspecting the `blocks` database
+
+`crates/ingest/examples/fetch.rs` normally opens its LMDB env in a
+tempdir, deleted the moment the process exits, since tests and most dev
+runs don't need the result to stick around. Passing it a directory as a
+third argument keeps the env on disk instead.
+
+`crates/index/examples/dump_blocks.rs` reads a `blocks` database back
+and prints every `height: hash` pair it holds, decoded with the same
+`codec` types used to write them. It exists purely for eyeballing what
+ended up on disk; the generic `mdb_stat`/`mdb_dump` LMDB CLI tools can
+also inspect any LMDB file directly, but only as raw hex-escaped bytes,
+with no notion of our record formats. Exact commands are in
+`README.md`.
+
+## 10. Current status
 
 Phase 1 covers:
 
@@ -123,6 +138,7 @@ Phase 1 covers:
 - Header sync of the `blocks` database to the peer's tip.
 - Pipelined, windowed block fetch with throughput logging.
 - Offline and live-regtest tests for all of the above.
+- A dump tool for eyeballing the `blocks` database's contents.
 
 Not yet covered: the output/input ingestion paths that populate
 `addr_out`, `addr_rev`, `addr_dict`, and `tx_edges` from fetched blocks
