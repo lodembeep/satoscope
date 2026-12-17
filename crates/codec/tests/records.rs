@@ -8,6 +8,7 @@ use codec::records::{
     tx::{TxKey, TxValue},
 };
 use codec::traits::{Decode, Encode};
+use proptest::prelude::*;
 
 #[test]
 fn block_records_roundtrip() {
@@ -155,4 +156,89 @@ fn hash32_rejects_invalid_length() {
 
     assert!(Hash32::decode(&[0u8; 31]).is_err());
     assert!(Hash32::decode(&[0u8; 33]).is_err());
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: 10_000,
+        .. ProptestConfig::default()
+    })]
+
+    #[test]
+    fn addr_out_key_order_matches_numeric_tuple_order(
+        a_id in any::<u64>(),
+        a_height in any::<u32>(),
+        a_tx in any::<u32>(),
+        a_vout in any::<u32>(),
+        b_id in any::<u64>(),
+        b_height in any::<u32>(),
+        b_tx in any::<u32>(),
+        b_vout in any::<u32>(),
+    ) {
+        use codec::primitives::{AddrId, Height, TxIndex};
+        use codec::records::addr_out::AddrOutKey;
+        use codec::traits::Encode;
+
+        let a = AddrOutKey {
+            addr_id: AddrId(a_id),
+            height: Height(a_height),
+            tx_index: TxIndex(a_tx),
+            vout: a_vout,
+        };
+
+        let b = AddrOutKey {
+            addr_id: AddrId(b_id),
+            height: Height(b_height),
+            tx_index: TxIndex(b_tx),
+            vout: b_vout,
+        };
+
+        let numeric_order = (a_id, a_height, a_tx, a_vout)
+            .cmp(&(b_id, b_height, b_tx, b_vout));
+
+        let byte_order = a.encode().cmp(&b.encode());
+
+        prop_assert_eq!(byte_order, numeric_order);
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: 10_000,
+        .. ProptestConfig::default()
+    })]
+
+    #[test]
+    fn addr_out_keys_with_same_addr_id_are_contiguous(
+        addr_id in any::<u64>(),
+        height_a in any::<u32>(),
+        height_b in any::<u32>(),
+        tx_a in any::<u32>(),
+        tx_b in any::<u32>(),
+        vout_a in any::<u32>(),
+        vout_b in any::<u32>(),
+    ) {
+        use codec::primitives::{AddrId, Height, TxIndex};
+        use codec::records::addr_out::AddrOutKey;
+        use codec::traits::Encode;
+
+        let a = AddrOutKey {
+            addr_id: AddrId(addr_id),
+            height: Height(height_a),
+            tx_index: TxIndex(tx_a),
+            vout: vout_a,
+        };
+
+        let b = AddrOutKey {
+            addr_id: AddrId(addr_id),
+            height: Height(height_b),
+            tx_index: TxIndex(tx_b),
+            vout: vout_b,
+        };
+
+        let encoded_a = a.encode();
+        let encoded_b = b.encode();
+
+        prop_assert_eq!(&encoded_a[..8], &encoded_b[..8]);
+    }
 }
