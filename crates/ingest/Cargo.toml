@@ -8,3 +8,7 @@ license.workspace = true
 
 [dependencies]
 bitcoin = "0.32.103"
+thiserror = "2.0.21"
+
+[dev-dependencies]
+anyhow = "1.0.105"
