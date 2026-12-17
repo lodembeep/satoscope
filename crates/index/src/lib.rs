@@ -1,1 +1,107 @@
-// Library entry point.
+#![allow(unsafe_code)]
+
+//! LMDB-backed database index.
+
+/// Current on-disk database layout version.
+///
+/// Increment this whenever an incompatible storage layout change is introduced.
+use heed::EnvOpenOptions;
+use std::path::Path;
+
+pub const LAYOUT_VERSION: u32 = 1;
+const METADATA_DB: &str = "metadata";
+const LAYOUT_VERSION_KEY: &[u8] = b"layout_version";
+
+/// Errors encountered while opening the database.
+#[derive(Debug)]
+pub enum IndexError {
+    /// The database was created with an incompatible layout version.
+    LayoutVersionMismatch {
+        /// Version expected by this application.
+        expected: u32,
+        /// Version stored in the database.
+        actual: u32,
+    },
+
+    /// LMDB returned an error.
+    Lmdb(heed::Error),
+}
+
+impl std::fmt::Display for IndexError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::LayoutVersionMismatch { expected, actual } => {
+                write!(
+                    f,
+                    "database layout version mismatch: expected {expected}, found {actual}; rebuild required"
+                )
+            }
+            Self::Lmdb(error) => write!(f, "LMDB error: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for IndexError {}
+
+/// Opens an LMDB environment and validates its layout version.
+///
+/// A new environment receives the current layout version.
+/// Existing environments with a different version are rejected.
+///
+/// # Errors
+///
+/// Returns an error if LMDB operations fail or the stored version differs.
+pub fn open_env(path: impl AsRef<Path>) -> Result<heed::Env, IndexError> {
+    let env = unsafe {
+        EnvOpenOptions::new()
+            .max_dbs(1)
+            .open(path)
+            .map_err(IndexError::Lmdb)?
+    };
+
+    let wtxn = env.write_txn().map_err(IndexError::Lmdb)?;
+
+    let metadata = env
+        .create_databases_and_commit(wtxn, |opener, wtxn| {
+            let db = opener.create_database::<heed::types::Bytes, heed::types::Bytes>(
+                wtxn,
+                Some(METADATA_DB),
+            )?;
+
+            Ok(heed::CommitOrAbort::<_, ()>::Commit(db))
+        })
+        .map_err(IndexError::Lmdb)?
+        .unwrap_commit();
+
+    let mut wtxn = env.write_txn().map_err(IndexError::Lmdb)?;
+
+    match metadata
+        .get(&wtxn, LAYOUT_VERSION_KEY)
+        .map_err(IndexError::Lmdb)?
+    {
+        Some(bytes) => {
+            let actual = u32::from_be_bytes(bytes.try_into().map_err(|_| {
+                IndexError::Lmdb(heed::Error::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "invalid layout version metadata",
+                )))
+            })?);
+
+            if actual != LAYOUT_VERSION {
+                return Err(IndexError::LayoutVersionMismatch {
+                    expected: LAYOUT_VERSION,
+                    actual,
+                });
+            }
+        }
+        None => {
+            metadata
+                .put(&mut wtxn, LAYOUT_VERSION_KEY, &LAYOUT_VERSION.to_be_bytes())
+                .map_err(IndexError::Lmdb)?;
+        }
+    }
+
+    wtxn.commit().map_err(IndexError::Lmdb)?;
+
+    Ok(env)
+}
