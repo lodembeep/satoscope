@@ -70,4 +70,26 @@ impl<'env> BlocksDb<'env> {
             .map(Some)
             .map_err(IndexError::Codec)
     }
+
+    /// Iterates every stored (height, hash) pair, in height order.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the LMDB read fails or a stored record cannot
+    /// be decoded.
+    pub fn hashes<'txn>(
+        &self,
+        rtxn: &'txn RoTxn<'env>,
+    ) -> Result<impl Iterator<Item = Result<(BlockKey, [u8; 32]), IndexError>> + 'txn, IndexError>
+    {
+        let iter = self.0.iter(rtxn).map_err(IndexError::Lmdb)?;
+
+        Ok(iter.map(|entry| {
+            let (key_bytes, value_bytes) = entry.map_err(IndexError::Lmdb)?;
+            let key = BlockKey::decode(key_bytes).map_err(IndexError::Codec)?;
+            let value = BlockValue::decode(value_bytes).map_err(IndexError::Codec)?;
+
+            Ok((key, value.hash))
+        }))
+    }
 }
