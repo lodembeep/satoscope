@@ -44,6 +44,10 @@ impl AddrHash {
     }
 }
 
+/// Represents an internal script identifier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct AddrId(pub u64);
+
 /// Represents a raw 32-byte hash digest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Hash32(pub [u8; 32]);
@@ -131,6 +135,25 @@ impl Decode for AddrHash {
         })?;
 
         Ok(Self(bytes))
+    }
+}
+
+impl Encode for AddrId {
+    type Bytes = [u8; 8];
+
+    fn encode(&self) -> Self::Bytes {
+        self.0.to_be_bytes()
+    }
+}
+
+impl Decode for AddrId {
+    fn decode(bytes: &[u8]) -> Result<Self, CodecError> {
+        let bytes: [u8; 8] = bytes.try_into().map_err(|_| CodecError::InvalidLength {
+            expected: 8,
+            actual: bytes.len(),
+        })?;
+
+        Ok(Self(u64::from_be_bytes(bytes)))
     }
 }
 

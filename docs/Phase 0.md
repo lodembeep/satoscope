@@ -38,6 +38,7 @@ The record modules are:
 - `addr`
 - `blocks`
 - `tx`
+- `addr_dict`, `addr_out`, `addr_rev`, `tx_edges`, `txid` (optional tables)
 
 The implementation uses explicit binary representations rather than relying on implicit serialization formats.
 
@@ -127,6 +128,7 @@ The index crate defines `IndexError`, including:
 - `LayoutVersionMismatch`
 - `Lmdb`
 - `Codec`
+- `TableNotBuilt`
 
 This separates application-level compatibility errors from underlying LMDB errors.
 
