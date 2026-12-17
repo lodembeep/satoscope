@@ -22,7 +22,9 @@ pub struct BlockValue {
 }
 
 impl Encode for BlockKey {
-    fn encode(&self) -> Vec<u8> {
+    type Bytes = [u8; 4];
+
+    fn encode(&self) -> Self::Bytes {
         self.height.encode()
     }
 }
@@ -36,11 +38,13 @@ impl Decode for BlockKey {
 }
 
 impl Encode for BlockValue {
-    fn encode(&self) -> Vec<u8> {
-        let mut bytes = Vec::with_capacity(36);
+    type Bytes = [u8; 36];
 
-        bytes.extend_from_slice(&self.hash);
-        bytes.extend_from_slice(&self.header_time.to_be_bytes());
+    fn encode(&self) -> Self::Bytes {
+        let mut bytes = [0; 36];
+
+        bytes[..32].copy_from_slice(&self.hash);
+        bytes[32..36].copy_from_slice(&self.header_time.to_be_bytes());
 
         bytes
     }

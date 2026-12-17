@@ -20,8 +20,10 @@ pub struct AddrId(pub u64);
 pub struct Hash32(pub [u8; 32]);
 
 impl Encode for Height {
-    fn encode(&self) -> Vec<u8> {
-        self.0.to_be_bytes().to_vec()
+    type Bytes = [u8; 4];
+
+    fn encode(&self) -> Self::Bytes {
+        self.0.to_be_bytes()
     }
 }
 
@@ -37,8 +39,10 @@ impl Decode for Height {
 }
 
 impl Encode for TxIndex {
-    fn encode(&self) -> Vec<u8> {
-        self.0.to_be_bytes().to_vec()
+    type Bytes = [u8; 4];
+
+    fn encode(&self) -> Self::Bytes {
+        self.0.to_be_bytes()
     }
 }
 
@@ -54,8 +58,10 @@ impl Decode for TxIndex {
 }
 
 impl Encode for AddrId {
-    fn encode(&self) -> Vec<u8> {
-        self.0.to_be_bytes().to_vec()
+    type Bytes = [u8; 8];
+
+    fn encode(&self) -> Self::Bytes {
+        self.0.to_be_bytes()
     }
 }
 
@@ -71,8 +77,10 @@ impl Decode for AddrId {
 }
 
 impl Encode for Hash32 {
-    fn encode(&self) -> Vec<u8> {
-        self.0.to_vec()
+    type Bytes = [u8; 32];
+
+    fn encode(&self) -> Self::Bytes {
+        self.0
     }
 }
 

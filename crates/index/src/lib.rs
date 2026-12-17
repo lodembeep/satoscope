@@ -8,7 +8,7 @@
 use heed::EnvOpenOptions;
 use std::path::Path;
 
-pub const LAYOUT_VERSION: u32 = 1;
+pub const LAYOUT_VERSION: u32 = 2;
 const METADATA_DB: &str = "metadata";
 const LAYOUT_VERSION_KEY: &[u8] = b"layout_version";
 
@@ -43,6 +43,16 @@ impl std::fmt::Display for IndexError {
 
 impl std::error::Error for IndexError {}
 
+/// Maximum size of the memory-mapped database file.
+///
+/// LMDB reserves this address range up front but only maps pages lazily, so
+/// on Linux this stays virtual and sparse rather than consuming disk space.
+const MAP_SIZE: usize = 2 * 1024 * 1024 * 1024 * 1024; // 2 TiB
+
+/// Number of named databases the environment holds: the metadata database
+/// plus one database per record type.
+const MAX_DBS: u32 = 7;
+
 /// Opens an LMDB environment and validates its layout version.
 ///
 /// A new environment receives the current layout version.
@@ -54,7 +64,8 @@ impl std::error::Error for IndexError {}
 pub fn open_env(path: impl AsRef<Path>) -> Result<heed::Env, IndexError> {
     let env = unsafe {
         EnvOpenOptions::new()
-            .max_dbs(1)
+            .max_dbs(MAX_DBS)
+            .map_size(MAP_SIZE)
             .open(path)
             .map_err(IndexError::Lmdb)?
     };

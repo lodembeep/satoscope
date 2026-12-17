@@ -36,11 +36,11 @@ Its implementation includes:
 The record modules are:
 
 - `addr_dict`
-- `addr_in`
 - `addr_out`
 - `addr_rev`
 - `blocks`
 - `tx`
+- `tx_edges`
 
 The implementation uses explicit binary representations rather than relying on implicit serialization formats.
 
@@ -86,7 +86,7 @@ The database has a metadata database containing the layout version.
 
 The current version is defined by:
 
-`LAYOUT_VERSION = 1`
+`LAYOUT_VERSION = 2`
 
 The metadata key is:
 

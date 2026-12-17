@@ -22,8 +22,10 @@ pub struct TxValue {
 }
 
 impl Encode for TxKey {
-    fn encode(&self) -> Vec<u8> {
-        self.txid.to_vec()
+    type Bytes = [u8; 32];
+
+    fn encode(&self) -> Self::Bytes {
+        self.txid
     }
 }
 
@@ -39,11 +41,13 @@ impl Decode for TxKey {
 }
 
 impl Encode for TxValue {
-    fn encode(&self) -> Vec<u8> {
-        let mut bytes = Vec::with_capacity(8);
+    type Bytes = [u8; 8];
 
-        bytes.extend_from_slice(&self.height.encode());
-        bytes.extend_from_slice(&self.tx_index.encode());
+    fn encode(&self) -> Self::Bytes {
+        let mut bytes = [0; 8];
+
+        bytes[..4].copy_from_slice(&self.height.encode());
+        bytes[4..8].copy_from_slice(&self.tx_index.encode());
 
         bytes
     }

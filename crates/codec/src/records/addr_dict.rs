@@ -19,8 +19,10 @@ pub struct AddrDictValue {
 }
 
 impl Encode for AddrDictKey {
-    fn encode(&self) -> Vec<u8> {
-        self.script_hash.to_vec()
+    type Bytes = [u8; 32];
+
+    fn encode(&self) -> Self::Bytes {
+        self.script_hash
     }
 }
 
@@ -36,7 +38,9 @@ impl Decode for AddrDictKey {
 }
 
 impl Encode for AddrDictValue {
-    fn encode(&self) -> Vec<u8> {
+    type Bytes = [u8; 8];
+
+    fn encode(&self) -> Self::Bytes {
         self.addr_id.encode()
     }
 }

@@ -1,6 +1,6 @@
 # Satoscope Database Schema
 
-Version: 1
+Version: 2
 Status: Frozen
 
 ## General rules
@@ -82,27 +82,50 @@ Value size: 8 bytes.
 | Key: height | 4 B |
 | Key: tx_index | 4 B |
 | Key: vout | 4 B |
-| Value: coinbase | 1 B |
+| Value: flags | 1 B |
+| Value: spent height | 4 B |
+| Value: spent tx_index | 4 B |
+| Value: spent vin | 4 B |
 
-Total key size: 20 bytes.
+Key size: 20 bytes.
+Value size: 13 bytes.
 
-Boolean encoding:
-- 0 = false
-- 1 = true
+Flags:
+- Bit 0: the output belongs to a coinbase transaction.
+- Bit 1: the output is spent.
+- Other bits must be 0.
 
-### addr_in
+The spent fields locate the spending input. They are all 0 while the output is unspent.
+
+### tx_edges
+
+One row per transaction, holding both sides of it.
 
 | Field | Size |
 |---|---:|
-| Key: addr_id | 8 B |
 | Key: height | 4 B |
 | Key: tx_index | 4 B |
-| Key: vin | 4 B |
-| Value: prev_txid | 32 B |
-| Value: prev_vout | 4 B |
+| Value: input count (u32 BE) | 4 B |
+| Value: inputs, in vin order | 20 B each |
+| Value: outputs, in vout order | 8 B each |
 
-Key size: 20 bytes.
-Value size: 36 bytes.
+Key size: 8 bytes.
+Value size: 4 + 20 * inputs + 8 * outputs bytes.
+
+Each input is the addr_out key of the output it spends:
+
+| Field | Size |
+|---|---:|
+| addr_id | 8 B |
+| prev_height | 4 B |
+| prev_tx_index | 4 B |
+| prev_vout | 4 B |
+
+Each output is an addr_id.
+
+- The output count is implied by the value size.
+- Every output is listed, so an output's position in the list is its vout.
+- A coinbase transaction has an input count of 0.
 
 ## Scope
 

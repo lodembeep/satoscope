@@ -15,5 +15,5 @@ pub mod addr_rev;
 /// Address output database records.
 pub mod addr_out;
 
-/// Address input database records.
-pub mod addr_in;
+/// Transaction edge database records.
+pub mod tx_edges;

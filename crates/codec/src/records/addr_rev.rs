@@ -19,7 +19,9 @@ pub struct AddrRevValue {
 }
 
 impl Encode for AddrRevKey {
-    fn encode(&self) -> Vec<u8> {
+    type Bytes = [u8; 8];
+
+    fn encode(&self) -> Self::Bytes {
         self.addr_id.encode()
     }
 }
@@ -33,7 +35,9 @@ impl Decode for AddrRevKey {
 }
 
 impl Encode for AddrRevValue {
-    fn encode(&self) -> Vec<u8> {
+    type Bytes = Vec<u8>;
+
+    fn encode(&self) -> Self::Bytes {
         self.script_pub_key.clone()
     }
 }
