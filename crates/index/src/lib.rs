@@ -8,7 +8,7 @@
 use heed::EnvOpenOptions;
 use std::path::Path;
 
-pub const LAYOUT_VERSION: u32 = 2;
+pub const LAYOUT_VERSION: u32 = 3;
 const METADATA_DB: &str = "metadata";
 const LAYOUT_VERSION_KEY: &[u8] = b"layout_version";
 
@@ -25,6 +25,9 @@ pub enum IndexError {
 
     /// LMDB returned an error.
     Lmdb(heed::Error),
+
+    /// A stored record's bytes could not be decoded.
+    Codec(codec::error::CodecError),
 }
 
 impl std::fmt::Display for IndexError {
@@ -37,6 +40,7 @@ impl std::fmt::Display for IndexError {
                 )
             }
             Self::Lmdb(error) => write!(f, "LMDB error: {error}"),
+            Self::Codec(error) => write!(f, "could not decode record: {error}"),
         }
     }
 }
@@ -51,7 +55,7 @@ const MAP_SIZE: usize = 2 * 1024 * 1024 * 1024 * 1024; // 2 TiB
 
 /// Number of named databases the environment holds: the metadata database
 /// plus one database per record type.
-const MAX_DBS: u32 = 7;
+const MAX_DBS: u32 = 4;
 
 /// Opens an LMDB environment and validates its layout version.
 ///
@@ -116,3 +120,9 @@ pub fn open_env(path: impl AsRef<Path>) -> Result<heed::Env, IndexError> {
 
     Ok(env)
 }
+
+/// The `addr` database: every transaction an address appears in.
+pub mod addr;
+
+/// The `tx` database: who is on each side of a transaction.
+pub mod tx;

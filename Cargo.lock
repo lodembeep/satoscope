@@ -378,6 +378,7 @@ dependencies = [
 name = "index"
 version = "0.0.0"
 dependencies = [
+ "codec",
  "heed",
  "tempfile",
 ]

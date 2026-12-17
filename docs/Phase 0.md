@@ -28,19 +28,16 @@ The codec crate defines how records are represented on disk.
 
 Its implementation includes:
 
-- Shared primitive types: `Height`, `TxIndex`, `AddrId`, and `Hash32`.
+- Shared primitive types: `Height`, `TxIndex`, `TxPos`, `AddrHash`, and `Hash32`.
 - `Encode` and `Decode` traits.
 - `CodecError` for serialization and deserialization failures.
 - Dedicated modules for database record definitions.
 
 The record modules are:
 
-- `addr_dict`
-- `addr_out`
-- `addr_rev`
+- `addr`
 - `blocks`
 - `tx`
-- `tx_edges`
 
 The implementation uses explicit binary representations rather than relying on implicit serialization formats.
 
@@ -70,11 +67,11 @@ Composite keys concatenate their encoded components.
 
 For example:
 
-`(addr_id, height, tx_index, vout)`
+`(address hash, height, tx_index, side)`
 
-With fixed-width big-endian components, lexicographical byte ordering matches tuple ordering.
+With fixed-width components and big-endian integers, lexicographical byte ordering matches tuple ordering.
 
-This allows records sharing an address identifier to occupy a contiguous key range.
+This allows records sharing an address hash to occupy a contiguous key range.
 
 Property-based tests using `proptest` exercise this ordering relationship over 10,000 generated cases.
 
@@ -86,7 +83,7 @@ The database has a metadata database containing the layout version.
 
 The current version is defined by:
 
-`LAYOUT_VERSION = 2`
+`LAYOUT_VERSION = 3`
 
 The metadata key is:
 
@@ -129,6 +126,7 @@ The index crate defines `IndexError`, including:
 
 - `LayoutVersionMismatch`
 - `Lmdb`
+- `Codec`
 
 This separates application-level compatibility errors from underlying LMDB errors.
 
