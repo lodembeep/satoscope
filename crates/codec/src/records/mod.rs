@@ -17,3 +17,6 @@ pub mod addr_out;
 
 /// Transaction edge database records.
 pub mod tx_edges;
+
+/// UTXO map records: outpoint to (addr_id, height, tx_index).
+pub mod utxo;

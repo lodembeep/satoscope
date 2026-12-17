@@ -121,5 +121,20 @@ pub fn open_env(path: impl AsRef<Path>) -> Result<heed::Env, IndexError> {
     Ok(env)
 }
 
+/// The `addr_dict` database: script hash maps to addr_id.
+pub mod addr_dict;
+
+/// The `addr_out` database: an output's identity maps to its metadata.
+pub mod addr_out;
+
+/// The `addr_rev` database: addr_id maps back to the original script.
+pub mod addr_rev;
+
 /// The `blocks` database: block height to (hash, time).
 pub mod blocks;
+
+/// The `tx_edges` database: one row per transaction, both sides of it.
+pub mod tx_edges;
+
+/// The UTXO map, in its own LMDB environment.
+pub mod utxo;
