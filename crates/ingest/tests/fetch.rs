@@ -117,7 +117,8 @@ fn fetch_fetches_the_whole_regtest_chain_with_throughput_logged() {
     let (mut header_stream, _version) =
         ingest::handshake::connect("127.0.0.1:18444".parse().unwrap(), magic).unwrap();
 
-    let hashes = sync_headers(&mut header_stream, magic, genesis, |_| {}).unwrap();
+    let mut hashes = vec![genesis];
+    sync_headers(&mut header_stream, magic, &mut hashes, None, |_| {}).unwrap();
     drop(header_stream);
 
     let (mut fetch_stream, _version) =

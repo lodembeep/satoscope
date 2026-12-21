@@ -48,6 +48,8 @@ pub enum Behavior {
     /// Honest, but takes 250 ms per block for a request that starts at
     /// genesis, and 40 ms from height 512 on.
     SlowAtGenesis,
+    /// Honest, but takes 30 seconds to answer `getheaders`.
+    SlowHeaders,
     /// Honest, but says that it does not have the old blocks.
     Pruned,
 }
@@ -126,6 +128,9 @@ impl FakeNode {
                     .unwrap()
                     .push(stream.try_clone().unwrap()),
                 NetworkMessage::GetHeaders(request) => {
+                    if self.behavior == Behavior::SlowHeaders {
+                        thread::sleep(Duration::from_secs(30));
+                    }
                     let blocks = self.blocks.lock().unwrap();
                     // Like Bitcoin Core, starts after genesis if it does not
                     // know the block.
@@ -152,7 +157,10 @@ impl FakeNode {
                             send(&mut stream, NetworkMessage::Block(wrong));
                             continue;
                         }
-                        Behavior::Honest | Behavior::Pruned | Behavior::SlowAtGenesis => {}
+                        Behavior::Honest
+                        | Behavior::Pruned
+                        | Behavior::SlowAtGenesis
+                        | Behavior::SlowHeaders => {}
                     }
                     let blocks = self.blocks.lock().unwrap().clone();
                     let at_genesis = items[0] == Inventory::WitnessBlock(blocks[0].block_hash());

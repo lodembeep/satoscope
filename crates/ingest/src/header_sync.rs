@@ -1,5 +1,7 @@
 //! `getheaders` sync of the block hashes up to the peer's tip.
 
+use std::time::{Duration, Instant};
+
 use bitcoin::BlockHash;
 use bitcoin::block::Header;
 use bitcoin::consensus::encode::{self, CheckedData, VarInt};
@@ -28,6 +30,23 @@ pub enum HeaderSyncError {
         /// The block they should continue from.
         after: BlockHash,
     },
+
+    /// A reply took longer than the limit.
+    #[error("the peer is too slow")]
+    TooSlow,
+}
+
+impl HeaderSyncError {
+    /// Whether a read timed out.
+    fn is_timeout(&self) -> bool {
+        let (Self::Io(io) | Self::Decode(encode::Error::Io(io))) = self else {
+            return false;
+        };
+        matches!(
+            io.kind(),
+            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+        )
+    }
 }
 
 fn send<W: io::Write>(
@@ -78,35 +97,50 @@ fn recv_headers<R: io::Read>(reader: &mut R) -> Result<Vec<Header>, HeaderSyncEr
     }
 }
 
-/// Fetches the hash of every block after `start` from `stream`, until the
-/// peer reports no more.
+/// Appends the hash of every block after the last one of `hashes`, fetched
+/// from `stream`, until the peer reports no more.
 ///
-/// Returns the hashes in chain order, `start` included. If `start` is the
-/// genesis block, a hash's position is its height.
+/// `hashes` must not be empty, and stays in chain order. If it starts with
+/// the genesis block, a hash's position is its height. Hashes are added after
+/// each reply, so they are kept when a later one fails.
+///
+/// With a `reply_limit`, a reply that takes longer makes the sync fail with
+/// [`HeaderSyncError::TooSlow`], after its hashes are added. A read timeout
+/// on the stream counts as such a reply too.
 ///
 /// `on_progress` gets the number of hashes known so far after each reply.
 ///
 /// # Errors
 ///
 /// Returns [`HeaderSyncError`] if the stream fails, a message cannot be
-/// decoded, or `start` is not in the peer's chain.
+/// decoded, the last hash is not in the peer's chain, or the peer is too slow.
+///
+/// # Panics
+///
+/// Panics if `hashes` is empty.
 pub fn sync_headers<S: io::Read + io::Write>(
     stream: &mut S,
     magic: Magic,
-    start: BlockHash,
+    hashes: &mut Vec<BlockHash>,
+    reply_limit: Option<Duration>,
     mut on_progress: impl FnMut(usize),
-) -> Result<Vec<BlockHash>, HeaderSyncError> {
-    let mut hashes = vec![start];
-    let mut tip = start;
+) -> Result<(), HeaderSyncError> {
+    let mut tip = *hashes.last().expect("hashes start with a known block");
 
     loop {
         let request = GetHeadersMessage::new(vec![tip], BlockHash::all_zeros());
         send(stream, magic, NetworkMessage::GetHeaders(request))?;
 
-        let headers = recv_headers(stream)?;
+        let start = Instant::now();
+        let headers = match recv_headers(stream) {
+            Err(error) if reply_limit.is_some() && error.is_timeout() => {
+                return Err(HeaderSyncError::TooSlow);
+            }
+            result => result?,
+        };
 
         if headers.is_empty() {
-            return Ok(hashes);
+            return Ok(());
         }
 
         for header in headers {
@@ -119,5 +153,9 @@ pub fn sync_headers<S: io::Read + io::Write>(
         }
 
         on_progress(hashes.len());
+
+        if reply_limit.is_some_and(|limit| start.elapsed() > limit) {
+            return Err(HeaderSyncError::TooSlow);
+        }
     }
 }

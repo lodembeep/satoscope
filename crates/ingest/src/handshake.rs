@@ -16,7 +16,7 @@ const START_HEIGHT: i32 = 0;
 
 /// A peer stays silent when asked for a block it does not have, so reads
 /// must not wait forever.
-const READ_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Many public peers are unreachable, and the system would wait minutes.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);

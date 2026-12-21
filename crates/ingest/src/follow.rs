@@ -29,6 +29,10 @@ use crate::header_sync::{HeaderSyncError, sync_headers};
 use crate::multi_fetch::{Handle, MultiPeerSource, Replaced};
 use crate::sync::{ResumeError, SyncError, Syncer};
 
+/// Longest time a peer may take to answer a `getheaders` when there are other
+/// peers. A good one answers with 2,000 headers in well under a second.
+const HEADERS_REPLY_LIMIT: Duration = Duration::from_secs(2);
+
 /// Pause before connecting again after the connection is lost.
 const RETRY_DELAY: Duration = Duration::from_secs(1);
 
@@ -295,16 +299,17 @@ impl<F: FnMut(Event<'_>) + Send> Follower<F> {
             height: version.start_height,
         });
 
-        if let Some(&tip) = self.hashes.last() {
-            let known = self.hashes.len() - 1;
-            let new = sync_headers(&mut stream, magic, tip, |count| {
-                (self.on_event)(Event::Headers {
-                    height: known + count - 1,
-                    target: version.start_height,
-                });
-            })?;
-            self.hashes.extend(&new[1..]);
-        }
+        // With other peers to turn to, a slow one is not waited for.
+        let reply_limit = (self.config.peers.len() > 1).then_some(HEADERS_REPLY_LIMIT);
+        stream.set_read_timeout(reply_limit.or(Some(handshake::READ_TIMEOUT)))?;
+        let on_event = &mut self.on_event;
+        sync_headers(&mut stream, magic, &mut self.hashes, reply_limit, |count| {
+            on_event(Event::Headers {
+                height: count - 1,
+                target: version.start_height,
+            });
+        })?;
+        stream.set_read_timeout(Some(handshake::READ_TIMEOUT))?;
 
         let tip = self.hashes.len() - 1;
         let last = self.config.last_height.map_or(tip, |last| last.min(tip));

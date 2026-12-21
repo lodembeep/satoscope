@@ -35,8 +35,9 @@ fn main() -> anyhow::Result<()> {
     let (mut header_stream, _version) = ingest::handshake::connect(addr, magic)
         .with_context(|| format!("handshake with {addr} failed"))?;
 
-    let hashes =
-        sync_headers(&mut header_stream, magic, genesis, |_| {}).context("syncing headers")?;
+    let mut hashes = vec![genesis];
+    sync_headers(&mut header_stream, magic, &mut hashes, None, |_| {})
+        .context("syncing headers")?;
     drop(header_stream);
 
     println!("Synced headers to height {}", hashes.len() - 1);

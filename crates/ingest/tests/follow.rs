@@ -187,6 +187,22 @@ async fn several_peers_are_followed_past_the_bad_ones() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_slow_header_peer_is_left_for_another() {
+    let blocks = chain(30);
+    let slow = FakeNode::start_as(&blocks, Behavior::SlowHeaders);
+    let node = FakeNode::start(&blocks);
+    let genesis = blocks[0].block_hash();
+    let mut running = Running::start_with(vec![slow.addr, node.addr], genesis, None);
+
+    let took = running.wait_for(29).await;
+    assert!(took < Duration::from_secs(8), "{took:?}");
+    assert_eq!(running.hashes(), hashes(&blocks));
+
+    running.shutdown.send(()).unwrap();
+    running.task.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_last_height_ends_the_run() {
     let blocks = chain(12);
     let node = FakeNode::start(&blocks);
