@@ -20,6 +20,14 @@ pub enum HeaderSyncError {
     /// A message could not be decoded.
     #[error("could not decode message: {0}")]
     Decode(#[from] encode::Error),
+
+    /// The peer's headers do not continue the chain from `after`. The peer
+    /// does not have that block in its chain, or it sent bad headers.
+    #[error("the peer's chain does not continue from block {after}")]
+    NotOnChain {
+        /// The block they should continue from.
+        after: BlockHash,
+    },
 }
 
 fn send<W: io::Write>(
@@ -70,23 +78,23 @@ fn recv_headers<R: io::Read>(reader: &mut R) -> Result<Vec<Header>, HeaderSyncEr
     }
 }
 
-/// Fetches the hash of every block after `genesis` from `stream`, until the
+/// Fetches the hash of every block after `start` from `stream`, until the
 /// peer reports no more.
 ///
-/// Returns the hashes in chain order, `genesis` included, so a hash's
-/// position is its height.
+/// Returns the hashes in chain order, `start` included. If `start` is the
+/// genesis block, a hash's position is its height.
 ///
 /// # Errors
 ///
-/// Returns [`HeaderSyncError`] if the stream fails or a message cannot be
-/// decoded.
+/// Returns [`HeaderSyncError`] if the stream fails, a message cannot be
+/// decoded, or `start` is not in the peer's chain.
 pub fn sync_headers<S: io::Read + io::Write>(
     stream: &mut S,
     magic: Magic,
-    genesis: BlockHash,
+    start: BlockHash,
 ) -> Result<Vec<BlockHash>, HeaderSyncError> {
-    let mut hashes = vec![genesis];
-    let mut tip = genesis;
+    let mut hashes = vec![start];
+    let mut tip = start;
 
     loop {
         let request = GetHeadersMessage::new(vec![tip], BlockHash::all_zeros());
@@ -94,11 +102,17 @@ pub fn sync_headers<S: io::Read + io::Write>(
 
         let headers = recv_headers(stream)?;
 
-        let Some(last) = headers.last() else {
+        if headers.is_empty() {
             return Ok(hashes);
-        };
+        }
 
-        tip = last.block_hash();
-        hashes.extend(headers.iter().map(Header::block_hash));
+        for header in headers {
+            if header.prev_blockhash != tip {
+                return Err(HeaderSyncError::NotOnChain { after: tip });
+            }
+
+            tip = header.block_hash();
+            hashes.push(tip);
+        }
     }
 }

@@ -32,6 +32,8 @@ document in the same change.
 ## Where things stand
 
 - The index is on schema v3 (#58), and syncing resumes after a crash (#13).
+- Parsing is parallel (#14) and the tip is followed (#16). Next is the full
+  mainnet sync (#17).
 - Reorg rollback (#15) and its test (#19) come after the first full sync (#17).
 - Build order: full sync first, fast and solid, with minimal data. Range and
   fast scan modes and other toggles come after.

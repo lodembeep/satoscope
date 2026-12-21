@@ -1,5 +1,8 @@
 //! Builds small blocks by hand.
 
+// Not every test file uses every builder.
+#![allow(dead_code)]
+
 use bitcoin::absolute::LockTime;
 use bitcoin::block::{Header, Version};
 use bitcoin::hashes::Hash;
@@ -50,12 +53,19 @@ pub fn coinbase(height: u32) -> Transaction {
     tx
 }
 
+/// The merkle root is not a real one, but it gives blocks with different
+/// transactions different hashes.
 pub fn block(txdata: Vec<Transaction>) -> Block {
+    let txids: Vec<u8> = txdata
+        .iter()
+        .flat_map(|tx| tx.compute_txid().to_byte_array())
+        .collect();
+
     Block {
         header: Header {
             version: Version::ONE,
             prev_blockhash: BlockHash::all_zeros(),
-            merkle_root: TxMerkleNode::all_zeros(),
+            merkle_root: TxMerkleNode::hash(&txids),
             time: 0,
             bits: CompactTarget::from_consensus(0x207f_ffff),
             nonce: 0,

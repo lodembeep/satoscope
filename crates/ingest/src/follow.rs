@@ -1,0 +1,387 @@
+//! Catches up with a node, then indexes new blocks as it announces them.
+//!
+//! One async connection only listens for announcements. An announcement is
+//! just a wake-up: the blocks themselves come from a new catch-up, which
+//! asks for headers, so a missed announcement does no harm.
+
+use std::net::{Shutdown, SocketAddr, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use bitcoin::BlockHash;
+use bitcoin::consensus::encode::{deserialize_partial, serialize};
+use bitcoin::p2p::Magic;
+use bitcoin::p2p::message::{NetworkMessage, RawNetworkMessage};
+use bitcoin::p2p::message_blockdata::Inventory;
+use codec::primitives::Height;
+use heed::Env;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::Notify;
+use tokio::task::{JoinSet, spawn_blocking};
+use tokio::time::{sleep, timeout};
+
+use crate::fetch::{FetchError, P2pBlockSource};
+use crate::handshake::{self, HandshakeError};
+use crate::header_sync::{HeaderSyncError, sync_headers};
+use crate::sync::{ResumeError, SyncError, Syncer};
+
+/// Pause before connecting again after the connection is lost.
+const RETRY_DELAY: Duration = Duration::from_secs(1);
+
+/// Bitcoin Core pings every 2 minutes, so a longer silence means that the
+/// connection is dead.
+const SILENCE_LIMIT: Duration = Duration::from_mins(5);
+
+/// Magic, command, payload length and checksum.
+const MESSAGE_HEADER_SIZE: usize = 24;
+
+/// Largest payload accepted, the same limit as Bitcoin Core.
+const MAX_PAYLOAD_SIZE: usize = 4_000_000;
+
+/// Error produced while following a node.
+#[derive(Debug, thiserror::Error)]
+pub enum FollowError {
+    /// Connecting to the node failed.
+    #[error("could not connect: {0}")]
+    Connect(#[from] HandshakeError),
+
+    /// The connection that listens for announcements was lost.
+    #[error("connection lost: {0}")]
+    Lost(#[from] std::io::Error),
+
+    /// The headers could not be synced.
+    #[error("could not sync headers: {0}")]
+    Headers(#[from] HeaderSyncError),
+
+    /// The databases do not fit the node's chain, or cannot be opened.
+    #[error(transparent)]
+    Resume(#[from] ResumeError),
+
+    /// Fetching or indexing blocks failed.
+    #[error(transparent)]
+    Sync(#[from] SyncError<FetchError>),
+}
+
+impl FollowError {
+    /// Whether connecting again can help.
+    fn is_connection(&self) -> bool {
+        match self {
+            Self::Connect(_) | Self::Lost(_) | Self::Sync(SyncError::Source(_)) => true,
+            Self::Headers(error) => !matches!(error, HeaderSyncError::NotOnChain { .. }),
+            Self::Resume(_) | Self::Sync(_) => false,
+        }
+    }
+}
+
+/// Something worth telling the user.
+#[derive(Debug)]
+pub enum Event<'a> {
+    /// Blocks were committed.
+    Committed {
+        /// Height of the last one.
+        height: Height,
+        /// Spent coins found in memory during this catch-up.
+        hits: u64,
+        /// Spent coins read from disk during this catch-up.
+        misses: u64,
+    },
+
+    /// Every block the node has is indexed.
+    UpToDate {
+        /// Height of the last one.
+        height: usize,
+    },
+
+    /// The connection failed and is about to be tried again.
+    Retrying(&'a FollowError),
+}
+
+/// What to follow, and how.
+#[derive(Debug, Clone, Copy)]
+pub struct Config {
+    /// Address of the node.
+    pub addr: SocketAddr,
+    /// Magic of its network.
+    pub magic: Magic,
+    /// Genesis block of its network.
+    pub genesis: BlockHash,
+    /// Most block requests in flight at once.
+    pub window: usize,
+    /// Transactions per commit while catching up.
+    pub batch_txs: usize,
+}
+
+/// Indexes every block the node has, then each new one, until `shutdown`
+/// completes. What was indexed by then is committed.
+///
+/// A lost connection is retried. Only the first one has to succeed.
+///
+/// # Errors
+///
+/// Returns an error if the first connection fails, a database operation
+/// fails, or the node's chain no longer holds the last indexed block.
+///
+/// # Panics
+///
+/// Panics if indexing a block panics.
+pub async fn follow(
+    config: Config,
+    env: Env,
+    utxo_env: Env,
+    shutdown: impl Future<Output = ()>,
+    on_event: impl FnMut(Event<'_>) + Send + 'static,
+) -> Result<(), FollowError> {
+    let stop = Arc::new(Stop::default());
+    let mut follower = Follower {
+        config,
+        env,
+        utxo_env,
+        hashes: vec![config.genesis],
+        stop: Arc::clone(&stop),
+        on_event,
+    };
+    tokio::pin!(shutdown);
+
+    // Listening starts before catching up, so no block falls in between.
+    let mut listener = Some(Listener::connect(config).await?);
+
+    loop {
+        let result = if let Some(listener) = &mut listener {
+            let mut task = spawn_blocking(move || {
+                let result = follower.catch_up();
+                (follower, result)
+            });
+            let done = tokio::select! {
+                done = &mut task => done,
+                () = &mut shutdown => {
+                    stop.set();
+                    task.await
+                }
+            };
+            let result;
+            (follower, result) = done.expect("indexing panicked");
+
+            if stop.is_set() {
+                return result;
+            }
+
+            match result {
+                Ok(()) => tokio::select! {
+                    result = listener.announcement() => result,
+                    () = &mut shutdown => return Ok(()),
+                },
+                Err(error) => Err(error),
+            }
+        } else {
+            tokio::select! {
+                connected = Listener::connect(config) => connected.map(|new| listener = Some(new)),
+                () = &mut shutdown => return Ok(()),
+            }
+        };
+
+        if let Err(error) = result {
+            if !error.is_connection() {
+                return Err(error);
+            }
+
+            (follower.on_event)(Event::Retrying(&error));
+            listener = None;
+
+            tokio::select! {
+                () = sleep(RETRY_DELAY) => {}
+                () = &mut shutdown => return Ok(()),
+            }
+        }
+    }
+}
+
+/// The blocking side: everything that touches the databases.
+struct Follower<F> {
+    config: Config,
+    env: Env,
+    utxo_env: Env,
+
+    /// The node's chain as last seen, from genesis up.
+    hashes: Vec<BlockHash>,
+
+    stop: Arc<Stop>,
+    on_event: F,
+}
+
+impl<F: FnMut(Event<'_>)> Follower<F> {
+    /// Indexes every block the node has and the index does not.
+    fn catch_up(&mut self) -> Result<(), FollowError> {
+        match self.try_catch_up() {
+            // Stopping cuts the connection, which is then no error.
+            Err(error) if self.stop.is_set() && error.is_connection() => Ok(()),
+            result => result,
+        }
+    }
+
+    fn try_catch_up(&mut self) -> Result<(), FollowError> {
+        let Config { addr, magic, .. } = self.config;
+        let syncer = Syncer::open(&self.env, &self.utxo_env)?;
+
+        let (mut stream, _version) = handshake::connect(addr, magic)?;
+        self.stop.cut_on_stop(stream.try_clone()?);
+
+        if let Some(&tip) = self.hashes.last() {
+            let new = sync_headers(&mut stream, magic, tip)?;
+            self.hashes.extend(&new[1..]);
+        }
+
+        let missing = syncer.missing(&self.hashes)?.to_vec();
+        let mut source = P2pBlockSource::new(&mut stream, magic, missing, self.config.window);
+
+        syncer.run(
+            &mut source,
+            self.config.batch_txs,
+            &self.stop.flag,
+            |height, utxo| {
+                (self.on_event)(Event::Committed {
+                    height,
+                    hits: utxo.hits(),
+                    misses: utxo.misses(),
+                });
+            },
+        )?;
+
+        if !self.stop.is_set() {
+            (self.on_event)(Event::UpToDate {
+                height: self.hashes.len() - 1,
+            });
+        }
+
+        Ok(())
+    }
+}
+
+/// Tells the blocking side to stop, even while it waits for the node.
+#[derive(Default)]
+struct Stop {
+    flag: AtomicBool,
+    connection: Mutex<Option<TcpStream>>,
+}
+
+impl Stop {
+    fn is_set(&self) -> bool {
+        self.flag.load(Ordering::Relaxed)
+    }
+
+    fn set(&self) {
+        let connection = self
+            .connection
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        self.flag.store(true, Ordering::Relaxed);
+
+        if let Some(connection) = &*connection {
+            // Fails only if the connection is already closed.
+            let _ = connection.shutdown(Shutdown::Both);
+        }
+    }
+
+    /// Sets the connection to cut, and cuts it at once if already stopped.
+    fn cut_on_stop(&self, new: TcpStream) {
+        let mut connection = self
+            .connection
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+
+        if self.is_set() {
+            let _ = new.shutdown(Shutdown::Both);
+        }
+        *connection = Some(new);
+    }
+}
+
+/// Listens for block announcements on its own connection and task, so that
+/// no message is ever read halfway.
+struct Listener {
+    announced: Arc<Notify>,
+
+    /// Holds the one listening task, and aborts it on drop.
+    task: JoinSet<std::io::Error>,
+}
+
+impl Listener {
+    async fn connect(config: Config) -> Result<Self, FollowError> {
+        let stream = spawn_blocking(move || {
+            let (stream, _version) = handshake::connect(config.addr, config.magic)?;
+            stream.set_nonblocking(true)?;
+            Ok::<_, FollowError>(stream)
+        })
+        .await
+        .expect("the handshake panicked")?;
+
+        let mut stream = tokio::net::TcpStream::from_std(stream)?;
+        let announced = Arc::new(Notify::new());
+        let mut task = JoinSet::new();
+
+        task.spawn({
+            let announced = Arc::clone(&announced);
+            async move {
+                loop {
+                    if let Err(error) = listen(&mut stream, config.magic, &announced).await {
+                        return error;
+                    }
+                }
+            }
+        });
+
+        Ok(Self { announced, task })
+    }
+
+    /// Waits for a new block. Several announcements in a row may count as
+    /// one.
+    async fn announcement(&mut self) -> Result<(), FollowError> {
+        tokio::select! {
+            () = self.announced.notified() => Ok(()),
+            Some(error) = self.task.join_next() => {
+                Err(FollowError::Lost(error.expect("the listener panicked")))
+            }
+        }
+    }
+}
+
+/// Reads one message, and handles it if it is a `ping` or announces a block.
+async fn listen(
+    stream: &mut tokio::net::TcpStream,
+    magic: Magic,
+    announced: &Notify,
+) -> std::io::Result<()> {
+    let mut header = [0; MESSAGE_HEADER_SIZE];
+    timeout(SILENCE_LIMIT, stream.read_exact(&mut header)).await??;
+
+    let length = u32::from_le_bytes(header[16..20].try_into().expect("4 bytes"));
+    let length = usize::try_from(length).unwrap_or(usize::MAX);
+    if header[..4] != magic.to_bytes() || length > MAX_PAYLOAD_SIZE {
+        return Err(std::io::Error::other("invalid message header"));
+    }
+
+    let mut payload = vec![0; length];
+    timeout(SILENCE_LIMIT, stream.read_exact(&mut payload)).await??;
+
+    match &header[4..16] {
+        b"ping\0\0\0\0\0\0\0\0" => {
+            let (nonce, _) = deserialize_partial(&payload).map_err(std::io::Error::other)?;
+            let pong = RawNetworkMessage::new(magic, NetworkMessage::Pong(nonce));
+            stream.write_all(&serialize(&pong)).await?;
+        }
+        b"inv\0\0\0\0\0\0\0\0\0" => {
+            let (items, _): (Vec<Inventory>, _) =
+                deserialize_partial(&payload).map_err(std::io::Error::other)?;
+
+            if items
+                .iter()
+                .any(|item| matches!(item, Inventory::Block(_) | Inventory::WitnessBlock(_)))
+            {
+                announced.notify_one();
+            }
+        }
+        _ => {}
+    }
+
+    Ok(())
+}

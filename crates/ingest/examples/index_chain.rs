@@ -1,26 +1,21 @@
-//! Indexes a live regtest node's whole chain: syncs headers, fetches every
-//! block, and indexes it.
+//! Indexes a live node's whole chain, then follows it and indexes
+//! new blocks as they come.
 //!
 //! Ctrl+C commits what is done and exits. Running it again resumes.
 //!
-//! Usage: `cargo run -p ingest --example index_chain -- [addr] [window] [main-db-dir] [utxo-db-dir]`
+//! Usage: `cargo run -p ingest --example index_chain -- [addr] [window] [main-db-dir] [utxo-db-dir] [network]`
 //! Defaults to `127.0.0.1:18444`, window 16, `./satoscope-db`,
-//! `./satoscope-utxo-db`.
-
-use std::net::Shutdown;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+//! `./satoscope-utxo-db`, `regtest`. Mainnet is `bitcoin`.
 
 use anyhow::Context;
-use bitcoin::p2p::Magic;
-use ingest::fetch::P2pBlockSource;
-use ingest::header_sync::sync_headers;
-use ingest::sync::Syncer;
+use bitcoin::Network;
+use ingest::follow::{Config, Event, follow};
 
 /// Transactions indexed per commit.
 const BATCH_TXS: usize = 200_000;
 
-fn main() -> anyhow::Result<()> {
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
     let mut args = std::env::args().skip(1);
 
     let addr = args.next().unwrap_or_else(|| "127.0.0.1:18444".to_string());
@@ -42,55 +37,52 @@ fn main() -> anyhow::Result<()> {
         .next()
         .unwrap_or_else(|| "./satoscope-utxo-db".to_string());
 
+    let network = args.next().unwrap_or_else(|| "regtest".to_string());
+    let network: Network = network
+        .parse()
+        .with_context(|| format!("invalid network: {network}"))?;
+
     std::fs::create_dir_all(&main_dir).with_context(|| format!("creating {main_dir}"))?;
     std::fs::create_dir_all(&utxo_dir).with_context(|| format!("creating {utxo_dir}"))?;
 
-    let magic = Magic::REGTEST;
-    let genesis = bitcoin::constants::genesis_block(bitcoin::Network::Regtest).block_hash();
+    let magic = network.magic();
+    let genesis = bitcoin::constants::genesis_block(network).block_hash();
 
     let main_env = index::open_env(&main_dir).context("opening the main LMDB env")?;
 
     let utxo_env = index::utxo::open_env(&utxo_dir).context("opening the UTXO env")?;
-    let syncer = Syncer::open(&main_env, &utxo_env).context("opening the databases")?;
 
-    let (mut header_stream, _version) = ingest::handshake::connect(addr, magic)
-        .with_context(|| format!("handshake with {addr} failed"))?;
-
-    let hashes = sync_headers(&mut header_stream, magic, genesis).context("syncing headers")?;
-    drop(header_stream);
-
-    println!("Synced headers to height {}", hashes.len() - 1);
-
-    let missing = syncer.missing(&hashes).context("resuming")?;
-    println!("{} blocks to fetch", missing.len());
-
-    let (mut fetch_stream, _version) = ingest::handshake::connect(addr, magic)
-        .with_context(|| format!("handshake with {addr} failed"))?;
-
-    let connection = fetch_stream.try_clone().context("cloning the stream")?;
-    let mut source = P2pBlockSource::new(&mut fetch_stream, magic, missing.to_vec(), window);
-
-    let stop = Arc::new(AtomicBool::new(false));
-    ctrlc::set_handler({
-        let stop = Arc::clone(&stop);
-        move || {
-            stop.store(true, Ordering::Relaxed);
-            // Wakes up a read that is waiting for the node.
-            let _ = connection.shutdown(Shutdown::Both);
+    let config = Config {
+        addr,
+        magic,
+        genesis,
+        window,
+        batch_txs: BATCH_TXS,
+    };
+    let ctrl_c = async {
+        if tokio::signal::ctrl_c().await.is_err() {
+            // Without a handler, Ctrl+C simply ends the process.
+            std::future::pending::<()>().await;
         }
-    })
-    .context("setting the Ctrl+C handler")?;
+    };
 
-    syncer
-        .run(&mut source, BATCH_TXS, &stop, |height, utxo| {
-            let (hits, misses) = (utxo.hits(), utxo.misses());
+    follow(config, main_env, utxo_env, ctrl_c, |event| match event {
+        Event::Committed {
+            height,
+            hits,
+            misses,
+        } => {
             let rate = (hits * 100).checked_div(hits + misses).unwrap_or(0);
             println!(
                 "Indexed up to height {}, UTXO cache hit rate {rate}% ({hits} hits, {misses} misses)",
                 height.0
             );
-        })
-        .context("indexing")?;
+        }
+        Event::UpToDate { height } => println!("Up to date at height {height}"),
+        Event::Retrying(error) => println!("{error}, retrying"),
+    })
+    .await
+    .context("following the node")?;
 
     println!("Main env at {main_dir}");
     println!("UTXO env at {utxo_dir}");

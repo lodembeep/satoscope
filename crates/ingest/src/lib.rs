@@ -16,6 +16,9 @@ pub mod header_sync;
 /// `threads`, and the UTXO map.
 pub mod indexer;
 
+/// Follows a node: catches up, then indexes new blocks as they come.
+pub mod follow;
+
 /// Hashes blocks down to what the index needs, without a database.
 pub mod prepare;
 

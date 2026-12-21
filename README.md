@@ -33,14 +33,15 @@ cargo run -p ingest --example fetch -- 127.0.0.1:18444 16
 `addr` and `window` are optional (defaults: `127.0.0.1:18444`, `16`).
 
 With `bitcoind` up, index the whole chain, logging the UTXO cache hit
-rate:
+rate, then keep indexing new blocks as they come:
 
 ```
-cargo run -p ingest --example index_chain -- 127.0.0.1:18444 16 ./satoscope-db ./satoscope-utxo-db
+cargo run -p ingest --example index_chain -- 127.0.0.1:18444 16 ./satoscope-db ./satoscope-utxo-db regtest
 ```
 
-`addr`, `window`, the main db directory and the UTXO db directory are all
-optional (defaults as above). Ctrl+C commits what is done and exits.
+`addr`, `window`, the main db directory, the UTXO db directory and the
+network are all optional (defaults as above). For mainnet, the network is
+`bitcoin`, and add `--release`. Ctrl+C commits what is done and exits.
 Running it again resumes. After resetting the regtest chain, delete both
 directories first.
 

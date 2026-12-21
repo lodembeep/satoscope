@@ -143,6 +143,8 @@ pub fn connect(
     stream
         .set_read_timeout(Some(READ_TIMEOUT))
         .map_err(io::Error::from)?;
+    // Requests are small, and must not wait for more data to send.
+    stream.set_nodelay(true).map_err(io::Error::from)?;
     let local_addr = stream.local_addr().map_err(io::Error::from)?;
 
     let version = handshake(&mut stream, magic, addr, local_addr)?;

@@ -4,7 +4,7 @@
 
 Phase 2 turns fetched blocks into the index described in
 `docs/database-schema.md` (schema v3): `blocks`, `addr_dict`, `links` and
-`threads`. It covers issues #11, #12, #13, #14 and #58.
+`threads`. It covers issues #11, #12, #13, #14, #16 and #58.
 
 Two rules apply everywhere:
 
@@ -88,7 +88,7 @@ issue #15, after the first full sync.
 
 A stop flag is checked between blocks. Once set, the blocks done so far
 are committed and the sync returns. A source that is waiting for the node
-would delay that, so Ctrl+C in `index_chain` also cuts the connection, and
+would delay that, so Ctrl+C also cuts the connection, and
 the error this causes is ignored. Without Ctrl+C, 30 seconds of silence
 from the node is an error.
 
@@ -101,14 +101,31 @@ from the node is an error.
 
 If a stage fails, it drops its end of the queue and the others stop.
 
-## 6. Dev tools
+## 6. Following the tip
 
-`crates/ingest/examples/index_chain.rs` indexes a live node's chain and
-prints the height and the cache hit rate after each commit. Ctrl+C commits
-and exits, and running it again resumes. `crates/index/examples/dump_links.rs` prints the `links` rows.
+`ingest::follow::follow` catches up with the node, then waits for its block
+announcements, on tokio. One connection only listens: it answers pings, and
+an `inv` holding a block is a wake-up. Each wake-up starts another
+catch-up, over its own connection, which asks for the headers after the
+last known block. A missed announcement is therefore harmless.
+
+Everything that touches LMDB is blocking code, run by `spawn_blocking`.
+
+- **Lost connection:** retried every second, then caught up. Only the first
+  connection has to succeed.
+- **Reorg:** if the node's headers do not continue from the last known
+  block, following stops with an error and the index is left as it was.
+  Rolling back is issue #15.
+
+## 7. Dev tools
+
+`crates/ingest/examples/index_chain.rs` indexes a live node's chain,
+prints the height and the cache hit rate after each commit, then follows
+the tip. Ctrl+C commits and exits, and running it again resumes.
+`crates/index/examples/dump_links.rs` prints the `links` rows.
 Commands are in `README.md`.
 
-## 7. Testing
+## 8. Testing
 
 `crates/ingest/tests/indexer.rs` compares every table, row by row, against
 small hand-built blocks, since the fixture chain only holds coinbase
@@ -122,3 +139,7 @@ an uninterrupted run, after: different batch sizes, clean stops, a crash
 between the two commits, and a child process killed with `kill -9` again
 and again until it finishes. It also checks that a failing source or a bad
 block stops every stage and keeps the earlier commits.
+
+`crates/ingest/tests/follow.rs` follows a small fake node: new blocks must
+be indexed within a second, a dropped connection is made again, and a reorg
+stops with an error.

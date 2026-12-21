@@ -68,10 +68,7 @@ fn chain(len: u32) -> Vec<Block> {
             }
         }
 
-        // The time keeps every block hash different.
-        let mut block = block(txs);
-        block.header.time = height;
-        blocks.push(block);
+        blocks.push(block(txs));
     }
 
     blocks

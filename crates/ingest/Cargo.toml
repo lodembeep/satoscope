@@ -14,8 +14,9 @@ heed = "0.23.1"
 index = { version = "0.0.0", path = "../index" }
 rayon = "1.12.0"
 thiserror = "2.0.21"
+tokio = { version = "1.55.0", features = ["net", "rt", "io-util", "sync", "time", "macros"] }
 
 [dev-dependencies]
 anyhow = "1.0.105"
-ctrlc = "3.5.4"
 tempfile = "3.27.0"
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "signal"] }
