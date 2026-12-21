@@ -19,6 +19,7 @@ use anyhow::{Context, ensure};
 use bitcoin::Network;
 use indicatif::{FormattedDuration, ProgressBar, ProgressDrawTarget, ProgressStyle};
 use ingest::follow::{Config, Event, follow};
+use ingest::multi_fetch::Replaced;
 
 /// Time between two progress lines, when there is no progress bar.
 const LINE_INTERVAL: Duration = Duration::from_secs(5);
@@ -154,17 +155,22 @@ impl Display {
             Event::Fetched {
                 height,
                 target,
+                connected_peers,
+                wanted_peers,
                 bytes,
                 elapsed,
                 ..
             } => {
                 let kb_per_second = *bytes as u128 / elapsed.as_millis().max(1);
                 let speed = format!(
-                    "{}.{} MB/s ",
+                    "{}.{} MB/s, {connected_peers}/{wanted_peers} peers, ",
                     kb_per_second / 1000,
                     kb_per_second % 1000 / 100
                 );
                 self.progress("Blocks", *height, *target, &speed);
+            }
+            Event::PeerReplaced(Replaced { peer, reason }) => {
+                self.line(&format!("Peer {peer} replaced: {reason}"));
             }
             Event::Committed {
                 height,

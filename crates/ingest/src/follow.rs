@@ -26,7 +26,7 @@ use crate::block_source::BlockSource;
 use crate::fetch::{FetchError, P2pBlockSource};
 use crate::handshake::{self, HandshakeError};
 use crate::header_sync::{HeaderSyncError, sync_headers};
-use crate::multi_fetch::MultiPeerSource;
+use crate::multi_fetch::{Handle, MultiPeerSource, Replaced};
 use crate::sync::{ResumeError, SyncError, Syncer};
 
 /// Pause before connecting again after the connection is lost.
@@ -105,6 +105,10 @@ pub enum Event<'a> {
         height: usize,
         /// Height of the last block to fetch.
         target: usize,
+        /// Peers that blocks are downloaded from now.
+        connected_peers: usize,
+        /// Peers to download from, once all are connected.
+        wanted_peers: usize,
         /// Blocks received during this catch-up.
         blocks: usize,
         /// Their total size in bytes.
@@ -112,6 +116,9 @@ pub enum Event<'a> {
         /// Time since the first one was asked for.
         elapsed: Duration,
     },
+
+    /// A peer failed or was too slow, and another one takes its place.
+    PeerReplaced(&'a Replaced),
 
     /// Blocks were committed.
     Committed {
@@ -305,11 +312,13 @@ impl<F: FnMut(Event<'_>) + Send> Follower<F> {
         let mut missing = syncer.missing(&self.hashes)?.to_vec();
         missing.truncate(missing.len().saturating_sub(tip - last));
         let first_height = last + 1 - missing.len();
+        let mut handle = None;
         let source: Box<dyn BlockSource<Error = FetchError> + Send> = if self.config.peers.len() > 1
         {
             let source = MultiPeerSource::new(self.config.peers.clone(), magic, &missing);
-            let closer = source.closer();
-            self.stop.cut_on_stop(move || closer.close());
+            let stop_handle = source.handle();
+            self.stop.cut_on_stop(move || stop_handle.close());
+            handle = Some(source.handle());
             Box::new(source)
         } else {
             let window = self.config.window;
@@ -327,6 +336,7 @@ impl<F: FnMut(Event<'_>) + Send> Follower<F> {
             first_height,
             last_height: last,
             source,
+            handle,
             blocks: 0,
             bytes: 0,
             start,
@@ -359,6 +369,9 @@ impl<F: FnMut(Event<'_>) + Send> Follower<F> {
 struct Progress<S, F> {
     source: S,
 
+    /// Set if `source` uses several peers.
+    handle: Option<Handle>,
+
     /// Height of the last block of `source`.
     last_height: usize,
 
@@ -389,9 +402,20 @@ where
 
         if self.last_event.elapsed() >= PROGRESS_INTERVAL {
             self.last_event = Instant::now();
+
+            let mut peers = (1, 1);
+            if let Some(handle) = &self.handle {
+                peers = (handle.connected(), handle.wanted());
+                for replaced in handle.take_replaced() {
+                    (self.on_event)(Event::PeerReplaced(&replaced));
+                }
+            }
+
             (self.on_event)(Event::Fetched {
                 height: self.first_height + self.blocks - 1,
                 target: self.last_height,
+                connected_peers: peers.0,
+                wanted_peers: peers.1,
                 blocks: self.blocks,
                 bytes: self.bytes,
                 elapsed: self.start.elapsed(),
@@ -555,6 +579,7 @@ mod tests {
             .expect("the machine has been up for a few seconds");
         let mut source = Progress {
             source: Box::new(Blocks(3)),
+            handle: None,
             first_height: 100,
             last_height: 102,
             blocks: 0,

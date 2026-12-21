@@ -51,9 +51,9 @@ pub struct MultiPeerSource {
     current: std::vec::IntoIter<Block>,
 }
 
-/// Cuts the connections of a [`MultiPeerSource`] and makes it fail.
+/// Watches and stops a [`MultiPeerSource`] from the outside.
 #[derive(Clone)]
-pub struct Closer(Arc<Shared>);
+pub struct Handle(Arc<Shared>);
 
 struct Shared {
     magic: Magic,
@@ -88,6 +88,12 @@ struct State {
     /// Open connections, by worker.
     connections: HashMap<usize, TcpStream>,
 
+    /// Number of workers.
+    workers: usize,
+
+    /// Peers replaced since the last [`Handle::take_replaced`].
+    replaced: Vec<Replaced>,
+
     closed: bool,
 }
 
@@ -99,10 +105,22 @@ struct Running {
     since: Instant,
 }
 
+/// A peer that was connected and gave up its place to another one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Replaced {
+    /// Address of the peer.
+    pub peer: SocketAddr,
+    /// Why it was replaced.
+    pub reason: String,
+}
+
 /// Why a worker is done with its peer.
 enum Outcome {
-    /// Another peer should take its place.
-    Replace,
+    /// There is no work left.
+    Finished,
+
+    /// The peer was too slow, and another one should take its place.
+    Slow,
 
     /// It only helped, and lost. The rest of the chunk is still on its way,
     /// so it needs a new connection.
@@ -126,6 +144,7 @@ impl MultiPeerSource {
         let workers = WORKERS
             .min(shared.lock().peers.len())
             .min(shared.chunks.len());
+        shared.lock().workers = workers;
         for worker in 0..workers {
             let shared = Arc::clone(&shared);
             thread::spawn(move || shared.work(worker));
@@ -137,10 +156,10 @@ impl MultiPeerSource {
         }
     }
 
-    /// Returns a handle that can stop the download from another thread.
+    /// Returns a handle to watch or stop the download from another thread.
     #[must_use]
-    pub fn closer(&self) -> Closer {
-        Closer(Arc::clone(&self.shared))
+    pub fn handle(&self) -> Handle {
+        Handle(Arc::clone(&self.shared))
     }
 }
 
@@ -167,8 +186,26 @@ impl Drop for MultiPeerSource {
     }
 }
 
-impl Closer {
-    /// Stops the download.
+impl Handle {
+    /// Number of peers connected now.
+    #[must_use]
+    pub fn connected(&self) -> usize {
+        self.0.lock().connections.len()
+    }
+
+    /// Number of peers the download tries to have.
+    #[must_use]
+    pub fn wanted(&self) -> usize {
+        self.0.lock().workers
+    }
+
+    /// Returns the peers replaced since the last call.
+    #[must_use]
+    pub fn take_replaced(&self) -> Vec<Replaced> {
+        std::mem::take(&mut self.0.lock().replaced)
+    }
+
+    /// Cuts the connections and makes the download fail.
     pub fn close(&self) {
         self.0.close();
     }
@@ -237,10 +274,23 @@ impl Shared {
             };
 
             // Any failure has the same remedy, which is another peer.
-            while let Ok(Outcome::Reconnect) = self.use_peer(worker, peer) {}
+            let reason = loop {
+                match self.use_peer(worker, peer) {
+                    Ok(Outcome::Reconnect) => {}
+                    Ok(Outcome::Finished) => break None,
+                    Ok(Outcome::Slow) => break Some("too slow".to_string()),
+                    Err(error) => break Some(error.to_string()),
+                }
+            };
 
             let mut state = self.lock();
-            state.connections.remove(&worker);
+            let was_connected = state.connections.remove(&worker).is_some();
+            if let Some(reason) = reason
+                && was_connected
+                && !state.closed
+            {
+                state.replaced.push(Replaced { peer, reason });
+            }
             // Its turn comes again once all the others were tried.
             state.peers.push_back(peer);
 
@@ -267,7 +317,7 @@ impl Shared {
         {
             let mut state = self.lock();
             if state.closed {
-                return Ok(Outcome::Replace);
+                return Ok(Outcome::Finished);
             }
             let connection = stream.try_clone().map_err(bitcoin::io::Error::from)?;
             state.connections.insert(worker, connection);
@@ -290,13 +340,13 @@ impl Shared {
                     state.add_time(start.elapsed());
                 }
                 // The other worker was faster.
-                _ if !is_helper => return Ok(Outcome::Replace),
+                _ if !is_helper => return Ok(Outcome::Slow),
                 Some(_) => {}
                 None => return Ok(Outcome::Reconnect),
             }
         }
 
-        Ok(Outcome::Replace)
+        Ok(Outcome::Finished)
     }
 
     /// Waits for a chunk to download, and tells whether it is to help another

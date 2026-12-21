@@ -47,7 +47,18 @@ fn bad_peers_are_replaced() {
     let pruned = FakeNode::start_as(&blocks, Behavior::Pruned);
 
     let mut source = source(&[&drops, &wrong, &pruned, &honest], &blocks);
+    let handle = source.handle();
+    assert_eq!(handle.wanted(), 4);
     assert_eq!(read_all(&mut source), blocks);
+
+    let replaced = handle.take_replaced();
+    let was_replaced = |node: &FakeNode| replaced.iter().any(|gone| gone.peer == node.addr);
+    assert!(was_replaced(&drops) && was_replaced(&wrong), "{replaced:?}");
+    assert!(
+        !was_replaced(&honest) && !was_replaced(&pruned),
+        "{replaced:?}"
+    );
+    assert!(handle.take_replaced().is_empty(), "each one is told once");
     assert_eq!(pruned.requests.load(Ordering::Relaxed), 0);
 }
 
@@ -96,10 +107,10 @@ fn closing_wakes_up_the_reader() {
     let mute = FakeNode::start_as(&blocks, Behavior::Mute);
     let mut source = source(&[&mute], &blocks);
 
-    let closer = source.closer();
+    let handle = source.handle();
     thread::spawn(move || {
         thread::sleep(Duration::from_millis(100));
-        closer.close();
+        handle.close();
     });
 
     let start = Instant::now();
