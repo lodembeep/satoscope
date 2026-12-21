@@ -7,6 +7,7 @@
 //! Defaults to `127.0.0.1:18444`, window 16, `./satoscope-db`,
 //! `./satoscope-utxo-db`.
 
+use std::net::Shutdown;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -66,12 +67,17 @@ fn main() -> anyhow::Result<()> {
     let (mut fetch_stream, _version) = ingest::handshake::connect(addr, magic)
         .with_context(|| format!("handshake with {addr} failed"))?;
 
+    let connection = fetch_stream.try_clone().context("cloning the stream")?;
     let mut source = P2pBlockSource::new(&mut fetch_stream, magic, missing.to_vec(), window);
 
     let stop = Arc::new(AtomicBool::new(false));
     ctrlc::set_handler({
         let stop = Arc::clone(&stop);
-        move || stop.store(true, Ordering::Relaxed)
+        move || {
+            stop.store(true, Ordering::Relaxed);
+            // Wakes up a read that is waiting for the node.
+            let _ = connection.shutdown(Shutdown::Both);
+        }
     })
     .context("setting the Ctrl+C handler")?;
 

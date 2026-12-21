@@ -16,5 +16,8 @@ pub mod header_sync;
 /// `threads`, and the UTXO map.
 pub mod indexer;
 
+/// Hashes blocks down to what the index needs, without a database.
+pub mod prepare;
+
 /// Checkpointed, resumable indexing of a block source.
 pub mod sync;

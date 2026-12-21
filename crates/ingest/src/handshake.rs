@@ -1,7 +1,7 @@
 //! `version` / `verack` handshake with a Bitcoin P2P peer.
 
 use std::net::{SocketAddr, TcpStream};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bitcoin::consensus::encode;
 use bitcoin::consensus::{Decodable, Encodable};
@@ -13,6 +13,10 @@ use bitcoin::p2p::{Magic, ServiceFlags};
 
 const USER_AGENT: &str = "/satoscope:0.0.0/";
 const START_HEIGHT: i32 = 0;
+
+/// A peer stays silent when asked for a block it does not have, so reads
+/// must not wait forever.
+const READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Error produced while performing the version/verack handshake.
 #[derive(Debug, thiserror::Error)]
@@ -126,6 +130,8 @@ pub fn handshake<S: io::Read + io::Write>(
 
 /// Connects to `addr` over TCP and performs the handshake.
 ///
+/// Reading from the returned stream fails after 30 seconds of silence.
+///
 /// # Errors
 ///
 /// Returns [`HandshakeError`] if the connection or handshake fails.
@@ -134,6 +140,9 @@ pub fn connect(
     magic: Magic,
 ) -> Result<(TcpStream, VersionMessage), HandshakeError> {
     let mut stream = TcpStream::connect(addr).map_err(io::Error::from)?;
+    stream
+        .set_read_timeout(Some(READ_TIMEOUT))
+        .map_err(io::Error::from)?;
     let local_addr = stream.local_addr().map_err(io::Error::from)?;
 
     let version = handshake(&mut stream, magic, addr, local_addr)?;

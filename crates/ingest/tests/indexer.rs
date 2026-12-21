@@ -14,6 +14,7 @@ use index::utxo::UtxoDb;
 use index::utxo_cache::UtxoCache;
 use ingest::block_source::{BlockSource, FixtureBlockSource};
 use ingest::indexer::{Indexer, IndexerError};
+use ingest::prepare::PreparedBlock;
 use tempfile::TempDir;
 
 const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures/regtest-chain.hex");
@@ -127,7 +128,12 @@ fn index_batch<'a>(
     let mut utxo_wtxn = envs.utxo.write_txn().unwrap();
 
     for (height, block) in (first..).zip(blocks) {
-        indexer.index_block(block, Height(height), &mut wtxn, &utxo_wtxn)?;
+        indexer.index_block(
+            &PreparedBlock::new(block),
+            Height(height),
+            &mut wtxn,
+            &utxo_wtxn,
+        )?;
     }
 
     indexer.flush(&mut wtxn, &mut utxo_wtxn)?;

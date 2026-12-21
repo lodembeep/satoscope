@@ -4,20 +4,31 @@
 //! cannot commit together. The index always commits first. If a crash lands
 //! between the two commits, the UTXO map is behind, and the missing blocks
 //! are replayed into it alone.
+//!
+//! Three stages run at once, joined by bounded queues: one thread reads
+//! blocks, one hashes them on every core, and the caller's thread is the
+//! only one that writes, strictly in height order.
 
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
 
-use bitcoin::BlockHash;
 use bitcoin::hashes::Hash;
+use bitcoin::{Block, BlockHash};
 use codec::primitives::Height;
+use crossbeam_channel::{Receiver, Sender, bounded};
 use heed::Env;
 use index::IndexError;
 use index::blocks::BlocksDb;
 use index::utxo::UtxoDb;
 use index::utxo_cache::UtxoCache;
+use rayon::prelude::*;
 
 use crate::block_source::BlockSource;
 use crate::indexer::{Indexer, IndexerError};
+use crate::prepare::PreparedBlock;
+
+/// Most blocks waiting in each queue. Full blocks take several MB each.
+const QUEUE_BLOCKS: usize = 64;
 
 /// Error produced while opening or checking the databases.
 #[derive(Debug, thiserror::Error)]
@@ -130,20 +141,47 @@ impl<'env, 'utxo> Syncer<'env, 'utxo> {
     ///
     /// `source` must start at the first block [`Syncer::missing`] returned.
     /// Once `stop` is set, the blocks read so far are committed and this
-    /// returns.
+    /// returns. A `source` waiting for a block delays that: to stop at once,
+    /// make it fail after setting `stop`, and its error is ignored.
     ///
     /// # Errors
     ///
     /// Returns an error if a block cannot be read or indexed, or a database
     /// operation fails. The batch in progress is then lost: open a new
     /// `Syncer` to resume from the last commit.
-    pub fn run<S: BlockSource>(
-        mut self,
+    pub fn run<S>(
+        self,
         source: &mut S,
         batch_txs: usize,
         stop: &AtomicBool,
+        on_commit: impl FnMut(Height, &UtxoCache<'utxo>),
+    ) -> Result<(), SyncError<S::Error>>
+    where
+        S: BlockSource + Send,
+        S::Error: Send,
+    {
+        thread::scope(|scope| {
+            let (block_tx, block_rx) = bounded(QUEUE_BLOCKS);
+            let (prepared_tx, prepared_rx) = bounded(QUEUE_BLOCKS);
+
+            scope.spawn(move || read_blocks(source, &block_tx));
+            scope.spawn(move || prepare_blocks(&block_rx, &prepared_tx));
+
+            // Returning drops the receiver, which ends the other two stages.
+            self.write_blocks(prepared_rx, batch_txs, stop, on_commit)
+        })
+    }
+
+    /// The writing stage of [`Syncer::run`].
+    fn write_blocks<E: std::error::Error>(
+        mut self,
+        blocks: Receiver<Result<PreparedBlock, E>>,
+        batch_txs: usize,
+        stop: &AtomicBool,
         mut on_commit: impl FnMut(Height, &UtxoCache<'utxo>),
-    ) -> Result<(), SyncError<S::Error>> {
+    ) -> Result<(), SyncError<E>> {
+        let mut blocks = blocks.into_iter();
+
         loop {
             let mut wtxn = self.env.write_txn().map_err(IndexError::Lmdb)?;
             let mut utxo_wtxn = self.utxo_env.write_txn().map_err(IndexError::Lmdb)?;
@@ -152,8 +190,14 @@ impl<'env, 'utxo> Syncer<'env, 'utxo> {
             let mut txs = 0;
 
             while txs < batch_txs && !stop.load(Ordering::Relaxed) {
-                let Some(block) = source.next_block().map_err(SyncError::Source)? else {
+                let Some(block) = blocks.next() else {
                     break;
+                };
+                let block = match block {
+                    Ok(block) => block,
+                    // The caller may cut the connection to stop at once.
+                    Err(_) if stop.load(Ordering::Relaxed) => break,
+                    Err(error) => return Err(SyncError::Source(error)),
                 };
                 let height = Height(self.next_height);
 
@@ -165,7 +209,7 @@ impl<'env, 'utxo> Syncer<'env, 'utxo> {
                         .index_block(&block, height, &mut wtxn, &utxo_wtxn)?;
                 }
 
-                txs += block.txdata.len();
+                txs += block.txs.len();
                 last = Some(height);
                 self.next_height += 1;
             }
@@ -182,6 +226,41 @@ impl<'env, 'utxo> Syncer<'env, 'utxo> {
             utxo_wtxn.commit().map_err(IndexError::Lmdb)?;
 
             on_commit(height, self.indexer.utxo());
+        }
+    }
+}
+
+/// Reads blocks until the source ends or fails, or nobody wants more.
+fn read_blocks<S: BlockSource>(source: &mut S, blocks: &Sender<Result<Block, S::Error>>) {
+    while let Some(block) = source.next_block().transpose() {
+        let failed = block.is_err();
+
+        if blocks.send(block).is_err() || failed {
+            return;
+        }
+    }
+}
+
+/// Prepares blocks on every core and passes them on in the same order.
+fn prepare_blocks<E: Send>(
+    blocks: &Receiver<Result<Block, E>>,
+    prepared: &Sender<Result<PreparedBlock, E>>,
+) {
+    while let Ok(first) = blocks.recv() {
+        // Take what is already waiting, without holding back the first one.
+        let batch: Vec<_> = std::iter::once(first)
+            .chain(blocks.try_iter().take(QUEUE_BLOCKS - 1))
+            .collect();
+
+        let batch: Vec<_> = batch
+            .into_par_iter()
+            .map(|block| block.map(|block| PreparedBlock::new(&block)))
+            .collect();
+
+        for block in batch {
+            if prepared.send(block).is_err() {
+                return;
+            }
         }
     }
 }

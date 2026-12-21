@@ -1,13 +1,13 @@
 //! Turns blocks into index rows: `blocks`, `addr_dict`, `links` and
 //! `threads`, plus the UTXO map that resolves inputs to addresses.
 //!
-//! `OP_RETURN` outputs are not addresses. They get no id and appear in no
-//! table.
+//! `OP_RETURN` outputs are not addresses. They are already gone from a
+//! [`PreparedBlock`], so they get no id and appear in no table.
 
 use std::collections::{HashMap, HashSet};
 
-use bitcoin::hashes::{Hash, sha256};
-use bitcoin::{Block, OutPoint, Transaction};
+use bitcoin::OutPoint;
+use bitcoin::hashes::Hash;
 use codec::primitives::{AddrId, Height, TxIndex};
 use codec::records::addr_dict::{AddrDictKey, AddrDictValue};
 use codec::records::blocks::{BlockKey, BlockValue};
@@ -21,6 +21,8 @@ use index::blocks::BlocksDb;
 use index::links::LinksDb;
 use index::threads::ThreadsDb;
 use index::utxo_cache::UtxoCache;
+
+use crate::prepare::{PreparedBlock, PreparedTx};
 
 /// Error produced while indexing a block.
 #[derive(Debug, thiserror::Error)]
@@ -89,7 +91,7 @@ impl<'env> Interner<'env> {
             .map_err(|_| IndexerError::AddrIdsExhausted)
     }
 
-    /// Returns the `addr_id` of a script, allocating one if it is new.
+    /// Returns the `addr_id` of a script hash, allocating one if it is new.
     ///
     /// # Errors
     ///
@@ -97,10 +99,8 @@ impl<'env> Interner<'env> {
     pub fn intern(
         &mut self,
         wtxn: &mut RwTxn<'env>,
-        script: &[u8],
+        script_hash: [u8; 32],
     ) -> Result<AddrId, IndexerError> {
-        let script_hash = script_hash(script);
-
         if let Some(addr_id) = self.lookup(wtxn, script_hash)? {
             return Ok(addr_id);
         }
@@ -184,11 +184,11 @@ impl<'env, 'utxo> Indexer<'env, 'utxo> {
     ///
     /// # Panics
     ///
-    /// Panics if a transaction or output position exceeds `u32::MAX`,
-    /// which no real block does.
+    /// Panics if a transaction position exceeds `u32::MAX`, which no real
+    /// block does.
     pub fn index_block(
         &mut self,
-        block: &Block,
+        block: &PreparedBlock,
         height: Height,
         wtxn: &mut RwTxn<'env>,
         utxo_txn: &RoTxn<'utxo>,
@@ -197,23 +197,21 @@ impl<'env, 'utxo> Indexer<'env, 'utxo> {
             wtxn,
             &BlockKey { height },
             &BlockValue {
-                hash: block.block_hash().to_byte_array(),
-                header_time: block.header.time,
+                hash: block.hash.to_byte_array(),
+                header_time: block.header_time,
                 first_addr_id: self.interner.next_addr_id()?,
             },
         )?;
 
         // One transaction at a time, so that a later transaction can spend
         // the outputs of an earlier one in the same block.
-        for (tx_index, tx) in block.txdata.iter().enumerate() {
-            let tx_index = TxIndex(position(tx_index));
+        for (tx_index, tx) in block.txs.iter().enumerate() {
+            let tx_index = TxIndex(u32::try_from(tx_index).expect("tx index fits in u32"));
 
-            let inputs = if tx_index.0 == 0 {
-                Vec::new()
-            } else {
-                self.spend_inputs(tx, height, utxo_txn)?
-            };
-            let outputs = self.add_outputs(tx, |interner, script| interner.intern(wtxn, script))?;
+            let inputs = self.spend_inputs(tx, height, utxo_txn)?;
+            let outputs = self.add_outputs(tx, |interner, script_hash| {
+                interner.intern(wtxn, script_hash)
+            })?;
 
             // One row per address, even when it is on both sides.
             self.pending_threads.extend(
@@ -242,26 +240,18 @@ impl<'env, 'utxo> Indexer<'env, 'utxo> {
     ///
     /// Returns an error if a database read fails, or if the block does not
     /// match the index or the UTXO map.
-    ///
-    /// # Panics
-    ///
-    /// Panics if an output position exceeds `u32::MAX`, which no real block
-    /// does.
     pub fn replay_block(
         &mut self,
-        block: &Block,
+        block: &PreparedBlock,
         height: Height,
         txn: &RoTxn<'env>,
         utxo_txn: &RoTxn<'utxo>,
     ) -> Result<(), IndexerError> {
-        for (tx_index, tx) in block.txdata.iter().enumerate() {
-            if tx_index != 0 {
-                self.spend_inputs(tx, height, utxo_txn)?;
-            }
-
-            self.add_outputs(tx, |interner, script| {
+        for tx in &block.txs {
+            self.spend_inputs(tx, height, utxo_txn)?;
+            self.add_outputs(tx, |interner, script_hash| {
                 interner
-                    .lookup(txn, script_hash(script))?
+                    .lookup(txn, script_hash)?
                     .ok_or(IndexerError::MissingAddr { height: height.0 })
             })?;
         }
@@ -301,14 +291,13 @@ impl<'env, 'utxo> Indexer<'env, 'utxo> {
     /// once, in `vin` order.
     fn spend_inputs(
         &mut self,
-        tx: &Transaction,
+        tx: &PreparedTx,
         height: Height,
         utxo_txn: &RoTxn<'utxo>,
     ) -> Result<Vec<AddrId>, IndexerError> {
-        let mut addr_ids = Vec::with_capacity(tx.input.len());
+        let mut addr_ids = Vec::with_capacity(tx.inputs.len());
 
-        for input in &tx.input {
-            let outpoint = input.previous_output;
+        for &outpoint in &tx.inputs {
             let key = UtxoKey {
                 txid: outpoint.txid.to_byte_array(),
                 vout: outpoint.vout,
@@ -328,34 +317,28 @@ impl<'env, 'utxo> Indexer<'env, 'utxo> {
     }
 
     /// Adds the coins created by `tx` and returns their addresses, each
-    /// once, in `vout` order, `OP_RETURN` excluded. `addr_id_of` finds the
-    /// address of a script.
+    /// once, in `vout` order. `addr_id_of` finds the address of a script
+    /// hash.
     fn add_outputs(
         &mut self,
-        tx: &Transaction,
-        mut addr_id_of: impl FnMut(&mut Interner<'env>, &[u8]) -> Result<AddrId, IndexerError>,
+        tx: &PreparedTx,
+        mut addr_id_of: impl FnMut(&mut Interner<'env>, [u8; 32]) -> Result<AddrId, IndexerError>,
     ) -> Result<Vec<AddrId>, IndexerError> {
-        let txid = tx.compute_txid().to_byte_array();
-        let mut addr_ids = Vec::with_capacity(tx.output.len());
+        let mut addr_ids = Vec::with_capacity(tx.outputs.len());
 
-        for (vout, output) in tx.output.iter().enumerate() {
-            if output.script_pubkey.is_op_return() {
-                continue;
-            }
+        for output in &tx.outputs {
+            let addr_id = addr_id_of(&mut self.interner, output.script_hash)?;
+            let key = UtxoKey {
+                txid: tx.txid,
+                vout: output.vout,
+            };
 
-            let vout = position(vout);
-            let addr_id = addr_id_of(&mut self.interner, output.script_pubkey.as_bytes())?;
-
-            self.utxo.insert(UtxoKey { txid, vout }, addr_id);
+            self.utxo.insert(key, addr_id);
             addr_ids.push(addr_id);
         }
 
         Ok(unique(addr_ids))
     }
-}
-
-fn script_hash(script: &[u8]) -> [u8; 32] {
-    sha256::Hash::hash(script).to_byte_array()
 }
 
 /// Keeps the first appearance of each address.
@@ -366,8 +349,4 @@ fn unique(addr_ids: impl IntoIterator<Item = AddrId>) -> Vec<AddrId> {
         .into_iter()
         .filter(|&addr_id| seen.insert(addr_id))
         .collect()
-}
-
-fn position(index: usize) -> u32 {
-    u32::try_from(index).expect("position in a block fits in u32")
 }

@@ -2,22 +2,24 @@
 //!
 //! This lives in its own LMDB environment, separate from the main index
 //! env. It is working state used to resolve an input to the address of the
-//! coin it spends, not part of the index, so it has no layout version of
-//! its own.
+//! coin it spends, not part of the index. It carries the same layout version
+//! as the index, so that a map from an older layout is rejected.
 
 use std::path::Path;
 
+use codec::error::CodecError;
 use codec::primitives::{AddrId, Height};
 use codec::records::utxo::UtxoKey;
 use codec::traits::{Decode, Encode};
 use heed::types::Bytes;
 use heed::{CommitOrAbort, Database, Env, EnvOpenOptions, RoTxn, RwTxn};
 
-use crate::IndexError;
+use crate::{IndexError, LAYOUT_VERSION};
 
 const DB_NAME: &str = "utxo";
 const STATE_DB: &str = "state";
 const HEIGHT_KEY: &[u8] = b"height";
+const LAYOUT_VERSION_KEY: &[u8] = b"layout_version";
 const MAP_SIZE: usize = 2 * 1024 * 1024 * 1024 * 1024; // 2 TiB, virtual and sparse.
 const MAX_DBS: u32 = 2;
 
@@ -48,7 +50,8 @@ impl<'env> UtxoDb<'env> {
     ///
     /// # Errors
     ///
-    /// Returns an error if LMDB operations fail.
+    /// Returns an error if LMDB operations fail, or if the map was written
+    /// with another layout version.
     pub fn open(env: &'env Env) -> Result<Self, IndexError> {
         let wtxn = env.write_txn().map_err(IndexError::Lmdb)?;
 
@@ -62,7 +65,52 @@ impl<'env> UtxoDb<'env> {
             .map_err(IndexError::Lmdb)?
             .unwrap_commit();
 
-        Ok(Self { coins, state })
+        let db = Self { coins, state };
+        db.check_layout_version(env)?;
+
+        Ok(db)
+    }
+
+    /// Marks a new map with the current layout version, and rejects any
+    /// other. Maps from before the marker existed count as version 0.
+    fn check_layout_version(&self, env: &'env Env) -> Result<(), IndexError> {
+        let mut wtxn = env.write_txn().map_err(IndexError::Lmdb)?;
+
+        let stored = self
+            .state
+            .get(&wtxn, LAYOUT_VERSION_KEY)
+            .map_err(IndexError::Lmdb)?
+            .map_or(Ok(None), |bytes| {
+                bytes
+                    .try_into()
+                    .map(|bytes| Some(u32::from_be_bytes(bytes)))
+                    .map_err(|_| {
+                        IndexError::Codec(CodecError::InvalidLength {
+                            expected: 4,
+                            actual: bytes.len(),
+                        })
+                    })
+            })?;
+
+        let actual = match stored {
+            Some(version) => version,
+            None if self.coins.is_empty(&wtxn).map_err(IndexError::Lmdb)? => {
+                self.state
+                    .put(&mut wtxn, LAYOUT_VERSION_KEY, &LAYOUT_VERSION.to_be_bytes())
+                    .map_err(IndexError::Lmdb)?;
+                return wtxn.commit().map_err(IndexError::Lmdb);
+            }
+            None => 0,
+        };
+
+        if actual != LAYOUT_VERSION {
+            return Err(IndexError::LayoutVersionMismatch {
+                expected: LAYOUT_VERSION,
+                actual,
+            });
+        }
+
+        Ok(())
     }
 
     /// Reads the height of the last block applied to the map, or `None` if

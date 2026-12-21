@@ -161,9 +161,22 @@ a separate LMDB environment maps each unspent coin to its address:
 
 The same environment also stores the height of the last block applied to it,
 so that a crash between the two environments' commits can be repaired.
+The index commits first, so after such a crash this height is lower than
+the last `blocks` row. On start the two are compared:
+
+- **Equal:** nothing to repair.
+- **Lower, or missing:** the blocks in between are replayed into this map
+  only. The index is not touched.
+- **Higher:** no crash can cause this, so it is an error.
 
 About 164M entries at the end of 2026 (peak 188M in late 2024), 12 to 16 GB
 on disk.
+
+## Changes since the freeze
+
+- 2026-12-21: the sync state stores the height of its last applied block,
+  for crash resume (#13). The index tables are unchanged, so the version
+  stays 3.
 
 ## Scope
 

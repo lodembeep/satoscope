@@ -4,7 +4,7 @@
 
 Phase 2 turns fetched blocks into the index described in
 `docs/database-schema.md` (schema v3): `blocks`, `addr_dict`, `links` and
-`threads`. It covers issues #11, #12, #13 and #58.
+`threads`. It covers issues #11, #12, #13, #14 and #58.
 
 Two rules apply everywhere:
 
@@ -19,7 +19,8 @@ map bridges that gap: `outpoint -> addr_id`, written when an output is
 created and removed when it is spent.
 
 It is sync state, not part of the index, so `index::utxo` gives it its own
-LMDB environment with no layout version.
+LMDB environment. It carries the same layout version as the index, and a
+map with another version, or with coins but no version, is rejected.
 
 `index::utxo_cache::UtxoCache` sits in front of it. New coins stay in
 memory until the next flush, so a coin spent before that never touches
@@ -39,14 +40,18 @@ so the next id is the number of `addr_dict` rows. No counter is stored.
 
 ## 4. Indexing a block
 
-`ingest::indexer::Indexer` takes blocks in chain order, genesis first. For
-each block it appends the `blocks` row, with the next free id as its
+The work is split in two. `ingest::prepare::PreparedBlock::new` does
+everything that only needs the CPU: it hashes the block, its txids and its
+scripts, and drops `OP_RETURN` outputs. `ingest::indexer::Indexer` then
+does everything that needs the databases.
+
+The indexer takes prepared blocks in chain order, genesis first. For each
+block it appends the `blocks` row, with the next free id as its
 `first addr_id`. Then, for each transaction, inputs first:
 
 - **Inputs** (coinbase excluded): take the coin out of the UTXO map to get
   its address. A coin that is not in the map is an error, never skipped.
-- **Outputs** (`OP_RETURN` excluded): intern the script and add the coin
-  to the UTXO map.
+- **Outputs**: intern the script and add the coin to the UTXO map.
 - Append the `links` row, listing each address once per side.
 - Queue one `threads` row per address, even if it is on both sides.
 
@@ -63,19 +68,37 @@ It counts transactions, not blocks, because early blocks are nearly empty.
 
 - **The index** needs no separate marker: its last `blocks` row is the
   last indexed block, committed together with the rest of its rows.
-- **The UTXO map** stores the height of the last block applied to it.
+- **The UTXO map** stores the height of the last block applied to it,
+  written in the same transaction as the coins. It exists only for this
+  resume.
 
 The two environments cannot commit together, so the index always goes
 first. After a crash between the two commits the UTXO map is behind. On
 the next start, the missing blocks are fetched again and applied to the
 UTXO map only, using the ids already in `addr_dict`.
 
+`Syncer::open` compares the two heights. Equal means nothing to repair, a
+lower or missing UTXO height means blocks to replay, and a higher one is
+an error, since no crash can cause it.
+
 `Syncer::missing` returns the hashes still to fetch. It refuses to resume
 if the last indexed block is not on the node's chain. Rolling back is
 issue #15, after the first full sync.
 
 A stop flag is checked between blocks. Once set, the blocks done so far
-are committed and the sync returns.
+are committed and the sync returns. A source that is waiting for the node
+would delay that, so Ctrl+C in `index_chain` also cuts the connection, and
+the error this causes is ignored. Without Ctrl+C, 30 seconds of silence
+from the node is an error.
+
+`Syncer::run` has three stages, joined by bounded queues of 64 blocks:
+
+1. One thread reads blocks from the source.
+2. One thread prepares them on every core with rayon, which keeps their
+   order.
+3. The calling thread is the only writer, and applies them in height order.
+
+If a stage fails, it drops its end of the queue and the others stop.
 
 ## 6. Dev tools
 
@@ -96,4 +119,5 @@ fixture chain is indexed as well.
 `crates/ingest/tests/sync.rs` compares every row of both environments with
 an uninterrupted run, after: different batch sizes, clean stops, a crash
 between the two commits, and a child process killed with `kill -9` again
-and again until it finishes.
+and again until it finishes. It also checks that a failing source or a bad
+block stops every stage and keeps the earlier commits.

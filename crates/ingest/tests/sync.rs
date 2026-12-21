@@ -2,6 +2,7 @@ mod common;
 
 use std::convert::Infallible;
 use std::fs;
+use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,9 +17,11 @@ use heed::{CommitOrAbort, Env};
 use index::blocks::BlocksDb;
 use index::utxo::UtxoDb;
 use ingest::block_source::BlockSource;
-use ingest::sync::{ResumeError, Syncer};
+use ingest::indexer::IndexerError;
+use ingest::sync::{ResumeError, SyncError, Syncer};
 
 const CHILD_DIR: &str = "SATOSCOPE_TEST_SYNC_DIR";
+const COMMIT_LINE: &str = "committed height ";
 
 struct SliceSource<'a>(std::slice::Iter<'a, Block>);
 
@@ -191,6 +194,25 @@ fn stop_commits_the_blocks_done_so_far() {
 }
 
 #[test]
+fn a_source_that_fails_after_stop_is_not_an_error() {
+    let blocks = chain(40);
+    let dir = tempfile::tempdir().unwrap();
+
+    {
+        let (main, utxo) = open(dir.path());
+        let stop = AtomicBool::new(false);
+        let mut source = CutSource(blocks[..25].iter(), &stop);
+        Syncer::open(&main, &utxo)
+            .unwrap()
+            .run(&mut source, usize::MAX, &stop, |_, _| {})
+            .unwrap();
+    }
+
+    sync(dir.path(), &blocks, 10);
+    assert_eq!(rows(dir.path()), clean_rows(&blocks));
+}
+
+#[test]
 fn a_crash_between_the_two_commits_is_repaired() {
     let blocks = chain(40);
 
@@ -212,6 +234,63 @@ fn a_crash_between_the_two_commits_is_repaired() {
         sync(dir.path(), &blocks, 10);
         assert_eq!(rows(dir.path()), clean_rows(&blocks));
     }
+}
+
+/// Yields its blocks, then fails.
+struct FailingSource<'a>(std::slice::Iter<'a, Block>);
+
+impl BlockSource for FailingSource<'_> {
+    type Error = std::io::Error;
+
+    fn next_block(&mut self) -> Result<Option<Block>, Self::Error> {
+        match self.0.next() {
+            Some(block) => Ok(Some(block.clone())),
+            None => Err(std::io::Error::other("connection lost")),
+        }
+    }
+}
+
+/// Yields its blocks, then sets the stop flag and fails, like a connection
+/// cut by Ctrl+C.
+struct CutSource<'a>(std::slice::Iter<'a, Block>, &'a AtomicBool);
+
+impl BlockSource for CutSource<'_> {
+    type Error = std::io::Error;
+
+    fn next_block(&mut self) -> Result<Option<Block>, Self::Error> {
+        if let Some(block) = self.0.next() {
+            return Ok(Some(block.clone()));
+        }
+
+        self.1.store(true, Ordering::Relaxed);
+        Err(std::io::Error::other("connection cut"))
+    }
+}
+
+#[test]
+fn errors_stop_every_stage_and_keep_the_commits() {
+    let blocks = chain(200);
+    let dir = tempfile::tempdir().unwrap();
+
+    {
+        let (main, utxo) = open(dir.path());
+        let syncer = Syncer::open(&main, &utxo).unwrap();
+        let mut source = FailingSource(blocks[..150].iter());
+        let result = syncer.run(&mut source, 10, &AtomicBool::new(false), |_, _| {});
+        assert!(matches!(result, Err(SyncError::Source(_))));
+
+        // A gap in the chain, with more blocks behind it than the queues hold.
+        let syncer = Syncer::open(&main, &utxo).unwrap();
+        let mut source = SliceSource(blocks[160..].iter());
+        let result = syncer.run(&mut source, 10, &AtomicBool::new(false), |_, _| {});
+        assert!(matches!(
+            result,
+            Err(SyncError::Indexer(IndexerError::MissingCoin { .. }))
+        ));
+    }
+
+    sync(dir.path(), &blocks, 10);
+    assert_eq!(rows(dir.path()), clean_rows(&blocks));
 }
 
 #[test]
@@ -248,7 +327,10 @@ fn databases_that_do_not_fit_are_rejected() {
 #[test]
 fn killed_child() {
     if let Some(dir) = std::env::var_os(CHILD_DIR) {
-        sync(Path::new(&dir), &chain(300), 5);
+        let stop = AtomicBool::new(false);
+        sync_until(Path::new(&dir), &chain(300), 5, &stop, |height| {
+            println!("{COMMIT_LINE}{}", height.0);
+        });
     }
 }
 
@@ -258,22 +340,32 @@ fn kill_dash_nine_at_any_point_resumes_cleanly() {
     let dir = tempfile::tempdir().unwrap();
     let mut kills = 0;
 
-    // Each attempt lives a little longer, so one of them finishes.
-    for attempt in 1.. {
+    // Each child is killed after a few commits, while it works on the next
+    // one, so every attempt gets further and the last one finishes.
+    for attempt in 0.. {
         let mut child = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "killed_child"])
+            .args(["--exact", "killed_child", "--nocapture"])
             .env(CHILD_DIR, dir.path())
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .spawn()
             .unwrap();
 
-        sleep(Duration::from_millis(4 * attempt));
+        let wanted = 1 + attempt % 7;
+        // Kept open until the kill, or the child would die of a broken pipe.
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        let commits = lines
+            .by_ref()
+            .filter(|line| line.as_ref().unwrap().contains(COMMIT_LINE))
+            .take(wanted)
+            .count();
 
-        if let Some(status) = child.try_wait().unwrap() {
-            assert!(status.success(), "the child failed to resume");
+        if commits < wanted {
+            assert!(child.wait().unwrap().success(), "the child failed");
             break;
         }
 
+        // Spreads the kills over the work between two commits.
+        sleep(Duration::from_micros(300 * (attempt as u64 % 5)));
         child.kill().unwrap();
         child.wait().unwrap();
         kills += 1;
@@ -293,6 +385,6 @@ fn kill_dash_nine_at_any_point_resumes_cleanly() {
     drop((main, utxo));
 
     println!("killed {kills} times");
-    assert!(kills > 0);
+    assert!(kills > 10);
     assert_eq!(rows(dir.path()), clean_rows(&blocks));
 }
