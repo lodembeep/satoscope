@@ -35,12 +35,25 @@ document in the same change.
 - Parsing is parallel (#14) and the tip is followed (#16). Next is the full
   mainnet sync (#17).
 - Reorg rollback (#15) and its test (#19) come after the first full sync (#17).
+  Until then, a reorg at the tip stops the follower for good (it does not
+  restart), so do not follow the tip on mainnet before #15.
 - Build order: full sync first, fast and solid, with minimal data. Range and
   fast scan modes and other toggles come after.
 
 ## Working here
 
 - Do exactly what was asked. No extra mechanics, knobs or scenarios.
+  Approved exceptions, all from #16 and kept by decision on 2026-12-21 (what
+  each does and why is in `docs/Phase 2.md`, section 6):
+  - a 1 second reconnect retry loop (`crates/ingest/src/follow.rs`),
+  - a 5 minute listener silence limit (`crates/ingest/src/follow.rs`),
+  - a 30 second read timeout on handshake streams
+    (`crates/ingest/src/handshake.rs`),
+  - header chain validation, `NotOnChain` (`crates/ingest/src/header_sync.rs`),
+  - the `network` argument of `index_chain`
+    (`crates/ingest/examples/index_chain.rs`).
+
+  This list is closed. Anything else beyond the issue text needs a decision.
 - Ingest talks P2P through `BlockSource`, never RPC. RPC is for dev scripts.
 - Before calling work done:
   `cargo fmt --all -- --check`,

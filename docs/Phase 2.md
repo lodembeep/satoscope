@@ -117,6 +117,72 @@ Everything that touches LMDB is blocking code, run by `spawn_blocking`.
   block, following stops with an error and the index is left as it was.
   Rolling back is issue #15.
 
+### Reorgs at the tip
+
+Until #15 exists, a reorg of even one block at the tip stops the follower
+for good. The error is `NotOnChain`, it is not a connection error, so it
+is not retried, `follow` returns it, and `index_chain` exits. Nothing
+restarts it, and nothing is rolled back: the index keeps the blocks it has,
+including the ones that left the node's chain. That is acceptable for the
+first full sync (#17), but it matters before following the tip on mainnet.
+
+### Additions beyond issue #16
+
+Issue #16 asked for following the tip. The five items below go beyond its
+text. They were kept on purpose (decision of 2026-12-21), because a
+follower that runs for days on mainnet needs them. They are the approved
+exceptions to "no extra mechanics" in `CLAUDE.md`, and nothing more of the
+kind is approved.
+
+- **Reconnect retry, every second.**
+  - What: when the listening connection or a catch-up fails in a way that
+    connecting again can fix, `follow` reports `Event::Retrying`, drops the
+    listener, waits one second and connects again. Only the first
+    connection has to succeed. Errors from the databases, from resuming and
+    from indexing a bad block are never retried.
+  - Why: a node restarts, or a socket dies, and the follower must carry on
+    without a person.
+  - Where: `RETRY_DELAY` and the `follow` loop, and
+    `FollowError::is_connection`, in `crates/ingest/src/follow.rs`.
+- **Listener silence limit, 5 minutes.**
+  - What: the listening connection reads with a 5 minute timeout. When it
+    expires, the connection counts as lost and is retried as above.
+  - Why: Bitcoin Core pings every 2 minutes, so 5 minutes of silence means
+    the connection is dead, even if the socket does not say so. Without the
+    limit, the follower would wait forever for an announcement that cannot
+    arrive.
+  - Where: `SILENCE_LIMIT` and `listen`, in `crates/ingest/src/follow.rs`.
+- **Read timeout on handshake streams, 30 seconds.**
+  - What: every stream made by `handshake::connect` has a 30 second read
+    timeout. It covers the handshake, header sync and block fetching over
+    that stream. A timeout is an I/O error. In `follow` it is retried like
+    any lost connection. It is the same 30 seconds of silence that section 5
+    mentions.
+  - Why: a node that accepts the connection and then says nothing would
+    block a blocking read for ever, including the one that must be cut on
+    Ctrl+C.
+  - Where: `READ_TIMEOUT` and `connect` in `crates/ingest/src/handshake.rs`.
+    The listener switches to non-blocking reads after the handshake, so
+    only the 5 minute limit applies to it from then on.
+- **Header chain validation.**
+  - What: `sync_headers` checks that each header's `prev_blockhash` is the
+    hash of the header before it, starting from the block it asked after.
+    If one does not link, it returns `HeaderSyncError::NotOnChain`. This is
+    also how a reorg is noticed: the node's headers no longer continue from
+    the last known block. Proof of work is not checked.
+  - Why: without it, a reorg or a bad peer would be read as a chain, and
+    blocks that do not continue the index would be indexed on top of it.
+  - Where: `sync_headers` and `HeaderSyncError::NotOnChain`, in
+    `crates/ingest/src/header_sync.rs`.
+- **`network` argument of `index_chain`.**
+  - What: an optional fifth argument that names the network: `regtest`
+    (default), `bitcoin` and so on. It sets the magic and the genesis hash
+    passed to `follow`.
+  - Why: the example used to be regtest only, and the full mainnet sync
+    (#17) needs it to run on mainnet.
+  - Where: `crates/ingest/examples/index_chain.rs`. The command is in
+    `README.md`.
+
 ## 7. Dev tools
 
 `crates/ingest/examples/index_chain.rs` indexes a live node's chain,
