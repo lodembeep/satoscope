@@ -174,9 +174,9 @@ With several, `follow` downloads blocks from many at once. The code is in
 
   Do not confuse the two numbers. The 7 DNS seeds are host names that are
   asked once for addresses, and each answers with a few dozen of them, so
-  the run knows over a hundred peers. The 16 is how many of those peers
-  are connected to at the same time. The seeds are never connected to for
-  blocks, unless one of the addresses they return happens to be the same.
+  the run knows many more peers than 16. The 16 is how many of those
+  peers are connected to at the same time. The seeds themselves are only
+  asked for addresses, not connected to.
 - **Chunks.** `multi_fetch::MultiPeerSource` cuts the blocks to fetch into
   chunks of 16 consecutive ones, like Bitcoin Core's limit per peer. Up to
   16 workers run at once, each with one peer and one chunk at a time. Only
