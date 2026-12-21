@@ -1,6 +1,9 @@
 //! Dumps every row of the `blocks` database: height, hash, header time and
 //! first `addr_id`.
 //!
+//! Hashes are printed in the byte order block explorers use, the reverse of
+//! the stored one.
+//!
 //! Usage: `cargo run -p index --example dump_blocks -- <path-to-lmdb-dir>`
 
 use anyhow::Context;
@@ -21,7 +24,7 @@ fn main() -> anyhow::Result<()> {
         println!(
             "{}: {} time={} first_addr_id={}",
             key.height.0,
-            hex_encode(&value.hash),
+            display_hash(&value.hash),
             value.header_time,
             value.first_addr_id.0,
         );
@@ -30,10 +33,10 @@ fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-fn hex_encode(bytes: &[u8]) -> String {
+fn display_hash(hash: &[u8]) -> String {
     use std::fmt::Write as _;
 
-    bytes.iter().fold(String::new(), |mut out, byte| {
+    hash.iter().rev().fold(String::new(), |mut out, byte| {
         let _ = write!(out, "{byte:02x}");
         out
     })
