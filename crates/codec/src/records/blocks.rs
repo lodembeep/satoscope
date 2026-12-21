@@ -1,7 +1,7 @@
 //! Block database key and value definitions.
 
 use crate::error::CodecError;
-use crate::primitives::Height;
+use crate::primitives::{AddrId, Height};
 use crate::traits::{Decode, Encode};
 
 /// Identifies a block by its height.
@@ -19,6 +19,10 @@ pub struct BlockValue {
 
     /// Unix timestamp from the block header.
     pub header_time: u32,
+
+    /// Next unallocated `addr_id` at the start of this block. An address
+    /// was first seen in the last block whose value is at most its id.
+    pub first_addr_id: AddrId,
 }
 
 impl Encode for BlockKey {
@@ -38,13 +42,14 @@ impl Decode for BlockKey {
 }
 
 impl Encode for BlockValue {
-    type Bytes = [u8; 36];
+    type Bytes = [u8; 40];
 
     fn encode(&self) -> Self::Bytes {
-        let mut bytes = [0; 36];
+        let mut bytes = [0; 40];
 
         bytes[..32].copy_from_slice(&self.hash);
         bytes[32..36].copy_from_slice(&self.header_time.to_be_bytes());
+        bytes[36..].copy_from_slice(&self.first_addr_id.encode());
 
         bytes
     }
@@ -52,9 +57,9 @@ impl Encode for BlockValue {
 
 impl Decode for BlockValue {
     fn decode(bytes: &[u8]) -> Result<Self, CodecError> {
-        if bytes.len() != 36 {
+        if bytes.len() != 40 {
             return Err(CodecError::InvalidLength {
-                expected: 36,
+                expected: 40,
                 actual: bytes.len(),
             });
         }
@@ -63,6 +68,10 @@ impl Decode for BlockValue {
 
         let header_time = u32::from_be_bytes(bytes[32..36].try_into().unwrap());
 
-        Ok(Self { hash, header_time })
+        Ok(Self {
+            hash,
+            header_time,
+            first_addr_id: AddrId::decode(&bytes[36..])?,
+        })
     }
 }

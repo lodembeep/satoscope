@@ -1,26 +1,22 @@
 //! Indexes a live regtest node's whole chain: syncs headers, fetches every
-//! block, and writes its inputs and outputs.
+//! block, and indexes it.
+//!
+//! There is no resume yet, so both directories must be fresh.
 //!
 //! Usage: `cargo run -p ingest --example index_chain -- [addr] [window] [main-db-dir] [utxo-db-dir]`
 //! Defaults to `127.0.0.1:18444`, window 16, `./satoscope-db`,
 //! `./satoscope-utxo-db`.
 
 use anyhow::Context;
-use bitcoin::BlockHash;
-use bitcoin::hashes::Hash;
 use bitcoin::p2p::Magic;
 use codec::primitives::Height;
-use index::addr_dict::AddrDictDb;
-use index::addr_out::AddrOutDb;
-use index::addr_rev::AddrRevDb;
 use index::blocks::BlocksDb;
-use index::tx_edges::TxEdgesDb;
 use index::utxo::UtxoDb;
 use index::utxo_cache::UtxoCache;
 use ingest::block_source::BlockSource;
 use ingest::fetch::P2pBlockSource;
 use ingest::header_sync::sync_headers;
-use ingest::indexer::{Indexer, Interner};
+use ingest::indexer::Indexer;
 
 /// Blocks indexed per commit.
 const BATCH_BLOCKS: u32 = 1000;
@@ -51,14 +47,20 @@ fn main() -> anyhow::Result<()> {
     std::fs::create_dir_all(&utxo_dir).with_context(|| format!("creating {utxo_dir}"))?;
 
     let magic = Magic::REGTEST;
-    let genesis = bitcoin::constants::genesis_block(bitcoin::Network::Regtest);
+    let genesis = bitcoin::constants::genesis_block(bitcoin::Network::Regtest).block_hash();
 
     let main_env = index::open_env(&main_dir).context("opening the main LMDB env")?;
-    let blocks_db = BlocksDb::open(&main_env).context("opening blocks")?;
-    let addr_dict = AddrDictDb::open(&main_env).context("opening addr_dict")?;
-    let addr_rev = AddrRevDb::open(&main_env).context("opening addr_rev")?;
-    let addr_out = AddrOutDb::open(&main_env).context("opening addr_out")?;
-    let tx_edges = TxEdgesDb::open(&main_env).context("opening tx_edges")?;
+
+    let blocks = BlocksDb::open(&main_env).context("opening blocks")?;
+
+    // `blocks` is only appended to, so indexing again from genesis would fail.
+    let rtxn = main_env.read_txn().context("opening a read transaction")?;
+    let is_fresh = blocks.entries(&rtxn)?.next().is_none();
+    drop(rtxn);
+    anyhow::ensure!(
+        is_fresh,
+        "{main_dir} is already indexed, use fresh directories"
+    );
 
     let utxo_env = index::utxo::open_env(&utxo_dir).context("opening the UTXO env")?;
     let utxo = UtxoDb::open(&utxo_env).context("opening the UTXO database")?;
@@ -66,27 +68,17 @@ fn main() -> anyhow::Result<()> {
     let (mut header_stream, _version) = ingest::handshake::connect(addr, magic)
         .with_context(|| format!("handshake with {addr} failed"))?;
 
-    let height = sync_headers(&mut header_stream, magic, &genesis, &blocks_db, &main_env)
-        .context("syncing headers")?;
+    let hashes = sync_headers(&mut header_stream, magic, genesis).context("syncing headers")?;
     drop(header_stream);
 
-    println!("Synced headers to height {height}");
-
-    let rtxn = main_env.read_txn().context("opening a read transaction")?;
-    let hashes = blocks_db
-        .hashes(&rtxn)?
-        .map(|entry| entry.map(|(_, hash)| BlockHash::from_byte_array(hash)))
-        .collect::<Result<Vec<_>, _>>()
-        .context("reading back block hashes")?;
-    drop(rtxn);
+    println!("Synced headers to height {}", hashes.len() - 1);
 
     let (mut fetch_stream, _version) = ingest::handshake::connect(addr, magic)
         .with_context(|| format!("handshake with {addr} failed"))?;
 
     let mut source = P2pBlockSource::new(&mut fetch_stream, magic, hashes, window);
-    let interner =
-        Interner::open(&main_env, addr_dict, addr_rev).context("opening the interner")?;
-    let mut indexer = Indexer::new(interner, addr_out, tx_edges, UtxoCache::new(utxo));
+    let mut indexer =
+        Indexer::open(&main_env, UtxoCache::new(utxo)).context("opening the indexer")?;
 
     let mut height = 0u32;
     let mut done = false;

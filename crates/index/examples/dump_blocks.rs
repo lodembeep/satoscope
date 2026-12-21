@@ -1,4 +1,5 @@
-//! Dumps every (height, hash) pair in the `blocks` database.
+//! Dumps every row of the `blocks` database: height, hash, header time and
+//! first `addr_id`.
 //!
 //! Usage: `cargo run -p index --example dump_blocks -- <path-to-lmdb-dir>`
 
@@ -15,9 +16,15 @@ fn main() -> anyhow::Result<()> {
 
     let rtxn = env.read_txn().context("opening a read transaction")?;
 
-    for entry in blocks.hashes(&rtxn)? {
-        let (key, hash) = entry.context("decoding a stored record")?;
-        println!("{}: {}", key.height.0, hex_encode(&hash));
+    for entry in blocks.entries(&rtxn)? {
+        let (key, value) = entry.context("decoding a stored record")?;
+        println!(
+            "{}: {} time={} first_addr_id={}",
+            key.height.0,
+            hex_encode(&value.hash),
+            value.header_time,
+            value.first_addr_id.0,
+        );
     }
 
     Ok(())

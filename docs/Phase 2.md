@@ -2,9 +2,9 @@
 
 ## 1. Purpose
 
-Phase 2 turns fetched blocks into the records described in
-`docs/database-schema-v2.md`. It covers the output path (issue #11) and the
-input path (issue #12).
+Phase 2 turns fetched blocks into the index described in
+`docs/database-schema.md` (schema v3): `blocks`, `addr_dict`, `links` and
+`threads`. It covers issues #11, #12 and #58.
 
 Two rules apply everywhere:
 
@@ -14,13 +14,12 @@ Two rules apply everywhere:
 
 ## 2. The UTXO map
 
-An input only carries the outpoint (txid, vout) of the output it spends,
-not that output's height or tx_index, which is how `addr_out` is keyed.
-The UTXO map bridges that gap: `outpoint -> (addr_id, height, tx_index)`,
-written when an output is created and removed when it is spent.
+An input names the coin it spends (txid, vout), not its address. The UTXO
+map bridges that gap: `outpoint -> addr_id`, written when an output is
+created and removed when it is spent.
 
-It is working state, not part of the index schema, so
-`index::utxo` gives it its own LMDB environment with no layout version.
+It is sync state, not part of the index, so `index::utxo` gives it its own
+LMDB environment with no layout version.
 
 `index::utxo_cache::UtxoCache` sits in front of it. New coins stay in
 memory until the next flush, so a coin spent before that never touches
@@ -30,50 +29,47 @@ and misses (spent coins read from disk).
 
 ## 3. Interning scripts
 
-`ingest::indexer::Interner` turns a `scriptPubKey` into a stable
-`addr_id`: hash it with SHA256, look the hash up in `addr_dict`, and if it
-is new, assign the next `addr_id` and write both `addr_dict` and
-`addr_rev`.
+`ingest::indexer::Interner` turns a `scriptPubKey` into its `addr_id`:
+hash it with SHA256, look the hash up in `addr_dict`, and if it is new,
+store it with the next id. A `HashMap` of scripts already seen in this run
+saves repeated lookups.
 
-- A `HashMap` of scripts already seen in this run saves an LMDB lookup
-  for repeated scripts.
-- The counter resumes from the last key in `addr_rev`, so no separate
-  counter is stored.
+Ids start at 0 (the genesis address), have no gaps and are never removed,
+so the next id is the number of `addr_dict` rows. No counter is stored.
 
 ## 4. Indexing a block
 
-`ingest::indexer::Indexer` handles one transaction at a time, inputs
-first, then outputs. A later transaction in the same block can therefore
-spend the outputs of an earlier one.
+`ingest::indexer::Indexer` takes blocks in chain order, genesis first. For
+each block it appends the `blocks` row, with the next free id as its
+`first addr_id`. Then, for each transaction, inputs first:
 
-- **Inputs** (coinbase excluded): take the coin out of the UTXO map, set
-  `spent_at` on its `addr_out` row, and add it to the `tx_edges` inputs.
-  A coin that is not in the map is an error, never skipped. The old
-  `addr_out` row is not read back: an output is a coinbase output exactly
-  when its `tx_index` is 0.
-- **Outputs** (`OP_RETURN` excluded): intern the script, add the
-  `addr_out` row and the UTXO entry, and list the `addr_id` in
-  `tx_edges`.
+- **Inputs** (coinbase excluded): take the coin out of the UTXO map to get
+  its address. A coin that is not in the map is an error, never skipped.
+- **Outputs** (`OP_RETURN` excluded): intern the script and add the coin
+  to the UTXO map.
+- Append the `links` row, listing each address once per side.
+- Queue one `threads` row per address, even if it is on both sides.
 
-`addr_out` rows are held in a `BTreeMap` and written in key order by
-`Indexer::flush`, which also flushes the UTXO cache. A coin created and
-spent in the same batch is written once, already spent.
+Going one transaction at a time lets a transaction spend the outputs of an
+earlier one in the same block.
 
-The two environments are committed one after the other. Recovering from a
-crash between the two commits is issue #13.
+`Indexer::flush` sorts the queued `threads` rows, writes them, and flushes
+the UTXO cache. The two environments are then committed one after the
+other. Recovering from a crash between the two commits is issue #13.
 
 ## 5. Dev tools
 
-`crates/ingest/examples/index_chain.rs` runs the whole pipeline against a
-live node in batches of 1000 blocks and prints the cache hit rate after
-each one. `crates/index/examples/dump_tx_edges.rs` prints the resulting
-`tx_edges` rows with each `addr_id` resolved to its script. Commands are
-in `README.md`.
+`crates/ingest/examples/index_chain.rs` indexes a live node's whole chain
+in batches of 1000 blocks and prints the cache hit rate after each one. It
+always starts from genesis, so it needs fresh directories until #13 adds
+resume. `crates/index/examples/dump_links.rs` prints the `links` rows.
+Commands are in `README.md`.
 
 ## 6. Testing
 
-`crates/ingest/tests/indexer.rs` uses small hand-built blocks for the
-spend cases, since the fixture chain only holds coinbase transactions: a
-normal spend, a spend inside the same block, one address paid twice in a
-transaction, `OP_RETURN` outputs, a coin spent after it was flushed, and
-unknown or already spent coins. The fixture chain is indexed as well.
+`crates/ingest/tests/indexer.rs` compares every table, row by row, against
+small hand-built blocks, since the fixture chain only holds coinbase
+transactions: a normal spend, a spend inside the same block, an address
+paid twice, an address on both sides, `OP_RETURN` outputs, a coin spent
+after it was flushed, a restart, and unknown or already spent coins. The
+fixture chain is indexed as well.

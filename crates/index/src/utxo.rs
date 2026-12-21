@@ -1,14 +1,14 @@
-//! The UTXO map: outpoint maps to (addr_id, height, tx_index).
+//! The UTXO map: outpoint maps to the `addr_id` of its address.
 //!
 //! This lives in its own LMDB environment, separate from the main index
-//! env. It is working state used to resolve an input to the output it
-//! spends; unlike `blocks`, `addr_out`, etc., it is not part of the
-//! frozen on-disk record schema in `docs/database-schema.md`, so it has
-//! no layout version of its own.
+//! env. It is working state used to resolve an input to the address of the
+//! coin it spends, not part of the index, so it has no layout version of
+//! its own.
 
 use std::path::Path;
 
-use codec::records::utxo::{UtxoKey, UtxoValue};
+use codec::primitives::AddrId;
+use codec::records::utxo::UtxoKey;
 use codec::traits::{Decode, Encode};
 use heed::types::Bytes;
 use heed::{CommitOrAbort, Database, Env, EnvOpenOptions, RoTxn, RwTxn};
@@ -59,7 +59,7 @@ impl<'env> UtxoDb<'env> {
         Ok(Self(db))
     }
 
-    /// Records where an output can be found, by its outpoint.
+    /// Records the address of an unspent coin.
     ///
     /// # Errors
     ///
@@ -68,28 +68,26 @@ impl<'env> UtxoDb<'env> {
         &self,
         wtxn: &mut RwTxn<'env>,
         key: &UtxoKey,
-        value: &UtxoValue,
+        value: &AddrId,
     ) -> Result<(), IndexError> {
         self.0
             .put(wtxn, &key.encode(), &value.encode())
             .map_err(IndexError::Lmdb)
     }
 
-    /// Reads where an output can be found, by its outpoint, or `None` if
-    /// it is not a known unspent output.
+    /// Reads the address of an unspent coin, or `None` if the coin is
+    /// unknown.
     ///
     /// # Errors
     ///
     /// Returns an error if the LMDB read fails or the stored bytes cannot
     /// be decoded.
-    pub fn get(&self, rtxn: &RoTxn<'env>, key: &UtxoKey) -> Result<Option<UtxoValue>, IndexError> {
+    pub fn get(&self, rtxn: &RoTxn<'env>, key: &UtxoKey) -> Result<Option<AddrId>, IndexError> {
         let Some(bytes) = self.0.get(rtxn, &key.encode()).map_err(IndexError::Lmdb)? else {
             return Ok(None);
         };
 
-        UtxoValue::decode(bytes)
-            .map(Some)
-            .map_err(IndexError::Codec)
+        AddrId::decode(bytes).map(Some).map_err(IndexError::Codec)
     }
 
     /// Removes an outpoint once its output has been spent.

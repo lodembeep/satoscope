@@ -1,21 +1,21 @@
-//! The `tx_edges` database: one row per transaction, both sides of it.
+//! The `links` database: the addresses on each side of a transaction.
 
-use codec::records::tx_edges::{TxEdgesKey, TxEdgesValue};
+use codec::records::links::{LinksKey, LinksValue};
 use codec::traits::{Decode, Encode};
 use heed::types::Bytes;
-use heed::{CommitOrAbort, Database, Env, RoTxn, RwTxn};
+use heed::{CommitOrAbort, Database, Env, PutFlags, RoTxn, RwTxn};
 
 use crate::IndexError;
 
-/// Name of the LMDB database holding transaction edges.
-pub const DB_NAME: &str = "tx_edges";
+/// Name of the LMDB database holding links.
+pub const DB_NAME: &str = "links";
 
-/// Typed handle to the `tx_edges` database.
+/// Typed handle to the `links` database.
 #[derive(Debug, Clone, Copy)]
-pub struct TxEdgesDb<'env>(Database<'env, Bytes, Bytes>);
+pub struct LinksDb<'env>(Database<'env, Bytes, Bytes>);
 
-impl<'env> TxEdgesDb<'env> {
-    /// Opens the `tx_edges` database, creating it if it does not exist.
+impl<'env> LinksDb<'env> {
+    /// Opens the `links` database, creating it if it does not exist.
     ///
     /// # Errors
     ///
@@ -35,23 +35,24 @@ impl<'env> TxEdgesDb<'env> {
         Ok(Self(db))
     }
 
-    /// Writes a transaction's edges.
+    /// Appends a transaction's row. Its key must be above every stored one.
     ///
     /// # Errors
     ///
-    /// Returns an error if the LMDB write fails.
-    pub fn put(
+    /// Returns an error if the LMDB write fails or the key is not above
+    /// the last one.
+    pub fn append(
         &self,
         wtxn: &mut RwTxn<'env>,
-        key: &TxEdgesKey,
-        value: &TxEdgesValue,
+        key: &LinksKey,
+        value: &LinksValue,
     ) -> Result<(), IndexError> {
         self.0
-            .put(wtxn, &key.encode(), &value.encode())
+            .put_with_flags(wtxn, PutFlags::APPEND, &key.encode(), &value.encode())
             .map_err(IndexError::Lmdb)
     }
 
-    /// Reads a transaction's edges, or `None` if unknown.
+    /// Reads a transaction's row, or `None` if absent.
     ///
     /// # Errors
     ///
@@ -60,19 +61,18 @@ impl<'env> TxEdgesDb<'env> {
     pub fn get(
         &self,
         rtxn: &RoTxn<'env>,
-        key: &TxEdgesKey,
-    ) -> Result<Option<TxEdgesValue>, IndexError> {
+        key: &LinksKey,
+    ) -> Result<Option<LinksValue>, IndexError> {
         let Some(bytes) = self.0.get(rtxn, &key.encode()).map_err(IndexError::Lmdb)? else {
             return Ok(None);
         };
 
-        TxEdgesValue::decode(bytes)
+        LinksValue::decode(bytes)
             .map(Some)
             .map_err(IndexError::Codec)
     }
 
-    /// Iterates every stored (key, edges) pair, in `height`/`tx_index`
-    /// order.
+    /// Iterates every stored row, in chain order.
     ///
     /// # Errors
     ///
@@ -81,16 +81,14 @@ impl<'env> TxEdgesDb<'env> {
     pub fn entries<'txn>(
         &self,
         rtxn: &'txn RoTxn<'env>,
-    ) -> Result<
-        impl Iterator<Item = Result<(TxEdgesKey, TxEdgesValue), IndexError>> + 'txn,
-        IndexError,
-    > {
+    ) -> Result<impl Iterator<Item = Result<(LinksKey, LinksValue), IndexError>> + 'txn, IndexError>
+    {
         let iter = self.0.iter(rtxn).map_err(IndexError::Lmdb)?;
 
         Ok(iter.map(|entry| {
             let (key_bytes, value_bytes) = entry.map_err(IndexError::Lmdb)?;
-            let key = TxEdgesKey::decode(key_bytes).map_err(IndexError::Codec)?;
-            let value = TxEdgesValue::decode(value_bytes).map_err(IndexError::Codec)?;
+            let key = LinksKey::decode(key_bytes).map_err(IndexError::Codec)?;
+            let value = LinksValue::decode(value_bytes).map_err(IndexError::Codec)?;
 
             Ok((key, value))
         }))

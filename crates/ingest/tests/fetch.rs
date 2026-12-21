@@ -109,31 +109,16 @@ fn fetch_fetches_the_whole_regtest_chain_with_throughput_logged() {
     // Run with: cargo test -p ingest --test fetch -- --ignored --nocapture
     use std::time::Instant;
 
-    use index::blocks::BlocksDb;
     use ingest::header_sync::sync_headers;
 
     let magic = Magic::REGTEST;
-    let genesis = bitcoin::constants::genesis_block(bitcoin::Network::Regtest);
+    let genesis = bitcoin::constants::genesis_block(bitcoin::Network::Regtest).block_hash();
 
     let (mut header_stream, _version) =
         ingest::handshake::connect("127.0.0.1:18444".parse().unwrap(), magic).unwrap();
 
-    let dir = tempfile::tempdir().unwrap();
-    let env = index::open_env(dir.path()).unwrap();
-    let blocks_db = BlocksDb::open(&env).unwrap();
-
-    let height = sync_headers(&mut header_stream, magic, &genesis, &blocks_db, &env).unwrap();
+    let hashes = sync_headers(&mut header_stream, magic, genesis).unwrap();
     drop(header_stream);
-
-    let rtxn = env.read_txn().unwrap();
-    let hashes: Vec<BlockHash> = blocks_db
-        .hashes(&rtxn)
-        .unwrap()
-        .map(|entry| BlockHash::from_byte_array(entry.unwrap().1))
-        .collect();
-    drop(rtxn);
-
-    assert_eq!(hashes.len(), usize::try_from(height).unwrap() + 1);
 
     let (mut fetch_stream, _version) =
         ingest::handshake::connect("127.0.0.1:18444".parse().unwrap(), magic).unwrap();

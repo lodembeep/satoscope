@@ -1,5 +1,6 @@
-//! `getheaders` sync of the `blocks` database up to the peer's tip.
+//! `getheaders` sync of the block hashes up to the peer's tip.
 
+use bitcoin::BlockHash;
 use bitcoin::block::Header;
 use bitcoin::consensus::encode::{self, CheckedData, VarInt};
 use bitcoin::consensus::{Decodable, Encodable};
@@ -8,11 +9,6 @@ use bitcoin::io;
 use bitcoin::p2p::Magic;
 use bitcoin::p2p::message::{CommandString, NetworkMessage, RawNetworkMessage};
 use bitcoin::p2p::message_blockdata::GetHeadersMessage;
-use bitcoin::{Block, BlockHash};
-use codec::primitives::Height;
-use codec::records::blocks::{BlockKey, BlockValue};
-use index::IndexError;
-use index::blocks::BlocksDb;
 
 /// Error produced while syncing headers.
 #[derive(Debug, thiserror::Error)]
@@ -24,10 +20,6 @@ pub enum HeaderSyncError {
     /// A message could not be decoded.
     #[error("could not decode message: {0}")]
     Decode(#[from] encode::Error),
-
-    /// Writing to the `blocks` database failed.
-    #[error("database error: {0}")]
-    Db(#[from] IndexError),
 }
 
 fn send<W: io::Write>(
@@ -78,74 +70,35 @@ fn recv_headers<R: io::Read>(reader: &mut R) -> Result<Vec<Header>, HeaderSyncEr
     }
 }
 
-/// Syncs headers from `stream` into `blocks`, starting from `genesis`,
-/// until the peer reports no more.
+/// Fetches the hash of every block after `genesis` from `stream`, until the
+/// peer reports no more.
 ///
-/// `genesis` is written at height 0 directly, without a round trip, since
-/// it is already known locally. Returns the final height written.
+/// Returns the hashes in chain order, `genesis` included, so a hash's
+/// position is its height.
 ///
 /// # Errors
 ///
-/// Returns [`HeaderSyncError`] if the stream fails, a message cannot be
-/// decoded, the peer sends anything other than `headers`, or the database
-/// write fails.
+/// Returns [`HeaderSyncError`] if the stream fails or a message cannot be
+/// decoded.
 pub fn sync_headers<S: io::Read + io::Write>(
     stream: &mut S,
     magic: Magic,
-    genesis: &Block,
-    blocks: &BlocksDb<'_>,
-    env: &heed::Env,
-) -> Result<u32, HeaderSyncError> {
-    let mut height: u32 = 0;
-    let mut tip_hash: BlockHash = genesis.block_hash();
-
-    {
-        let mut wtxn = env.write_txn().map_err(IndexError::Lmdb)?;
-
-        blocks.put(
-            &mut wtxn,
-            &BlockKey {
-                height: Height(height),
-            },
-            &BlockValue {
-                hash: tip_hash.to_byte_array(),
-                header_time: genesis.header.time,
-            },
-        )?;
-
-        wtxn.commit().map_err(IndexError::Lmdb)?;
-    }
+    genesis: BlockHash,
+) -> Result<Vec<BlockHash>, HeaderSyncError> {
+    let mut hashes = vec![genesis];
+    let mut tip = genesis;
 
     loop {
-        let request = GetHeadersMessage::new(vec![tip_hash], BlockHash::all_zeros());
+        let request = GetHeadersMessage::new(vec![tip], BlockHash::all_zeros());
         send(stream, magic, NetworkMessage::GetHeaders(request))?;
 
         let headers = recv_headers(stream)?;
 
-        if headers.is_empty() {
-            break;
-        }
+        let Some(last) = headers.last() else {
+            return Ok(hashes);
+        };
 
-        let mut wtxn = env.write_txn().map_err(IndexError::Lmdb)?;
-
-        for header in &headers {
-            height += 1;
-            tip_hash = header.block_hash();
-
-            blocks.put(
-                &mut wtxn,
-                &BlockKey {
-                    height: Height(height),
-                },
-                &BlockValue {
-                    hash: tip_hash.to_byte_array(),
-                    header_time: header.time,
-                },
-            )?;
-        }
-
-        wtxn.commit().map_err(IndexError::Lmdb)?;
+        tip = last.block_hash();
+        hashes.extend(headers.iter().map(Header::block_hash));
     }
-
-    Ok(height)
 }

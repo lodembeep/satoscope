@@ -8,7 +8,7 @@
 use heed::EnvOpenOptions;
 use std::path::Path;
 
-pub const LAYOUT_VERSION: u32 = 2;
+pub const LAYOUT_VERSION: u32 = 3;
 const METADATA_DB: &str = "metadata";
 const LAYOUT_VERSION_KEY: &[u8] = b"layout_version";
 
@@ -55,7 +55,7 @@ const MAP_SIZE: usize = 2 * 1024 * 1024 * 1024 * 1024; // 2 TiB
 
 /// Number of named databases the environment holds: the metadata database
 /// plus one database per record type.
-const MAX_DBS: u32 = 7;
+const MAX_DBS: u32 = 5;
 
 /// Opens an LMDB environment and validates its layout version.
 ///
@@ -124,17 +124,14 @@ pub fn open_env(path: impl AsRef<Path>) -> Result<heed::Env, IndexError> {
 /// The `addr_dict` database: script hash maps to addr_id.
 pub mod addr_dict;
 
-/// The `addr_out` database: an output's identity maps to its metadata.
-pub mod addr_out;
-
-/// The `addr_rev` database: addr_id maps back to the original script.
-pub mod addr_rev;
-
-/// The `blocks` database: block height to (hash, time).
+/// The `blocks` database: block height to hash, time and first addr_id.
 pub mod blocks;
 
-/// The `tx_edges` database: one row per transaction, both sides of it.
-pub mod tx_edges;
+/// The `links` database: the addresses on each side of a transaction.
+pub mod links;
+
+/// The `threads` database: the transactions an address appears in.
+pub mod threads;
 
 /// The UTXO map, in its own LMDB environment.
 pub mod utxo;

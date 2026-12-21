@@ -38,7 +38,7 @@ impl Decode for AddrDictKey {
 }
 
 impl Encode for AddrDictValue {
-    type Bytes = [u8; 8];
+    type Bytes = [u8; 4];
 
     fn encode(&self) -> Self::Bytes {
         self.addr_id.encode()

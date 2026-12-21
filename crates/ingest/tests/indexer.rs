@@ -7,19 +7,17 @@ use bitcoin::{
     Amount, Block, BlockHash, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxMerkleNode,
     TxOut, Witness,
 };
-use codec::primitives::{AddrId, Height, TxIndex};
-use codec::records::addr_out::{AddrOutKey, AddrOutValue, SpentAt};
-use codec::records::tx_edges::{EdgeInput, TxEdgesKey, TxEdgesValue};
-use codec::records::utxo::{UtxoKey, UtxoValue};
+use codec::primitives::{AddrId, Height};
+use codec::records::utxo::UtxoKey;
 use heed::Env;
 use index::addr_dict::AddrDictDb;
-use index::addr_out::AddrOutDb;
-use index::addr_rev::AddrRevDb;
-use index::tx_edges::TxEdgesDb;
+use index::blocks::BlocksDb;
+use index::links::LinksDb;
+use index::threads::ThreadsDb;
 use index::utxo::UtxoDb;
 use index::utxo_cache::UtxoCache;
 use ingest::block_source::{BlockSource, FixtureBlockSource};
-use ingest::indexer::{Indexer, IndexerError, Interner};
+use ingest::indexer::{Indexer, IndexerError};
 use tempfile::TempDir;
 
 const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures/regtest-chain.hex");
@@ -27,6 +25,9 @@ const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures/regtest-cha
 const MINER: &[u8] = b"miner";
 const ALICE: &[u8] = b"alice";
 const BOB: &[u8] = b"bob";
+
+/// A `links` row: ((height, `tx_index`), inputs, outputs).
+type LinksRow = ((u32, u32), Vec<u32>, Vec<u32>);
 
 struct Envs {
     main: Env,
@@ -45,53 +46,72 @@ impl Envs {
         }
     }
 
-    fn interner(&self) -> Interner<'_> {
-        let addr_dict = AddrDictDb::open(&self.main).unwrap();
-        let addr_rev = AddrRevDb::open(&self.main).unwrap();
-
-        Interner::open(&self.main, addr_dict, addr_rev).unwrap()
-    }
-
     fn indexer(&self) -> Indexer<'_, '_> {
-        Indexer::new(
-            self.interner(),
-            AddrOutDb::open(&self.main).unwrap(),
-            TxEdgesDb::open(&self.main).unwrap(),
-            UtxoCache::new(UtxoDb::open(&self.utxo).unwrap()),
-        )
+        let utxo = UtxoCache::new(UtxoDb::open(&self.utxo).unwrap());
+
+        Indexer::open(&self.main, utxo).unwrap()
     }
 
-    fn edges(&self, height: u32, tx_index: u32) -> TxEdgesValue {
+    /// Every `blocks` row, as (height, hash, time, first `addr_id`).
+    fn blocks(&self) -> Vec<(u32, [u8; 32], u32, u32)> {
         let rtxn = self.main.read_txn().unwrap();
-        let key = TxEdgesKey {
-            height: Height(height),
-            tx_index: TxIndex(tx_index),
-        };
 
-        TxEdgesDb::open(&self.main)
+        BlocksDb::open(&self.main)
             .unwrap()
-            .get(&rtxn, &key)
+            .entries(&rtxn)
             .unwrap()
-            .expect("missing tx_edges row")
+            .map(Result::unwrap)
+            .map(|(key, value)| {
+                (
+                    key.height.0,
+                    value.hash,
+                    value.header_time,
+                    value.first_addr_id.0,
+                )
+            })
+            .collect()
     }
 
-    fn addr_out(&self, addr_id: AddrId, height: u32, tx_index: u32, vout: u32) -> AddrOutValue {
+    /// Every `links` row.
+    fn links(&self) -> Vec<LinksRow> {
         let rtxn = self.main.read_txn().unwrap();
-        let key = AddrOutKey {
-            addr_id,
-            height: Height(height),
-            tx_index: TxIndex(tx_index),
-            vout,
-        };
+        let ids = |side: Vec<AddrId>| side.into_iter().map(|id| id.0).collect();
 
-        AddrOutDb::open(&self.main)
+        LinksDb::open(&self.main)
             .unwrap()
-            .get(&rtxn, &key)
+            .entries(&rtxn)
             .unwrap()
-            .expect("missing addr_out row")
+            .map(Result::unwrap)
+            .map(|(key, value)| {
+                (
+                    (key.height.0, key.tx_index.0),
+                    ids(value.inputs),
+                    ids(value.outputs),
+                )
+            })
+            .collect()
     }
 
-    fn coin(&self, outpoint: OutPoint) -> Option<UtxoValue> {
+    /// Every `threads` row, as (`addr_id`, height, `tx_index`).
+    fn threads(&self) -> Vec<(u32, u32, u32)> {
+        let rtxn = self.main.read_txn().unwrap();
+
+        ThreadsDb::open(&self.main)
+            .unwrap()
+            .entries(&rtxn)
+            .unwrap()
+            .map(Result::unwrap)
+            .map(|key| (key.addr_id.0, key.height.0, key.tx_index.0))
+            .collect()
+    }
+
+    fn addr_count(&self) -> u64 {
+        let rtxn = self.main.read_txn().unwrap();
+
+        AddrDictDb::open(&self.main).unwrap().len(&rtxn).unwrap()
+    }
+
+    fn coin(&self, outpoint: OutPoint) -> Option<AddrId> {
         let rtxn = self.utxo.read_txn().unwrap();
 
         UtxoDb::open(&self.utxo)
@@ -185,29 +205,9 @@ fn outpoint(tx: &Transaction, vout: u32) -> OutPoint {
     OutPoint::new(tx.compute_txid(), vout)
 }
 
-fn spent(coinbase: bool, height: u32, tx_index: u32, vin: u32) -> AddrOutValue {
-    AddrOutValue {
-        coinbase,
-        spent_at: Some(SpentAt {
-            height: Height(height),
-            tx_index: TxIndex(tx_index),
-            vin,
-        }),
-    }
-}
-
-fn input(addr_id: AddrId, height: u32, tx_index: u32, vout: u32) -> EdgeInput {
-    EdgeInput {
-        addr_id,
-        prev_height: Height(height),
-        prev_tx_index: TxIndex(tx_index),
-        prev_vout: vout,
-    }
-}
-
-/// Block 0 mines a coin. Block 1 pays it to Alice twice, with an
-/// `OP_RETURN` in between, and spends both of her coins to Bob in the next
-/// transaction.
+/// Block 0 mines a coin. In block 1 the miner pays Alice twice, with an
+/// `OP_RETURN` in between, and Alice spends both coins in the next
+/// transaction, to Bob and back to herself.
 fn chain() -> [Block; 2] {
     let mined = coinbase(0);
     let to_alice = tx(
@@ -216,7 +216,7 @@ fn chain() -> [Block; 2] {
     );
     let to_bob = tx(
         &[outpoint(&to_alice, 2), outpoint(&to_alice, 0)],
-        vec![script(BOB)],
+        vec![script(BOB), script(ALICE)],
     );
 
     [
@@ -227,46 +227,51 @@ fn chain() -> [Block; 2] {
 
 /// Checks every row the chain should produce.
 fn assert_chain_rows(envs: &Envs, blocks: &[Block; 2]) {
-    let (miner, alice, bob) = (AddrId(0), AddrId(1), AddrId(2));
+    // Ids follow chain order. No OP_RETURN script got one.
+    let (miner, alice, bob) = (0, 1, 2);
+    assert_eq!(envs.addr_count(), 3);
 
-    for height in 0..2 {
-        let edges = envs.edges(height, 0);
-        assert_eq!(edges.inputs, []);
-        assert_eq!(edges.outputs, [miner], "OP_RETURN must not be listed");
-    }
-
-    let to_alice = envs.edges(1, 1);
-    assert_eq!(to_alice.inputs, [input(miner, 0, 0, 1)]);
-    assert_eq!(to_alice.outputs, [alice, alice]);
-
-    let to_bob = envs.edges(1, 2);
+    let hash = |block: &Block| block.block_hash().to_byte_array();
     assert_eq!(
-        to_bob.inputs,
-        [input(alice, 1, 1, 2), input(alice, 1, 1, 0)]
+        envs.blocks(),
+        [(0, hash(&blocks[0]), 0, 0), (1, hash(&blocks[1]), 0, 1)]
     );
-    assert_eq!(to_bob.outputs, [bob]);
 
-    assert_eq!(envs.addr_out(miner, 0, 0, 1), spent(true, 1, 1, 0));
-    assert_eq!(envs.addr_out(alice, 1, 1, 2), spent(false, 1, 2, 0));
-    assert_eq!(envs.addr_out(alice, 1, 1, 0), spent(false, 1, 2, 1));
-    assert!(envs.addr_out(miner, 1, 0, 1).spent_at.is_none());
-    assert!(envs.addr_out(bob, 1, 2, 0).spent_at.is_none());
+    // Each side lists an address once.
+    assert_eq!(
+        envs.links(),
+        [
+            ((0, 0), vec![], vec![miner]),
+            ((1, 0), vec![], vec![miner]),
+            ((1, 1), vec![miner], vec![alice]),
+            ((1, 2), vec![alice], vec![bob, alice]),
+        ]
+    );
 
-    // Only the three addresses have an id: no OP_RETURN script got one.
-    let rtxn = envs.main.read_txn().unwrap();
-    let addr_rev = AddrRevDb::open(&envs.main).unwrap();
-    assert_eq!(addr_rev.max_addr_id(&rtxn).unwrap(), Some(bob));
+    // One row per address per transaction, even when it is on both sides.
+    assert_eq!(
+        envs.threads(),
+        [
+            (miner, 0, 0),
+            (miner, 1, 0),
+            (miner, 1, 1),
+            (alice, 1, 1),
+            (alice, 1, 2),
+            (bob, 1, 2),
+        ]
+    );
 
     // Only the unspent coins are left.
     let [first, second] = blocks;
     let (new_coinbase, to_alice, to_bob) =
         (&second.txdata[0], &second.txdata[1], &second.txdata[2]);
-    assert!(envs.coin(outpoint(new_coinbase, 0)).is_none(), "OP_RETURN");
-    assert!(envs.coin(outpoint(new_coinbase, 1)).is_some());
-    assert!(envs.coin(outpoint(to_bob, 0)).is_some());
-    assert!(envs.coin(outpoint(&first.txdata[0], 1)).is_none());
+    assert_eq!(envs.coin(outpoint(new_coinbase, 0)), None, "OP_RETURN");
+    assert_eq!(envs.coin(outpoint(new_coinbase, 1)), Some(AddrId(miner)));
+    assert_eq!(envs.coin(outpoint(to_bob, 0)), Some(AddrId(bob)));
+    assert_eq!(envs.coin(outpoint(to_bob, 1)), Some(AddrId(alice)));
+    assert_eq!(envs.coin(outpoint(&first.txdata[0], 1)), None);
     for vout in 0..3 {
-        assert!(envs.coin(outpoint(to_alice, vout)).is_none());
+        assert_eq!(envs.coin(outpoint(to_alice, vout)), None);
     }
 }
 
@@ -337,11 +342,7 @@ fn a_coin_put_back_after_a_spend_can_be_spent_again() {
         txid: [1; 32],
         vout: 0,
     };
-    let value = UtxoValue {
-        addr_id: AddrId(1),
-        height: Height(1),
-        tx_index: TxIndex(0),
-    };
+    let value = AddrId(1);
 
     let mut wtxn = envs.utxo.write_txn().unwrap();
     db.put(&mut wtxn, &key, &value).unwrap();
@@ -354,6 +355,31 @@ fn a_coin_put_back_after_a_spend_can_be_spent_again() {
 
     cache.flush(&mut wtxn).unwrap();
     assert_eq!(db.get(&wtxn, &key).unwrap(), None);
+}
+
+#[test]
+fn a_transaction_with_only_op_return_outputs_keeps_an_empty_row() {
+    let envs = Envs::new();
+    let mut indexer = envs.indexer();
+
+    let mined = coinbase(0);
+    let burn = tx(&[outpoint(&mined, 1)], vec![op_return()]);
+    let blocks = [block(vec![mined]), block(vec![coinbase(1), burn])];
+    index_batch(&envs, &mut indexer, 0, &blocks).unwrap();
+
+    assert_eq!(envs.links()[2], ((1, 1), vec![0], vec![]));
+    assert_eq!(envs.threads(), [(0, 0, 0), (0, 1, 0), (0, 1, 1)]);
+}
+
+#[test]
+fn ids_continue_after_a_restart() {
+    let envs = Envs::new();
+    let blocks = chain();
+
+    index_batch(&envs, &mut envs.indexer(), 0, &blocks[..1]).unwrap();
+    index_batch(&envs, &mut envs.indexer(), 1, &blocks[1..]).unwrap();
+
+    assert_chain_rows(&envs, &blocks);
 }
 
 #[test]
@@ -371,48 +397,30 @@ fn fixture_chain_indexes_only_the_block_rewards() {
 
     // Every block is a lone coinbase. Past genesis it also carries an
     // OP_RETURN witness commitment, which must leave no trace.
-    for height in 0..u32::try_from(blocks.len()).unwrap() {
-        let edges = envs.edges(height, 0);
-        assert_eq!(edges.inputs, []);
-        assert_eq!(edges.outputs.len(), 1, "height {height}");
+    let links = envs.links();
+    let mut next_addr_id = 0;
+    let mut expected_blocks = Vec::new();
+    let mut expected_threads = Vec::new();
 
-        let out = envs.addr_out(edges.outputs[0], height, 0, 0);
-        assert!(out.coinbase);
-        assert!(out.spent_at.is_none());
+    assert_eq!(links.len(), blocks.len());
+    for ((height, block), (key, inputs, outputs)) in (0..).zip(&blocks).zip(&links) {
+        assert_eq!(*key, (height, 0));
+        assert_eq!(*inputs, [0; 0]);
+        assert_eq!(outputs.len(), 1);
+
+        expected_blocks.push((
+            height,
+            block.block_hash().to_byte_array(),
+            block.header.time,
+            next_addr_id,
+        ));
+        expected_threads.push((outputs[0], height, 0));
+        next_addr_id = next_addr_id.max(outputs[0] + 1);
     }
-}
+    expected_threads.sort_unstable();
 
-#[test]
-fn interner_dedupes_repeated_scripts() {
-    let envs = Envs::new();
-    let mut interner = envs.interner();
-
-    let script_a = b"script a".as_slice();
-    let script_b = b"script b".as_slice();
-
-    let mut wtxn = envs.main.write_txn().unwrap();
-
-    let a1 = interner.intern(&mut wtxn, script_a).unwrap();
-    let b1 = interner.intern(&mut wtxn, script_b).unwrap();
-    let a2 = interner.intern(&mut wtxn, script_a).unwrap();
-
-    wtxn.commit().unwrap();
-
-    assert_eq!(a1, a2, "the same script should reuse its addr_id");
-    assert_ne!(a1, b1, "different scripts should get different addr_ids");
-
-    // A fresh interner, opened against the same env, should resume the
-    // counter rather than reassign an addr_id already on disk.
-    let mut second_interner = envs.interner();
-
-    let mut wtxn = envs.main.write_txn().unwrap();
-    let a3 = second_interner.intern(&mut wtxn, script_a).unwrap();
-    let c1 = second_interner
-        .intern(&mut wtxn, b"script c".as_slice())
-        .unwrap();
-    wtxn.commit().unwrap();
-
-    assert_eq!(a1, a3, "a script already on disk should keep its addr_id");
-    assert_ne!(c1, a1);
-    assert_ne!(c1, b1);
+    assert_eq!(links[0].2, [0], "the genesis address has id 0");
+    assert_eq!(envs.blocks(), expected_blocks);
+    assert_eq!(envs.threads(), expected_threads);
+    assert_eq!(envs.addr_count(), u64::from(next_addr_id));
 }

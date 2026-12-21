@@ -1,25 +1,25 @@
-//! Turns blocks into index rows: interned scripts, `addr_out`, `tx_edges`
-//! and the UTXO map.
+//! Turns blocks into index rows: `blocks`, `addr_dict`, `links` and
+//! `threads`, plus the UTXO map that resolves inputs to addresses.
 //!
 //! `OP_RETURN` outputs are not addresses. They get no id and appear in no
 //! table.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{HashMap, HashSet};
 
 use bitcoin::hashes::{Hash, sha256};
 use bitcoin::{Block, OutPoint, Transaction};
 use codec::primitives::{AddrId, Height, TxIndex};
 use codec::records::addr_dict::{AddrDictKey, AddrDictValue};
-use codec::records::addr_out::{AddrOutKey, AddrOutValue, SpentAt};
-use codec::records::addr_rev::{AddrRevKey, AddrRevValue};
-use codec::records::tx_edges::{EdgeInput, TxEdgesKey, TxEdgesValue};
-use codec::records::utxo::{UtxoKey, UtxoValue};
-use heed::{RoTxn, RwTxn};
+use codec::records::blocks::{BlockKey, BlockValue};
+use codec::records::links::{LinksKey, LinksValue};
+use codec::records::threads::ThreadsKey;
+use codec::records::utxo::UtxoKey;
+use heed::{Env, RoTxn, RwTxn};
 use index::IndexError;
 use index::addr_dict::AddrDictDb;
-use index::addr_out::AddrOutDb;
-use index::addr_rev::AddrRevDb;
-use index::tx_edges::TxEdgesDb;
+use index::blocks::BlocksDb;
+use index::links::LinksDb;
+use index::threads::ThreadsDb;
 use index::utxo_cache::UtxoCache;
 
 /// Error produced while indexing a block.
@@ -28,6 +28,10 @@ pub enum IndexerError {
     /// A database read or write failed.
     #[error("database error: {0}")]
     Db(#[from] IndexError),
+
+    /// Every `addr_id` is taken.
+    #[error("no addr_id left to allocate")]
+    AddrIdsExhausted,
 
     /// An input spends a coin that is not in the UTXO map.
     #[error("block {height} spends unknown coin {outpoint}")]
@@ -39,131 +43,127 @@ pub enum IndexerError {
     },
 }
 
-/// Interns scripts into `addr_dict`/`addr_rev`.
+/// Gives every script its `addr_id`, stored in `addr_dict`.
 ///
-/// Recently seen scripts are cached in memory, so a script repeated
-/// within a run (e.g. the same address receiving several outputs) costs
-/// one LMDB round trip instead of one per occurrence.
+/// Scripts seen during this run are cached in memory, which saves an LMDB
+/// lookup when they come back.
 pub struct Interner<'env> {
     addr_dict: AddrDictDb<'env>,
-    addr_rev: AddrRevDb<'env>,
     next_addr_id: u64,
     cache: HashMap<[u8; 32], AddrId>,
 }
 
 impl<'env> Interner<'env> {
-    /// Creates an interner, resuming the `addr_id` counter from whatever is
-    /// already stored in `addr_rev`.
+    /// Creates an interner that continues after the ids already stored.
     ///
     /// # Errors
     ///
-    /// Returns an error if the LMDB read fails.
-    pub fn open(
-        env: &'env heed::Env,
-        addr_dict: AddrDictDb<'env>,
-        addr_rev: AddrRevDb<'env>,
-    ) -> Result<Self, IndexError> {
+    /// Returns an error if an LMDB operation fails.
+    pub fn open(env: &'env Env) -> Result<Self, IndexError> {
+        let addr_dict = AddrDictDb::open(env)?;
         let rtxn = env.read_txn().map_err(IndexError::Lmdb)?;
-        let next_addr_id = addr_rev.max_addr_id(&rtxn)?.map_or(0, |id| id.0 + 1);
+        let next_addr_id = addr_dict.len(&rtxn)?;
 
         Ok(Self {
             addr_dict,
-            addr_rev,
             next_addr_id,
             cache: HashMap::new(),
         })
     }
 
-    /// Interns a script, returning its `addr_id`: the existing one if the
-    /// script has been seen before, or a newly assigned one otherwise.
+    /// The next id to allocate.
     ///
     /// # Errors
     ///
-    /// Returns an error if the LMDB read or write fails.
-    pub fn intern(&mut self, wtxn: &mut RwTxn<'env>, script: &[u8]) -> Result<AddrId, IndexError> {
-        let hash = sha256::Hash::hash(script).to_byte_array();
+    /// Returns [`IndexerError::AddrIdsExhausted`] if every id is taken.
+    pub fn next_addr_id(&self) -> Result<AddrId, IndexerError> {
+        u32::try_from(self.next_addr_id)
+            .map(AddrId)
+            .map_err(|_| IndexerError::AddrIdsExhausted)
+    }
 
-        if let Some(&addr_id) = self.cache.get(&hash) {
+    /// Returns the `addr_id` of a script, allocating one if it is new.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if an LMDB operation fails or every id is taken.
+    pub fn intern(
+        &mut self,
+        wtxn: &mut RwTxn<'env>,
+        script: &[u8],
+    ) -> Result<AddrId, IndexerError> {
+        let script_hash = sha256::Hash::hash(script).to_byte_array();
+
+        if let Some(&addr_id) = self.cache.get(&script_hash) {
             return Ok(addr_id);
         }
 
-        if let Some(value) = self
-            .addr_dict
-            .get(&*wtxn, &AddrDictKey { script_hash: hash })?
-        {
-            self.cache.insert(hash, value.addr_id);
-            return Ok(value.addr_id);
-        }
+        let key = AddrDictKey { script_hash };
 
-        let addr_id = AddrId(self.next_addr_id);
-        self.next_addr_id += 1;
+        let addr_id = if let Some(value) = self.addr_dict.get(&*wtxn, &key)? {
+            value.addr_id
+        } else {
+            let addr_id = self.next_addr_id()?;
+            self.addr_dict.put(wtxn, &key, &AddrDictValue { addr_id })?;
+            self.next_addr_id += 1;
+            addr_id
+        };
 
-        self.addr_dict.put(
-            wtxn,
-            &AddrDictKey { script_hash: hash },
-            &AddrDictValue { addr_id },
-        )?;
-        self.addr_rev.put(
-            wtxn,
-            &AddrRevKey { addr_id },
-            &AddrRevValue {
-                script_pub_key: script.to_vec(),
-            },
-        )?;
-        self.cache.insert(hash, addr_id);
+        self.cache.insert(script_hash, addr_id);
 
         Ok(addr_id)
     }
 }
 
-/// Indexes blocks in chain order.
+/// Indexes blocks in chain order, genesis first.
 ///
-/// `tx_edges` rows and interned scripts are written as blocks come in.
-/// `addr_out` rows and UTXO changes are held in memory until
+/// `blocks`, `links` and `addr_dict` rows are written as blocks come in.
+/// `threads` rows and UTXO changes are held in memory until
 /// [`Indexer::flush`], which must be called before committing.
 ///
 /// After an error, drop the indexer and both transactions: its memory no
 /// longer matches what is on disk.
 pub struct Indexer<'env, 'utxo> {
     interner: Interner<'env>,
-    addr_out: AddrOutDb<'env>,
-    tx_edges: TxEdgesDb<'env>,
+    blocks: BlocksDb<'env>,
+    links: LinksDb<'env>,
+    threads: ThreadsDb<'env>,
     utxo: UtxoCache<'utxo>,
-    addr_out_rows: BTreeMap<AddrOutKey, AddrOutValue>,
+    pending_threads: Vec<ThreadsKey>,
 }
 
 impl<'env, 'utxo> Indexer<'env, 'utxo> {
-    /// Creates an indexer writing to the given databases.
-    #[must_use]
-    pub fn new(
-        interner: Interner<'env>,
-        addr_out: AddrOutDb<'env>,
-        tx_edges: TxEdgesDb<'env>,
-        utxo: UtxoCache<'utxo>,
-    ) -> Self {
-        Self {
-            interner,
-            addr_out,
-            tx_edges,
+    /// Creates an indexer writing to the main index env and the UTXO map.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if an LMDB operation fails.
+    pub fn open(env: &'env Env, utxo: UtxoCache<'utxo>) -> Result<Self, IndexError> {
+        Ok(Self {
+            interner: Interner::open(env)?,
+            blocks: BlocksDb::open(env)?,
+            links: LinksDb::open(env)?,
+            threads: ThreadsDb::open(env)?,
             utxo,
-            addr_out_rows: BTreeMap::new(),
-        }
+            pending_threads: Vec::new(),
+        })
     }
 
-    /// Indexes every transaction of `block`, at `height`.
+    /// Indexes `block` at `height`, which must be above every height
+    /// already indexed.
     ///
     /// `wtxn` belongs to the main index env, `utxo_txn` to the UTXO map's
     /// own env.
     ///
     /// # Errors
     ///
-    /// Returns an error if a database operation fails, or if an input
-    /// spends a coin that is not in the UTXO map.
+    /// Returns an error if a database operation fails, every `addr_id` is
+    /// taken, or an input spends a coin that is not in the UTXO map.
     ///
     /// # Panics
     ///
-    /// Panics if a transaction, input or output position exceeds
-    /// `u32::MAX`, which no real block does.
+    /// Panics if a transaction or output position exceeds `u32::MAX`,
+    /// which no real block does.
     pub fn index_block(
         &mut self,
         block: &Block,
@@ -171,6 +171,16 @@ impl<'env, 'utxo> Indexer<'env, 'utxo> {
         wtxn: &mut RwTxn<'env>,
         utxo_txn: &RoTxn<'utxo>,
     ) -> Result<(), IndexerError> {
+        self.blocks.append(
+            wtxn,
+            &BlockKey { height },
+            &BlockValue {
+                hash: block.block_hash().to_byte_array(),
+                header_time: block.header.time,
+                first_addr_id: self.interner.next_addr_id()?,
+            },
+        )?;
+
         // One transaction at a time, so that a later transaction can spend
         // the outputs of an earlier one in the same block.
         for (tx_index, tx) in block.txdata.iter().enumerate() {
@@ -179,21 +189,32 @@ impl<'env, 'utxo> Indexer<'env, 'utxo> {
             let inputs = if tx_index.0 == 0 {
                 Vec::new()
             } else {
-                self.spend_inputs(tx, height, tx_index, utxo_txn)?
+                self.spend_inputs(tx, height, utxo_txn)?
             };
-            let outputs = self.add_outputs(tx, height, tx_index, wtxn)?;
+            let outputs = self.add_outputs(tx, wtxn)?;
 
-            self.tx_edges.put(
+            // One row per address, even when it is on both sides.
+            self.pending_threads.extend(
+                unique(inputs.iter().chain(&outputs).copied())
+                    .into_iter()
+                    .map(|addr_id| ThreadsKey {
+                        addr_id,
+                        height,
+                        tx_index,
+                    }),
+            );
+
+            self.links.append(
                 wtxn,
-                &TxEdgesKey { height, tx_index },
-                &TxEdgesValue { inputs, outputs },
+                &LinksKey { height, tx_index },
+                &LinksValue { inputs, outputs },
             )?;
         }
 
         Ok(())
     }
 
-    /// Writes the pending `addr_out` rows, in key order, and the pending
+    /// Writes the pending `threads` rows, in key order, and the pending
     /// UTXO changes.
     ///
     /// # Errors
@@ -204,8 +225,10 @@ impl<'env, 'utxo> Indexer<'env, 'utxo> {
         wtxn: &mut RwTxn<'env>,
         utxo_wtxn: &mut RwTxn<'utxo>,
     ) -> Result<(), IndexerError> {
-        for (key, value) in std::mem::take(&mut self.addr_out_rows) {
-            self.addr_out.put(wtxn, &key, &value)?;
+        self.pending_threads.sort_unstable();
+
+        for key in self.pending_threads.drain(..) {
+            self.threads.put(wtxn, &key)?;
         }
 
         self.utxo.flush(utxo_wtxn)?;
@@ -219,71 +242,45 @@ impl<'env, 'utxo> Indexer<'env, 'utxo> {
         &self.utxo
     }
 
-    /// Marks the coins spent by `tx` and returns them in `vin` order.
+    /// Spends the coins consumed by `tx` and returns their addresses, each
+    /// once, in `vin` order.
     fn spend_inputs(
         &mut self,
         tx: &Transaction,
         height: Height,
-        tx_index: TxIndex,
         utxo_txn: &RoTxn<'utxo>,
-    ) -> Result<Vec<EdgeInput>, IndexerError> {
-        let mut inputs = Vec::with_capacity(tx.input.len());
+    ) -> Result<Vec<AddrId>, IndexerError> {
+        let mut addr_ids = Vec::with_capacity(tx.input.len());
 
-        for (vin, input) in tx.input.iter().enumerate() {
+        for input in &tx.input {
             let outpoint = input.previous_output;
             let key = UtxoKey {
                 txid: outpoint.txid.to_byte_array(),
                 vout: outpoint.vout,
             };
-            let coin = self
-                .utxo
-                .take(utxo_txn, &key)?
-                .ok_or(IndexerError::MissingCoin {
-                    height: height.0,
-                    outpoint,
-                })?;
 
-            self.addr_out_rows.insert(
-                AddrOutKey {
-                    addr_id: coin.addr_id,
-                    height: coin.height,
-                    tx_index: coin.tx_index,
-                    vout: outpoint.vout,
-                },
-                AddrOutValue {
-                    // The coinbase is always the first transaction, so the
-                    // old row does not have to be read back.
-                    coinbase: coin.tx_index.0 == 0,
-                    spent_at: Some(SpentAt {
-                        height,
-                        tx_index,
-                        vin: position(vin),
-                    }),
-                },
+            addr_ids.push(
+                self.utxo
+                    .take(utxo_txn, &key)?
+                    .ok_or(IndexerError::MissingCoin {
+                        height: height.0,
+                        outpoint,
+                    })?,
             );
-
-            inputs.push(EdgeInput {
-                addr_id: coin.addr_id,
-                prev_height: coin.height,
-                prev_tx_index: coin.tx_index,
-                prev_vout: outpoint.vout,
-            });
         }
 
-        Ok(inputs)
+        Ok(unique(addr_ids))
     }
 
-    /// Records the coins created by `tx` and returns their addresses in
-    /// `vout` order, `OP_RETURN` excluded.
+    /// Adds the coins created by `tx` and returns their addresses, each
+    /// once, in `vout` order, `OP_RETURN` excluded.
     fn add_outputs(
         &mut self,
         tx: &Transaction,
-        height: Height,
-        tx_index: TxIndex,
         wtxn: &mut RwTxn<'env>,
     ) -> Result<Vec<AddrId>, IndexerError> {
         let txid = tx.compute_txid().to_byte_array();
-        let mut outputs = Vec::with_capacity(tx.output.len());
+        let mut addr_ids = Vec::with_capacity(tx.output.len());
 
         for (vout, output) in tx.output.iter().enumerate() {
             if output.script_pubkey.is_op_return() {
@@ -295,32 +292,22 @@ impl<'env, 'utxo> Indexer<'env, 'utxo> {
                 .interner
                 .intern(wtxn, output.script_pubkey.as_bytes())?;
 
-            self.addr_out_rows.insert(
-                AddrOutKey {
-                    addr_id,
-                    height,
-                    tx_index,
-                    vout,
-                },
-                AddrOutValue {
-                    coinbase: tx_index.0 == 0,
-                    spent_at: None,
-                },
-            );
-            self.utxo.insert(
-                UtxoKey { txid, vout },
-                UtxoValue {
-                    addr_id,
-                    height,
-                    tx_index,
-                },
-            );
-
-            outputs.push(addr_id);
+            self.utxo.insert(UtxoKey { txid, vout }, addr_id);
+            addr_ids.push(addr_id);
         }
 
-        Ok(outputs)
+        Ok(unique(addr_ids))
     }
+}
+
+/// Keeps the first appearance of each address.
+fn unique(addr_ids: impl IntoIterator<Item = AddrId>) -> Vec<AddrId> {
+    let mut seen = HashSet::new();
+
+    addr_ids
+        .into_iter()
+        .filter(|&addr_id| seen.insert(addr_id))
+        .collect()
 }
 
 fn position(index: usize) -> u32 {

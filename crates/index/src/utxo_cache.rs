@@ -5,7 +5,8 @@
 
 use std::collections::HashMap;
 
-use codec::records::utxo::{UtxoKey, UtxoValue};
+use codec::primitives::AddrId;
+use codec::records::utxo::UtxoKey;
 use heed::{RoTxn, RwTxn};
 
 use crate::IndexError;
@@ -14,8 +15,8 @@ use crate::utxo::UtxoDb;
 /// A coin that differs from what is on disk.
 #[derive(Debug, Clone, Copy)]
 struct Change {
-    /// The coin, or `None` once it is spent.
-    value: Option<UtxoValue>,
+    /// The address of the coin, or `None` once it is spent.
+    value: Option<AddrId>,
 
     /// Whether the disk holds a copy, which a spend then has to delete.
     on_disk: bool,
@@ -46,7 +47,7 @@ impl<'env> UtxoCache<'env> {
     }
 
     /// Adds a new coin. It reaches the disk at the next flush.
-    pub fn insert(&mut self, key: UtxoKey, value: UtxoValue) {
+    pub fn insert(&mut self, key: UtxoKey, value: AddrId) {
         self.changes
             .entry(key)
             .or_insert(Change {
@@ -56,18 +57,14 @@ impl<'env> UtxoCache<'env> {
             .value = Some(value);
     }
 
-    /// Takes a coin out of the map, or returns `None` if it is unknown or
-    /// already spent.
+    /// Takes a coin out of the map and returns its address, or `None` if
+    /// the coin is unknown or already spent.
     ///
     /// # Errors
     ///
     /// Returns an error if the LMDB read fails or the stored bytes cannot
     /// be decoded.
-    pub fn take(
-        &mut self,
-        txn: &RoTxn<'env>,
-        key: &UtxoKey,
-    ) -> Result<Option<UtxoValue>, IndexError> {
+    pub fn take(&mut self, txn: &RoTxn<'env>, key: &UtxoKey) -> Result<Option<AddrId>, IndexError> {
         if let Some(change) = self.changes.get_mut(key) {
             let value = change.value.take();
 

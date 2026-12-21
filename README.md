@@ -23,27 +23,16 @@ cargo test -p ingest -- --include-ignored
 
 ## Dev tools
 
-With `bitcoind` up, sync headers and fetch the whole chain, persisting the
-LMDB env instead of using a throwaway directory (created automatically if
-it doesn't exist; pick any path, on any OS):
+With `bitcoind` up, sync headers and fetch the whole chain, logging
+throughput. Nothing is stored:
 
 ```
-cargo run -p ingest --example fetch -- 127.0.0.1:18444 16 ./satoscope-db
+cargo run -p ingest --example fetch -- 127.0.0.1:18444 16
 ```
 
-`addr`, `window` and the db directory are all optional positional args
-(defaults: `127.0.0.1:18444`, window `16`, a deleted-on-exit tempdir).
+`addr` and `window` are optional (defaults: `127.0.0.1:18444`, `16`).
 
-Inspect what ended up in the `blocks` database:
-
-```
-cargo run -p index --example dump_blocks -- ./satoscope-db
-```
-
-Prints one `height: hash` line per stored block.
-
-With `bitcoind` up, sync headers, fetch the whole chain, and index every
-block (`addr_out`, the UTXO map, `tx_edges`), logging the UTXO cache hit
+With `bitcoind` up, index the whole chain, logging the UTXO cache hit
 rate:
 
 ```
@@ -51,12 +40,12 @@ cargo run -p ingest --example index_chain -- 127.0.0.1:18444 16 ./satoscope-db .
 ```
 
 `addr`, `window`, the main db directory and the UTXO db directory are all
-optional positional args (defaults: `127.0.0.1:18444`, window `16`,
-`./satoscope-db`, `./satoscope-utxo-db`).
+optional (defaults as above). It always starts from genesis, so both
+directories must be fresh: delete them before running it again.
 
-Inspect what ended up in `tx_edges`, with each output's `addr_id`
-resolved to its script via `addr_rev`:
+Print the `blocks` or the `links` rows:
 
 ```
-cargo run -p index --example dump_tx_edges -- ./satoscope-db
+cargo run -p index --example dump_blocks -- ./satoscope-db
+cargo run -p index --example dump_links -- ./satoscope-db
 ```

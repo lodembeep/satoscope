@@ -1,9 +1,7 @@
 # Satoscope Database Schema
 
 Version: 3
-Status: Frozen. The code is still on version 2 until the M2 issue
-"Migrate the index to schema v3" (#58) lands. What the code writes today is in
-`database-schema-v2.md`.
+Status: Frozen
 
 ## What is stored
 

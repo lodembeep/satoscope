@@ -9,9 +9,9 @@ pub mod fetch;
 /// `version` / `verack` handshake with a Bitcoin P2P peer.
 pub mod handshake;
 
-/// `getheaders` sync of the `blocks` database up to the peer's tip.
+/// `getheaders` sync of the block hashes up to the peer's tip.
 pub mod header_sync;
 
-/// Turns blocks into index rows: interning scripts, `addr_out`,
-/// `tx_edges` and the UTXO map.
+/// Turns blocks into index rows: `blocks`, `addr_dict`, `links`,
+/// `threads`, and the UTXO map.
 pub mod indexer;

@@ -35,6 +35,16 @@ impl<'env> AddrDictDb<'env> {
         Ok(Self(db))
     }
 
+    /// Number of addresses, which is also the next unallocated `addr_id`:
+    /// ids start at 0, have no gaps, and are never removed.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the LMDB read fails.
+    pub fn len(&self, rtxn: &RoTxn<'env>) -> Result<u64, IndexError> {
+        self.0.len(rtxn).map_err(IndexError::Lmdb)
+    }
+
     /// Records the `addr_id` assigned to a script hash.
     ///
     /// # Errors

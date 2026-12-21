@@ -1,13 +1,14 @@
-//! The `blocks` database: block height maps to (hash, time).
+//! The `blocks` database: block height maps to hash, time and first
+//! `addr_id`.
 
 use codec::records::blocks::{BlockKey, BlockValue};
 use codec::traits::{Decode, Encode};
 use heed::types::Bytes;
-use heed::{CommitOrAbort, Database, Env, RoTxn, RwTxn};
+use heed::{CommitOrAbort, Database, Env, PutFlags, RoTxn, RwTxn};
 
 use crate::IndexError;
 
-/// Name of the LMDB database holding block height to (hash, time).
+/// Name of the LMDB database holding blocks.
 pub const DB_NAME: &str = "blocks";
 
 /// Typed handle to the `blocks` database.
@@ -35,23 +36,24 @@ impl<'env> BlocksDb<'env> {
         Ok(Self(db))
     }
 
-    /// Writes a block's (hash, time), keyed by height.
+    /// Appends a block. Its height must be above every stored one.
     ///
     /// # Errors
     ///
-    /// Returns an error if the LMDB write fails.
-    pub fn put(
+    /// Returns an error if the LMDB write fails or the height is not above
+    /// the last one.
+    pub fn append(
         &self,
         wtxn: &mut RwTxn<'env>,
         key: &BlockKey,
         value: &BlockValue,
     ) -> Result<(), IndexError> {
         self.0
-            .put(wtxn, &key.encode(), &value.encode())
+            .put_with_flags(wtxn, PutFlags::APPEND, &key.encode(), &value.encode())
             .map_err(IndexError::Lmdb)
     }
 
-    /// Reads a block's (hash, time) by height, or `None` if absent.
+    /// Reads a block's row by height, or `None` if absent.
     ///
     /// # Errors
     ///
@@ -71,16 +73,16 @@ impl<'env> BlocksDb<'env> {
             .map_err(IndexError::Codec)
     }
 
-    /// Iterates every stored (height, hash) pair, in height order.
+    /// Iterates every stored block, in height order.
     ///
     /// # Errors
     ///
     /// Returns an error if the LMDB read fails or a stored record cannot
     /// be decoded.
-    pub fn hashes<'txn>(
+    pub fn entries<'txn>(
         &self,
         rtxn: &'txn RoTxn<'env>,
-    ) -> Result<impl Iterator<Item = Result<(BlockKey, [u8; 32]), IndexError>> + 'txn, IndexError>
+    ) -> Result<impl Iterator<Item = Result<(BlockKey, BlockValue), IndexError>> + 'txn, IndexError>
     {
         let iter = self.0.iter(rtxn).map_err(IndexError::Lmdb)?;
 
@@ -89,7 +91,7 @@ impl<'env> BlocksDb<'env> {
             let key = BlockKey::decode(key_bytes).map_err(IndexError::Codec)?;
             let value = BlockValue::decode(value_bytes).map_err(IndexError::Codec)?;
 
-            Ok((key, value.hash))
+            Ok((key, value))
         }))
     }
 }

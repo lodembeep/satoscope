@@ -4,7 +4,7 @@
 
 Goal of the milestone: read every block from your own node and fill the index tables, in a way that survives a crash and a reorg.
 
-Order: #6 to #10 get blocks in. #11 and #12 turn them into rows. #13 to #16 make it safe, fast and live. #17 to #19 prove it. #58 then moves the index to schema v3. Everything before it uses the v2 tables (`docs/database-schema-v2.md`).
+Order: #6 to #10 get blocks in. #11, #12 and #58 turn them into rows. #13 to #16 make it safe, fast and live. #17 to #19 prove it.
 
 ---
 
@@ -203,46 +203,21 @@ let raw = RawNetworkMessage::consensus_decode(&mut self.reader)?;
 
 ---
 
-## #9 Header sync into blocks DB
+## #9 Header sync
 
 **Why.** Headers are tiny and give you the full list of block hashes. #10 needs that list to ask for blocks.
 
 **Steps**
 
-1. In `index`, add a struct that opens the `blocks` table.
-2. Write the genesis row at height 0 yourself (`genesis_block(network)`), the node never sends it.
-3. Send `GetHeaders` with locator `[your tip hash, genesis hash]`. You get up to 2000 headers.
-4. Check each header's `prev_blockhash` is the hash before it. If not, return an error.
-5. Write one batch per transaction, commit, repeat until the reply is empty.
+1. Start the list with the genesis hash, the node never sends it.
+2. Send `GetHeaders` with your tip hash as locator. You get up to 2000 headers.
+3. Add their hashes to the list, repeat until the reply is empty.
 
-```rust
-pub struct Databases<'e> {
-    pub blocks: Database<'e, Bytes, Bytes>,
-}
+The list stays in memory. The `blocks` row is written by #11, because it holds the block's first `addr_id`.
 
-impl<'e> Databases<'e> {
-    pub fn open(env: &'e Env) -> heed::Result<Self> {
-        let wtxn = env.write_txn()?;
-        let blocks = env
-            .create_databases_and_commit(wtxn, |opener, wtxn| {
-                opener
-                    .create_database::<Bytes, Bytes>(wtxn, Some("blocks"))
-                    .map(CommitOrAbort::<_, ()>::Commit)
-            })?
-            .unwrap_commit();
-        Ok(Self { blocks })
-    }
-}
-```
+**Trap.** `to_string()` gives the reversed hash you see in explorers. The schema wants `hash.to_byte_array()`, the raw order.
 
-**Traps**
-
-- In heed 0.23 a `Database` borrows the `Env`, so you can't keep both in the same struct. Keep `Env` outside and pass `&env`.
-- Store `hash.to_byte_array()`. That is the raw order the schema wants. `to_string()` is the reversed one you see in explorers.
-- `blocks` will now be ahead of the rest of the index. The last row of `blocks` is **not** "last indexed height". #13 stores that separately.
-- Dropping a write txn without `commit()` throws the writes away. Write a test for it, it's a good way to trust LMDB.
-
-**Done when** every row matches `bitcoin-cli getblockhash <height>` on regtest, and running it twice changes nothing.
+**Done when** the list ends at the height the node announced in its `version` message.
 
 ---
 
@@ -280,60 +255,58 @@ if !batch.is_empty() {
 
 ---
 
-## #11 Output path: interning and addr_out
+## #11 Output path: interning
 
-**Why.** This creates the addresses and their "birth" rows. After it, you can already list everything an address ever received.
+**Why.** This creates the addresses. After it, you know every address and the block it first appeared in.
+
+**Steps, per block:** append the `blocks` row, with the next free id as `first addr_id`.
 
 **Steps, per output (skip `OP_RETURN`)**
 
 1. Hash the scriptPubKey with SHA256, look it up in `addr_dict`.
-2. Not there: take the next id, write `addr_dict` and `addr_rev`.
-3. Write the `addr_out` row: coinbase flag set, `spent_at: None`.
-4. Push the `addr_id` to this tx's `tx_edges` outputs, in vout order.
-5. Add `outpoint -> (addr_id, height, tx_index)` to the UTXO map (a plain `HashMap` for now, #12 makes it real).
-
-Also write the `tx` row (`txid -> height, tx_index`) once per tx.
+2. Not there: take the next id, write it to `addr_dict`.
+3. Add the id to this tx's output side, once.
+4. Add `outpoint -> addr_id` to the UTXO map.
 
 **Traps**
 
-- Next id = last key in `addr_rev` + 1, or 0 if empty. No extra counter needed.
+- Next id = number of `addr_dict` rows. No extra counter needed.
 - A write txn sees its own writes, so an address seen twice in the same block is found the second time.
-- `OP_RETURN` outputs are not addresses: no id, no `addr_out` row, no `tx_edges` entry, no UTXO entry. So position in the `tx_edges` list is **not** the vout. The vout is in the `addr_out` key.
+- `OP_RETURN` outputs are not addresses: no id, no row, no UTXO entry.
 - No amounts anywhere, the UTXO map included.
 - Two pairs of old coinbase txs on mainnet share a txid (blocks 91722/91880 and 91812/91842). The later one wins, like in Core.
 
 **Rust you learn:** the `HashMap` entry API, borrowing vs cloning a script, writing several tables in one txn.
 
-**Done when** the fixture gives the expected `addr_out` rows, `tx_edges` outputs, and the address paid twice in one tx has two rows with one id.
+**Done when** the fixture gives the expected `blocks` rows and output addresses.
 
 ---
 
 ## #12 Input path and UTXO map
 
-**Why.** This is the other half: it marks coins as spent and links each tx to where its coins came from. It is also the part that decides how fast the full sync is.
+**Why.** This is the other half: it links each tx to the addresses its coins came from. It is also the part that decides how fast the full sync is.
 
-**Steps, per input (skip coinbase)**
+**Steps, per tx**
 
-1. Take the previous outpoint out of the UTXO map. Missing means a bug: return an error, never skip.
-2. Set `spent_at` on that coin's `addr_out` row.
-3. Push `(addr_id, prev_height, prev_tx_index, prev_vout)` to this tx's `tx_edges` inputs.
-4. Write the finished `tx_edges` row.
+1. For each input (skip coinbase), take the outpoint out of the UTXO map. Missing means a bug: return an error, never skip.
+2. Add its address to this tx's input side, once.
+3. Append the finished `links` row.
+4. Add one `threads` row per address in the tx, even if it is on both sides.
 
 **UTXO map on disk**
 
-- Its own LMDB env, key = txid + vout (36 B), value = addr_id, height, tx_index (16 B).
+- Its own LMDB env, key = txid + vout (36 B), value = addr_id (4 B).
 - A `HashMap` in front as a write-back cache. New coins stay in RAM and only reach the disk when the cache is flushed. Most young coins are spent before that and never touch the disk, which is the whole win.
 
 **Traps**
 
-- Process outputs of a tx before the next tx's inputs, so a spend in the same block just works. The fixture has one.
-- Spends hit old rows all over the tree. Collect the batch's `addr_out` writes in a `BTreeMap` and write them in key order.
-- You don't need to read the old row to rewrite it: coinbase is simply `tx_index == 0`.
+- Process outputs of a tx before the next tx's inputs, so a spend in the same block just works.
+- `threads` rows land all over the tree. Sort the batch by key before writing it.
 - Removing a coin that is on disk needs a "deleted" marker in the cache until the next flush.
 
 **Rust you learn:** caches, `Option::take`, who owns an evicted value, two envs side by side.
 
-**Done when** the fixture gives the expected `spent_at` values and `tx_edges` inputs, and the cache hit rate is logged.
+**Done when** the fixture gives the expected `links` and `threads` rows, and the cache hit rate is logged.
 
 ---
 
@@ -344,13 +317,13 @@ Also write the `tx` row (`txid -> height, tx_index`) once per tx.
 **Steps**
 
 1. Commit every N blocks (start with 1000 early on, less for big blocks; counting txs is better than counting blocks).
-2. In the same txn as the rows, write `indexed_height` in the `metadata` table.
-3. On start, continue from `indexed_height + 1`.
+2. The last `blocks` row is the last indexed height, because it is written in the same txn as the rest of the block.
+3. On start, continue from the block after it.
 4. Ctrl+C: the `ctrlc` crate sets an `AtomicBool`. The loop checks it between blocks, commits and exits.
 
 **The big trap: two envs can't commit together.** Index and UTXO map are separate, so a crash can land between the two commits. Rule:
 
-- Always commit the index first, then the UTXO map. Each stores its own height.
+- Always commit the index first, then the UTXO map. The UTXO map stores its own height.
 - On start, if the UTXO map is behind, replay the missing blocks into the UTXO map only. The ids already exist in `addr_dict`, so the result is exact.
 
 **Also**
@@ -393,19 +366,19 @@ Also write the `tx` row (`txid -> height, tx_index`) once per tx.
 
 **Steps to roll back one block**
 
-1. Walk its `tx_edges` rows, last tx first.
-2. For each input: set `spent_at` back to `None`, put the coin back in the UTXO map.
-3. For each output: delete the `addr_out` row, remove the coin from the UTXO map. Get the vouts from the `addr_out` keys, `tx_edges` doesn't have them.
-4. Delete the `tx`, `tx_edges` and `blocks` rows, lower `indexed_height`.
+1. For each `links` row of the block, delete the `threads` row of every address in it.
+2. Delete the block's `links` rows and its `blocks` row.
+3. Remove the coins it created from the UTXO map, then put back the coins it spent that were created before it.
 
-**What to keep in the undo record.** `tx_edges` already has almost everything. It lacks the block's own txids, and for each spent coin its txid. Store just that, for the last 100 or so blocks, and delete older records.
+**What to keep in the undo record.** Only what the index lacks: the outpoints the block created, and the outpoint and `addr_id` of each coin it spent. Keep the last 100 or so blocks, delete older records.
 
 **Detecting a reorg.** The new header's `prev_blockhash` is not our tip hash. Walk back until the hashes match: that is the fork point. Roll back to it, then ingest the new branch.
 
 **Traps**
 
 - Leave interned ids alone. An address from a rolled back block keeps its id, ids are never reused.
-- Last tx first matters, because of spends inside the same block.
+- A coin created and spent inside the block must not come back.
+- **Settle first:** an address first seen in a rolled back block keeps its id, but `first addr_id` only finds the right block when ids follow chain order. After a reorg, those few ids point at the wrong first-seen block.
 - Roll back index first, UTXO map second, and make it restartable like #13.
 
 **Rust you learn:** modelling undo steps as an enum, and making `match` force you to handle each one.
@@ -448,7 +421,7 @@ Also write the `tx` row (`txid -> height, tx_index`) once per tx.
 1. Wait for the mainnet node to finish syncing. Run the ingester on the same machine, index on an SSD.
 2. First run to height 200,000. Extrapolate nothing from it except that it works.
 3. Then the full run. Log per 10,000 blocks: time, blocks/s, cache hit rate, index size.
-4. Check: `indexed_height` equals the node's tip, and 20 random txs match the node (positions, addresses, spent or not).
+4. Check: the last `blocks` height equals the node's tip, and 20 random txs match the node (positions, addresses on each side).
 
 **Traps**
 
@@ -502,6 +475,6 @@ cli generatetodescriptor 5 "raw(52)"
 
 **Why.** v3 is the index we keep: which addresses exist, when each first appeared, and which addresses each tx links. Nothing else.
 
-Spec: `docs/database-schema.md`. The steps are in the issue. Do it last, once the v2 pipeline works end to end.
+Spec: `docs/database-schema.md`. Done before #13, so that checkpointing and rollback are only written once.
 
-**Done when** the fixture gives the expected `links`, `threads` and `blocks` rows, the v2 tables are gone, and `docs/database-schema-v2.md` is deleted.
+**Done when** the fixture gives the expected `links`, `threads` and `blocks` rows, the v2 tables are gone, the layout version is 3, and LMDB stats from a mainnet sample are in the issue.

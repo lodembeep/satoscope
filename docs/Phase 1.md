@@ -3,8 +3,7 @@
 ## 1. Purpose
 
 Phase 1 builds the `ingest` crate: a real connection to a Bitcoin node over
-the raw P2P protocol, used to sync block headers and fetch full blocks into
-the `index` crate's LMDB databases. Setup and usage commands (the regtest
+the raw P2P protocol, used to sync block headers and fetch full blocks. Setup and usage commands (the regtest
 node, the mining script) live in `README.md`, not here; this document covers
 what was built and why.
 
@@ -60,27 +59,23 @@ Anything else is skipped without ever being parsed. This sidesteps the
 decoding limitation entirely, rather than depending on a library fix or
 reimplementing affected message types.
 
-## 5. Header sync into the `blocks` database
+## 5. Header sync
 
-`index::blocks::BlocksDb` is a typed handle to the `blocks` LMDB
-database (block height to hash and time, per `docs/database-schema-v2.md`).
-It owns the database definition and the read/write operations on it.
-`index` has no knowledge of P2P or sync logic; it is storage only.
+`ingest::header_sync::sync_headers` returns the hash of every block, in
+chain order and genesis included, so a hash's position is its height. It
+loops `getheaders`/`headers` over an already-handshaken stream, asking
+from the last header received each time, until the peer replies with an
+empty `headers` message.
 
-`ingest::header_sync::sync_headers` drives the sync: genesis is written
-at height 0 directly (it is already known locally, no round trip
-needed), then it loops `getheaders`/`headers` over an already-handshaken
-stream, extending the locator with the last header received each time,
-until the peer replies with an empty `headers` message. Each batch of up
-to 2000 headers is written in one LMDB write transaction, committed
-together; a failure partway through a batch aborts that transaction
-instead of leaving a partial batch committed.
+It does not write to the `blocks` table. A `blocks` row holds the block's
+first `addr_id`, which is only known when the block is indexed, so the
+indexer writes it (see `docs/Phase 2.md`). The hashes stay in memory: at
+32 bytes each, that is about 30 MB for mainnet.
 
 ## 6. Pipelined block fetch
 
 `ingest::fetch::P2pBlockSource` is the P2P `BlockSource` implementation.
-Given a list of block hashes (typically read back from `BlocksDb` after
-a header sync) and a window size, it keeps up to `window` `getdata`
+Given a list of block hashes (from a header sync) and a window size, it keeps up to `window` `getdata`
 requests in flight at once, tracked in a `VecDeque`: as each block
 arrives, another request is sent immediately to refill the window,
 rather than waiting for a reply before asking for the next block.
@@ -110,24 +105,16 @@ Each also has an `#[ignore]`d test that runs the same logic against a
 real regtest node, run by hand with `--ignored` once `bitcoind` is up
 (see `README.md`). These cross-check against the live node rather than
 only against each other: the handshake test dials the real node; the
-header-sync test compares the final height written against the peer's
+header-sync test compares the final height against the peer's
 own `start_height`, reported during its `version` message; the fetch
 test fetches the real chain and logs real throughput.
 
 ## 9. Inspecting the `blocks` database
 
-`crates/ingest/examples/fetch.rs` normally opens its LMDB env in a
-tempdir, deleted the moment the process exits, since tests and most dev
-runs don't need the result to stick around. Passing it a directory as a
-third argument keeps the env on disk instead.
-
-`crates/index/examples/dump_blocks.rs` reads a `blocks` database back
-and prints every `height: hash` pair it holds, decoded with the same
-`codec` types used to write them. It exists purely for eyeballing what
-ended up on disk; the generic `mdb_stat`/`mdb_dump` LMDB CLI tools can
-also inspect any LMDB file directly, but only as raw hex-escaped bytes,
-with no notion of our record formats. Exact commands are in
-`README.md`.
+`crates/index/examples/dump_blocks.rs` prints every `blocks` row, decoded
+with the same `codec` types used to write it. The generic
+`mdb_stat`/`mdb_dump` LMDB tools can also inspect any LMDB file, but only
+as raw bytes. Exact commands are in `README.md`.
 
 ## 10. Current status
 
@@ -135,11 +122,9 @@ Phase 1 covers:
 
 - The `BlockSource` trait and its fixture-backed implementation.
 - A real P2P handshake, with typed magic validation.
-- Header sync of the `blocks` database to the peer's tip.
+- Header sync up to the peer's tip.
 - Pipelined, windowed block fetch with throughput logging.
 - Offline and live-regtest tests for all of the above.
 - A dump tool for eyeballing the `blocks` database's contents.
 
-Not yet covered: the output/input ingestion paths that populate
-`addr_out`, `addr_rev`, `addr_dict`, and `tx_edges` from fetched blocks
-(see `docs/Phase 2.md`), and reorg handling.
+Turning blocks into index rows is covered in `docs/Phase 2.md`.

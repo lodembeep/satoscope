@@ -21,9 +21,9 @@ Read these before planning. When two disagree, the higher one wins:
 
 1. What the user says now.
 2. This file.
-3. `docs/database-schema.md` (schema v3, the target).
-4. The GitHub issue being worked on. #11 and #15 predate v3, so check them
-   against the rules above.
+3. `docs/database-schema.md` (schema v3).
+4. The GitHub issue being worked on. #11, #12 and #15 predate v3, so v3 wins
+   over them.
 5. `docs/Phase *.md` (what is built today).
 6. `docs/guides/*.md` (how-to notes only, never a source of decisions).
 
@@ -32,8 +32,8 @@ document in the same change.
 
 ## Where things stand
 
-- The code writes schema v2 (`docs/database-schema-v2.md`). Moving to v3 is
-  issue #58, done last in M2, after #11 to #19.
+- The index is on schema v3 (#58). #13 to #19 are built on it. Issue #15 still
+  describes rollback in terms of the old v2 tables.
 - Build order: full sync first, fast and solid, with minimal data. Range and
   fast scan modes and other toggles come after.
 
