@@ -5,9 +5,10 @@
 //! [`MultiPeerSource::next_block`] puts the blocks back in order.
 //!
 //! Chunks are only handed out up to a limit ahead of the next block, which
-//! bounds the memory. If the reader is waiting for a chunk that takes long, a
-//! free worker downloads it as well, so a slow peer cannot hold up the others.
-//! The peer that loses such a race is replaced.
+//! bounds the memory. If the reader is waiting for a chunk that takes much
+//! longer than usual, one free worker helps by downloading it as well, so a
+//! slow peer cannot hold up the others. If the helper is faster, the slow
+//! peer is replaced.
 
 use std::collections::{HashMap, VecDeque};
 use std::net::{Shutdown, SocketAddr, TcpStream};
@@ -33,8 +34,8 @@ const CHUNKS_AHEAD: usize = 32;
 /// Peers used at once.
 const WORKERS: usize = 16;
 
-/// Time after which another worker may join on the chunk the reader needs.
-const SLOW_AFTER: Duration = Duration::from_secs(3);
+/// A chunk is never considered slow before this time.
+const MIN_SLOW_AFTER: Duration = Duration::from_secs(3);
 
 /// Pause of a worker whose peer failed, before it tries the next one.
 const RETRY_DELAY: Duration = Duration::from_millis(500);
@@ -63,6 +64,7 @@ struct Shared {
     changed: Condvar,
 }
 
+#[derive(Default)]
 struct State {
     /// Peers to try, in turn. One in use is not in the list.
     peers: VecDeque<SocketAddr>,
@@ -79,6 +81,10 @@ struct State {
     /// Finished chunks the reader has not reached.
     done: HashMap<usize, Vec<Block>>,
 
+    /// Moving average of the time a chunk takes. It follows the size of the
+    /// blocks, which grows a lot along the chain.
+    average: Option<Duration>,
+
     /// Open connections, by worker.
     connections: HashMap<usize, TcpStream>,
 
@@ -89,8 +95,18 @@ struct State {
 struct Running {
     workers: usize,
 
-    /// When the last worker started on it.
+    /// When the first of them started.
     since: Instant,
+}
+
+/// Why a worker is done with its peer.
+enum Outcome {
+    /// Another peer should take its place.
+    Replace,
+
+    /// It only helped, and lost. The rest of the chunk is still on its way,
+    /// so it needs a new connection.
+    Reconnect,
 }
 
 impl MultiPeerSource {
@@ -101,13 +117,8 @@ impl MultiPeerSource {
             magic,
             chunks: hashes.chunks(CHUNK_BLOCKS).map(<[_]>::to_vec).collect(),
             state: Mutex::new(State {
-                next_new: 0,
-                next_read: 0,
-                running: HashMap::new(),
-                done: HashMap::new(),
-                connections: HashMap::new(),
-                closed: false,
                 peers: peers.into(),
+                ..State::default()
             }),
             changed: Condvar::new(),
         });
@@ -226,7 +237,7 @@ impl Shared {
             };
 
             // Any failure has the same remedy, which is another peer.
-            let _ = self.use_peer(worker, peer);
+            while let Ok(Outcome::Reconnect) = self.use_peer(worker, peer) {}
 
             let mut state = self.lock();
             state.connections.remove(&worker);
@@ -243,7 +254,7 @@ impl Shared {
 
     /// Downloads chunks from `peer` until none is left, it fails, or it is
     /// too slow.
-    fn use_peer(&self, worker: usize, peer: SocketAddr) -> Result<(), FetchError> {
+    fn use_peer(&self, worker: usize, peer: SocketAddr) -> Result<Outcome, FetchError> {
         let Ok((mut stream, version)) = handshake::connect(peer, self.magic) else {
             return Err(FetchError::NoPeer);
         };
@@ -256,13 +267,14 @@ impl Shared {
         {
             let mut state = self.lock();
             if state.closed {
-                return Ok(());
+                return Ok(Outcome::Replace);
             }
             let connection = stream.try_clone().map_err(bitcoin::io::Error::from)?;
             state.connections.insert(worker, connection);
         }
 
-        while let Some(index) = self.take_chunk() {
+        while let Some((index, is_helper)) = self.take_chunk() {
+            let start = Instant::now();
             let result = self.download(&mut stream, index);
 
             let mut state = self.lock();
@@ -271,24 +283,25 @@ impl Shared {
             }
             self.changed.notify_all();
 
-            let Some(blocks) = result? else {
-                return Ok(());
-            };
-
-            // Someone else may have finished it in the meantime.
-            if index < state.next_read || state.done.contains_key(&index) {
-                return Ok(());
+            match result? {
+                Some(blocks) if !state.is_done(index) => {
+                    state.running.remove(&index);
+                    state.done.insert(index, blocks);
+                    state.add_time(start.elapsed());
+                }
+                // The other worker was faster.
+                _ if !is_helper => return Ok(Outcome::Replace),
+                Some(_) => {}
+                None => return Ok(Outcome::Reconnect),
             }
-            state.running.remove(&index);
-            state.done.insert(index, blocks);
         }
 
-        Ok(())
+        Ok(Outcome::Replace)
     }
 
-    /// Waits for a chunk to download, or returns `None` if there is no work
-    /// left.
-    fn take_chunk(&self) -> Option<usize> {
+    /// Waits for a chunk to download, and tells whether it is to help another
+    /// worker. Returns `None` if there is no work left.
+    fn take_chunk(&self) -> Option<(usize, bool)> {
         let mut state = self.lock();
 
         loop {
@@ -297,32 +310,32 @@ impl Shared {
             }
 
             let limit = self.chunks.len().min(state.next_read + CHUNKS_AHEAD);
-            // A chunk whose worker failed, then a new one, then the one the
-            // reader needs if it takes long.
+            // A chunk whose worker failed, then a new one.
             let index = state
                 .oldest_abandoned()
-                .or_else(|| (state.next_new < limit).then_some(state.next_new))
-                .or_else(|| {
-                    let running = state.running.get(&state.next_read)?;
-                    (running.since.elapsed() >= SLOW_AFTER).then_some(state.next_read)
-                });
+                .or_else(|| (state.next_new < limit).then_some(state.next_new));
 
             if let Some(index) = index {
                 state.next_new = state.next_new.max(index + 1);
                 let since = Instant::now();
-                let running = state
-                    .running
-                    .entry(index)
-                    .or_insert(Running { workers: 0, since });
+                state.running.insert(index, Running { workers: 1, since });
+                return Some((index, false));
+            }
+
+            // Otherwise, the one the reader needs if it takes long.
+            let (next, slow_after) = (state.next_read, state.slow_after());
+            if let Some(running) = state.running.get_mut(&next)
+                && running.workers == 1
+                && running.since.elapsed() >= slow_after
+            {
                 running.workers += 1;
-                running.since = since;
-                return Some(index);
+                return Some((next, true));
             }
 
             // Wakes up by itself too, since a chunk may become slow.
             state = self
                 .changed
-                .wait_timeout(state, SLOW_AFTER)
+                .wait_timeout(state, Duration::from_secs(1))
                 .unwrap_or_else(PoisonError::into_inner)
                 .0;
         }
@@ -342,8 +355,7 @@ impl Shared {
         while let Some(block) = source.next_block()? {
             blocks.push(block);
 
-            let state = self.lock();
-            if index < state.next_read || state.done.contains_key(&index) {
+            if blocks.len() < hashes.len() && self.lock().is_done(index) {
                 return Ok(None);
             }
         }
@@ -353,6 +365,23 @@ impl Shared {
 }
 
 impl State {
+    fn is_done(&self, index: usize) -> bool {
+        index < self.next_read || self.done.contains_key(&index)
+    }
+
+    /// Adds the time of a finished chunk to the average.
+    fn add_time(&mut self, time: Duration) {
+        self.average = Some(
+            self.average
+                .map_or(time, |average| (average * 7 + time) / 8),
+        );
+    }
+
+    /// Time after which a chunk counts as slow.
+    fn slow_after(&self) -> Duration {
+        (self.average.unwrap_or_default() * 2).max(MIN_SLOW_AFTER)
+    }
+
     /// The oldest unfinished chunk that no worker is on any more.
     fn oldest_abandoned(&self) -> Option<usize> {
         self.running
@@ -360,5 +389,25 @@ impl State {
             .filter(|(_, running)| running.workers == 0)
             .map(|(&index, _)| index)
             .min()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slow_means_twice_the_recent_average() {
+        let mut state = State::default();
+        assert_eq!(state.slow_after(), MIN_SLOW_AFTER, "nothing finished yet");
+
+        state.add_time(Duration::from_millis(100));
+        assert_eq!(state.slow_after(), MIN_SLOW_AFTER, "small blocks");
+
+        for _ in 0..100 {
+            state.add_time(Duration::from_secs(30));
+        }
+        assert!(state.slow_after() > Duration::from_secs(59), "big blocks");
+        assert!(state.slow_after() <= Duration::from_secs(60));
     }
 }

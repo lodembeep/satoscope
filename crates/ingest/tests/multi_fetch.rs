@@ -66,6 +66,31 @@ fn a_mute_peer_does_not_hold_up_the_others() {
 }
 
 #[test]
+fn a_slow_chunk_gets_one_helper_which_keeps_its_peer() {
+    // The workers run out of work at height 512, while the first chunk takes
+    // 4 seconds. The helper joins after 3, is just as slow, and loses. The
+    // work left after that is enough for a new peer to get some.
+    let blocks = linked_chain(1100);
+    let slow = [(); 16].map(|()| FakeNode::start_as(&blocks, Behavior::SlowAtGenesis));
+    let spare = FakeNode::start(&blocks);
+
+    let mut peers: Vec<&FakeNode> = slow.iter().collect();
+    peers.push(&spare);
+    assert_eq!(read_all(&mut source(&peers, &blocks)), blocks);
+
+    let on_first_chunk: usize = slow
+        .iter()
+        .map(|node| node.genesis_requests.load(Ordering::Relaxed))
+        .sum();
+    assert_eq!(on_first_chunk, 2, "the first worker and one helper");
+    assert_eq!(
+        spare.requests.load(Ordering::Relaxed),
+        0,
+        "no peer was replaced"
+    );
+}
+
+#[test]
 fn closing_wakes_up_the_reader() {
     let blocks = linked_chain(10);
     let mute = FakeNode::start_as(&blocks, Behavior::Mute);

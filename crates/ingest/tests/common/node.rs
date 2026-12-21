@@ -4,6 +4,7 @@ use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::Duration;
 
 use bitcoin::block::Header;
 use bitcoin::consensus::{Decodable, Encodable};
@@ -44,6 +45,9 @@ pub enum Behavior {
     Mute,
     DropsOnGetData,
     SendsWrongBlocks,
+    /// Honest, but takes 250 ms per block for a request that starts at
+    /// genesis, and 40 ms from height 512 on.
+    SlowAtGenesis,
     /// Honest, but says that it does not have the old blocks.
     Pruned,
 }
@@ -55,6 +59,8 @@ pub struct FakeNode {
     behavior: Behavior,
     /// Number of `getdata` messages received.
     pub requests: Arc<AtomicUsize>,
+    /// Number of those that start at genesis.
+    pub genesis_requests: Arc<AtomicUsize>,
     pub blocks: Arc<Mutex<Vec<Block>>>,
     connections: Arc<Mutex<Vec<TcpStream>>>,
 }
@@ -66,6 +72,7 @@ impl FakeNode {
             addr,
             behavior: Behavior::Honest,
             requests: Arc::default(),
+            genesis_requests: Arc::default(),
             blocks: Arc::default(),
             connections: Arc::default(),
         }
@@ -145,15 +152,30 @@ impl FakeNode {
                             send(&mut stream, NetworkMessage::Block(wrong));
                             continue;
                         }
-                        Behavior::Honest | Behavior::Pruned => {}
+                        Behavior::Honest | Behavior::Pruned | Behavior::SlowAtGenesis => {}
                     }
-                    let blocks = self.blocks.lock().unwrap();
+                    let blocks = self.blocks.lock().unwrap().clone();
+                    let at_genesis = items[0] == Inventory::WitnessBlock(blocks[0].block_hash());
+                    if at_genesis {
+                        self.genesis_requests.fetch_add(1, Ordering::Relaxed);
+                    }
                     for item in items {
                         let Inventory::WitnessBlock(hash) = item else {
                             panic!("unexpected request: {item:?}");
                         };
-                        let block = blocks.iter().find(|block| block.block_hash() == hash);
-                        send(&mut stream, NetworkMessage::Block(block.unwrap().clone()));
+                        let height = blocks
+                            .iter()
+                            .position(|block| block.block_hash() == hash)
+                            .unwrap();
+                        if self.behavior == Behavior::SlowAtGenesis {
+                            let millis = match height {
+                                _ if at_genesis => 250,
+                                512.. => 40,
+                                _ => 0,
+                            };
+                            thread::sleep(Duration::from_millis(millis));
+                        }
+                        send(&mut stream, NetworkMessage::Block(blocks[height].clone()));
                     }
                 }
                 other => panic!("unexpected message: {}", other.cmd()),
