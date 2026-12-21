@@ -23,6 +23,10 @@ pub enum FetchError {
     #[error("could not decode message: {0}")]
     Decode(#[from] encode::Error),
 
+    /// No peer delivers blocks, or the download was stopped.
+    #[error("no peer delivers blocks")]
+    NoPeer,
+
     /// The peer sent a block we did not request, out of the order we
     /// requested it in.
     #[error("unexpected block: expected {expected}, got {actual}")]

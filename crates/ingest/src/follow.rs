@@ -4,7 +4,7 @@
 //! just a wake-up: the blocks themselves come from a new catch-up, which
 //! asks for headers, so a missed announcement does no harm.
 
-use std::net::{Shutdown, SocketAddr, TcpStream};
+use std::net::{Shutdown, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -25,6 +25,7 @@ use crate::block_source::BlockSource;
 use crate::fetch::{FetchError, P2pBlockSource};
 use crate::handshake::{self, HandshakeError};
 use crate::header_sync::{HeaderSyncError, sync_headers};
+use crate::multi_fetch::MultiPeerSource;
 use crate::sync::{ResumeError, SyncError, Syncer};
 
 /// Pause before connecting again after the connection is lost.
@@ -35,7 +36,7 @@ const RETRY_DELAY: Duration = Duration::from_secs(1);
 const SILENCE_LIMIT: Duration = Duration::from_mins(5);
 
 /// Time between two [`Event::Fetched`].
-const PROGRESS_INTERVAL: Duration = Duration::from_secs(5);
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(200);
 
 /// Magic, command, payload length and checksum.
 const MESSAGE_HEADER_SIZE: usize = 24;
@@ -97,10 +98,12 @@ pub enum Event<'a> {
         target: i32,
     },
 
-    /// Blocks are arriving. Sent every few seconds.
+    /// Blocks are arriving. Sent a few times per second at most.
     Fetched {
         /// Height of the last block received.
         height: usize,
+        /// Height of the last block to fetch.
+        target: usize,
         /// Blocks received during this catch-up.
         blocks: usize,
         /// Their total size in bytes.
@@ -130,15 +133,16 @@ pub enum Event<'a> {
 }
 
 /// What to follow, and how.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct Config {
-    /// Address of the node.
-    pub addr: SocketAddr,
+    /// Nodes to use. Blocks are downloaded from several at once, and the
+    /// rest comes from one of them.
+    pub peers: Vec<SocketAddr>,
     /// Magic of its network.
     pub magic: Magic,
     /// Genesis block of its network.
     pub genesis: BlockHash,
-    /// Most block requests in flight at once.
+    /// Most block requests in flight at once, if there is a single peer.
     pub window: usize,
     /// Transactions per commit while catching up.
     pub batch_txs: usize,
@@ -150,16 +154,17 @@ pub struct Config {
 /// completes. What was indexed by then is committed. With a `last_height`,
 /// it returns once that block, or the tip if it is lower, is indexed.
 ///
-/// A lost connection is retried. Only the first one has to succeed.
+/// A lost connection is retried, with the next peer if there are several.
+/// With a single one, the first connection has to succeed.
 ///
 /// # Errors
 ///
-/// Returns an error if the first connection fails, a database operation
+/// Returns an error if a single peer refuses the first connection, a database operation
 /// fails, or the node's chain no longer holds the last indexed block.
 ///
 /// # Panics
 ///
-/// Panics if indexing a block panics.
+/// Panics if there is no peer, or if indexing a block panics.
 pub async fn follow(
     config: Config,
     env: Env,
@@ -167,24 +172,35 @@ pub async fn follow(
     shutdown: impl Future<Output = ()>,
     on_event: impl FnMut(Event<'_>) + Send + 'static,
 ) -> Result<(), FollowError> {
+    assert!(!config.peers.is_empty(), "there is no peer to follow");
+
     let stop = Arc::new(Stop::default());
+    let (peers, magic) = (config.peers.clone(), config.magic);
+    let last_height = config.last_height;
+    let mut peers = peers.iter().copied().cycle();
+    let mut peer = config.peers[0];
+    let several = config.peers.len() > 1;
     let mut follower = Follower {
-        config,
         env,
         utxo_env,
         hashes: vec![config.genesis],
+        config,
         stop: Arc::clone(&stop),
         on_event,
     };
     tokio::pin!(shutdown);
 
     // Listening starts before catching up, so no block falls in between.
-    let mut listener = Some(Listener::connect(config).await?);
+    let mut listener = if several {
+        None
+    } else {
+        Some(Listener::connect(peer, magic).await?)
+    };
 
     loop {
         let result = if let Some(listener) = &mut listener {
             let mut task = spawn_blocking(move || {
-                let result = follower.catch_up();
+                let result = follower.catch_up(peer);
                 (follower, result)
             });
             let done = tokio::select! {
@@ -202,7 +218,7 @@ pub async fn follow(
             }
 
             match result {
-                Ok(()) if config.last_height.is_some() => return Ok(()),
+                Ok(()) if last_height.is_some() => return Ok(()),
                 Ok(()) => tokio::select! {
                     result = listener.announcement() => result,
                     () = &mut shutdown => return Ok(()),
@@ -210,8 +226,9 @@ pub async fn follow(
                 Err(error) => Err(error),
             }
         } else {
+            peer = peers.next().expect("there is a peer");
             tokio::select! {
-                connected = Listener::connect(config) => connected.map(|new| listener = Some(new)),
+                connected = Listener::connect(peer, magic) => connected.map(|new| listener = Some(new)),
                 () = &mut shutdown => return Ok(()),
             }
         };
@@ -247,20 +264,24 @@ struct Follower<F> {
 
 impl<F: FnMut(Event<'_>) + Send> Follower<F> {
     /// Indexes every block the node has and the index does not.
-    fn catch_up(&mut self) -> Result<(), FollowError> {
-        match self.try_catch_up() {
+    fn catch_up(&mut self, peer: SocketAddr) -> Result<(), FollowError> {
+        match self.try_catch_up(peer) {
             // Stopping cuts the connection, which is then no error.
             Err(error) if self.stop.is_set() && error.is_connection() => Ok(()),
             result => result,
         }
     }
 
-    fn try_catch_up(&mut self) -> Result<(), FollowError> {
-        let Config { addr, magic, .. } = self.config;
+    fn try_catch_up(&mut self, peer: SocketAddr) -> Result<(), FollowError> {
+        let magic = self.config.magic;
         let syncer = Syncer::open(&self.env, &self.utxo_env)?;
 
-        let (mut stream, version) = handshake::connect(addr, magic)?;
-        self.stop.cut_on_stop(stream.try_clone()?);
+        let (mut stream, version) = handshake::connect(peer, magic)?;
+        let connection = stream.try_clone()?;
+        self.stop.cut_on_stop(move || {
+            // Fails only if the connection is already closed.
+            let _ = connection.shutdown(Shutdown::Both);
+        });
         (self.on_event)(Event::Connected {
             user_agent: &version.user_agent,
             height: version.start_height,
@@ -282,6 +303,18 @@ impl<F: FnMut(Event<'_>) + Send> Follower<F> {
 
         let mut missing = syncer.missing(&self.hashes)?.to_vec();
         missing.truncate(missing.len().saturating_sub(tip - last));
+        let first_height = last + 1 - missing.len();
+        let source: Box<dyn BlockSource<Error = FetchError> + Send> = if self.config.peers.len() > 1
+        {
+            let source = MultiPeerSource::new(self.config.peers.clone(), magic, &missing);
+            let closer = source.closer();
+            self.stop.cut_on_stop(move || closer.close());
+            Box::new(source)
+        } else {
+            let window = self.config.window;
+            Box::new(P2pBlockSource::new(&mut stream, magic, missing, window))
+        };
+
         // Fetching and committing report from two different threads.
         let on_event = Mutex::new(&mut self.on_event);
         let send = |event: Event<'_>| {
@@ -290,8 +323,9 @@ impl<F: FnMut(Event<'_>) + Send> Follower<F> {
 
         let start = Instant::now();
         let mut source = Progress {
-            first_height: last + 1 - missing.len(),
-            source: P2pBlockSource::new(&mut stream, magic, missing, self.config.window),
+            first_height,
+            last_height: last,
+            source,
             blocks: 0,
             bytes: 0,
             start,
@@ -324,6 +358,9 @@ impl<F: FnMut(Event<'_>) + Send> Follower<F> {
 struct Progress<S, F> {
     source: S,
 
+    /// Height of the last block of `source`.
+    last_height: usize,
+
     /// Height of the first block of `source`.
     first_height: usize,
 
@@ -334,7 +371,11 @@ struct Progress<S, F> {
     on_event: F,
 }
 
-impl<S: BlockSource, F: FnMut(Event<'_>)> BlockSource for Progress<S, F> {
+impl<S, F> BlockSource for Progress<Box<S>, F>
+where
+    S: BlockSource + ?Sized,
+    F: FnMut(Event<'_>),
+{
     type Error = S::Error;
 
     fn next_block(&mut self) -> Result<Option<Block>, Self::Error> {
@@ -349,6 +390,7 @@ impl<S: BlockSource, F: FnMut(Event<'_>)> BlockSource for Progress<S, F> {
             self.last_event = Instant::now();
             (self.on_event)(Event::Fetched {
                 height: self.first_height + self.blocks - 1,
+                target: self.last_height,
                 blocks: self.blocks,
                 bytes: self.bytes,
                 elapsed: self.start.elapsed(),
@@ -359,11 +401,11 @@ impl<S: BlockSource, F: FnMut(Event<'_>)> BlockSource for Progress<S, F> {
     }
 }
 
-/// Tells the blocking side to stop, even while it waits for the node.
+/// Tells the blocking side to stop, even while it waits for a peer.
 #[derive(Default)]
 struct Stop {
     flag: AtomicBool,
-    connection: Mutex<Option<TcpStream>>,
+    cut: Mutex<Option<Box<dyn Fn() + Send>>>,
 }
 
 impl Stop {
@@ -372,29 +414,23 @@ impl Stop {
     }
 
     fn set(&self) {
-        let connection = self
-            .connection
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let cut = self.cut.lock().unwrap_or_else(PoisonError::into_inner);
         self.flag.store(true, Ordering::Relaxed);
 
-        if let Some(connection) = &*connection {
-            // Fails only if the connection is already closed.
-            let _ = connection.shutdown(Shutdown::Both);
+        if let Some(cut) = &*cut {
+            cut();
         }
     }
 
-    /// Sets the connection to cut, and cuts it at once if already stopped.
-    fn cut_on_stop(&self, new: TcpStream) {
-        let mut connection = self
-            .connection
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+    /// Sets how to cut the connections in use, and does it at once if
+    /// already stopped.
+    fn cut_on_stop(&self, new: impl Fn() + Send + 'static) {
+        let mut cut = self.cut.lock().unwrap_or_else(PoisonError::into_inner);
 
         if self.is_set() {
-            let _ = new.shutdown(Shutdown::Both);
+            new();
         }
-        *connection = Some(new);
+        *cut = Some(Box::new(new));
     }
 }
 
@@ -408,9 +444,9 @@ struct Listener {
 }
 
 impl Listener {
-    async fn connect(config: Config) -> Result<Self, FollowError> {
+    async fn connect(peer: SocketAddr, magic: Magic) -> Result<Self, FollowError> {
         let stream = spawn_blocking(move || {
-            let (stream, _version) = handshake::connect(config.addr, config.magic)?;
+            let (stream, _version) = handshake::connect(peer, magic)?;
             stream.set_nonblocking(true)?;
             Ok::<_, FollowError>(stream)
         })
@@ -425,7 +461,7 @@ impl Listener {
             let announced = Arc::clone(&announced);
             async move {
                 loop {
-                    if let Err(error) = listen(&mut stream, config.magic, &announced).await {
+                    if let Err(error) = listen(&mut stream, magic, &announced).await {
                         return error;
                     }
                 }
@@ -517,8 +553,9 @@ mod tests {
             .checked_sub(PROGRESS_INTERVAL)
             .expect("the machine has been up for a few seconds");
         let mut source = Progress {
-            source: Blocks(3),
+            source: Box::new(Blocks(3)),
             first_height: 100,
+            last_height: 102,
             blocks: 0,
             bytes: 0,
             start: long_ago,

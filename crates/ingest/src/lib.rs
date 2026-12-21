@@ -19,6 +19,12 @@ pub mod indexer;
 /// Follows a node: catches up, then indexes new blocks as they come.
 pub mod follow;
 
+/// Downloads blocks from several peers at once.
+pub mod multi_fetch;
+
+/// Finds public peers.
+pub mod peers;
+
 /// Hashes blocks down to what the index needs, without a database.
 pub mod prepare;
 

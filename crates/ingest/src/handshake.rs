@@ -18,6 +18,9 @@ const START_HEIGHT: i32 = 0;
 /// must not wait forever.
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Many public peers are unreachable, and the system would wait minutes.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Error produced while performing the version/verack handshake.
 #[derive(Debug, thiserror::Error)]
 pub enum HandshakeError {
@@ -139,7 +142,7 @@ pub fn connect(
     addr: SocketAddr,
     magic: Magic,
 ) -> Result<(TcpStream, VersionMessage), HandshakeError> {
-    let mut stream = TcpStream::connect(addr).map_err(io::Error::from)?;
+    let mut stream = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT).map_err(io::Error::from)?;
     stream
         .set_read_timeout(Some(READ_TIMEOUT))
         .map_err(io::Error::from)?;

@@ -4,16 +4,23 @@
 //! Ctrl+C commits what is done and exits. Running it again resumes.
 //!
 //! Usage: `cargo run -p ingest --example index_chain -- [addr] [window] [main-db-dir] [utxo-db-dir] [network] [last-height]`
+//! With `seeds` as the address, it downloads from many public mainnet peers,
+//! found through the DNS seeds of Bitcoin Core.
+//!
 //! Defaults to `127.0.0.1:18444`, window 16, `./satoscope-db`,
 //! `./satoscope-utxo-db`, `regtest`. Mainnet is `bitcoin`.
 //! With a last height, it stops there instead of following the node.
 
-use anyhow::Context;
+use std::io::IsTerminal;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, ensure};
 use bitcoin::Network;
+use indicatif::{FormattedDuration, ProgressBar, ProgressDrawTarget, ProgressStyle};
 use ingest::follow::{Config, Event, follow};
 
-/// Headers between two progress lines.
-const HEADERS_PER_LINE: usize = 50_000;
+/// Time between two progress lines, when there is no progress bar.
+const LINE_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Transactions indexed per commit.
 const BATCH_TXS: usize = 200_000;
@@ -23,9 +30,6 @@ async fn main() -> anyhow::Result<()> {
     let mut args = std::env::args().skip(1);
 
     let addr = args.next().unwrap_or_else(|| "127.0.0.1:18444".to_string());
-    let addr = addr
-        .parse()
-        .with_context(|| format!("invalid address: {addr}"))?;
 
     let window: usize = args
         .next()
@@ -57,6 +61,21 @@ async fn main() -> anyhow::Result<()> {
     std::fs::create_dir_all(&main_dir).with_context(|| format!("creating {main_dir}"))?;
     std::fs::create_dir_all(&utxo_dir).with_context(|| format!("creating {utxo_dir}"))?;
 
+    let peers = if addr == "seeds" {
+        ensure!(
+            network == Network::Bitcoin,
+            "`seeds` only works on the `bitcoin` network"
+        );
+        ingest::peers::from_dns_seeds()
+    } else {
+        vec![
+            addr.parse()
+                .with_context(|| format!("invalid address: {addr}"))?,
+        ]
+    };
+    ensure!(!peers.is_empty(), "no DNS seed answered");
+    eprintln!("Connecting, {} known peer(s)...", peers.len());
+
     let magic = network.magic();
     let genesis = bitcoin::constants::genesis_block(network).block_hash();
 
@@ -65,7 +84,7 @@ async fn main() -> anyhow::Result<()> {
     let utxo_env = index::utxo::open_env(&utxo_dir).context("opening the UTXO env")?;
 
     let config = Config {
-        addr,
+        peers,
         magic,
         genesis,
         window,
@@ -79,50 +98,9 @@ async fn main() -> anyhow::Result<()> {
         }
     };
 
-    eprintln!("Connecting to {addr}...");
-    let mut next_headers_line = 0;
-
-    follow(config, main_env, utxo_env, ctrl_c, move |event| match event {
-        Event::Connected { user_agent, height } => {
-            eprintln!("Connected to {user_agent}, its tip is at height {height}");
-            next_headers_line = 0;
-        }
-        Event::Headers { height, target } => {
-            let done = i32::try_from(height).is_ok_and(|height| height >= target);
-
-            if done || height >= next_headers_line {
-                eprintln!("Headers: {height} of {target}");
-                next_headers_line = height + HEADERS_PER_LINE;
-            }
-        }
-        Event::Fetched {
-            height,
-            blocks,
-            bytes,
-            elapsed,
-        } => {
-            let millis = elapsed.as_millis().max(1);
-            let blocks_per_second = blocks as u128 * 1000 / millis;
-            let kb_per_second = bytes as u128 / millis;
-            eprintln!(
-                "Blocks: fetched up to height {height}, {blocks_per_second} blocks/s, {}.{} MB/s",
-                kb_per_second / 1000,
-                kb_per_second % 1000 / 100
-            );
-        }
-        Event::Committed {
-            height,
-            hits,
-            misses,
-        } => {
-            let rate = (hits * 100).checked_div(hits + misses).unwrap_or(0);
-            eprintln!(
-                "Indexed up to height {}, UTXO cache hit rate {rate}% ({hits} hits, {misses} misses)",
-                height.0
-            );
-        }
-        Event::UpToDate { height } => eprintln!("Up to date at height {height}"),
-        Event::Retrying(error) => eprintln!("{error}, retrying"),
+    let mut display = Display::new();
+    follow(config, main_env, utxo_env, ctrl_c, move |event| {
+        display.show(&event);
     })
     .await
     .context("following the node")?;
@@ -131,4 +109,136 @@ async fn main() -> anyhow::Result<()> {
     println!("UTXO env at {utxo_dir}");
 
     Ok(())
+}
+
+/// Shows progress bars on a terminal, and plain lines anywhere else.
+struct Display {
+    has_bars: bool,
+
+    /// The bar on screen, for headers or for blocks.
+    bar: Option<ProgressBar>,
+
+    /// Height and time at which the current stage began.
+    start: Option<(usize, Instant)>,
+
+    last_line: Option<Instant>,
+}
+
+impl Display {
+    fn new() -> Self {
+        Self {
+            // `| tee` only takes stdout, but the user then wants a clean log.
+            has_bars: std::io::stdout().is_terminal() && !ProgressDrawTarget::stderr().is_hidden(),
+            bar: None,
+            start: None,
+            last_line: None,
+        }
+    }
+
+    fn show(&mut self, event: &Event<'_>) {
+        match event {
+            Event::Connected { user_agent, height } => {
+                self.finish_bar();
+                self.line(&format!(
+                    "Connected to {user_agent}, its tip is at height {height}"
+                ));
+            }
+            Event::Headers { height, target } => {
+                let target = usize::try_from(*target).unwrap_or(0).max(*height);
+                self.progress("Headers", *height, target, "");
+                if *height == target {
+                    self.finish_bar();
+                }
+            }
+            Event::Fetched {
+                height,
+                target,
+                bytes,
+                elapsed,
+                ..
+            } => {
+                let kb_per_second = *bytes as u128 / elapsed.as_millis().max(1);
+                let speed = format!(
+                    "{}.{} MB/s ",
+                    kb_per_second / 1000,
+                    kb_per_second % 1000 / 100
+                );
+                self.progress("Blocks", *height, *target, &speed);
+            }
+            Event::Committed {
+                height,
+                hits,
+                misses,
+            } => {
+                let rate = (hits * 100).checked_div(hits + misses).unwrap_or(0);
+                self.line(&format!(
+                    "Indexed up to height {}, UTXO cache hit rate {rate}% ({hits} hits, {misses} misses)",
+                    height.0
+                ));
+            }
+            Event::UpToDate { height } => {
+                self.finish_bar();
+                self.line(&format!("Up to date at height {height}"));
+            }
+            Event::Retrying(error) => {
+                self.finish_bar();
+                self.line(&format!("{error}, retrying"));
+            }
+        }
+    }
+
+    fn progress(&mut self, name: &'static str, height: usize, target: usize, speed: &str) {
+        // Counted from where this run began, so that a resumed sync does not
+        // count the blocks it already had.
+        let (first, since) = *self.start.get_or_insert_with(|| (height, Instant::now()));
+        let millis = since.elapsed().as_millis().max(1);
+        let done = (height - first) as u128;
+        let rate = done * 1000 / millis;
+        let left = ((target - height) as u128 * millis)
+            .checked_div(done)
+            .and_then(|millis| u64::try_from(millis).ok())
+            .map_or("?".to_string(), |millis| {
+                FormattedDuration(Duration::from_millis(millis)).to_string()
+            });
+        let details = format!("{rate}/s {speed}{left} left");
+
+        if self.has_bars {
+            let bar = self.bar.get_or_insert_with(|| new_bar(name, target));
+            bar.set_message(details);
+            bar.set_position(height as u64);
+        } else if height == target
+            || self
+                .last_line
+                .is_none_or(|last| last.elapsed() >= LINE_INTERVAL)
+        {
+            self.last_line = Some(Instant::now());
+            eprintln!("{name}: {height} of {target}, {details}");
+        }
+    }
+
+    /// Prints a line, above the bar if there is one.
+    fn line(&self, line: &str) {
+        match &self.bar {
+            Some(bar) => bar.suspend(|| eprintln!("{line}")),
+            None => eprintln!("{line}"),
+        }
+    }
+
+    fn finish_bar(&mut self) {
+        self.last_line = None;
+        self.start = None;
+        if let Some(bar) = self.bar.take() {
+            bar.finish_and_clear();
+        }
+    }
+}
+
+fn new_bar(name: &'static str, target: usize) -> ProgressBar {
+    let style = ProgressStyle::with_template("{prefix} [{bar:40}] {human_pos}/{human_len} {msg}")
+        .expect("the template is valid")
+        .progress_chars("=> ");
+
+    ProgressBar::new(target as u64)
+        .with_style(style)
+        .with_prefix(name)
 }

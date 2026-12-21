@@ -3,6 +3,8 @@
 // Not every test file uses every builder.
 #![allow(dead_code)]
 
+pub mod node;
+
 use bitcoin::absolute::LockTime;
 use bitcoin::block::{Header, Version};
 use bitcoin::hashes::Hash;

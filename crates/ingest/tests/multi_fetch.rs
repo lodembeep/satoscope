@@ -1,0 +1,89 @@
+//! Downloads from several fake nodes at once, some of them bad.
+
+mod common;
+
+use std::net::SocketAddr;
+use std::sync::atomic::Ordering;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use bitcoin::p2p::Magic;
+use bitcoin::{Block, BlockHash};
+use common::node::{Behavior, FakeNode, linked_chain};
+use ingest::block_source::BlockSource;
+use ingest::fetch::FetchError;
+use ingest::multi_fetch::MultiPeerSource;
+
+fn source(peers: &[&FakeNode], blocks: &[Block]) -> MultiPeerSource {
+    let peers: Vec<SocketAddr> = peers.iter().map(|node| node.addr).collect();
+    let hashes: Vec<BlockHash> = blocks.iter().map(Block::block_hash).collect();
+    MultiPeerSource::new(peers, Magic::REGTEST, &hashes)
+}
+
+fn read_all(source: &mut MultiPeerSource) -> Vec<Block> {
+    std::iter::from_fn(|| source.next_block().unwrap()).collect()
+}
+
+#[test]
+fn blocks_come_in_order_and_every_peer_helps() {
+    // More than are handed out ahead, and not a whole number of chunks.
+    let blocks = linked_chain(1005);
+    let nodes = [(); 4].map(|()| FakeNode::start(&blocks));
+
+    let mut source = source(&nodes.each_ref(), &blocks);
+    assert_eq!(read_all(&mut source), blocks);
+    assert!(source.next_block().unwrap().is_none(), "stays at the end");
+
+    let requests = nodes.map(|node| node.requests.load(Ordering::Relaxed));
+    assert!(requests.iter().all(|&count| count > 0), "{requests:?}");
+}
+
+#[test]
+fn bad_peers_are_replaced() {
+    let blocks = linked_chain(200);
+    let honest = FakeNode::start(&blocks);
+    let drops = FakeNode::start_as(&blocks, Behavior::DropsOnGetData);
+    let wrong = FakeNode::start_as(&blocks, Behavior::SendsWrongBlocks);
+    let pruned = FakeNode::start_as(&blocks, Behavior::Pruned);
+
+    let mut source = source(&[&drops, &wrong, &pruned, &honest], &blocks);
+    assert_eq!(read_all(&mut source), blocks);
+    assert_eq!(pruned.requests.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn a_mute_peer_does_not_hold_up_the_others() {
+    let blocks = linked_chain(100);
+    let mute = FakeNode::start_as(&blocks, Behavior::Mute);
+    let honest = FakeNode::start(&blocks);
+
+    let start = Instant::now();
+    let mut source = source(&[&mute, &honest], &blocks);
+    assert_eq!(read_all(&mut source), blocks);
+
+    // Before the 30 seconds after which a silent connection fails.
+    assert!(start.elapsed() < Duration::from_secs(25));
+}
+
+#[test]
+fn closing_wakes_up_the_reader() {
+    let blocks = linked_chain(10);
+    let mute = FakeNode::start_as(&blocks, Behavior::Mute);
+    let mut source = source(&[&mute], &blocks);
+
+    let closer = source.closer();
+    thread::spawn(move || {
+        thread::sleep(Duration::from_millis(100));
+        closer.close();
+    });
+
+    let start = Instant::now();
+    assert!(matches!(source.next_block(), Err(FetchError::NoPeer)));
+    assert!(start.elapsed() < Duration::from_secs(5));
+}
+
+#[test]
+fn nothing_to_download_is_the_end() {
+    let node = FakeNode::start(&linked_chain(1));
+    assert!(source(&[&node], &[]).next_block().unwrap().is_none());
+}
