@@ -221,9 +221,10 @@ them to stderr, in this order:
   height, `<h>` is that limit or the node's tip if lower.
 - `<error>, retrying`, when the connection is lost (section 6).
 
-`dump_blocks` prints a hash as stored: the raw digest bytes, as the schema
-says. Explorers show the same hash with its bytes reversed, so a stored
-hash that ends in zeros is the explorer's hash that starts with them.
+`dump_blocks` prints each block hash in explorer order, so it can be pasted
+into an explorer. The database keeps the raw digest, as the schema says,
+which is the same bytes reversed: a stored hash that ends in zeros is the
+explorer's hash that starts with them.
 
 The two paths printed at the end, `Main env at` and `UTXO env at`, go to
 stdout. That is why a log needs `2>&1 | tee run.log`.
