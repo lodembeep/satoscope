@@ -183,13 +183,28 @@ With several, `follow` downloads blocks from many at once. The code is in
     included), since many public peers are unreachable;
   - it lacks old blocks: right after the handshake, a peer that does not
     announce `NODE_NETWORK` (a pruned node) is dropped;
-  - it stalls: if the chunk the indexer needs is still not done after 3
-    seconds, a free worker downloads it as well, and the peer that loses
-    that race is replaced. This keeps a slow peer from holding up the
-    others.
+  - it is the slow one in a race: see "Slow chunks" below.
 
   A replaced peer goes to the back of the list and is tried again once all
   the others were. A worker waits half a second between peers.
+- **Slow chunks.** A chunk of 16 modern blocks is tens of megabytes and
+  takes a long time even from a good peer, so slow has to be measured
+  against what is usual.
+  - The code keeps a moving average of the time recent finished chunks took
+    (new average = 7/8 of the old one plus 1/8 of the new time), because
+    the blocks grow a lot along the chain.
+  - The chunk the indexer is waiting for is slow once it has taken twice
+    that average, and never before 3 seconds.
+  - Then one free worker, the helper, downloads it as well. A chunk has at
+    most one helper.
+  - The first to finish wins. If the helper wins, the first worker's peer
+    is replaced. If the first worker wins, the helper keeps its peer and
+    connects to it again, since the rest of the chunk is still on its way
+    on the old connection, then takes another chunk.
+
+  The first version of this rule let any free worker join after 3 seconds
+  and replaced every loser. Big blocks made that churn through good peers
+  and waste bandwidth.
 - **No peer works:** if no new chunk arrives for 2 minutes, the download
   fails. `follow` treats that as a lost connection, waits a second and
   catches up again.
