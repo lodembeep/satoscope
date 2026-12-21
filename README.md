@@ -40,8 +40,9 @@ cargo run -p ingest --example index_chain -- 127.0.0.1:18444 16 ./satoscope-db .
 ```
 
 `addr`, `window`, the main db directory and the UTXO db directory are all
-optional (defaults as above). It always starts from genesis, so both
-directories must be fresh: delete them before running it again.
+optional (defaults as above). Ctrl+C commits what is done and exits.
+Running it again resumes. After resetting the regtest chain, delete both
+directories first.
 
 Print the `blocks` or the `links` rows:
 

@@ -1,0 +1,298 @@
+mod common;
+
+use std::convert::Infallible;
+use std::fs;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::sleep;
+use std::time::Duration;
+
+use bitcoin::{Block, BlockHash};
+use codec::primitives::Height;
+use common::{block, coinbase, op_return, outpoint, script, tx};
+use heed::types::Bytes;
+use heed::{CommitOrAbort, Env};
+use index::blocks::BlocksDb;
+use index::utxo::UtxoDb;
+use ingest::block_source::BlockSource;
+use ingest::sync::{ResumeError, Syncer};
+
+const CHILD_DIR: &str = "SATOSCOPE_TEST_SYNC_DIR";
+
+struct SliceSource<'a>(std::slice::Iter<'a, Block>);
+
+impl BlockSource for SliceSource<'_> {
+    type Error = Infallible;
+
+    fn next_block(&mut self) -> Result<Option<Block>, Self::Error> {
+        Ok(self.0.next().cloned())
+    }
+}
+
+/// Each block pays a new address and one of a few old ones. A later block
+/// spends one of the coins, and the same block spends the other half the
+/// time.
+fn chain(len: u32) -> Vec<Block> {
+    let mut blocks: Vec<Block> = Vec::new();
+
+    for height in 0..len {
+        let mut txs = vec![coinbase(height)];
+
+        if let Some(previous) = blocks.last() {
+            let pay = tx(
+                &[outpoint(&previous.txdata[0], 1)],
+                vec![
+                    script(&height.to_be_bytes()),
+                    op_return(),
+                    script(&[u8::try_from(height % 7).unwrap()]),
+                ],
+            );
+
+            if height % 2 == 0 {
+                txs.push(pay.clone());
+                txs.push(tx(&[outpoint(&pay, 0)], vec![script(b"shop")]));
+            } else {
+                txs.push(pay);
+            }
+
+            if let Some(older) = blocks
+                .len()
+                .checked_sub(9)
+                .and_then(|i| blocks[i].txdata.get(1))
+            {
+                txs.push(tx(&[outpoint(older, 2)], vec![script(b"old")]));
+            }
+        }
+
+        // The time keeps every block hash different.
+        let mut block = block(txs);
+        block.header.time = height;
+        blocks.push(block);
+    }
+
+    blocks
+}
+
+fn open(dir: &Path) -> (Env, Env) {
+    let (main, utxo) = (dir.join("main"), dir.join("utxo"));
+    fs::create_dir_all(&main).unwrap();
+    fs::create_dir_all(&utxo).unwrap();
+
+    (
+        index::open_env(main).unwrap(),
+        index::utxo::open_env(utxo).unwrap(),
+    )
+}
+
+/// Syncs `blocks` into `dir`, resuming from whatever is there. Returns the
+/// height of every commit.
+fn sync(dir: &Path, blocks: &[Block], batch_txs: usize) -> Vec<u32> {
+    let stop = AtomicBool::new(false);
+    sync_until(dir, blocks, batch_txs, &stop, |_| {})
+}
+
+fn sync_until(
+    dir: &Path,
+    blocks: &[Block],
+    batch_txs: usize,
+    stop: &AtomicBool,
+    mut on_commit: impl FnMut(Height),
+) -> Vec<u32> {
+    let (main, utxo) = open(dir);
+    let hashes: Vec<BlockHash> = blocks.iter().map(Block::block_hash).collect();
+
+    let syncer = Syncer::open(&main, &utxo).unwrap();
+    let start = blocks.len() - syncer.missing(&hashes).unwrap().len();
+    let mut source = SliceSource(blocks[start..].iter());
+
+    let mut commits = Vec::new();
+    syncer
+        .run(&mut source, batch_txs, stop, |height, _| {
+            commits.push(height.0);
+            on_commit(height);
+        })
+        .unwrap();
+
+    commits
+}
+
+type Rows = Vec<(Vec<u8>, Vec<u8>)>;
+
+fn table(env: &Env, name: &str) -> Rows {
+    let wtxn = env.write_txn().unwrap();
+    let db = env
+        .create_databases_and_commit(wtxn, |opener, wtxn| {
+            opener
+                .create_database::<Bytes, Bytes>(wtxn, Some(name))
+                .map(CommitOrAbort::<_, ()>::Commit)
+        })
+        .unwrap()
+        .unwrap_commit();
+
+    let rtxn = env.read_txn().unwrap();
+    db.iter(&rtxn)
+        .unwrap()
+        .map(|entry| entry.map(|(key, value)| (key.to_vec(), value.to_vec())))
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+/// Every row of every table of both environments.
+fn rows(dir: &Path) -> Vec<(&'static str, Rows)> {
+    let (main, utxo) = open(dir);
+
+    let mut rows: Vec<_> = ["blocks", "addr_dict", "links", "threads"]
+        .map(|name| (name, table(&main, name)))
+        .into();
+    rows.extend(["utxo", "state"].map(|name| (name, table(&utxo, name))));
+
+    assert!(rows.iter().all(|(_, rows)| !rows.is_empty()));
+    rows
+}
+
+/// Rows of an uninterrupted run in a single batch.
+fn clean_rows(blocks: &[Block]) -> Vec<(&'static str, Rows)> {
+    let dir = tempfile::tempdir().unwrap();
+    assert_eq!(sync(dir.path(), blocks, usize::MAX).len(), 1);
+    rows(dir.path())
+}
+
+#[test]
+fn batch_size_and_restarts_do_not_change_the_rows() {
+    let blocks = chain(40);
+    let dir = tempfile::tempdir().unwrap();
+
+    assert_eq!(sync(dir.path(), &blocks[..1], 1), [0]);
+    assert!(sync(dir.path(), &blocks[..25], 10).len() > 2);
+    assert!(sync(dir.path(), &blocks[..25], 10).is_empty(), "up to date");
+    sync(dir.path(), &blocks, 1);
+
+    assert_eq!(rows(dir.path()), clean_rows(&blocks));
+}
+
+#[test]
+fn stop_commits_the_blocks_done_so_far() {
+    let blocks = chain(40);
+    let dir = tempfile::tempdir().unwrap();
+    let stop = AtomicBool::new(false);
+
+    let commits = sync_until(dir.path(), &blocks, 10, &stop, |_| {
+        stop.store(true, Ordering::Relaxed);
+    });
+    assert_eq!(commits.len(), 1);
+    assert_eq!(
+        rows(dir.path()),
+        clean_rows(&blocks[..=commits[0] as usize])
+    );
+
+    sync(dir.path(), &blocks, 10);
+    assert_eq!(rows(dir.path()), clean_rows(&blocks));
+}
+
+#[test]
+fn a_crash_between_the_two_commits_is_repaired() {
+    let blocks = chain(40);
+
+    // The UTXO map one batch behind, and with nothing committed at all.
+    for committed in [0, 20] {
+        let dir = tempfile::tempdir().unwrap();
+        let utxo = dir.path().join("utxo");
+        let saved = dir.path().join("saved");
+
+        // Putting the UTXO map of an earlier run next to the finished index
+        // is what a crash between the two commits leaves behind.
+        sync(dir.path(), &blocks[..committed], usize::MAX);
+        fs::create_dir(&saved).unwrap();
+        fs::copy(utxo.join("data.mdb"), saved.join("data.mdb")).unwrap();
+        sync(dir.path(), &blocks[..30], usize::MAX);
+        fs::remove_dir_all(&utxo).unwrap();
+        fs::rename(&saved, &utxo).unwrap();
+
+        sync(dir.path(), &blocks, 10);
+        assert_eq!(rows(dir.path()), clean_rows(&blocks));
+    }
+}
+
+#[test]
+fn databases_that_do_not_fit_are_rejected() {
+    let blocks = chain(10);
+    let dir = tempfile::tempdir().unwrap();
+    sync(dir.path(), &blocks, usize::MAX);
+
+    let (main, utxo) = open(dir.path());
+    let mut hashes: Vec<BlockHash> = blocks.iter().map(Block::block_hash).collect();
+    let syncer = Syncer::open(&main, &utxo).unwrap();
+
+    assert_eq!(syncer.missing(&hashes).unwrap(), []);
+    assert!(matches!(
+        syncer.missing(&hashes[..9]),
+        Err(ResumeError::TipNotOnChain { height: 9 })
+    ));
+    hashes[9] = hashes[8];
+    assert!(matches!(
+        syncer.missing(&hashes),
+        Err(ResumeError::TipNotOnChain { height: 9 })
+    ));
+
+    // A finished UTXO map next to an empty index.
+    let empty = tempfile::tempdir().unwrap();
+    let empty = index::open_env(empty.path()).unwrap();
+    assert!(matches!(
+        Syncer::open(&empty, &utxo),
+        Err(ResumeError::UtxoAhead)
+    ));
+}
+
+/// Runs in the child process of the test below, and does nothing otherwise.
+#[test]
+fn killed_child() {
+    if let Some(dir) = std::env::var_os(CHILD_DIR) {
+        sync(Path::new(&dir), &chain(300), 5);
+    }
+}
+
+#[test]
+fn kill_dash_nine_at_any_point_resumes_cleanly() {
+    let blocks = chain(300);
+    let dir = tempfile::tempdir().unwrap();
+    let mut kills = 0;
+
+    // Each attempt lives a little longer, so one of them finishes.
+    for attempt in 1.. {
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "killed_child"])
+            .env(CHILD_DIR, dir.path())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+
+        sleep(Duration::from_millis(4 * attempt));
+
+        if let Some(status) = child.try_wait().unwrap() {
+            assert!(status.success(), "the child failed to resume");
+            break;
+        }
+
+        child.kill().unwrap();
+        child.wait().unwrap();
+        kills += 1;
+    }
+
+    let (main, utxo) = open(dir.path());
+    let tip = BlocksDb::open(&main)
+        .unwrap()
+        .last(&main.read_txn().unwrap())
+        .unwrap()
+        .map(|(key, _)| key.height);
+    let utxo_height = UtxoDb::open(&utxo)
+        .unwrap()
+        .height(&utxo.read_txn().unwrap())
+        .unwrap();
+    assert_eq!((tip, utxo_height), (Some(Height(299)), Some(Height(299))));
+    drop((main, utxo));
+
+    println!("killed {kills} times");
+    assert!(kills > 0);
+    assert_eq!(rows(dir.path()), clean_rows(&blocks));
+}

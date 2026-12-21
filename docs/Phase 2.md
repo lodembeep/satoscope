@@ -4,7 +4,7 @@
 
 Phase 2 turns fetched blocks into the index described in
 `docs/database-schema.md` (schema v3): `blocks`, `addr_dict`, `links` and
-`threads`. It covers issues #11, #12 and #58.
+`threads`. It covers issues #11, #12, #13 and #58.
 
 Two rules apply everywhere:
 
@@ -54,18 +54,37 @@ Going one transaction at a time lets a transaction spend the outputs of an
 earlier one in the same block.
 
 `Indexer::flush` sorts the queued `threads` rows, writes them, and flushes
-the UTXO cache. The two environments are then committed one after the
-other. Recovering from a crash between the two commits is issue #13.
+the UTXO cache.
 
-## 5. Dev tools
+## 5. Checkpoints and resume
 
-`crates/ingest/examples/index_chain.rs` indexes a live node's whole chain
-in batches of 1000 blocks and prints the cache hit rate after each one. It
-always starts from genesis, so it needs fresh directories until #13 adds
-resume. `crates/index/examples/dump_links.rs` prints the `links` rows.
+`ingest::sync::Syncer` commits each time enough transactions are pending.
+It counts transactions, not blocks, because early blocks are nearly empty.
+
+- **The index** needs no separate marker: its last `blocks` row is the
+  last indexed block, committed together with the rest of its rows.
+- **The UTXO map** stores the height of the last block applied to it.
+
+The two environments cannot commit together, so the index always goes
+first. After a crash between the two commits the UTXO map is behind. On
+the next start, the missing blocks are fetched again and applied to the
+UTXO map only, using the ids already in `addr_dict`.
+
+`Syncer::missing` returns the hashes still to fetch. It refuses to resume
+if the last indexed block is not on the node's chain. Rolling back is
+issue #15, after the first full sync.
+
+A stop flag is checked between blocks. Once set, the blocks done so far
+are committed and the sync returns.
+
+## 6. Dev tools
+
+`crates/ingest/examples/index_chain.rs` indexes a live node's chain and
+prints the height and the cache hit rate after each commit. Ctrl+C commits
+and exits, and running it again resumes. `crates/index/examples/dump_links.rs` prints the `links` rows.
 Commands are in `README.md`.
 
-## 6. Testing
+## 7. Testing
 
 `crates/ingest/tests/indexer.rs` compares every table, row by row, against
 small hand-built blocks, since the fixture chain only holds coinbase
@@ -73,3 +92,8 @@ transactions: a normal spend, a spend inside the same block, an address
 paid twice, an address on both sides, `OP_RETURN` outputs, a coin spent
 after it was flushed, a restart, and unknown or already spent coins. The
 fixture chain is indexed as well.
+
+`crates/ingest/tests/sync.rs` compares every row of both environments with
+an uninterrupted run, after: different batch sizes, clean stops, a crash
+between the two commits, and a child process killed with `kill -9` again
+and again until it finishes.

@@ -7,7 +7,7 @@
 
 use std::path::Path;
 
-use codec::primitives::AddrId;
+use codec::primitives::{AddrId, Height};
 use codec::records::utxo::UtxoKey;
 use codec::traits::{Decode, Encode};
 use heed::types::Bytes;
@@ -16,8 +16,10 @@ use heed::{CommitOrAbort, Database, Env, EnvOpenOptions, RoTxn, RwTxn};
 use crate::IndexError;
 
 const DB_NAME: &str = "utxo";
+const STATE_DB: &str = "state";
+const HEIGHT_KEY: &[u8] = b"height";
 const MAP_SIZE: usize = 2 * 1024 * 1024 * 1024 * 1024; // 2 TiB, virtual and sparse.
-const MAX_DBS: u32 = 1;
+const MAX_DBS: u32 = 2;
 
 /// Opens the UTXO map's own LMDB environment.
 ///
@@ -34,9 +36,12 @@ pub fn open_env(path: impl AsRef<Path>) -> Result<Env, IndexError> {
     }
 }
 
-/// Typed handle to the UTXO map.
+/// Typed handle to the UTXO map and the height it is at.
 #[derive(Debug, Clone, Copy)]
-pub struct UtxoDb<'env>(Database<'env, Bytes, Bytes>);
+pub struct UtxoDb<'env> {
+    coins: Database<'env, Bytes, Bytes>,
+    state: Database<'env, Bytes, Bytes>,
+}
 
 impl<'env> UtxoDb<'env> {
     /// Opens the UTXO database, creating it if it does not exist.
@@ -47,16 +52,44 @@ impl<'env> UtxoDb<'env> {
     pub fn open(env: &'env Env) -> Result<Self, IndexError> {
         let wtxn = env.write_txn().map_err(IndexError::Lmdb)?;
 
-        let db = env
+        let (coins, state) = env
             .create_databases_and_commit(wtxn, |opener, wtxn| {
-                let db = opener.create_database::<Bytes, Bytes>(wtxn, Some(DB_NAME))?;
+                let coins = opener.create_database::<Bytes, Bytes>(wtxn, Some(DB_NAME))?;
+                let state = opener.create_database::<Bytes, Bytes>(wtxn, Some(STATE_DB))?;
 
-                Ok(CommitOrAbort::<_, ()>::Commit(db))
+                Ok(CommitOrAbort::<_, ()>::Commit((coins, state)))
             })
             .map_err(IndexError::Lmdb)?
             .unwrap_commit();
 
-        Ok(Self(db))
+        Ok(Self { coins, state })
+    }
+
+    /// Reads the height of the last block applied to the map, or `None` if
+    /// there is none yet.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the LMDB read fails or the stored bytes cannot
+    /// be decoded.
+    pub fn height(&self, rtxn: &RoTxn<'env>) -> Result<Option<Height>, IndexError> {
+        self.state
+            .get(rtxn, HEIGHT_KEY)
+            .map_err(IndexError::Lmdb)?
+            .map(Height::decode)
+            .transpose()
+            .map_err(IndexError::Codec)
+    }
+
+    /// Records the height of the last block applied to the map.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the LMDB write fails.
+    pub fn set_height(&self, wtxn: &mut RwTxn<'env>, height: Height) -> Result<(), IndexError> {
+        self.state
+            .put(wtxn, HEIGHT_KEY, &height.encode())
+            .map_err(IndexError::Lmdb)
     }
 
     /// Records the address of an unspent coin.
@@ -70,7 +103,7 @@ impl<'env> UtxoDb<'env> {
         key: &UtxoKey,
         value: &AddrId,
     ) -> Result<(), IndexError> {
-        self.0
+        self.coins
             .put(wtxn, &key.encode(), &value.encode())
             .map_err(IndexError::Lmdb)
     }
@@ -83,7 +116,11 @@ impl<'env> UtxoDb<'env> {
     /// Returns an error if the LMDB read fails or the stored bytes cannot
     /// be decoded.
     pub fn get(&self, rtxn: &RoTxn<'env>, key: &UtxoKey) -> Result<Option<AddrId>, IndexError> {
-        let Some(bytes) = self.0.get(rtxn, &key.encode()).map_err(IndexError::Lmdb)? else {
+        let Some(bytes) = self
+            .coins
+            .get(rtxn, &key.encode())
+            .map_err(IndexError::Lmdb)?
+        else {
             return Ok(None);
         };
 
@@ -96,7 +133,7 @@ impl<'env> UtxoDb<'env> {
     ///
     /// Returns an error if the LMDB write fails.
     pub fn remove(&self, wtxn: &mut RwTxn<'env>, key: &UtxoKey) -> Result<(), IndexError> {
-        self.0
+        self.coins
             .delete(wtxn, &key.encode())
             .map(|_| ())
             .map_err(IndexError::Lmdb)

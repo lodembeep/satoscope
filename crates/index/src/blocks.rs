@@ -73,6 +73,23 @@ impl<'env> BlocksDb<'env> {
             .map_err(IndexError::Codec)
     }
 
+    /// Reads the last block, or `None` if nothing is indexed yet.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the LMDB read fails or the stored bytes cannot
+    /// be decoded.
+    pub fn last(&self, rtxn: &RoTxn<'env>) -> Result<Option<(BlockKey, BlockValue)>, IndexError> {
+        let Some((key, value)) = self.0.last(rtxn).map_err(IndexError::Lmdb)? else {
+            return Ok(None);
+        };
+
+        Ok(Some((
+            BlockKey::decode(key).map_err(IndexError::Codec)?,
+            BlockValue::decode(value).map_err(IndexError::Codec)?,
+        )))
+    }
+
     /// Iterates every stored block, in height order.
     ///
     /// # Errors

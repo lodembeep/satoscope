@@ -15,4 +15,5 @@ thiserror = "2.0.21"
 
 [dev-dependencies]
 anyhow = "1.0.105"
+ctrlc = "3.5.4"
 tempfile = "3.27.0"

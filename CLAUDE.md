@@ -22,8 +22,7 @@ Read these before planning. When two disagree, the higher one wins:
 1. What the user says now.
 2. This file.
 3. `docs/database-schema.md` (schema v3).
-4. The GitHub issue being worked on. #11, #12 and #15 predate v3, so v3 wins
-   over them.
+4. The GitHub issue being worked on.
 5. `docs/Phase *.md` (what is built today).
 6. `docs/guides/*.md` (how-to notes only, never a source of decisions).
 
@@ -32,8 +31,8 @@ document in the same change.
 
 ## Where things stand
 
-- The index is on schema v3 (#58). #13 to #19 are built on it. Issue #15 still
-  describes rollback in terms of the old v2 tables.
+- The index is on schema v3 (#58), and syncing resumes after a crash (#13).
+- Reorg rollback (#15) and its test (#19) come after the first full sync (#17).
 - Build order: full sync first, fast and solid, with minimal data. Range and
   fast scan modes and other toggles come after.
 

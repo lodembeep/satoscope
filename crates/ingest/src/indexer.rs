@@ -33,6 +33,13 @@ pub enum IndexerError {
     #[error("no addr_id left to allocate")]
     AddrIdsExhausted,
 
+    /// A replayed output has an address the index does not know.
+    #[error("block {height} was indexed, but one of its addresses has no addr_id")]
+    MissingAddr {
+        /// Height of the block holding the output.
+        height: u32,
+    },
+
     /// An input spends a coin that is not in the UTXO map.
     #[error("block {height} spends unknown coin {outpoint}")]
     MissingCoin {
@@ -92,26 +99,41 @@ impl<'env> Interner<'env> {
         wtxn: &mut RwTxn<'env>,
         script: &[u8],
     ) -> Result<AddrId, IndexerError> {
-        let script_hash = sha256::Hash::hash(script).to_byte_array();
+        let script_hash = script_hash(script);
 
-        if let Some(&addr_id) = self.cache.get(&script_hash) {
+        if let Some(addr_id) = self.lookup(wtxn, script_hash)? {
             return Ok(addr_id);
         }
 
-        let key = AddrDictKey { script_hash };
-
-        let addr_id = if let Some(value) = self.addr_dict.get(&*wtxn, &key)? {
-            value.addr_id
-        } else {
-            let addr_id = self.next_addr_id()?;
-            self.addr_dict.put(wtxn, &key, &AddrDictValue { addr_id })?;
-            self.next_addr_id += 1;
-            addr_id
-        };
-
+        let addr_id = self.next_addr_id()?;
+        self.addr_dict.put(
+            wtxn,
+            &AddrDictKey { script_hash },
+            &AddrDictValue { addr_id },
+        )?;
+        self.next_addr_id += 1;
         self.cache.insert(script_hash, addr_id);
 
         Ok(addr_id)
+    }
+
+    /// Returns the `addr_id` of a script hash, or `None` if it has none.
+    fn lookup(
+        &mut self,
+        txn: &RoTxn<'env>,
+        script_hash: [u8; 32],
+    ) -> Result<Option<AddrId>, IndexError> {
+        if let Some(&addr_id) = self.cache.get(&script_hash) {
+            return Ok(Some(addr_id));
+        }
+
+        let value = self.addr_dict.get(txn, &AddrDictKey { script_hash })?;
+
+        if let Some(value) = value {
+            self.cache.insert(script_hash, value.addr_id);
+        }
+
+        Ok(value.map(|value| value.addr_id))
     }
 }
 
@@ -191,7 +213,7 @@ impl<'env, 'utxo> Indexer<'env, 'utxo> {
             } else {
                 self.spend_inputs(tx, height, utxo_txn)?
             };
-            let outputs = self.add_outputs(tx, wtxn)?;
+            let outputs = self.add_outputs(tx, |interner, script| interner.intern(wtxn, script))?;
 
             // One row per address, even when it is on both sides.
             self.pending_threads.extend(
@@ -209,6 +231,39 @@ impl<'env, 'utxo> Indexer<'env, 'utxo> {
                 &LinksKey { height, tx_index },
                 &LinksValue { inputs, outputs },
             )?;
+        }
+
+        Ok(())
+    }
+
+    /// Applies a block that is already in the index to the UTXO map alone.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a database read fails, or if the block does not
+    /// match the index or the UTXO map.
+    ///
+    /// # Panics
+    ///
+    /// Panics if an output position exceeds `u32::MAX`, which no real block
+    /// does.
+    pub fn replay_block(
+        &mut self,
+        block: &Block,
+        height: Height,
+        txn: &RoTxn<'env>,
+        utxo_txn: &RoTxn<'utxo>,
+    ) -> Result<(), IndexerError> {
+        for (tx_index, tx) in block.txdata.iter().enumerate() {
+            if tx_index != 0 {
+                self.spend_inputs(tx, height, utxo_txn)?;
+            }
+
+            self.add_outputs(tx, |interner, script| {
+                interner
+                    .lookup(txn, script_hash(script))?
+                    .ok_or(IndexerError::MissingAddr { height: height.0 })
+            })?;
         }
 
         Ok(())
@@ -273,11 +328,12 @@ impl<'env, 'utxo> Indexer<'env, 'utxo> {
     }
 
     /// Adds the coins created by `tx` and returns their addresses, each
-    /// once, in `vout` order, `OP_RETURN` excluded.
+    /// once, in `vout` order, `OP_RETURN` excluded. `addr_id_of` finds the
+    /// address of a script.
     fn add_outputs(
         &mut self,
         tx: &Transaction,
-        wtxn: &mut RwTxn<'env>,
+        mut addr_id_of: impl FnMut(&mut Interner<'env>, &[u8]) -> Result<AddrId, IndexerError>,
     ) -> Result<Vec<AddrId>, IndexerError> {
         let txid = tx.compute_txid().to_byte_array();
         let mut addr_ids = Vec::with_capacity(tx.output.len());
@@ -288,9 +344,7 @@ impl<'env, 'utxo> Indexer<'env, 'utxo> {
             }
 
             let vout = position(vout);
-            let addr_id = self
-                .interner
-                .intern(wtxn, output.script_pubkey.as_bytes())?;
+            let addr_id = addr_id_of(&mut self.interner, output.script_pubkey.as_bytes())?;
 
             self.utxo.insert(UtxoKey { txid, vout }, addr_id);
             addr_ids.push(addr_id);
@@ -298,6 +352,10 @@ impl<'env, 'utxo> Indexer<'env, 'utxo> {
 
         Ok(unique(addr_ids))
     }
+}
+
+fn script_hash(script: &[u8]) -> [u8; 32] {
+    sha256::Hash::hash(script).to_byte_array()
 }
 
 /// Keeps the first appearance of each address.

@@ -4,7 +4,7 @@
 
 Goal of the milestone: read every block from your own node and fill the index tables, in a way that survives a crash and a reorg.
 
-Order: #6 to #10 get blocks in. #11, #12 and #58 turn them into rows. #13 to #16 make it safe, fast and live. #17 to #19 prove it.
+Order: #6 to #10 get blocks in. #11, #12 and #58 turn them into rows. #13 and #14 make it safe and fast. #17 and #18 prove it on mainnet. Reorgs (#15, #19) wait until after the first full sync.
 
 ---
 
@@ -361,6 +361,8 @@ if !batch.is_empty() {
 ---
 
 ## #15 Reorg undo records and rollback
+
+Not needed for the first full sync. Do it after #17.
 
 **Why.** Sometimes the last block or two get replaced. The index must take them back cleanly.
 

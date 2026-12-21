@@ -159,6 +159,9 @@ a separate LMDB environment maps each unspent coin to its address:
 - For the two duplicated coinbase txids (heights 91722/91880 and
   91812/91842), the later one overwrites, as in Bitcoin Core.
 
+The same environment also stores the height of the last block applied to it,
+so that a crash between the two environments' commits can be repaired.
+
 About 164M entries at the end of 2026 (peak 188M in late 2024), 12 to 16 GB
 on disk.
 

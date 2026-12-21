@@ -1,0 +1,191 @@
+//! Indexes blocks in checkpointed batches, and resumes where it stopped.
+//!
+//! The index and the UTXO map are separate LMDB environments, so they
+//! cannot commit together. The index always commits first. If a crash lands
+//! between the two commits, the UTXO map is behind, and the missing blocks
+//! are replayed into it alone.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use bitcoin::BlockHash;
+use bitcoin::hashes::Hash;
+use codec::primitives::Height;
+use heed::Env;
+use index::IndexError;
+use index::blocks::BlocksDb;
+use index::utxo::UtxoDb;
+use index::utxo_cache::UtxoCache;
+
+use crate::block_source::BlockSource;
+use crate::indexer::{Indexer, IndexerError};
+
+/// Error produced while opening or checking the databases.
+#[derive(Debug, thiserror::Error)]
+pub enum ResumeError {
+    /// A database operation failed.
+    #[error("database error: {0}")]
+    Db(#[from] IndexError),
+
+    /// The UTXO map is ahead of the index, which no crash can cause.
+    #[error("the UTXO map is ahead of the index: they do not belong together")]
+    UtxoAhead,
+
+    /// The last indexed block is not on the given chain.
+    #[error("indexed block {height} is not on the node's chain")]
+    TipNotOnChain {
+        /// Height of the last indexed block.
+        height: u32,
+    },
+}
+
+/// Error produced while syncing. `E` is the block source's error.
+#[derive(Debug, thiserror::Error)]
+pub enum SyncError<E: std::error::Error> {
+    /// The next block could not be read.
+    #[error("block source error: {0}")]
+    Source(E),
+
+    /// A block could not be indexed.
+    #[error(transparent)]
+    Indexer(#[from] IndexerError),
+
+    /// A database operation failed.
+    #[error("database error: {0}")]
+    Db(#[from] IndexError),
+}
+
+/// Indexes blocks into the main index env and the UTXO map.
+pub struct Syncer<'env, 'utxo> {
+    env: &'env Env,
+    utxo_env: &'utxo Env,
+    utxo: UtxoDb<'utxo>,
+    indexer: Indexer<'env, 'utxo>,
+
+    /// Height and hash of the last block in the index.
+    tip: Option<(u32, BlockHash)>,
+
+    /// Next block to process. At or below the tip, it is only replayed into
+    /// the UTXO map.
+    next_height: u32,
+}
+
+impl<'env, 'utxo> Syncer<'env, 'utxo> {
+    /// Opens both environments' databases and finds where to resume.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a database operation fails or the UTXO map is
+    /// ahead of the index.
+    pub fn open(env: &'env Env, utxo_env: &'utxo Env) -> Result<Self, ResumeError> {
+        let blocks = BlocksDb::open(env)?;
+        let utxo = UtxoDb::open(utxo_env)?;
+        let indexer = Indexer::open(env, UtxoCache::new(utxo))?;
+
+        let tip = {
+            let rtxn = env.read_txn().map_err(IndexError::Lmdb)?;
+            blocks
+                .last(&rtxn)?
+                .map(|(key, value)| (key.height.0, BlockHash::from_byte_array(value.hash)))
+        };
+        let utxo_height = {
+            let rtxn = utxo_env.read_txn().map_err(IndexError::Lmdb)?;
+            utxo.height(&rtxn)?.map(|height| height.0)
+        };
+
+        if utxo_height > tip.map(|(height, _)| height) {
+            return Err(ResumeError::UtxoAhead);
+        }
+
+        Ok(Self {
+            env,
+            utxo_env,
+            utxo,
+            indexer,
+            tip,
+            next_height: utxo_height.map_or(0, |height| height + 1),
+        })
+    }
+
+    /// Returns the part of `chain` that [`Syncer::run`] still needs.
+    ///
+    /// `chain` holds every block hash from genesis up, in order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ResumeError::TipNotOnChain`] if the last indexed block is
+    /// not in `chain`.
+    pub fn missing<'c>(&self, chain: &'c [BlockHash]) -> Result<&'c [BlockHash], ResumeError> {
+        if let Some((height, hash)) = self.tip
+            && chain.get(as_index(height)) != Some(&hash)
+        {
+            return Err(ResumeError::TipNotOnChain { height });
+        }
+
+        Ok(chain.get(as_index(self.next_height)..).unwrap_or_default())
+    }
+
+    /// Indexes every block of `source`, committing each time at least
+    /// `batch_txs` transactions are pending. `on_commit` runs after each
+    /// commit.
+    ///
+    /// `source` must start at the first block [`Syncer::missing`] returned.
+    /// Once `stop` is set, the blocks read so far are committed and this
+    /// returns.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a block cannot be read or indexed, or a database
+    /// operation fails. The batch in progress is then lost: open a new
+    /// `Syncer` to resume from the last commit.
+    pub fn run<S: BlockSource>(
+        mut self,
+        source: &mut S,
+        batch_txs: usize,
+        stop: &AtomicBool,
+        mut on_commit: impl FnMut(Height, &UtxoCache<'utxo>),
+    ) -> Result<(), SyncError<S::Error>> {
+        loop {
+            let mut wtxn = self.env.write_txn().map_err(IndexError::Lmdb)?;
+            let mut utxo_wtxn = self.utxo_env.write_txn().map_err(IndexError::Lmdb)?;
+
+            let mut last = None;
+            let mut txs = 0;
+
+            while txs < batch_txs && !stop.load(Ordering::Relaxed) {
+                let Some(block) = source.next_block().map_err(SyncError::Source)? else {
+                    break;
+                };
+                let height = Height(self.next_height);
+
+                if self.tip.is_some_and(|(tip, _)| height.0 <= tip) {
+                    self.indexer
+                        .replay_block(&block, height, &wtxn, &utxo_wtxn)?;
+                } else {
+                    self.indexer
+                        .index_block(&block, height, &mut wtxn, &utxo_wtxn)?;
+                }
+
+                txs += block.txdata.len();
+                last = Some(height);
+                self.next_height += 1;
+            }
+
+            let Some(height) = last else {
+                return Ok(());
+            };
+
+            self.indexer.flush(&mut wtxn, &mut utxo_wtxn)?;
+            self.utxo.set_height(&mut utxo_wtxn, height)?;
+
+            // The index first: see the module documentation.
+            wtxn.commit().map_err(IndexError::Lmdb)?;
+            utxo_wtxn.commit().map_err(IndexError::Lmdb)?;
+
+            on_commit(height, self.indexer.utxo());
+        }
+    }
+}
+
+fn as_index(height: u32) -> usize {
+    usize::try_from(height).expect("a height fits in usize")
+}

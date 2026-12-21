@@ -15,3 +15,6 @@ pub mod header_sync;
 /// Turns blocks into index rows: `blocks`, `addr_dict`, `links`,
 /// `threads`, and the UTXO map.
 pub mod indexer;
+
+/// Checkpointed, resumable indexing of a block source.
+pub mod sync;
