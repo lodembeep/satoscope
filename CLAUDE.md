@@ -90,3 +90,8 @@ document in the same change.
   `cargo clippy --workspace --all-targets -- -D warnings`,
   `cargo test --workspace`.
 - Update the matching `docs/Phase *.md` in the same change as the code.
+- Commits carry no Claude attribution: no `Co-Authored-By` naming Claude and
+  no session line. Each persona signs its own commits with a trailer such as
+  `Co-Authored-By: The Scribe <scribe@satoscope.invalid>` (docs), in the same
+  form for the others, such as Mr. Meeseeks (code). Decided on 2026-12-21.
+  History is not rewritten.
