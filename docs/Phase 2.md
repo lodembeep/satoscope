@@ -133,6 +133,28 @@ restarts it, and nothing is rolled back: the index keeps the blocks it has,
 including the ones that left the node's chain. That is acceptable for the
 first full sync (#17), but it matters before following the tip on mainnet.
 
+### Peers and verification
+
+Decisions of 2026-12-21:
+
+- **No node of our own.** The project runs none, so a sync reads from
+  public mainnet peers. The only source of peers is the DNS seeds in
+  Bitcoin Core's chainparams, written into the code. There is no `addr`
+  gossip and no other list. The seed operators are mostly Bitcoin Core
+  developers, and that trust is accepted. A local node (regtest, or one
+  given by address) still works as a single peer.
+- **Known, accepted gap: blocks and headers are not verified beyond
+  linking.** A header must continue the previous one (see below), but its
+  proof of work is not checked, and a block is not checked against the
+  merkle root of its header. A peer could therefore send altered
+  transactions under a header that links. This was weighed and declined on
+  purpose, because of the trust above. It is not planned, and nothing
+  should be added for it unasked.
+- **Multi-peer download** and **`indicatif` progress bars** (plain lines
+  when the output is not a terminal) are approved. Both are on the closed
+  list of exceptions in `CLAUDE.md`. This document describes them when the
+  code lands.
+
 ### Additions beyond issue #16
 
 Issue #16 asked for following the tip. The five items below go beyond its
@@ -176,7 +198,8 @@ kind is approved.
     hash of the header before it, starting from the block it asked after.
     If one does not link, it returns `HeaderSyncError::NotOnChain`. This is
     also how a reorg is noticed: the node's headers no longer continue from
-    the last known block. Proof of work is not checked.
+    the last known block. Proof of work is not checked, an accepted gap
+    (see "Peers and verification").
   - Why: without it, a reorg or a bad peer would be read as a chain, and
     blocks that do not continue the index would be indexed on top of it.
   - Where: `sync_headers` and `HeaderSyncError::NotOnChain`, in
@@ -235,7 +258,7 @@ First a run limited to height 10000, then `dump_blocks | wc -l` must
 print 10001. If a peer is slow or drops, another address from `getent
 ahostsv4 seed.bitcoin.sipa.be` can take over with the same directories,
 and the run resumes. Only after that does the full sync run, with no last
-height, against a node of the maintainer's own.
+height, against public peers from the seeds (section 6).
 
 ## 8. Testing
 

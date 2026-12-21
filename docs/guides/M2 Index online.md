@@ -2,7 +2,7 @@
 
 > How-to notes, not decisions. `CLAUDE.md`, `docs/database-schema.md` and the GitHub issues win over this file. `OP_RETURN` is never indexed, and no amounts or balances are ever stored.
 
-Goal of the milestone: read every block from your own node and fill the index tables, in a way that survives a crash and a reorg.
+Goal of the milestone: read every block from the network and fill the index tables, in a way that survives a crash and a reorg.
 
 Order: #6 to #10 get blocks in. #11, #12 and #58 turn them into rows. #13 and #14 make it safe and fast. #17 and #18 prove it on mainnet. Reorgs (#15, #19) wait until after the first full sync.
 
@@ -96,7 +96,7 @@ done < fixtures/regtest.hex
 echo "height $(cli getblockcount), tip $(cli getbestblockhash), P2P on 127.0.0.1:18444"
 ```
 
-**Mainnet node.** Not needed before #17. Start its sync early though: non-pruned, on a disk with at least 1 TB free, plus separate room for our index.
+**Mainnet peers.** Not needed before #17. There is no node of our own: the full sync reads from public peers taken from Bitcoin Core's DNS seeds (see `CLAUDE.md`). Plan a disk for our index.
 
 **Traps**
 
@@ -420,10 +420,10 @@ Not needed for the first full sync. Do it after #17.
 
 **Steps**
 
-1. Wait for the mainnet node to finish syncing. Run the ingester on the same machine, index on an SSD.
+1. Put the index on an SSD. The peers are the public ones from the DNS seeds.
 2. First run to height 10,000 (the last height argument of `index_chain`, see `README.md`). Extrapolate nothing from it except that it works.
 3. Then the full run. Log per 10,000 blocks: time, blocks/s, cache hit rate, index size.
-4. Check: the last `blocks` height equals the node's tip, and 20 random txs match the node (positions, addresses on each side).
+4. Check: the last `blocks` height equals the peers' tip, and 20 random txs match an explorer (positions, addresses on each side).
 
 **Traps**
 

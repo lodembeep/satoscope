@@ -59,11 +59,21 @@ document in the same change.
     (`crates/ingest/src/follow.rs`) and the sixth argument of `index_chain`,
   - the progress events and the lines `index_chain` prints for them
     (`crates/ingest/src/follow.rs`, `crates/ingest/examples/index_chain.rs`),
+  - downloading blocks from several peers at once (`crates/ingest`),
+  - `indicatif` progress bars, which fall back to plain lines when the
+    output is not a terminal (`crates/ingest/examples/index_chain.rs`),
   - `dump_blocks` printing block hashes in explorer order, the reverse of
     the stored bytes (`crates/index/examples/dump_blocks.rs`).
 
   This list is closed. Anything else beyond the issue text needs a decision.
 - Ingest talks P2P through `BlockSource`, never RPC. RPC is for dev scripts.
+- There is no node of our own. Mainnet peers come only from the DNS seeds in
+  Bitcoin Core's chainparams, no `addr` gossip, no other source. Decided on
+  2026-12-21: the seed operators are mostly Bitcoin Core developers, and that
+  trust is accepted.
+- Accepted gap: no merkle root check of blocks and no proof of work check of
+  headers. Declined on purpose on 2026-12-21. Do not add either unasked. See
+  `docs/Phase 2.md`, section 6.
 - Before calling work done:
   `cargo fmt --all -- --check`,
   `cargo clippy --workspace --all-targets -- -D warnings`,
