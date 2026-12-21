@@ -289,6 +289,13 @@ lines, so that a log stays readable: at most one line every 5 seconds for
 the headers and one for the blocks, and one more when a stage ends. The
 other lines are the same in both modes, and are printed above the bar.
 
+The event and the line are not the same thing. `follow` sends `Fetched`
+about every 200 milliseconds while blocks arrive (`PROGRESS_INTERVAL` in
+`follow.rs`), and `Headers` after each reply of the peer, so a bar moves
+smoothly. `index_chain` keeps one line in 5 seconds when it prints lines
+(`LINE_INTERVAL` in `index_chain.rs`), and always prints the last one of a
+stage.
+
 - `Connecting, <n> known peer(s)...`, once at the start.
 - `Connected to <user agent>, its tip is at height <n>`, after each
   handshake that starts a catch-up. With several peers it names the one
