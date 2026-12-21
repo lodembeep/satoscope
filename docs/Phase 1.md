@@ -55,9 +55,19 @@ type each (`headers`, `block`), both read every message by its raw
 header and payload bytes first (magic, command string, and the
 length-prefixed payload as an opaque blob), and only attempt a full
 decode once the command name matches what they are waiting for.
-Anything else is skipped without ever being parsed. This sidesteps the
-decoding limitation entirely, rather than depending on a library fix or
-reimplementing affected message types.
+Anything else is skipped without ever being parsed, with one exception:
+block fetch answers a `ping` with its `pong`, since a peer drops a
+connection whose pings stay unanswered for 20 minutes, and a download can
+last longer than that. This sidesteps the decoding limitation entirely,
+rather than depending on a library fix or reimplementing affected message
+types.
+
+A failed read says what happened. `FetchError` and `HeaderSyncError` turn
+the bare "IO error" of a failed read into one of these, with the same text
+in both: `the peer closed the connection`, `the peer stopped sending` (a
+timeout), `reading from the peer failed: <kind>` for any other I/O error,
+and `could not decode message: <error>` when the bytes were read but are
+wrong.
 
 ## 5. Header sync
 

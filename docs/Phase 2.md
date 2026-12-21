@@ -345,8 +345,10 @@ stage.
   `1/1 peers`.
 - `Peer <address> replaced: <reason>`, one line for each peer that was
   connected and gave up its place. The reason is `too slow`, which is the
-  slow chunk rule (section 6), or the error that made it fail. The lines
-  come with the progress events and are printed above the bar.
+  slow chunk rule (section 6), or the error that made it fail, such as
+  `the peer closed the connection` or `the peer stopped sending` (the
+  wording is in `docs/Phase 1.md`, section 4). The lines come with the
+  progress events and are printed above the bar.
 - `Indexed up to height <h>, UTXO cache hit rate <r>% (<hits> hits, <misses> misses)`,
   after each commit.
 - `Up to date at height <h>`, when the catch-up is done. With a last
