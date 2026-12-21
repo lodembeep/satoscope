@@ -51,31 +51,48 @@ The arguments, in this order, are all optional:
 
 | # | Argument | Default |
 |---|----------|---------|
-| 1 | peer address | `127.0.0.1:18444` |
-| 2 | blocks requested at once (window) | `16` |
+| 1 | peer address, or `seeds` (mainnet only) | `127.0.0.1:18444` |
+| 2 | blocks requested at once (window), ignored with `seeds` | `16` |
 | 3 | main db directory | `./satoscope-db` |
 | 4 | UTXO db directory | `./satoscope-utxo-db` |
 | 5 | network (`bitcoin` for mainnet) | `regtest` |
 | 6 | last height to index | none, follow the tip |
 
-To pass one, pass the ones before it. Ctrl+C commits what is done and
+To pass one, pass the ones before it: with `seeds`, the window is not used,
+but it still has to be there for the later arguments to take their place.
+Ctrl+C commits what is done and
 exits. Running it again with the same two directories resumes. After
 resetting the regtest chain, delete both directories first.
 
 ### Test sync on mainnet
+
+There is no node of our own to sync from. With `seeds` as the address, the
+run finds public mainnet peers through the DNS seeds of Bitcoin Core and
+downloads blocks from up to 16 of them at once, replacing the ones that
+fail, are pruned or are slow. It only works on `bitcoin`.
 
 Use `--release`. Start with the first 10,000 blocks, so that a problem
 shows up in minutes and not days. With a last height, the run stops
 there and does not follow the tip:
 
 ```
-cargo run --release -p ingest --example index_chain -- <peer-ip>:8333 16 ./satoscope-db ./satoscope-utxo-db bitcoin 10000 2>&1 | tee run.log
+cargo run --release -p ingest --example index_chain -- seeds 128 ./satoscope-db ./satoscope-utxo-db bitcoin 10000
 ```
 
-The progress lines go to stderr, so `2>&1 | tee run.log` shows them and
-keeps them in `run.log`. They are described in `docs/Phase 2.md`,
-section 7. Before blocks appear, the run downloads every header the peer
-has (close to a million on mainnet), which took about 75 seconds in the
+The `128` is the window, which `seeds` ignores. To keep a log, pipe it:
+
+```
+cargo run --release -p ingest --example index_chain -- seeds 128 ./satoscope-db ./satoscope-utxo-db bitcoin 10000 2>&1 | tee run.log
+```
+
+On a terminal the run draws progress bars, one for the headers and one for
+the blocks, with the speed and the time left. When the output is piped it
+prints plain lines instead, about one every 5 seconds, so `run.log` stays
+readable. The progress goes to stderr, hence `2>&1`. The time left is
+optimistic: early blocks are tiny and later ones are not, so the speed
+drops and the real time is longer. The lines and the bars are described in
+`docs/Phase 2.md`, section 7. Before blocks appear, the run downloads every
+header (close to a million on mainnet), which took about 75 seconds in the
 first run.
 
 Check how far it got. Heights 0 to 10000 are 10,001 rows:
@@ -84,13 +101,10 @@ Check how far it got. Heights 0 to 10000 are 10,001 rows:
 cargo run -p index --example dump_blocks -- ./satoscope-db | wc -l
 ```
 
-If a peer is slow or drops the connection, take another one from the
-seeds and run the same command again with the same two directories. It
-resumes where the last commit was:
-
-```
-getent ahostsv4 seed.bitcoin.sipa.be
-```
+Peers that are slow or gone are replaced by the run itself. If it stops
+anyway, run the same command again with the same two directories. It
+resumes where the last commit was. A single address still works, such as
+`<peer-ip>:8333`, with the window used as before.
 
 Raise the last height, or leave it out to sync to the tip and then follow
 it. A reorg at the tip stops the run until rollback exists (#15).

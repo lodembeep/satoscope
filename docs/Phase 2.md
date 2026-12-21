@@ -118,8 +118,9 @@ catch-up stops at height `n`, or at the node's tip if that is lower, and
 follows the tip. Height 0 is the genesis block, so `Some(n)` leaves `n + 1`
 rows in `blocks`. A later run with a higher limit, or none, resumes.
 
-- **Lost connection:** retried every second, then caught up. Only the first
-  connection has to succeed.
+- **Lost connection:** retried every second, then caught up. With a single
+  peer, the first connection has to succeed. With several, a failure at
+  any time moves on to the next peer (see "Several peers").
 - **Reorg:** if the node's headers do not continue from the last known
   block, following stops with an error and the index is left as it was.
   Rolling back is issue #15.
@@ -152,8 +153,53 @@ Decisions of 2026-12-21:
   should be added for it unasked.
 - **Multi-peer download** and **`indicatif` progress bars** (plain lines
   when the output is not a terminal) are approved. Both are on the closed
-  list of exceptions in `CLAUDE.md`. This document describes them when the
-  code lands.
+  list of exceptions in `CLAUDE.md`, and are described below and in
+  section 7.
+
+### Several peers
+
+`Config::peers` holds the addresses to use. With one, the sync is as
+before: one connection, with `Config::window` block requests in flight.
+With several, `follow` downloads blocks from many at once. The code is in
+`crates/ingest/src/peers.rs`, `multi_fetch.rs` and `follow.rs`.
+
+- **Finding peers.** `peers::from_dns_seeds` asks the seven mainnet DNS
+  seeds of Bitcoin Core v32.1 (`src/kernel/chainparams.cpp`, listed in
+  `peers.rs`) for addresses, port 8333. It takes them in turn from each
+  seed, so that no seed supplies all the first peers, and drops duplicates.
+  A seed that does not answer is skipped. If none answers, `index_chain`
+  stops with an error. There is no other source. `index_chain` uses it when
+  its address is `seeds`, on mainnet only.
+- **Chunks.** `multi_fetch::MultiPeerSource` cuts the blocks to fetch into
+  chunks of 16 consecutive ones, like Bitcoin Core's limit per peer. Up to
+  16 workers run at once, each with one peer and one chunk at a time. Only
+  32 chunks (512 blocks, about 1 GB of the largest ones) are handed out
+  ahead of the next block the indexer needs, so memory stays bounded. The
+  source returns the blocks in order, so the indexer does not change.
+- **A peer is replaced when:**
+  - it fails in any way: it does not connect, the handshake or a read
+    fails, or it sends something wrong. Connecting gives up after 5 seconds
+    (`CONNECT_TIMEOUT` in `handshake.rs`, for every connection, single peer
+    included), since many public peers are unreachable;
+  - it lacks old blocks: right after the handshake, a peer that does not
+    announce `NODE_NETWORK` (a pruned node) is dropped;
+  - it stalls: if the chunk the indexer needs is still not done after 3
+    seconds, a free worker downloads it as well, and the peer that loses
+    that race is replaced. This keeps a slow peer from holding up the
+    others.
+
+  A replaced peer goes to the back of the list and is tried again once all
+  the others were. A worker waits half a second between peers.
+- **No peer works:** if no new chunk arrives for 2 minutes, the download
+  fails. `follow` treats that as a lost connection, waits a second and
+  catches up again.
+- **Headers and announcements** come from one peer at a time. If it fails
+  to connect, drops, or sends unusable headers, the next peer in the list
+  takes over after the usual second. `NotOnChain` is not a failure of the
+  peer, it is a reorg, and still stops following (see "Reorgs at the tip").
+- **Stopping:** Ctrl+C cuts every connection and commits what is indexed.
+- **`window`** is used only with a single peer. With several, chunks are
+  fixed at 16 blocks, and the argument is ignored.
 
 ### Additions beyond issue #16
 
@@ -167,7 +213,8 @@ kind is approved.
   - What: when the listening connection or a catch-up fails in a way that
     connecting again can fix, `follow` reports `Event::Retrying`, drops the
     listener, waits one second and connects again. Only the first
-    connection has to succeed. Errors from the databases, from resuming and
+    connection has to succeed, with a single peer. With several peers, the
+    next one is used. Errors from the databases, from resuming and
     from indexing a bad block are never retried.
   - Why: a node restarts, or a socket dies, and the follower must carry on
     without a person.
@@ -186,11 +233,12 @@ kind is approved.
     timeout. It covers the handshake, header sync and block fetching over
     that stream. A timeout is an I/O error. In `follow` it is retried like
     any lost connection. It is the same 30 seconds of silence that section 5
-    mentions.
+    mentions. Making the connection gives up after 5 seconds.
   - Why: a node that accepts the connection and then says nothing would
     block a blocking read for ever, including the one that must be cut on
     Ctrl+C.
-  - Where: `READ_TIMEOUT` and `connect` in `crates/ingest/src/handshake.rs`.
+  - Where: `READ_TIMEOUT`, `CONNECT_TIMEOUT` and `connect` in
+    `crates/ingest/src/handshake.rs`.
     The listener switches to non-blocking reads after the handshake, so
     only the 5 minute limit applies to it from then on.
 - **Header chain validation.**
@@ -215,35 +263,75 @@ kind is approved.
 
 ## 7. Dev tools
 
-`crates/ingest/examples/index_chain.rs` indexes a live node's chain, then
-follows the tip. Ctrl+C commits and exits, and running it again resumes.
-`crates/index/examples/dump_blocks.rs` and `dump_links.rs` print the
-`blocks` and `links` rows. The commands, and how to run a test sync on
-mainnet, are in `README.md`.
+`crates/ingest/examples/index_chain.rs` indexes a chain from a node or from
+public peers, then follows the tip. Ctrl+C commits and exits, and running it
+again resumes. `crates/index/examples/dump_blocks.rs` and `dump_links.rs`
+print the `blocks` and `links` rows. The commands, and how to run a test
+sync on mainnet, are in `README.md`.
 
 **Arguments of `index_chain`,** in order, each optional: peer address
-(`127.0.0.1:18444`), window (`16`), main db directory (`./satoscope-db`),
-UTXO db directory (`./satoscope-utxo-db`), network (`regtest`, mainnet is
-`bitcoin`) and last height (none). A later argument needs the ones before
-it. The last height maps to `Config::last_height` (section 6).
+(`127.0.0.1:18444`) or `seeds`, window (`16`), main db directory
+(`./satoscope-db`), UTXO db directory (`./satoscope-utxo-db`), network
+(`regtest`, mainnet is `bitcoin`) and last height (none). A later argument
+needs the ones before it. The last height maps to `Config::last_height`
+(section 6).
 
-**Progress lines** come from `follow` as events, and `index_chain` prints
-them to stderr, in this order:
+`seeds` as the address finds public peers through the DNS seeds and
+downloads from many of them (section 6, "Several peers"). It works on
+`bitcoin` only. The window is ignored then, but it still has to be there to
+give the later arguments their position: `seeds 128 ./db ./utxo bitcoin
+10000`.
 
-- `Connecting to <addr>...`, once at the start.
+**Progress** comes from `follow` as events, and `index_chain` shows it on
+stderr. On a terminal (stdout is one and stderr can draw) it draws
+`indicatif` bars. Anywhere else, such as `| tee run.log`, it prints plain
+lines, so that a log stays readable: at most one line every 5 seconds for
+the headers and one for the blocks, and one more when a stage ends. The
+other lines are the same in both modes, and are printed above the bar.
+
+- `Connecting, <n> known peer(s)...`, once at the start.
 - `Connected to <user agent>, its tip is at height <n>`, after each
-  handshake that starts a catch-up. The height is what the node says.
-- `Headers: <height> of <target>`, every 50,000 headers and once at the
-  end. On mainnet this phase took about 75 seconds in the first run, and
-  nothing is stored yet, so stopping with Ctrl+C then is safe.
-- `Blocks: fetched up to height <h>, <n> blocks/s, <x.y> MB/s`, about every
-  5 seconds while blocks arrive. The speed averages the whole catch-up,
-  from the first block asked for.
+  handshake that starts a catch-up. With several peers it names the one
+  serving the headers. The height is what that peer says.
+- **Headers**, until the target is reached. On mainnet this phase took
+  about 75 seconds in the first run, and nothing is stored yet, so stopping
+  with Ctrl+C then is safe.
+- **Blocks**, from the first block to fetch up to the target. The speed is
+  that of the whole run so far, with the megabytes per second of the data
+  received.
 - `Indexed up to height <h>, UTXO cache hit rate <r>% (<hits> hits, <misses> misses)`,
   after each commit.
 - `Up to date at height <h>`, when the catch-up is done. With a last
-  height, `<h>` is that limit or the node's tip if lower.
-- `<error>, retrying`, when the connection is lost (section 6).
+  height, `<h>` is that limit or the tip if lower.
+- `<error>, retrying`, when a connection is lost (section 6).
+
+Both modes count from where this run began, so a resumed sync does not
+count the blocks it already had. The numbers below are only an example of
+the format. On a terminal, the bar for the current stage is redrawn in
+place and removed when the stage ends:
+
+```
+Headers [=========================>              ] 640,000/981,234 8,102/s 00:00:42 left
+Blocks [=====>                                   ] 1,520/10,000 410/s 0.9 MB/s 00:00:20 left
+```
+
+In a log, the same stages are plain lines:
+
+```
+Connecting, 140 known peer(s)...
+Connected to /Satoshi:30.0.0/, its tip is at height 981234
+Headers: 52000 of 981234, 8100/s 00:01:54 left
+Headers: 981234 of 981234, 8102/s 00:00:00 left
+Blocks: 1520 of 10000, 410/s 0.9 MB/s 00:00:20 left
+Indexed up to height 1800, UTXO cache hit rate 61% (1200 hits, 760 misses)
+Up to date at height 10000
+```
+
+**The time left is optimistic.** It extends the average speed since the
+start of the stage to the blocks that remain. Early blocks are nearly
+empty and later ones are full, so blocks per second falls as the chain
+grows, and the real time left is longer than shown. Use it as a lower
+bound. The same holds, less strongly, for headers.
 
 `dump_blocks` prints each block hash in explorer order, so it can be pasted
 into an explorer. The database keeps the raw digest, as the schema says,
@@ -253,12 +341,12 @@ explorer's hash that starts with them.
 The two paths printed at the end, `Main env at` and `UTXO env at`, go to
 stdout. That is why a log needs `2>&1 | tee run.log`.
 
-**Test plan for the first mainnet sync (#17).** The syncs are run by hand.
-First a run limited to height 10000, then `dump_blocks | wc -l` must
-print 10001. If a peer is slow or drops, another address from `getent
-ahostsv4 seed.bitcoin.sipa.be` can take over with the same directories,
-and the run resumes. Only after that does the full sync run, with no last
-height, against public peers from the seeds (section 6).
+**Test plan for the first mainnet sync (#17).** The syncs are run by hand,
+with `seeds`. First a run limited to height 10000, then `dump_blocks | wc
+-l` must print 10001. Running it again with the same directories resumes.
+Peers that are slow, pruned or gone are replaced by the run itself, so a
+different address is not needed. Only after that does the full sync run,
+with no last height.
 
 ## 8. Testing
 
@@ -278,5 +366,11 @@ block stops every stage and keeps the earlier commits.
 `crates/ingest/tests/follow.rs` follows a small fake node: new blocks must
 be indexed within a second, a dropped connection is made again, a reorg
 stops with an error, and a last height ends the run at that height, or at
-the tip if it is lower. A unit test in `crates/ingest/src/follow.rs`
-checks the block counts and heights in the `Fetched` progress events.
+the tip if it is lower, and several peers are followed past the bad ones.
+A unit test in `crates/ingest/src/follow.rs` checks the block counts and
+heights in the `Fetched` progress events.
+
+`crates/ingest/tests/multi_fetch.rs` downloads from several fake nodes, some
+of them bad: blocks come out in order and every peer helps, bad peers are
+replaced, a mute peer does not hold up the others, closing wakes up the
+reader, and an empty list of blocks is the end.

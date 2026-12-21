@@ -59,7 +59,9 @@ document in the same change.
     (`crates/ingest/src/follow.rs`) and the sixth argument of `index_chain`,
   - the progress events and the lines `index_chain` prints for them
     (`crates/ingest/src/follow.rs`, `crates/ingest/examples/index_chain.rs`),
-  - downloading blocks from several peers at once (`crates/ingest`),
+  - downloading blocks from several peers at once, with its peer rules and
+    the 5 second connection limit (`crates/ingest/src/multi_fetch.rs`,
+    `peers.rs`, `follow.rs` and `handshake.rs`),
   - `indicatif` progress bars, which fall back to plain lines when the
     output is not a terminal (`crates/ingest/examples/index_chain.rs`),
   - `dump_blocks` printing block hashes in explorer order, the reverse of
