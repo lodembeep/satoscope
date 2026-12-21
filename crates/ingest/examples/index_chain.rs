@@ -12,6 +12,9 @@ use anyhow::Context;
 use bitcoin::Network;
 use ingest::follow::{Config, Event, follow};
 
+/// Headers between two progress lines.
+const HEADERS_PER_LINE: usize = 50_000;
+
 /// Transactions indexed per commit.
 const BATCH_TXS: usize = 200_000;
 
@@ -76,20 +79,50 @@ async fn main() -> anyhow::Result<()> {
         }
     };
 
-    follow(config, main_env, utxo_env, ctrl_c, |event| match event {
+    eprintln!("Connecting to {addr}...");
+    let mut next_headers_line = 0;
+
+    follow(config, main_env, utxo_env, ctrl_c, move |event| match event {
+        Event::Connected { user_agent, height } => {
+            eprintln!("Connected to {user_agent}, its tip is at height {height}");
+            next_headers_line = 0;
+        }
+        Event::Headers { height, target } => {
+            let done = i32::try_from(height).is_ok_and(|height| height >= target);
+
+            if done || height >= next_headers_line {
+                eprintln!("Headers: {height} of {target}");
+                next_headers_line = height + HEADERS_PER_LINE;
+            }
+        }
+        Event::Fetched {
+            height,
+            blocks,
+            bytes,
+            elapsed,
+        } => {
+            let millis = elapsed.as_millis().max(1);
+            let blocks_per_second = blocks as u128 * 1000 / millis;
+            let kb_per_second = bytes as u128 / millis;
+            eprintln!(
+                "Blocks: fetched up to height {height}, {blocks_per_second} blocks/s, {}.{} MB/s",
+                kb_per_second / 1000,
+                kb_per_second % 1000 / 100
+            );
+        }
         Event::Committed {
             height,
             hits,
             misses,
         } => {
             let rate = (hits * 100).checked_div(hits + misses).unwrap_or(0);
-            println!(
+            eprintln!(
                 "Indexed up to height {}, UTXO cache hit rate {rate}% ({hits} hits, {misses} misses)",
                 height.0
             );
         }
-        Event::UpToDate { height } => println!("Up to date at height {height}"),
-        Event::Retrying(error) => println!("{error}, retrying"),
+        Event::UpToDate { height } => eprintln!("Up to date at height {height}"),
+        Event::Retrying(error) => eprintln!("{error}, retrying"),
     })
     .await
     .context("following the node")?;

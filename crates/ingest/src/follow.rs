@@ -7,13 +7,13 @@
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use bitcoin::BlockHash;
 use bitcoin::consensus::encode::{deserialize_partial, serialize};
 use bitcoin::p2p::Magic;
 use bitcoin::p2p::message::{NetworkMessage, RawNetworkMessage};
 use bitcoin::p2p::message_blockdata::Inventory;
+use bitcoin::{Block, BlockHash};
 use codec::primitives::Height;
 use heed::Env;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -21,6 +21,7 @@ use tokio::sync::Notify;
 use tokio::task::{JoinSet, spawn_blocking};
 use tokio::time::{sleep, timeout};
 
+use crate::block_source::BlockSource;
 use crate::fetch::{FetchError, P2pBlockSource};
 use crate::handshake::{self, HandshakeError};
 use crate::header_sync::{HeaderSyncError, sync_headers};
@@ -32,6 +33,9 @@ const RETRY_DELAY: Duration = Duration::from_secs(1);
 /// Bitcoin Core pings every 2 minutes, so a longer silence means that the
 /// connection is dead.
 const SILENCE_LIMIT: Duration = Duration::from_mins(5);
+
+/// Time between two [`Event::Fetched`].
+const PROGRESS_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Magic, command, payload length and checksum.
 const MESSAGE_HEADER_SIZE: usize = 24;
@@ -77,6 +81,34 @@ impl FollowError {
 /// Something worth telling the user.
 #[derive(Debug)]
 pub enum Event<'a> {
+    /// Connected to the node, to catch up with it.
+    Connected {
+        /// What the node calls itself.
+        user_agent: &'a str,
+        /// Height of the node's tip, as it says.
+        height: i32,
+    },
+
+    /// More headers arrived.
+    Headers {
+        /// Height of the last one.
+        height: usize,
+        /// Height of the node's tip, as it says.
+        target: i32,
+    },
+
+    /// Blocks are arriving. Sent every few seconds.
+    Fetched {
+        /// Height of the last block received.
+        height: usize,
+        /// Blocks received during this catch-up.
+        blocks: usize,
+        /// Their total size in bytes.
+        bytes: usize,
+        /// Time since the first one was asked for.
+        elapsed: Duration,
+    },
+
     /// Blocks were committed.
     Committed {
         /// Height of the last one.
@@ -213,7 +245,7 @@ struct Follower<F> {
     on_event: F,
 }
 
-impl<F: FnMut(Event<'_>)> Follower<F> {
+impl<F: FnMut(Event<'_>) + Send> Follower<F> {
     /// Indexes every block the node has and the index does not.
     fn catch_up(&mut self) -> Result<(), FollowError> {
         match self.try_catch_up() {
@@ -227,11 +259,21 @@ impl<F: FnMut(Event<'_>)> Follower<F> {
         let Config { addr, magic, .. } = self.config;
         let syncer = Syncer::open(&self.env, &self.utxo_env)?;
 
-        let (mut stream, _version) = handshake::connect(addr, magic)?;
+        let (mut stream, version) = handshake::connect(addr, magic)?;
         self.stop.cut_on_stop(stream.try_clone()?);
+        (self.on_event)(Event::Connected {
+            user_agent: &version.user_agent,
+            height: version.start_height,
+        });
 
         if let Some(&tip) = self.hashes.last() {
-            let new = sync_headers(&mut stream, magic, tip)?;
+            let known = self.hashes.len() - 1;
+            let new = sync_headers(&mut stream, magic, tip, |count| {
+                (self.on_event)(Event::Headers {
+                    height: known + count - 1,
+                    target: version.start_height,
+                });
+            })?;
             self.hashes.extend(&new[1..]);
         }
 
@@ -240,14 +282,29 @@ impl<F: FnMut(Event<'_>)> Follower<F> {
 
         let mut missing = syncer.missing(&self.hashes)?.to_vec();
         missing.truncate(missing.len().saturating_sub(tip - last));
-        let mut source = P2pBlockSource::new(&mut stream, magic, missing, self.config.window);
+        // Fetching and committing report from two different threads.
+        let on_event = Mutex::new(&mut self.on_event);
+        let send = |event: Event<'_>| {
+            (on_event.lock().unwrap_or_else(PoisonError::into_inner))(event);
+        };
+
+        let start = Instant::now();
+        let mut source = Progress {
+            first_height: last + 1 - missing.len(),
+            source: P2pBlockSource::new(&mut stream, magic, missing, self.config.window),
+            blocks: 0,
+            bytes: 0,
+            start,
+            last_event: start,
+            on_event: send,
+        };
 
         syncer.run(
             &mut source,
             self.config.batch_txs,
             &self.stop.flag,
             |height, utxo| {
-                (self.on_event)(Event::Committed {
+                send(Event::Committed {
                     height,
                     hits: utxo.hits(),
                     misses: utxo.misses(),
@@ -260,6 +317,45 @@ impl<F: FnMut(Event<'_>)> Follower<F> {
         }
 
         Ok(())
+    }
+}
+
+/// Reports how fast blocks arrive from `source`.
+struct Progress<S, F> {
+    source: S,
+
+    /// Height of the first block of `source`.
+    first_height: usize,
+
+    blocks: usize,
+    bytes: usize,
+    start: Instant,
+    last_event: Instant,
+    on_event: F,
+}
+
+impl<S: BlockSource, F: FnMut(Event<'_>)> BlockSource for Progress<S, F> {
+    type Error = S::Error;
+
+    fn next_block(&mut self) -> Result<Option<Block>, Self::Error> {
+        let Some(block) = self.source.next_block()? else {
+            return Ok(None);
+        };
+
+        self.blocks += 1;
+        self.bytes += block.total_size();
+
+        if self.last_event.elapsed() >= PROGRESS_INTERVAL {
+            self.last_event = Instant::now();
+            (self.on_event)(Event::Fetched {
+                height: self.first_height + self.blocks - 1,
+                blocks: self.blocks,
+                bytes: self.bytes,
+                elapsed: self.start.elapsed(),
+            });
+        }
+
+        Ok(Some(block))
     }
 }
 
@@ -390,4 +486,63 @@ async fn listen(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use bitcoin::Network;
+    use bitcoin::constants::genesis_block;
+
+    use super::*;
+
+    struct Blocks(usize);
+
+    impl BlockSource for Blocks {
+        type Error = std::convert::Infallible;
+
+        fn next_block(&mut self) -> Result<Option<Block>, Self::Error> {
+            if self.0 == 0 {
+                return Ok(None);
+            }
+
+            self.0 -= 1;
+            Ok(Some(genesis_block(Network::Regtest)))
+        }
+    }
+
+    #[test]
+    fn progress_counts_blocks_from_the_first_height() {
+        let mut events = Vec::new();
+        let long_ago = Instant::now()
+            .checked_sub(PROGRESS_INTERVAL)
+            .expect("the machine has been up for a few seconds");
+        let mut source = Progress {
+            source: Blocks(3),
+            first_height: 100,
+            blocks: 0,
+            bytes: 0,
+            start: long_ago,
+            last_event: long_ago,
+            on_event: |event: Event<'_>| {
+                if let Event::Fetched {
+                    height,
+                    blocks,
+                    bytes,
+                    ..
+                } = event
+                {
+                    events.push((height, blocks, bytes));
+                }
+            },
+        };
+
+        source.next_block().unwrap();
+        source.next_block().unwrap();
+        source.last_event = long_ago;
+        source.next_block().unwrap();
+        assert!(source.next_block().unwrap().is_none());
+
+        let size = genesis_block(Network::Regtest).total_size();
+        assert_eq!(events, [(100, 1, size), (102, 3, 3 * size)]);
+    }
 }

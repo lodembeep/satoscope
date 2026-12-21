@@ -84,6 +84,8 @@ fn recv_headers<R: io::Read>(reader: &mut R) -> Result<Vec<Header>, HeaderSyncEr
 /// Returns the hashes in chain order, `start` included. If `start` is the
 /// genesis block, a hash's position is its height.
 ///
+/// `on_progress` gets the number of hashes known so far after each reply.
+///
 /// # Errors
 ///
 /// Returns [`HeaderSyncError`] if the stream fails, a message cannot be
@@ -92,6 +94,7 @@ pub fn sync_headers<S: io::Read + io::Write>(
     stream: &mut S,
     magic: Magic,
     start: BlockHash,
+    mut on_progress: impl FnMut(usize),
 ) -> Result<Vec<BlockHash>, HeaderSyncError> {
     let mut hashes = vec![start];
     let mut tip = start;
@@ -114,5 +117,7 @@ pub fn sync_headers<S: io::Read + io::Write>(
             tip = header.block_hash();
             hashes.push(tip);
         }
+
+        on_progress(hashes.len());
     }
 }

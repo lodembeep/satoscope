@@ -55,7 +55,9 @@ fn sync_headers_returns_every_hash_in_chain_order() {
 
     let peer = thread::spawn(move || play_peer(theirs, magic, genesis, headers));
 
-    let hashes = sync_headers(&mut ours, magic, genesis).unwrap();
+    let mut progress = Vec::new();
+    let hashes = sync_headers(&mut ours, magic, genesis, |count| progress.push(count)).unwrap();
+    assert_eq!(progress.last(), Some(&hashes.len()));
     peer.join().unwrap();
 
     assert_eq!(hashes, expected);
@@ -71,7 +73,7 @@ fn sync_headers_matches_the_node_on_regtest() {
     let (mut stream, version) =
         ingest::handshake::connect("127.0.0.1:18444".parse().unwrap(), magic).unwrap();
 
-    let hashes = sync_headers(&mut stream, magic, genesis).unwrap();
+    let hashes = sync_headers(&mut stream, magic, genesis, |_| {}).unwrap();
 
     // The peer reported its own best height during the handshake; if we
     // synced everything, we should land on exactly that height.
