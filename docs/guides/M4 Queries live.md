@@ -94,7 +94,7 @@ pub fn lifeline<'t>(
 
 ## #34 Values on demand with LRU
 
-**Why.** The index stores no amounts. When you need one, fetch the block from the node and read it there.
+**Why.** The index stores no amounts. When you need one, fetch the block from a public peer and read it there.
 
 **Steps**
 

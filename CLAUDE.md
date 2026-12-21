@@ -1,7 +1,7 @@
 # Satoscope
 
-Bitcoin indexer and map, in Rust. It reads blocks from a node over raw P2P
-and stores which addresses exist and which transactions link them.
+Bitcoin indexer and map, in Rust. It reads blocks from public peers over raw
+P2P and stores which addresses exist and which transactions link them.
 
 ## Hard rules
 
@@ -14,6 +14,15 @@ Settled decisions. Do not reopen them, ask about them, or plan around them.
   sync UTXO map, not in rollups, not in undo records. If a feature needs an
   amount, it reads the block on demand and keeps only its result.
   A balance index may come later as an optional toggle. Do not prepare for it.
+- **No full node.** Satoscope never requires or suggests running a Bitcoin
+  node. It syncs from public peers via the chainparams DNS seeds, and
+  `seeds` is the only sync path. A single peer address exists only as a
+  debugging option. The one node in the repository is the throwaway regtest
+  fixture for dev tests (`docker-compose.yml`), and docs mention it only
+  under "Dev tests (regtest fixture)". Decided on 2026-12-21: the project
+  has no node and does not want one. Never write "your node",
+  "own node", "run bitcoind" or "pass your node's IP" in code, docs or
+  replies.
 
 ## Which document wins
 
@@ -68,11 +77,11 @@ document in the same change.
     the stored bytes (`crates/index/examples/dump_blocks.rs`).
 
   This list is closed. Anything else beyond the issue text needs a decision.
-- Ingest talks P2P through `BlockSource`, never RPC. RPC is for dev scripts.
-- There is no node of our own. Mainnet peers come only from the DNS seeds in
-  Bitcoin Core's chainparams, no `addr` gossip, no other source. Decided on
-  2026-12-21: the seed operators are mostly Bitcoin Core developers, and that
-  trust is accepted.
+- Ingest talks P2P through `BlockSource`, never RPC. RPC is only for the
+  regtest dev scripts.
+- Mainnet peers come only from the DNS seeds in Bitcoin Core's chainparams,
+  no `addr` gossip, no other source. The seed operators are mostly Bitcoin
+  Core developers, and that trust is accepted.
 - Accepted gap: no merkle root check of blocks and no proof of work check of
   headers. Declined on purpose on 2026-12-21. Do not add either unasked. See
   `docs/Phase 2.md`, section 6.

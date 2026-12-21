@@ -1,79 +1,26 @@
 # satoscope
 
+Bitcoin indexer and map, in Rust. It reads blocks from public Bitcoin peers
+and stores which addresses exist and which transactions link them.
+
+**You do not need a Bitcoin node, and nothing here asks you to run one.**
+Satoscope syncs from public peers, found through the DNS seeds of Bitcoin
+Core.
+
 Deps :
 
 rustup component add clippy rustfmt
 
-## Regtest
+## Sync mainnet
 
-`docker compose up -d bitcoind` starts a regtest node.
+With `seeds` as the address, `index_chain` finds public mainnet peers
+through the DNS seeds of Bitcoin Core and downloads blocks from up to 16 of
+them at once, replacing the ones that fail, are pruned or are slow. It only
+works on `bitcoin`. Use `--release`.
 
-`./scripts/mine.sh` runs `bitcoin-cli generatetoaddress` inside that same
-container (prompts for how many blocks, default 101). It doesn't start or
-manage the node itself.
-
-`docker compose down` tears the node down.
-
-Some `ingest` tests need that live node (e.g. the real P2P handshake) and
-are marked `#[ignore]`. With `bitcoind` up, run them too with:
-
-```
-cargo test -p ingest -- --include-ignored
-```
-
-## Dev tools
-
-With `bitcoind` up, connect to it and print what it says about itself (user
-agent, protocol version, start height). The address is optional, default
-`127.0.0.1:18444`, and the magic is regtest:
-
-```
-cargo run -p ingest --example handshake -- 127.0.0.1:18444
-```
-
-With `bitcoind` up, sync headers and fetch the whole chain, logging
-throughput. Nothing is stored:
-
-```
-cargo run -p ingest --example fetch -- 127.0.0.1:18444 16
-```
-
-`addr` and `window` are optional (defaults: `127.0.0.1:18444`, `16`).
-
-With `bitcoind` up, index the whole chain, logging the UTXO cache hit
-rate, then keep indexing new blocks as they come:
-
-```
-cargo run -p ingest --example index_chain -- 127.0.0.1:18444 16 ./satoscope-db ./satoscope-utxo-db regtest
-```
-
-The arguments, in this order, are all optional:
-
-| # | Argument | Default |
-|---|----------|---------|
-| 1 | peer address, or `seeds` (mainnet only) | `127.0.0.1:18444` |
-| 2 | blocks requested at once (window), ignored with `seeds` | `16` |
-| 3 | main db directory | `./satoscope-db` |
-| 4 | UTXO db directory | `./satoscope-utxo-db` |
-| 5 | network (`bitcoin` for mainnet) | `regtest` |
-| 6 | last height to index | none, follow the tip |
-
-To pass one, pass the ones before it: with `seeds`, the window is not used,
-but it still has to be there for the later arguments to take their place.
-Ctrl+C commits what is done and
-exits. Running it again with the same two directories resumes. After
-resetting the regtest chain, delete both directories first.
-
-### Test sync on mainnet
-
-There is no node of our own to sync from. With `seeds` as the address, the
-run finds public mainnet peers through the DNS seeds of Bitcoin Core and
-downloads blocks from up to 16 of them at once, replacing the ones that
-fail, are pruned or are slow. It only works on `bitcoin`.
-
-Use `--release`. Start with the first 10,000 blocks, so that a problem
-shows up in minutes and not days. With a last height, the run stops
-there and does not follow the tip:
+Start with the first 10,000 blocks, so that a problem shows up in minutes
+and not days. With a last height, the run stops there and does not follow
+the tip:
 
 ```
 cargo run --release -p ingest --example index_chain -- seeds 128 ./satoscope-db ./satoscope-utxo-db bitcoin 10000
@@ -83,6 +30,13 @@ The `128` is the window, which `seeds` ignores. To keep a log, pipe it:
 
 ```
 cargo run --release -p ingest --example index_chain -- seeds 128 ./satoscope-db ./satoscope-utxo-db bitcoin 10000 2>&1 | tee run.log
+```
+
+The full sync is the same command without the last height. It indexes to
+the tip, then keeps indexing new blocks as they come:
+
+```
+cargo run --release -p ingest --example index_chain -- seeds 128 ./satoscope-db ./satoscope-utxo-db bitcoin
 ```
 
 On a terminal the run draws progress bars, one for the headers and one for
@@ -95,27 +49,35 @@ drops and the real time is longer. The lines and the bars are described in
 header (close to a million on mainnet), which took about 75 seconds in the
 first run.
 
-Check how far it got. Heights 0 to 10000 are 10,001 rows:
+Check how far a limited run got. Heights 0 to 10000 are 10,001 rows:
 
 ```
 cargo run -p index --example dump_blocks -- ./satoscope-db | wc -l
 ```
 
-Peers that are slow or gone are replaced by the run itself. If it stops
-anyway, run the same command again with the same two directories. It
-resumes where the last commit was. A single address still works, such as
-`<peer-ip>:8333`, with the window used as before.
+Ctrl+C commits what is done and exits. Peers that are slow or gone are
+replaced by the run itself. If it stops anyway, run the same command again
+with the same two directories. It resumes where the last commit was. A
+reorg at the tip stops the run until rollback exists (#15).
 
-Raise the last height, or leave it out to sync to the tip and then follow
-it. A reorg at the tip stops the run until rollback exists (#15).
+### Arguments of `index_chain`
 
-Connect to a real mainnet peer, then print the command name and payload
-size of every message it sends, for 90 seconds. It is a quick experiment,
-not tied to an issue, and nothing is stored. The address is required:
+In this order, all optional:
 
-```
-cargo run -p ingest --example sniff -- <peer-ip>:8333
-```
+| # | Argument | Default |
+|---|----------|---------|
+| 1 | `seeds` (always use it), or one peer address, for debugging only | `127.0.0.1:18444`, the regtest fixture below |
+| 2 | blocks requested at once (window), ignored with `seeds` | `16` |
+| 3 | main db directory | `./satoscope-db` |
+| 4 | UTXO db directory | `./satoscope-utxo-db` |
+| 5 | network (`bitcoin` for mainnet) | `regtest` |
+| 6 | last height to index | none, follow the tip |
+
+To pass one, pass the ones before it: with `seeds`, the window is not used,
+but it still has to be there for the later arguments to take their place.
+So always pass `seeds` and `bitcoin`, as in the commands above.
+
+## Inspect the index
 
 Print the `blocks` or the `links` rows. Both take one argument, the main
 db directory (the same one as argument 3 of `index_chain`):
@@ -128,3 +90,62 @@ cargo run -p index --example dump_links -- ./satoscope-db
 `dump_blocks` prints each block hash in the order block explorers use, so
 it can be pasted into one. The database stores the raw digest, which is the
 same bytes reversed, and that is not changed.
+
+## Other tools
+
+Connect to a public mainnet peer, then print the command name and payload
+size of every message it sends, for 90 seconds. It is a quick experiment,
+not tied to an issue, and nothing is stored. The address is required, any
+public peer will do:
+
+```
+cargo run -p ingest --example sniff -- <peer-ip>:8333
+```
+
+## Dev tests (regtest fixture)
+
+Only for development tests, never for syncing. Some tests and examples
+need a real peer to talk to, so the repository has a throwaway regtest
+node in Docker. It holds a few blocks of no value, and satoscope itself
+never needs it.
+
+`docker compose up -d bitcoind` starts it.
+
+`./scripts/mine.sh` runs `bitcoin-cli generatetoaddress` inside that same
+container (prompts for how many blocks, default 101). It doesn't start or
+manage the container itself.
+
+`docker compose down` tears it down.
+
+Some `ingest` tests need it (e.g. the real P2P handshake) and are marked
+`#[ignore]`. With the container up, run them too with:
+
+```
+cargo test -p ingest -- --include-ignored
+```
+
+With the container up, these examples talk to it (the address is optional,
+default `127.0.0.1:18444`, and the magic is regtest). Print what it says
+about itself (user agent, protocol version, start height):
+
+```
+cargo run -p ingest --example handshake -- 127.0.0.1:18444
+```
+
+Sync its headers and fetch its whole chain, logging throughput. Nothing is
+stored (`addr` and `window` are optional, defaults `127.0.0.1:18444` and
+`16`):
+
+```
+cargo run -p ingest --example fetch -- 127.0.0.1:18444 16
+```
+
+Index its chain with one peer address, logging the UTXO cache hit rate,
+then keep indexing new blocks as they come. This is the single-address
+debugging path of `index_chain`:
+
+```
+cargo run -p ingest --example index_chain -- 127.0.0.1:18444 16 ./satoscope-db ./satoscope-utxo-db regtest
+```
+
+After resetting the regtest chain, delete both directories first.

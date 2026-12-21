@@ -84,14 +84,14 @@ lower or missing UTXO height means blocks to replay, and a higher one is
 an error, since no crash can cause it.
 
 `Syncer::missing` returns the hashes still to fetch. It refuses to resume
-if the last indexed block is not on the node's chain. Rolling back is
+if the last indexed block is not on the peer's chain. Rolling back is
 issue #15, after the first full sync.
 
 A stop flag is checked between blocks. Once set, the blocks done so far
-are committed and the sync returns. A source that is waiting for the node
+are committed and the sync returns. A source that is waiting for a peer
 would delay that, so Ctrl+C also cuts the connection, and
 the error this causes is ignored. Without Ctrl+C, 30 seconds of silence
-from the node is an error.
+from the peer is an error.
 
 `Syncer::run` has three stages, joined by bounded queues of 64 blocks:
 
@@ -104,7 +104,7 @@ If a stage fails, it drops its end of the queue and the others stop.
 
 ## 6. Following the tip
 
-`ingest::follow::follow` catches up with the node, then waits for its block
+`ingest::follow::follow` catches up with its peer, then waits for its block
 announcements, on tokio. One connection only listens: it answers pings, and
 an `inv` holding a block is a wake-up. Each wake-up starts another
 catch-up, over its own connection, which asks for the headers after the
@@ -113,7 +113,7 @@ last known block. A missed announcement is therefore harmless.
 Everything that touches LMDB is blocking code, run by `spawn_blocking`.
 
 `Config::last_height` limits a run (issue #17). With `Some(n)`, the first
-catch-up stops at height `n`, or at the node's tip if that is lower, and
+catch-up stops at height `n`, or at the peer's tip if that is lower, and
 `follow` returns without listening for announcements. With `None` it
 follows the tip. Height 0 is the genesis block, so `Some(n)` leaves `n + 1`
 rows in `blocks`. A later run with a higher limit, or none, resumes.
@@ -121,7 +121,7 @@ rows in `blocks`. A later run with a higher limit, or none, resumes.
 - **Lost connection:** retried every second, then caught up. With a single
   peer, the first connection has to succeed. With several, a failure at
   any time moves on to the next peer (see "Several peers").
-- **Reorg:** if the node's headers do not continue from the last known
+- **Reorg:** if the peer's headers do not continue from the last known
   block, following stops with an error and the index is left as it was.
   Rolling back is issue #15.
 
@@ -131,19 +131,19 @@ Until #15 exists, a reorg of even one block at the tip stops the follower
 for good. The error is `NotOnChain`, it is not a connection error, so it
 is not retried, `follow` returns it, and `index_chain` exits. Nothing
 restarts it, and nothing is rolled back: the index keeps the blocks it has,
-including the ones that left the node's chain. That is acceptable for the
+including the ones that left the peer's chain. That is acceptable for the
 first full sync (#17), but it matters before following the tip on mainnet.
 
 ### Peers and verification
 
 Decisions of 2026-12-21:
 
-- **No node of our own.** The project runs none, so a sync reads from
-  public mainnet peers. The only source of peers is the DNS seeds in
+- **No node.** Satoscope never needs or suggests running one (hard rule in
+  `CLAUDE.md`), so a sync reads from public mainnet peers. The only source of peers is the DNS seeds in
   Bitcoin Core's chainparams, written into the code. There is no `addr`
   gossip and no other list. The seed operators are mostly Bitcoin Core
-  developers, and that trust is accepted. A local node (regtest, or one
-  given by address) still works as a single peer.
+  developers, and that trust is accepted. A single address still works
+  as one peer, as a debugging option only.
 - **Known, accepted gap: blocks and headers are not verified beyond
   linking.** A header must continue the previous one (see below), but its
   proof of work is not checked, and a block is not checked against the
@@ -182,7 +182,7 @@ With several, `follow` downloads blocks from many at once. The code is in
     (`CONNECT_TIMEOUT` in `handshake.rs`, for every connection, single peer
     included), since many public peers are unreachable;
   - it lacks old blocks: right after the handshake, a peer that does not
-    announce `NODE_NETWORK` (a pruned node) is dropped;
+    announce `NODE_NETWORK` (a pruned peer) is dropped;
   - it is the slow one in a race: see "Slow chunks" below.
 
   A replaced peer goes to the back of the list and is tried again once all
@@ -227,7 +227,7 @@ kind is approved.
     connection has to succeed, with a single peer. With several peers, the
     next one is used. Errors from the databases, from resuming and
     from indexing a bad block are never retried.
-  - Why: a node restarts, or a socket dies, and the follower must carry on
+  - Why: a peer restarts, or a socket dies, and the follower must carry on
     without a person.
   - Where: `RETRY_DELAY` and the `follow` loop, and
     `FollowError::is_connection`, in `crates/ingest/src/follow.rs`.
@@ -245,7 +245,7 @@ kind is approved.
     that stream. A timeout is an I/O error. In `follow` it is retried like
     any lost connection. It is the same 30 seconds of silence that section 5
     mentions. Making the connection gives up after 5 seconds.
-  - Why: a node that accepts the connection and then says nothing would
+  - Why: a peer that accepts the connection and then says nothing would
     block a blocking read for ever, including the one that must be cut on
     Ctrl+C.
   - Where: `READ_TIMEOUT`, `CONNECT_TIMEOUT` and `connect` in
@@ -256,7 +256,7 @@ kind is approved.
   - What: `sync_headers` checks that each header's `prev_blockhash` is the
     hash of the header before it, starting from the block it asked after.
     If one does not link, it returns `HeaderSyncError::NotOnChain`. This is
-    also how a reorg is noticed: the node's headers no longer continue from
+    also how a reorg is noticed: the peer's headers no longer continue from
     the last known block. Proof of work is not checked, an accepted gap
     (see "Peers and verification").
   - Why: without it, a reorg or a bad peer would be read as a chain, and
@@ -274,8 +274,8 @@ kind is approved.
 
 ## 7. Dev tools
 
-`crates/ingest/examples/index_chain.rs` indexes a chain from a node or from
-public peers, then follows the tip. Ctrl+C commits and exits, and running it
+`crates/ingest/examples/index_chain.rs` indexes a chain from public peers
+(`seeds`), then follows the tip. A single address is for debugging only. Ctrl+C commits and exits, and running it
 again resumes. `crates/index/examples/dump_blocks.rs` and `dump_links.rs`
 print the `blocks` and `links` rows. The commands, and how to run a test
 sync on mainnet, are in `README.md`.
@@ -381,14 +381,14 @@ between the two commits, and a child process killed with `kill -9` again
 and again until it finishes. It also checks that a failing source or a bad
 block stops every stage and keeps the earlier commits.
 
-`crates/ingest/tests/follow.rs` follows a small fake node: new blocks must
+`crates/ingest/tests/follow.rs` follows a small fake peer: new blocks must
 be indexed within a second, a dropped connection is made again, a reorg
 stops with an error, and a last height ends the run at that height, or at
 the tip if it is lower, and several peers are followed past the bad ones.
 A unit test in `crates/ingest/src/follow.rs` checks the block counts and
 heights in the `Fetched` progress events.
 
-`crates/ingest/tests/multi_fetch.rs` downloads from several fake nodes, some
+`crates/ingest/tests/multi_fetch.rs` downloads from several fake peers, some
 of them bad: blocks come out in order and every peer helps, bad peers are
 replaced, a mute peer does not hold up the others, closing wakes up the
 reader, and an empty list of blocks is the end.

@@ -2,10 +2,10 @@
 
 ## 1. Purpose
 
-Phase 1 builds the `ingest` crate: a real connection to a Bitcoin node over
-the raw P2P protocol, used to sync block headers and fetch full blocks. Setup and usage commands (the regtest
-node, the mining script) live in `README.md`, not here; this document covers
-what was built and why.
+Phase 1 builds the `ingest` crate: a real connection to a Bitcoin peer over
+the raw P2P protocol, used to sync block headers and fetch full blocks.
+Usage commands, and the regtest fixture used by dev tests, live in
+`README.md`, not here; this document covers what was built and why.
 
 ## 2. `BlockSource`: where blocks come from
 
@@ -24,7 +24,7 @@ Two implementations exist:
 - `FixtureBlockSource`, reading a checked-in chain of real regtest blocks
   (`crates/ingest/fixtures/regtest-chain.hex`, one hex-encoded block per
   line, dumped with `scripts/dump-fixture.sh`). Used for tests that need
-  real block data without a live node.
+  real block data without a live peer.
 - `P2pBlockSource` (section 5), the real network implementation.
 
 ## 3. The P2P handshake
@@ -82,7 +82,7 @@ arrives, another request is sent immediately to refill the window,
 rather than waiting for a reply before asking for the next block.
 
 `crates/ingest/examples/fetch.rs` runs the whole pipeline end to end
-against a real node (header sync, then pipelined fetch) and logs
+against a real peer (header sync, then pipelined fetch) and logs
 elapsed time and blocks/second.
 
 ## 7. Error handling
@@ -100,12 +100,13 @@ Every `ingest` module has an offline test that plays a fake peer over
 `std::os::unix::net::UnixStream::pair()`, letting tests exercise real
 protocol logic (the handshake, header sync's pagination and
 "skip-unrelated-messages" behavior, the fetch pipeline's windowing)
-deterministically and without any live node or Docker involved.
+deterministically and without any live peer or Docker involved.
 
 Each also has an `#[ignore]`d test that runs the same logic against a
-real regtest node, run by hand with `--ignored` once `bitcoind` is up
-(see `README.md`). These cross-check against the live node rather than
-only against each other: the handshake test dials the real node; the
+real regtest peer, run by hand with `--ignored` once the regtest fixture
+is up (see `README.md`, "Dev tests"). These cross-check against the live
+peer rather than only against each other: the handshake test dials the
+real peer; the
 header-sync test compares the final height against the peer's
 own `start_height`, reported during its `version` message; the fetch
 test fetches the real chain and logs real throughput.

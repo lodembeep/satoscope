@@ -8,19 +8,19 @@ Order: #6 to #10 get blocks in. #11, #12 and #58 turn them into rows. #13 and #1
 
 ---
 
-## #6 Setup: archival node and regtest fixture
+## #6 Setup: the regtest fixture
 
 **Why.** Everything after this is tested against one small chain that is identical on every machine. Nobody waits for a mainnet sync to write code.
 
-**Idea.** Mine the chain once, dump the raw blocks to `fixtures/regtest.hex`, commit that file. Anyone can then load the same blocks into a fresh node, so hashes never change between machines.
+**Idea.** Mine the chain once, dump the raw blocks to `fixtures/regtest.hex`, commit that file. Anyone can then load the same blocks into a throwaway regtest node, used by dev tests only, so hashes never change between machines. This node is never part of syncing.
 
 **Steps**
 
-1. Put Bitcoin Core (`bitcoind`, `bitcoin-cli`) in your PATH, and install `jq`.
+1. For this dev fixture only, put Bitcoin Core (`bitcoind`, `bitcoin-cli`) in your PATH, and install `jq`.
 2. Add `.regtest/` to `.gitignore`.
 3. Create the two scripts below and `chmod +x` them.
 4. Run `scripts/fixture-build.sh` once and commit `fixtures/regtest.hex` (about 65 KB, 118 blocks).
-5. Run `scripts/regtest-up.sh` whenever you need the node.
+5. Run `scripts/regtest-up.sh` whenever a dev test needs the fixture.
 
 `scripts/fixture-build.sh`
 
@@ -195,7 +195,7 @@ let raw = RawNetworkMessage::consensus_decode(&mut self.reader)?;
 
 - **Set `version.version = 70016`.** `VersionMessage::new` announces 70001. Core then sends an old `alert` message that rust-bitcoin can't parse, and you get "extra bytes after network message payload" with no hint why.
 - If you use the wrong magic, Core just hangs up, so you see an EOF and not `BadMagic`. To test `BadMagic`, start a `TcpListener` in a thread and make it answer with mainnet magic.
-- Tests that need the node get `#[ignore]`, so CI stays green. Run them with `cargo test -- --ignored`.
+- Tests that need the regtest fixture get `#[ignore]`, so CI stays green. Run them with `cargo test -- --ignored`.
 
 **Rust you learn:** `std::net`, `Read` and `Write`, `?` with `#[from]`, `thiserror` in libraries, `anyhow` in binaries only.
 
@@ -209,7 +209,7 @@ let raw = RawNetworkMessage::consensus_decode(&mut self.reader)?;
 
 **Steps**
 
-1. Start the list with the genesis hash, the node never sends it.
+1. Start the list with the genesis hash, a peer never sends it.
 2. Send `GetHeaders` with your tip hash as locator. You get up to 2000 headers.
 3. Add their hashes to the list, repeat until the reply is empty.
 
@@ -217,7 +217,7 @@ The list stays in memory. The `blocks` row is written by #11, because it holds t
 
 **Trap.** `to_string()` gives the reversed hash you see in explorers. The schema wants `hash.to_byte_array()`, the raw order.
 
-**Done when** the list ends at the height the node announced in its `version` message.
+**Done when** the list ends at the height the peer announced in its `version` message.
 
 ---
 
@@ -450,7 +450,7 @@ Not needed for the first full sync. Do it after #17.
 
 ## #19 Test: simulated reorg
 
-**Why.** Proves #15 and #16 together, on a real node changing its mind.
+**Why.** Proves #15 and #16 together, on the regtest fixture changing its mind (a dev test, not a sync).
 
 **Steps**
 
@@ -465,7 +465,7 @@ cli generatetodescriptor 5 "raw(52)"
 ```
 
 3. Wait for the index to reach the new tip.
-4. Compare its rows with a fresh index built from the node's current chain.
+4. Compare its rows with a fresh index built from the fixture's current chain.
 
 **Trap.** Addresses that only existed in the replaced blocks still have ids, so ids can differ from the fresh index. Compare by script, not by id.
 
