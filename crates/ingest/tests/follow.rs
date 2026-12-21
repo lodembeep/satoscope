@@ -152,6 +152,10 @@ struct Running {
 
 impl Running {
     fn start(node: &FakeNode, genesis: BlockHash) -> Self {
+        Self::start_until(node, genesis, None)
+    }
+
+    fn start_until(node: &FakeNode, genesis: BlockHash, last_height: Option<usize>) -> Self {
         let dirs = [(); 2].map(|()| tempfile::tempdir().unwrap());
         let main = index::open_env(dirs[0].path()).unwrap();
         let utxo = index::utxo::open_env(dirs[1].path()).unwrap();
@@ -164,6 +168,7 @@ impl Running {
             genesis,
             window: 4,
             batch_txs: 5,
+            last_height,
         };
         let task = tokio::spawn(follow(
             config,
@@ -278,6 +283,23 @@ async fn a_reorg_stops_with_an_error_and_changes_nothing() {
     let blocks_db = BlocksDb::open(&running.main).unwrap();
     let rtxn = running.main.read_txn().unwrap();
     assert_eq!(blocks_db.entries(&rtxn).unwrap().count(), 10);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_last_height_ends_the_run() {
+    let blocks = chain(12);
+    let node = FakeNode::start(&blocks);
+
+    for (last_height, indexed) in [(7, 8), (11, 12), (50, 12)] {
+        let running = Running::start_until(&node, blocks[0].block_hash(), Some(last_height));
+        let main = running.main.clone();
+        let result = tokio::time::timeout(Duration::from_secs(10), running.task).await;
+        result.expect("stops").unwrap().unwrap();
+
+        let blocks_db = BlocksDb::open(&main).unwrap();
+        let rtxn = main.read_txn().unwrap();
+        assert_eq!(blocks_db.entries(&rtxn).unwrap().count(), indexed);
+    }
 }
 
 #[tokio::test]

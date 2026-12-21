@@ -87,7 +87,7 @@ pub enum Event<'a> {
         misses: u64,
     },
 
-    /// Every block the node has is indexed.
+    /// Every block the node has, up to `last_height`, is indexed.
     UpToDate {
         /// Height of the last one.
         height: usize,
@@ -110,10 +110,13 @@ pub struct Config {
     pub window: usize,
     /// Transactions per commit while catching up.
     pub batch_txs: usize,
+    /// Height of the last block to index, or `None` to follow the tip.
+    pub last_height: Option<usize>,
 }
 
 /// Indexes every block the node has, then each new one, until `shutdown`
-/// completes. What was indexed by then is committed.
+/// completes. What was indexed by then is committed. With a `last_height`,
+/// it returns once that block, or the tip if it is lower, is indexed.
 ///
 /// A lost connection is retried. Only the first one has to succeed.
 ///
@@ -167,6 +170,7 @@ pub async fn follow(
             }
 
             match result {
+                Ok(()) if config.last_height.is_some() => return Ok(()),
                 Ok(()) => tokio::select! {
                     result = listener.announcement() => result,
                     () = &mut shutdown => return Ok(()),
@@ -231,7 +235,11 @@ impl<F: FnMut(Event<'_>)> Follower<F> {
             self.hashes.extend(&new[1..]);
         }
 
-        let missing = syncer.missing(&self.hashes)?.to_vec();
+        let tip = self.hashes.len() - 1;
+        let last = self.config.last_height.map_or(tip, |last| last.min(tip));
+
+        let mut missing = syncer.missing(&self.hashes)?.to_vec();
+        missing.truncate(missing.len().saturating_sub(tip - last));
         let mut source = P2pBlockSource::new(&mut stream, magic, missing, self.config.window);
 
         syncer.run(
@@ -248,9 +256,7 @@ impl<F: FnMut(Event<'_>)> Follower<F> {
         )?;
 
         if !self.stop.is_set() {
-            (self.on_event)(Event::UpToDate {
-                height: self.hashes.len() - 1,
-            });
+            (self.on_event)(Event::UpToDate { height: last });
         }
 
         Ok(())

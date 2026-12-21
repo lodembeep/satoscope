@@ -3,9 +3,10 @@
 //!
 //! Ctrl+C commits what is done and exits. Running it again resumes.
 //!
-//! Usage: `cargo run -p ingest --example index_chain -- [addr] [window] [main-db-dir] [utxo-db-dir] [network]`
+//! Usage: `cargo run -p ingest --example index_chain -- [addr] [window] [main-db-dir] [utxo-db-dir] [network] [last-height]`
 //! Defaults to `127.0.0.1:18444`, window 16, `./satoscope-db`,
 //! `./satoscope-utxo-db`, `regtest`. Mainnet is `bitcoin`.
+//! With a last height, it stops there instead of following the node.
 
 use anyhow::Context;
 use bitcoin::Network;
@@ -42,6 +43,14 @@ async fn main() -> anyhow::Result<()> {
         .parse()
         .with_context(|| format!("invalid network: {network}"))?;
 
+    let last_height = args
+        .next()
+        .map(|arg| {
+            arg.parse()
+                .with_context(|| format!("invalid last height: {arg}"))
+        })
+        .transpose()?;
+
     std::fs::create_dir_all(&main_dir).with_context(|| format!("creating {main_dir}"))?;
     std::fs::create_dir_all(&utxo_dir).with_context(|| format!("creating {utxo_dir}"))?;
 
@@ -58,6 +67,7 @@ async fn main() -> anyhow::Result<()> {
         genesis,
         window,
         batch_txs: BATCH_TXS,
+        last_height,
     };
     let ctrl_c = async {
         if tokio::signal::ctrl_c().await.is_err() {
