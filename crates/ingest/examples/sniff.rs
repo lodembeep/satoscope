@@ -1,5 +1,7 @@
 //! Quick experiment: handshake with a real mainnet peer, then print every
 //! message it sends us for a bit. Not tied to any tracked issue.
+//!
+//! Usage: `cargo run -p ingest --example sniff -- <addr>`
 
 use std::time::Duration;
 
@@ -10,9 +12,7 @@ use bitcoin::p2p::Magic;
 use bitcoin::p2p::message::CommandString;
 
 fn main() -> anyhow::Result<()> {
-    let addr = std::env::args()
-        .nth(1)
-        .unwrap_or_else(|| "[2001:4090:a244:815d:be24:11ff:fef1:5929]:8333".to_string());
+    let addr = std::env::args().nth(1).context("usage: sniff <addr>")?;
 
     let addr = addr
         .parse()
@@ -28,8 +28,8 @@ fn main() -> anyhow::Result<()> {
 
     loop {
         // Read just the header and raw payload bytes, skipping the
-        // per-command payload decode: some peers (this one runs Bitcoin
-        // Knots) send message shapes rust-bitcoin 0.32 doesn't parse
+        // per-command payload decode: some peers (Bitcoin
+        // Knots, for one) send message shapes rust-bitcoin 0.32 doesn't parse
         // cleanly, and we only want the command name here anyway.
         let result: Result<_, bitcoin::consensus::encode::Error> = (|| {
             let _magic = Magic::consensus_decode(&mut stream)?;
