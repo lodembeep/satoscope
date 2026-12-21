@@ -111,6 +111,12 @@ last known block. A missed announcement is therefore harmless.
 
 Everything that touches LMDB is blocking code, run by `spawn_blocking`.
 
+`Config::last_height` limits a run (issue #17). With `Some(n)`, the first
+catch-up stops at height `n`, or at the node's tip if that is lower, and
+`follow` returns without listening for announcements. With `None` it
+follows the tip. Height 0 is the genesis block, so `Some(n)` leaves `n + 1`
+rows in `blocks`. A later run with a higher limit, or none, resumes.
+
 - **Lost connection:** retried every second, then caught up. Only the first
   connection has to succeed.
 - **Reorg:** if the node's headers do not continue from the last known
@@ -185,11 +191,45 @@ kind is approved.
 
 ## 7. Dev tools
 
-`crates/ingest/examples/index_chain.rs` indexes a live node's chain,
-prints the height and the cache hit rate after each commit, then follows
-the tip. Ctrl+C commits and exits, and running it again resumes.
-`crates/index/examples/dump_links.rs` prints the `links` rows.
-Commands are in `README.md`.
+`crates/ingest/examples/index_chain.rs` indexes a live node's chain, then
+follows the tip. Ctrl+C commits and exits, and running it again resumes.
+`crates/index/examples/dump_blocks.rs` and `dump_links.rs` print the
+`blocks` and `links` rows. The commands, and how to run a test sync on
+mainnet, are in `README.md`.
+
+**Arguments of `index_chain`,** in order, each optional: peer address
+(`127.0.0.1:18444`), window (`16`), main db directory (`./satoscope-db`),
+UTXO db directory (`./satoscope-utxo-db`), network (`regtest`, mainnet is
+`bitcoin`) and last height (none). A later argument needs the ones before
+it. The last height maps to `Config::last_height` (section 6).
+
+**Progress lines** come from `follow` as events, and `index_chain` prints
+them to stderr, in this order:
+
+- `Connecting to <addr>...`, once at the start.
+- `Connected to <user agent>, its tip is at height <n>`, after each
+  handshake that starts a catch-up. The height is what the node says.
+- `Headers: <height> of <target>`, every 50,000 headers and once at the
+  end. On mainnet this phase takes about 75 seconds and nothing is stored
+  yet, so stopping with Ctrl+C then is safe.
+- `Blocks: fetched up to height <h>, <n> blocks/s, <x.y> MB/s`, about every
+  5 seconds while blocks arrive. The speed averages the whole catch-up,
+  from the first block asked for.
+- `Indexed up to height <h>, UTXO cache hit rate <r>% (<hits> hits, <misses> misses)`,
+  after each commit.
+- `Up to date at height <h>`, when the catch-up is done. With a last
+  height, `<h>` is that limit or the node's tip if lower.
+- `<error>, retrying`, when the connection is lost (section 6).
+
+The two paths printed at the end, `Main env at` and `UTXO env at`, go to
+stdout. That is why a log needs `2>&1 | tee run.log`.
+
+**Test plan for the first mainnet sync (#17).** The person runs the syncs.
+First a run limited to height 10000, then `dump_blocks | wc -l` must
+print 10001. If a peer is slow or drops, another address from `getent
+ahostsv4 seed.bitcoin.sipa.be` can take over with the same directories,
+and the run resumes. Only after that does the full sync run, with no last
+height. It waits for the address of the person's own node.
 
 ## 8. Testing
 
