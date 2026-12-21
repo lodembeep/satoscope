@@ -75,7 +75,8 @@ cargo run --release -p ingest --example index_chain -- <peer-ip>:8333 16 ./satos
 The progress lines go to stderr, so `2>&1 | tee run.log` shows them and
 keeps them in `run.log`. They are described in `docs/Phase 2.md`,
 section 7. Before blocks appear, the run downloads every header the peer
-has (about 981k on mainnet), which takes about 75 seconds.
+has (close to a million on mainnet), which took about 75 seconds in the
+first run.
 
 Check how far it got. Heights 0 to 10000 are 10,001 rows:
 
@@ -96,8 +97,7 @@ it. A reorg at the tip stops the run until rollback exists (#15).
 
 Connect to a real mainnet peer, then print the command name and payload
 size of every message it sends, for 90 seconds. It is a quick experiment,
-not tied to an issue, and nothing is stored. The address is optional, and
-its default is a fixed mainnet peer, so pass your own:
+not tied to an issue, and nothing is stored. The address is required:
 
 ```
 cargo run -p ingest --example sniff -- <peer-ip>:8333

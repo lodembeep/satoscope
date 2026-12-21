@@ -32,8 +32,9 @@ document in the same change.
 ## Where things stand
 
 - The index is on schema v3 (#58), and syncing resumes after a crash (#13).
-- Parsing is parallel (#14) and the tip is followed (#16). Next is the full
-  mainnet sync (#17).
+- Parsing is parallel (#14) and the tip is followed (#16). The first 10,000
+  mainnet blocks were indexed and checked against the real chain. Next is the
+  full mainnet sync (#17).
 - Reorg rollback (#15) and its test (#19) come after the first full sync (#17).
   Until then, a reorg at the tip stops the follower for good (it does not
   restart), so do not follow the tip on mainnet before #15.

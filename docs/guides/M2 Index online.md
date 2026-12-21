@@ -421,7 +421,7 @@ Not needed for the first full sync. Do it after #17.
 **Steps**
 
 1. Wait for the mainnet node to finish syncing. Run the ingester on the same machine, index on an SSD.
-2. First run to height 200,000. Extrapolate nothing from it except that it works.
+2. First run to height 10,000 (the last height argument of `index_chain`, see `README.md`). Extrapolate nothing from it except that it works.
 3. Then the full run. Log per 10,000 blocks: time, blocks/s, cache hit rate, index size.
 4. Check: the last `blocks` height equals the node's tip, and 20 random txs match the node (positions, addresses on each side).
 

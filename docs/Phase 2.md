@@ -4,7 +4,8 @@
 
 Phase 2 turns fetched blocks into the index described in
 `docs/database-schema.md` (schema v3): `blocks`, `addr_dict`, `links` and
-`threads`. It covers issues #11, #12, #13, #14, #16 and #58.
+`threads`. It covers issues #11, #12, #13, #14, #16 and #58, and the dev
+tools for the first mainnet sync (#17).
 
 Two rules apply everywhere:
 
@@ -210,8 +211,8 @@ them to stderr, in this order:
 - `Connected to <user agent>, its tip is at height <n>`, after each
   handshake that starts a catch-up. The height is what the node says.
 - `Headers: <height> of <target>`, every 50,000 headers and once at the
-  end. On mainnet this phase takes about 75 seconds and nothing is stored
-  yet, so stopping with Ctrl+C then is safe.
+  end. On mainnet this phase took about 75 seconds in the first run, and
+  nothing is stored yet, so stopping with Ctrl+C then is safe.
 - `Blocks: fetched up to height <h>, <n> blocks/s, <x.y> MB/s`, about every
   5 seconds while blocks arrive. The speed averages the whole catch-up,
   from the first block asked for.
@@ -229,12 +230,12 @@ explorer's hash that starts with them.
 The two paths printed at the end, `Main env at` and `UTXO env at`, go to
 stdout. That is why a log needs `2>&1 | tee run.log`.
 
-**Test plan for the first mainnet sync (#17).** The person runs the syncs.
+**Test plan for the first mainnet sync (#17).** The syncs are run by hand.
 First a run limited to height 10000, then `dump_blocks | wc -l` must
 print 10001. If a peer is slow or drops, another address from `getent
 ahostsv4 seed.bitcoin.sipa.be` can take over with the same directories,
 and the run resumes. Only after that does the full sync run, with no last
-height. It waits for the address of the person's own node.
+height, against a node of the maintainer's own.
 
 ## 8. Testing
 
@@ -252,5 +253,7 @@ and again until it finishes. It also checks that a failing source or a bad
 block stops every stage and keeps the earlier commits.
 
 `crates/ingest/tests/follow.rs` follows a small fake node: new blocks must
-be indexed within a second, a dropped connection is made again, and a reorg
-stops with an error.
+be indexed within a second, a dropped connection is made again, a reorg
+stops with an error, and a last height ends the run at that height, or at
+the tip if it is lower. A unit test in `crates/ingest/src/follow.rs`
+checks the block counts and heights in the `Fetched` progress events.

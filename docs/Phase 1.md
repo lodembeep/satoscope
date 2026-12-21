@@ -52,8 +52,8 @@ bytes after network message payload").
 
 Since header sync and block fetch only care about one specific message
 type each (`headers`, `block`), both read every message by its raw
-header and payload bytes first — magic, command string, and the
-length-prefixed payload as an opaque blob — and only attempt a full
+header and payload bytes first (magic, command string, and the
+length-prefixed payload as an opaque blob), and only attempt a full
 decode once the command name matches what they are waiting for.
 Anything else is skipped without ever being parsed. This sidesteps the
 decoding limitation entirely, rather than depending on a library fix or
@@ -65,7 +65,8 @@ reimplementing affected message types.
 chain order and genesis included, so a hash's position is its height. It
 loops `getheaders`/`headers` over an already-handshaken stream, asking
 from the last header received each time, until the peer replies with an
-empty `headers` message.
+empty `headers` message. Each header must link to the one before it, see
+`docs/Phase 2.md`, section 6.
 
 It does not write to the `blocks` table. A `blocks` row holds the block's
 first `addr_id`, which is only known when the block is indexed, so the
