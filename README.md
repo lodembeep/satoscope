@@ -92,3 +92,8 @@ Print the `blocks` or the `links` rows:
 cargo run -p index --example dump_blocks -- ./satoscope-db
 cargo run -p index --example dump_links -- ./satoscope-db
 ```
+
+Hashes are printed as stored, the raw digest bytes. Block explorers show a
+block hash with its bytes in reverse order (the trailing zeros of a stored
+hash are the leading zeros of the explorer's). To look one up, reverse its
+bytes, for example `fold -w2 | tac | tr -d '\n'`.

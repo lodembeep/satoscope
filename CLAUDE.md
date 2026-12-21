@@ -43,8 +43,8 @@ document in the same change.
 ## Working here
 
 - Do exactly what was asked. No extra mechanics, knobs or scenarios.
-  Approved exceptions, all from #16 and kept by decision on 2026-12-21 (what
-  each does and why is in `docs/Phase 2.md`, section 6):
+  Approved exceptions, kept by decision on 2026-12-21 (what each does and
+  why is in `docs/Phase 2.md`, sections 6 and 7). From #16:
   - a 1 second reconnect retry loop (`crates/ingest/src/follow.rs`),
   - a 5 minute listener silence limit (`crates/ingest/src/follow.rs`),
   - a 30 second read timeout on handshake streams
@@ -52,6 +52,12 @@ document in the same change.
   - header chain validation, `NotOnChain` (`crates/ingest/src/header_sync.rs`),
   - the `network` argument of `index_chain`
     (`crates/ingest/examples/index_chain.rs`).
+
+  From #17, approved the same day:
+  - the optional last height that stops a run, `Config::last_height`
+    (`crates/ingest/src/follow.rs`) and the sixth argument of `index_chain`,
+  - the progress events and the lines `index_chain` prints for them
+    (`crates/ingest/src/follow.rs`, `crates/ingest/examples/index_chain.rs`).
 
   This list is closed. Anything else beyond the issue text needs a decision.
 - Ingest talks P2P through `BlockSource`, never RPC. RPC is for dev scripts.
