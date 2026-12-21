@@ -71,6 +71,9 @@ document in the same change.
   - downloading blocks from several peers at once, with its peer rules and
     the 5 second connection limit (`crates/ingest/src/multi_fetch.rs`,
     `peers.rs`, `follow.rs` and `handshake.rs`),
+  - a 2 second limit on header replies when there are several peers, so a
+    slow header peer is left for the next one (`crates/ingest/src/follow.rs`
+    and `header_sync.rs`),
   - the connected and wanted peer count in the block progress, and the
     `Peer <address> replaced: <reason>` lines (`crates/ingest/src/follow.rs`,
     `multi_fetch.rs` and `crates/ingest/examples/index_chain.rs`),

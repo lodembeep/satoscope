@@ -61,8 +61,10 @@ reimplementing affected message types.
 
 ## 5. Header sync
 
-`ingest::header_sync::sync_headers` returns the hash of every block, in
-chain order and genesis included, so a hash's position is its height. It
+`ingest::header_sync::sync_headers` appends the hash of every block to a
+list that starts with a known block, in chain order. If the list starts
+with the genesis block, a hash's position is its height. The hashes are
+added after each reply, so they stay if a later reply fails. It
 loops `getheaders`/`headers` over an already-handshaken stream, asking
 from the last header received each time, until the peer replies with an
 empty `headers` message. Each header must link to the one before it, see

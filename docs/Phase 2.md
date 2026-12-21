@@ -217,6 +217,17 @@ With several, `follow` downloads blocks from many at once. The code is in
   to connect, drops, or sends unusable headers, the next peer in the list
   takes over after the usual second. `NotOnChain` is not a failure of the
   peer, it is a reorg, and still stops following (see "Reorgs at the tip").
+- **Slow header peer.** Some public peers answer `getheaders` at a few
+  hundred headers per second, which would make the header sync take most
+  of an hour, while a good one sends 2,000 headers in well under a second.
+  With several peers, a reply that takes more than 2 seconds
+  (`HEADERS_REPLY_LIMIT` in `follow.rs`) ends the connection with
+  `HeaderSyncError::TooSlow`, which is a connection error: the next peer
+  continues from the headers already received, since each reply is added
+  to the list before the check. While headers are synced, the read timeout
+  of the stream is that limit, and it goes back to 30 seconds afterwards.
+  With a single peer nothing changes. The headers are kept in memory only,
+  so every start downloads them from the genesis again.
 - **Stopping:** Ctrl+C cuts every connection and commits what is indexed.
 - **`window`** is used only with a single peer. With several, chunks are
   fixed at 16 blocks, and the argument is ignored.
@@ -340,7 +351,9 @@ stage.
   after each commit.
 - `Up to date at height <h>`, when the catch-up is done. With a last
   height, `<h>` is that limit or the tip if lower.
-- `<error>, retrying`, when a connection is lost (section 6).
+- `<error>, retrying`, when a connection is lost (section 6). A slow header
+  peer prints `could not sync headers: the peer is too slow, retrying`, and
+  the sync goes on with the next peer.
 
 Both modes count from where this run began, so a resumed sync does not
 count the blocks it already had. The numbers below are only an example of
