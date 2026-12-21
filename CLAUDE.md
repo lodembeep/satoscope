@@ -91,7 +91,10 @@ document in the same change.
   `cargo test --workspace`.
 - Update the matching `docs/Phase *.md` in the same change as the code.
 - Commits carry no Claude attribution: no `Co-Authored-By` naming Claude and
-  no session line. Each persona signs its own commits with a trailer such as
-  `Co-Authored-By: The Scribe <scribe@satoscope.invalid>` (docs), in the same
-  form for the others, such as Mr. Meeseeks (code). Decided on 2026-12-21.
-  History is not rewritten.
+  no session line. Each persona signs its own commits with its trailer:
+  - `Co-Authored-By: Mr. Meeseeks <meeseeks@satoscope.invalid>` for code,
+  - `Co-Authored-By: The Scribe <scribe@satoscope.invalid>` for docs,
+  - `Co-Authored-By: Tech Priest <techpriest@satoscope.invalid>` for reviews
+    (the Tech Priest is read-only, so it rarely commits).
+
+  Decided on 2026-12-21. History is not rewritten.
