@@ -86,7 +86,8 @@ getent ahostsv4 seed.bitcoin.sipa.be
 Raise the last height, or leave it out to sync to the tip and then follow
 it. A reorg at the tip stops the run until rollback exists (#15).
 
-Print the `blocks` or the `links` rows:
+Print the `blocks` or the `links` rows. Both take one argument, the main
+db directory (the same one as argument 3 of `index_chain`):
 
 ```
 cargo run -p index --example dump_blocks -- ./satoscope-db

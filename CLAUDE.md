@@ -57,7 +57,9 @@ document in the same change.
   - the optional last height that stops a run, `Config::last_height`
     (`crates/ingest/src/follow.rs`) and the sixth argument of `index_chain`,
   - the progress events and the lines `index_chain` prints for them
-    (`crates/ingest/src/follow.rs`, `crates/ingest/examples/index_chain.rs`).
+    (`crates/ingest/src/follow.rs`, `crates/ingest/examples/index_chain.rs`),
+  - `dump_blocks` printing block hashes in explorer order, the reverse of
+    the stored bytes (`crates/index/examples/dump_blocks.rs`).
 
   This list is closed. Anything else beyond the issue text needs a decision.
 - Ingest talks P2P through `BlockSource`, never RPC. RPC is for dev scripts.
