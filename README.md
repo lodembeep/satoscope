@@ -23,6 +23,14 @@ cargo test -p ingest -- --include-ignored
 
 ## Dev tools
 
+With `bitcoind` up, connect to it and print what it says about itself (user
+agent, protocol version, start height). The address is optional, default
+`127.0.0.1:18444`, and the magic is regtest:
+
+```
+cargo run -p ingest --example handshake -- 127.0.0.1:18444
+```
+
 With `bitcoind` up, sync headers and fetch the whole chain, logging
 throughput. Nothing is stored:
 
@@ -85,6 +93,15 @@ getent ahostsv4 seed.bitcoin.sipa.be
 
 Raise the last height, or leave it out to sync to the tip and then follow
 it. A reorg at the tip stops the run until rollback exists (#15).
+
+Connect to a real mainnet peer, then print the command name and payload
+size of every message it sends, for 90 seconds. It is a quick experiment,
+not tied to an issue, and nothing is stored. The address is optional, and
+its default is a fixed mainnet peer, so pass your own:
+
+```
+cargo run -p ingest --example sniff -- <peer-ip>:8333
+```
 
 Print the `blocks` or the `links` rows. Both take one argument, the main
 db directory (the same one as argument 3 of `index_chain`):
