@@ -201,10 +201,6 @@ With several, `follow` downloads blocks from many at once. The code is in
     is replaced. If the first worker wins, the helper keeps its peer and
     connects to it again, since the rest of the chunk is still on its way
     on the old connection, then takes another chunk.
-
-  The first version of this rule let any free worker join after 3 seconds
-  and replaced every loser. Big blocks made that churn through good peers
-  and waste bandwidth.
 - **No peer works:** if no new chunk arrives for 2 minutes, the download
   fails. `follow` treats that as a lost connection, waits a second and
   catches up again.
