@@ -19,8 +19,8 @@ pub enum HeaderSyncError {
     #[error("I/O error: {0}")]
     Io(#[from] io::Error),
 
-    /// A message could not be decoded.
-    #[error("could not decode message: {0}")]
+    /// A message could not be read or decoded.
+    #[error("{}", crate::fetch::describe(.0))]
     Decode(#[from] encode::Error),
 
     /// The peer's headers do not continue the chain from `after`. The peer

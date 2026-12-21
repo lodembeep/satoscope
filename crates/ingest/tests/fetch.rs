@@ -28,15 +28,21 @@ fn block(prev_blockhash: BlockHash, time: u32) -> Block {
 
 /// Plays a peer that serves whatever blocks it is asked for over
 /// `getdata`, in request order, with an unsolicited `ping` thrown in
-/// between to exercise the skip-non-block logic. Stops once it has
+/// before each block, which must get its `pong`. Stops once it has
 /// served `total` blocks.
 fn play_peer(mut stream: UnixStream, magic: Magic, blocks: &[Block]) {
     let mut served = 0;
+    let mut pongs = Vec::new();
 
-    while served < blocks.len() {
+    while served < blocks.len() || pongs.len() < served {
         let message = RawNetworkMessage::consensus_decode(&mut stream).unwrap();
-        let NetworkMessage::GetData(inventory) = message.payload() else {
-            panic!("expected getdata, got {}", message.cmd());
+        let inventory = match message.payload() {
+            NetworkMessage::GetData(inventory) => inventory,
+            NetworkMessage::Pong(nonce) => {
+                pongs.push(*nonce);
+                continue;
+            }
+            _ => panic!("expected getdata or pong, got {}", message.cmd()),
         };
 
         for item in inventory {
@@ -50,7 +56,7 @@ fn play_peer(mut stream: UnixStream, magic: Magic, blocks: &[Block]) {
                 .expect("requested an unknown block");
 
             // Unsolicited chatter before the actual reply.
-            RawNetworkMessage::new(magic, NetworkMessage::Ping(0))
+            RawNetworkMessage::new(magic, NetworkMessage::Ping(served as u64))
                 .consensus_encode(&mut stream)
                 .unwrap();
 
@@ -61,6 +67,9 @@ fn play_peer(mut stream: UnixStream, magic: Magic, blocks: &[Block]) {
             served += 1;
         }
     }
+
+    let expected: Vec<u64> = (0..served as u64).collect();
+    assert_eq!(pongs, expected, "each ping gets its pong");
 }
 
 #[test]
@@ -92,15 +101,18 @@ fn fetch_pipelines_getdata_and_skips_other_messages() {
         fetched.push(block);
     }
 
+    // Exhausted sources keep returning None rather than erroring.
+    assert!(source.next_block().unwrap().is_none());
+
+    // Closing makes the peer fail if a pong is missing, instead of waiting.
+    drop(source);
+    drop(ours);
     peer.join().unwrap();
 
     assert_eq!(fetched.len(), blocks.len());
     for (fetched, hash) in fetched.iter().zip(&hashes) {
         assert_eq!(fetched.block_hash(), *hash);
     }
-
-    // Exhausted sources keep returning None rather than erroring.
-    assert!(source.next_block().unwrap().is_none());
 }
 
 #[test]

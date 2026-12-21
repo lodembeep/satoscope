@@ -19,8 +19,8 @@ pub enum FetchError {
     #[error("I/O error: {0}")]
     Io(#[from] io::Error),
 
-    /// A message could not be decoded.
-    #[error("could not decode message: {0}")]
+    /// A message could not be read or decoded.
+    #[error("{}", describe(.0))]
     Decode(#[from] encode::Error),
 
     /// No peer delivers blocks, or the download was stopped.
@@ -91,24 +91,45 @@ impl<'s, S: io::Read + io::Write> P2pBlockSource<'s, S> {
     }
 }
 
-/// Reads messages until a `block` one arrives, skipping everything else
-/// by its raw header and payload bytes.
+/// Says what went wrong while reading a message. A failed read only says
+/// "IO error" by itself.
+pub(crate) fn describe(error: &encode::Error) -> String {
+    let encode::Error::Io(io) = error else {
+        return format!("could not decode message: {error}");
+    };
+    match io.kind() {
+        io::ErrorKind::UnexpectedEof => "the peer closed the connection".to_string(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => {
+            "the peer stopped sending".to_string()
+        }
+        kind => format!("reading from the peer failed: {kind:?}"),
+    }
+}
+
+/// Reads messages until a `block` one arrives, answering `ping` and
+/// skipping everything else by its raw header and payload bytes.
 ///
 /// Real peers send other unsolicited messages (`ping`, `inv`, ...)
 /// interleaved with the blocks we asked for, and this version of
 /// rust-bitcoin does not always decode every message type cleanly. Since
 /// we only care about `block` here, anything else is skipped unparsed.
-fn recv_block<R: io::Read>(reader: &mut R) -> Result<Block, FetchError> {
+/// A `ping` gets its `pong`, since a peer drops a connection that leaves
+/// pings unanswered for 20 minutes.
+fn recv_block<S: io::Read + io::Write>(stream: &mut S, magic: Magic) -> Result<Block, FetchError> {
     loop {
-        let _magic = Magic::consensus_decode(reader)?;
-        let command = CommandString::consensus_decode(reader)?;
-        let payload = CheckedData::consensus_decode(reader)?.into_data();
+        let _magic = Magic::consensus_decode(stream)?;
+        let command = CommandString::consensus_decode(stream)?;
+        let payload = CheckedData::consensus_decode(stream)?.into_data();
 
-        if command.as_ref() != "block" {
-            continue;
+        match command.as_ref() {
+            "block" => return Ok(Block::consensus_decode(&mut payload.as_slice())?),
+            "ping" => {
+                let nonce = u64::consensus_decode(&mut payload.as_slice())?;
+                RawNetworkMessage::new(magic, NetworkMessage::Pong(nonce))
+                    .consensus_encode(stream)?;
+            }
+            _ => {}
         }
-
-        return Ok(Block::consensus_decode(&mut payload.as_slice())?);
     }
 }
 
@@ -122,7 +143,7 @@ impl<S: io::Read + io::Write> BlockSource for P2pBlockSource<'_, S> {
             return Ok(None);
         };
 
-        let block = recv_block(self.stream)?;
+        let block = recv_block(self.stream, self.magic)?;
 
         if block.block_hash() != expected {
             return Err(FetchError::UnexpectedBlock {
