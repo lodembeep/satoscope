@@ -1,0 +1,48 @@
+# Satoscope
+
+Bitcoin indexer and map, in Rust. It reads blocks from a node over raw P2P
+and stores which addresses exist and which transactions link them.
+
+## Hard rules
+
+Settled decisions. Do not reopen them, ask about them, or plan around them.
+
+- **`OP_RETURN` is never indexed.** An output whose script starts with
+  `OP_RETURN` is not an address: no `addr_id`, no row in any table, no UTXO
+  entry, not listed among a transaction's outputs.
+- **No amounts and no balances are stored.** Not in the index, not in the
+  sync UTXO map, not in rollups, not in undo records. If a feature needs an
+  amount, it reads the block on demand and keeps only its result.
+  A balance index may come later as an optional toggle. Do not prepare for it.
+
+## Which document wins
+
+Read these before planning. When two disagree, the higher one wins:
+
+1. What the user says now.
+2. This file.
+3. `docs/database-schema.md` (schema v3, the target).
+4. The GitHub issue being worked on. #11 and #15 predate v3, so check them
+   against the rules above.
+5. `docs/Phase *.md` (what is built today).
+6. `docs/guides/*.md` (how-to notes only, never a source of decisions).
+
+If you find a document that breaks a hard rule, follow the rule and fix the
+document in the same change.
+
+## Where things stand
+
+- The code writes schema v2 (`docs/database-schema-v2.md`). Moving to v3 is
+  issue #58, done last in M2, after #11 to #19.
+- Build order: full sync first, fast and solid, with minimal data. Range and
+  fast scan modes and other toggles come after.
+
+## Working here
+
+- Do exactly what was asked. No extra mechanics, knobs or scenarios.
+- Ingest talks P2P through `BlockSource`, never RPC. RPC is for dev scripts.
+- Before calling work done:
+  `cargo fmt --all -- --check`,
+  `cargo clippy --workspace --all-targets -- -D warnings`,
+  `cargo test --workspace`.
+- Update the matching `docs/Phase *.md` in the same change as the code.

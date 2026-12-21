@@ -1,22 +1,32 @@
 # Satoscope Database Schema
 
-Version: 2
-Status: Frozen
+Version: 3
+Status: Frozen. The code is still on version 2 until the M2 issue
+"Migrate the index to schema v3" (#58) lands. What the code writes today is in
+`database-schema-v2.md`.
+
+## What is stored
+
+The index holds the map and nothing else: which addresses exist, when each
+first appeared, and which addresses each transaction links. It stores no
+txids, amounts, scripts or coin-level data. Transaction details are fetched
+from a peer on demand, by the block at the transaction's height and the
+transaction at its index.
 
 ## General rules
 
-- Six logical databases share one LMDB environment.
+- Four databases share one LMDB environment.
 - One writer, multiple readers.
 - All integers use big-endian encoding.
 - Fixed-size fields have no additional framing.
 - Rust memory layout is never used as a serialization format.
+- Nothing is rewritten: every row is written once and never updated.
 
 ## Hash conventions
 
-All hashes are stored as raw 32-byte digest output.
+All hashes are stored as raw 32-byte digest output, never truncated.
 
 - Block hashes: raw double-SHA256 digest.
-- Transaction IDs: raw double-SHA256 digest.
 - Script identity: SHA256(scriptPubKey).
 
 No byte reversal is performed during storage.
@@ -27,16 +37,24 @@ No byte reversal is performed during storage.
 |---|---|
 | Height | u32 BE |
 | TxIndex | u32 BE |
-| AddrId | u64 BE |
+| AddrId | u32 BE |
+
+## Addresses
+
+An address is a distinct scriptPubKey. Outputs whose scriptPubKey starts
+with `OP_RETURN` are not addresses: they get no id and appear nowhere in the
+index.
 
 ## Address ID allocation
 
-- Initial ID: 1.
-- ID 0 is reserved.
-- IDs increase monotonically.
-- IDs are never reused.
-- Maximum ID: u64::MAX.
-- Exhaustion must return an error.
+- ID 0 is the genesis address (the scriptPubKey of the genesis coinbase
+  output), inserted by hand.
+- IDs are allocated in chain order: by height, then tx_index, then vout.
+- IDs increase monotonically and are never reused.
+- Maximum ID: u32::MAX. Exhaustion must return an error.
+
+Because IDs follow chain order, an address's first-seen block is found from
+`blocks` alone (see below); nothing is stored per address for it.
 
 ## Database schemas
 
@@ -47,89 +65,108 @@ No byte reversal is performed during storage.
 | Key: height | 4 B |
 | Value: block hash | 32 B |
 | Value: header time | 4 B |
+| Value: first addr_id | 4 B |
 
-Value size: 36 bytes.
+Value size: 40 bytes.
 
-### tx
-
-| Field | Size |
-|---|---:|
-| Key: txid | 32 B |
-| Value: height | 4 B |
-| Value: tx_index | 4 B |
-
-Value size: 8 bytes.
+`first addr_id` is the next unallocated addr_id at the start of this block.
+An address was first seen in the last block whose `first addr_id` is less
+than or equal to its id.
 
 ### addr_dict
 
 | Field | Size |
 |---|---:|
 | Key: SHA256(scriptPubKey) | 32 B |
-| Value: addr_id | 8 B |
+| Value: addr_id | 4 B |
 
-### addr_rev
+Value size: 4 bytes.
 
-| Field | Size |
-|---|---:|
-| Key: addr_id | 8 B |
-| Value: scriptPubKey | Variable |
+### links
 
-### addr_out
-
-| Field | Size |
-|---|---:|
-| Key: addr_id | 8 B |
-| Key: height | 4 B |
-| Key: tx_index | 4 B |
-| Key: vout | 4 B |
-| Value: flags | 1 B |
-| Value: spent height | 4 B |
-| Value: spent tx_index | 4 B |
-| Value: spent vin | 4 B |
-
-Key size: 20 bytes.
-Value size: 13 bytes.
-
-Flags:
-- Bit 0: the output belongs to a coinbase transaction.
-- Bit 1: the output is spent.
-- Other bits must be 0.
-
-The spent fields locate the spending input. They are all 0 while the output is unspent.
-
-### tx_edges
-
-One row per transaction, holding both sides of it.
+One row per transaction: the addresses on each side of it.
 
 | Field | Size |
 |---|---:|
 | Key: height | 4 B |
 | Key: tx_index | 4 B |
 | Value: input count (u32 BE) | 4 B |
-| Value: inputs, in vin order | 20 B each |
-| Value: outputs, in vout order | 8 B each |
+| Value: input addr_ids | 4 B each |
+| Value: output addr_ids | 4 B each |
 
 Key size: 8 bytes.
-Value size: 4 + 20 * inputs + 8 * outputs bytes.
+Value size: 4 + 4 * inputs + 4 * outputs bytes.
 
-Each input is the addr_out key of the output it spends:
+- Input addr_ids are the addresses of the coins spent by the inputs.
+- Output addr_ids are the addresses of the outputs, `OP_RETURN` excluded.
+- Each side lists each address once, in order of first appearance (vin
+  order for inputs, vout order for outputs).
+- The output count is implied by the value size.
+- A coinbase transaction has an input count of 0.
+- A transaction whose outputs are all `OP_RETURN` still has a row, with no
+  outputs.
+
+### threads
+
+One row per address per transaction it appears in, on either side. The
+side is read from the `links` row.
 
 | Field | Size |
 |---|---:|
-| addr_id | 8 B |
-| prev_height | 4 B |
-| prev_tx_index | 4 B |
-| prev_vout | 4 B |
+| Key: addr_id | 4 B |
+| Key: height | 4 B |
+| Key: tx_index | 4 B |
+| Value | Empty |
 
-Each output is an addr_id.
+Key size: 12 bytes.
 
-- The output count is implied by the value size.
-- Every output is listed, so an output's position in the list is its vout.
-- A coinbase transaction has an input count of 0.
+All rows of an address are contiguous and in chain order, so an address's
+whole thread is one range scan.
+
+## Write order
+
+- `blocks` and `links` are written in key order (append).
+- `threads` rows are sorted by key within each commit batch before writing,
+  so pages fill instead of splitting half empty.
+
+## Storage estimate
+
+Mainnet at the end of 2026: about 1.45B transactions, 1.56B addresses,
+952k blocks. Estimate, assuming about 4 distinct addresses per transaction.
+
+| Database | Raw |
+|---|---:|
+| blocks | 0.04 GB |
+| addr_dict | 56 GB |
+| links | 40 GB |
+| threads | 70 GB |
+| Total | about 166 GB |
+
+Expect 150 to 200 GB on disk with LMDB overhead. Measure on a real sync
+before shrinking anything.
+
+## Sync state (not part of the index)
+
+Inputs name the coin they spend (txid, vout), not its address. During sync
+a separate LMDB environment maps each unspent coin to its address:
+
+| Field | Size |
+|---|---:|
+| Key: txid | 32 B |
+| Key: vout (u32 BE) | 4 B |
+| Value: addr_id | 4 B |
+
+- An entry is deleted when its coin is spent.
+- `OP_RETURN` outputs are never inserted.
+- For the two duplicated coinbase txids (heights 91722/91880 and
+  91812/91842), the later one overwrites, as in Bitcoin Core.
+
+About 164M entries at the end of 2026 (peak 188M in late 2024), 12 to 16 GB
+on disk.
 
 ## Scope
 
 This specification defines the binary storage contract.
 
-LMDB initialization, transactions, database access,
-and address ID allocation implementation are out of scope.
+LMDB initialization, transactions, database access and the sync state's
+caching are out of scope.

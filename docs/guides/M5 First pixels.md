@@ -1,5 +1,7 @@
 # M5 First pixels (phase 4)
 
+> How-to notes, not decisions. `CLAUDE.md`, `docs/database-schema.md` and the GitHub issues win over this file. `OP_RETURN` is never indexed, and no amounts or balances are ever stored.
+
 Goal of the milestone: a native window showing clusters on a time axis, on one card.
 
 The GPU guides (M5 to M7) are written from design, not from tested code. Adjust them when reality disagrees.
@@ -59,7 +61,7 @@ The GPU guides (M5 to M7) are written from design, not from tested code. Adjust 
 **Traps**
 
 - Don't use the point primitive. Points are always 1 pixel.
-- A cluster that did nothing this month has no rollup row, and a sleeping whale is exactly what you want to see. Read the summary table (#23) too.
+- A cluster that did nothing this month has no rollup row, and a sleeping whale is exactly what you want to see. Find it by its first seen and last active blocks (#23).
 - Load the data before the first frame or on another thread, never inside the frame.
 
 **Done when** a month of clusters is on screen.
@@ -92,7 +94,7 @@ The GPU guides (M5 to M7) are written from design, not from tested code. Adjust 
 
 **Steps**
 
-1. Upload balance and volume per node, as `f32`.
+1. Upload tx count and link count per node, as `f32`.
 2. A uniform says which one to use. The shader computes the size: `log2(1 + value)`, scaled between a min and a max.
 3. Use the miner bit (#26) to pick the colour.
 4. An egui toggle changes the uniform only.

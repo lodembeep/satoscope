@@ -1,5 +1,7 @@
 # M6 Dual GPU (phase 4)
 
+> How-to notes, not decisions. `CLAUDE.md`, `docs/database-schema.md` and the GitHub issues win over this file. `OP_RETURN` is never indexed, and no amounts or balances are ever stored.
+
 Goal of the milestone: the whole history, smooth, within 11 GB per card. Then find out if the second card is worth it.
 
 Order: #43, #45, #44, #46, #47, then #48 only if #47 says yes, #49.
@@ -58,14 +60,14 @@ Order: #43, #45, #44, #46, #47, then #48 only if #47 says yes, #49.
 **Steps**
 
 1. Choose the level from how many pixels one bucket takes: year, month, week, day.
-2. Zoomed out: clusters above a minimum balance, coarse buckets. Zoomed in: addresses.
+2. Zoomed out: clusters above a minimum tx count, coarse buckets. Zoomed in: addresses.
 3. Merge what's too small to see into one "rest" node per bucket, so totals stay honest.
 4. Fade between two levels instead of jumping.
 
 **Traps**
 
 - Different thresholds for going in and out, or it flickers right at the limit.
-- Set a hard node budget (say 2 million) and raise the minimum balance until you're under it.
+- Set a hard node budget (say 2 million) and raise the minimum tx count until you're under it.
 - Keep y the same across levels, or zooming feels like teleporting.
 
 **Done when** VRAM use stays under the budget at every zoom. Show it in the egui panel.
@@ -79,14 +81,14 @@ Order: #43, #45, #44, #46, #47, then #48 only if #47 says yes, #49.
 **Steps**
 
 1. The slider sets one number, time T, in a uniform.
-2. The shader hides nodes with `first_seen > T` and fades the ones emptied before T.
-3. Balance at T: keep a full snapshot every year or so, then apply the bucket changes since then.
+2. The shader hides nodes with `first_seen > T` and fades the others by the time since their last activity before T.
+3. Last activity at T comes from the rollup buckets: the latest one up to T with a row for that cluster.
 4. Add a play button with a speed.
 
 **Traps**
 
-- Going forward is adding changes, going backward is subtracting them. Jumping far means loading the nearest snapshot.
-- Rollups only exist for buckets with activity. No row means "same balance as before", not zero.
+- Rollups only exist for buckets with activity. No row means "still quiet, keep fading", not "gone".
+- Scrubbing backward can't reuse the newest activity. Look it up again for the new T.
 
 **Done when** the full scrub works at cluster level.
 

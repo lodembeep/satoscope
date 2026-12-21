@@ -63,7 +63,7 @@ reimplementing affected message types.
 ## 5. Header sync into the `blocks` database
 
 `index::blocks::BlocksDb` is a typed handle to the `blocks` LMDB
-database (block height to hash and time, per `docs/database-schema.md`).
+database (block height to hash and time, per `docs/database-schema-v2.md`).
 It owns the database definition and the read/write operations on it.
 `index` has no knowledge of P2P or sync logic; it is storage only.
 
@@ -142,4 +142,4 @@ Phase 1 covers:
 
 Not yet covered: the output/input ingestion paths that populate
 `addr_out`, `addr_rev`, `addr_dict`, and `tx_edges` from fetched blocks
-(later issues), and reorg handling.
+(see `docs/Phase 2.md`), and reorg handling.

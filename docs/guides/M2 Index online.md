@@ -1,8 +1,10 @@
 # M2 Index online (phase 1)
 
-Goal of the milestone: read every block from your own node and fill the six tables, in a way that survives a crash and a reorg.
+> How-to notes, not decisions. `CLAUDE.md`, `docs/database-schema.md` and the GitHub issues win over this file. `OP_RETURN` is never indexed, and no amounts or balances are ever stored.
 
-Order: #6 to #10 get blocks in. #11 and #12 turn them into rows. #13 to #16 make it safe, fast and live. #17 to #19 prove it.
+Goal of the milestone: read every block from your own node and fill the index tables, in a way that survives a crash and a reorg.
+
+Order: #6 to #10 get blocks in. #11 and #12 turn them into rows. #13 to #16 make it safe, fast and live. #17 to #19 prove it. #58 then moves the index to schema v3. Everything before it uses the v2 tables (`docs/database-schema-v2.md`).
 
 ---
 
@@ -282,26 +284,23 @@ if !batch.is_empty() {
 
 **Why.** This creates the addresses and their "birth" rows. After it, you can already list everything an address ever received.
 
-**Steps, per output**
+**Steps, per output (skip `OP_RETURN`)**
 
 1. Hash the scriptPubKey with SHA256, look it up in `addr_dict`.
 2. Not there: take the next id, write `addr_dict` and `addr_rev`.
 3. Write the `addr_out` row: coinbase flag set, `spent_at: None`.
 4. Push the `addr_id` to this tx's `tx_edges` outputs, in vout order.
-5. Add `outpoint -> (addr_id, height, tx_index, value)` to the UTXO map (a plain `HashMap` for now, #12 makes it real).
+5. Add `outpoint -> (addr_id, height, tx_index)` to the UTXO map (a plain `HashMap` for now, #12 makes it real).
 
 Also write the `tx` row (`txid -> height, tx_index`) once per tx.
 
 **Traps**
 
-- Next id = last key in `addr_rev` + 1, or 1 if empty. No extra counter needed.
+- Next id = last key in `addr_rev` + 1, or 0 if empty. No extra counter needed.
 - A write txn sees its own writes, so an address seen twice in the same block is found the second time.
-- `tx_edges` must list **every** output, `OP_RETURN` included, because position in the list is the vout.
-- Never add `OP_RETURN` outputs to the UTXO map. Nobody can spend them.
-- Keep the **value** in the UTXO map. The index itself stores no values, but M3 needs the amount of every spent coin while ingesting.
+- `OP_RETURN` outputs are not addresses: no id, no `addr_out` row, no `tx_edges` entry, no UTXO entry. So position in the `tx_edges` list is **not** the vout. The vout is in the `addr_out` key.
+- No amounts anywhere, the UTXO map included.
 - Two pairs of old coinbase txs on mainnet share a txid (blocks 91722/91880 and 91812/91842). The later one wins, like in Core.
-
-**Decide first:** every `OP_RETURN` gets its own id today, so there will be a huge number of useless "addresses". Id 0 is reserved, so using 0 for all `OP_RETURN` outputs would avoid it. That is a schema change, so settle it before mainnet.
 
 **Rust you learn:** the `HashMap` entry API, borrowing vs cloning a script, writing several tables in one txn.
 
@@ -322,7 +321,7 @@ Also write the `tx` row (`txid -> height, tx_index`) once per tx.
 
 **UTXO map on disk**
 
-- Its own LMDB env, key = txid + vout (36 B), value = addr_id, height, tx_index, value (24 B).
+- Its own LMDB env, key = txid + vout (36 B), value = addr_id, height, tx_index (16 B).
 - A `HashMap` in front as a write-back cache. New coins stay in RAM and only reach the disk when the cache is flushed. Most young coins are spent before that and never touch the disk, which is the whole win.
 
 **Traps**
@@ -396,10 +395,10 @@ Also write the `tx` row (`txid -> height, tx_index`) once per tx.
 
 1. Walk its `tx_edges` rows, last tx first.
 2. For each input: set `spent_at` back to `None`, put the coin back in the UTXO map.
-3. For each output: delete the `addr_out` row, remove the coin from the UTXO map.
+3. For each output: delete the `addr_out` row, remove the coin from the UTXO map. Get the vouts from the `addr_out` keys, `tx_edges` doesn't have them.
 4. Delete the `tx`, `tx_edges` and `blocks` rows, lower `indexed_height`.
 
-**What to keep in the undo record.** `tx_edges` already has almost everything. It lacks the block's own txids, and for each spent coin its txid and value. Store just that, for the last 100 or so blocks, and delete older records.
+**What to keep in the undo record.** `tx_edges` already has almost everything. It lacks the block's own txids, and for each spent coin its txid. Store just that, for the last 100 or so blocks, and delete older records.
 
 **Detecting a reorg.** The new header's `prev_blockhash` is not our tip hash. Walk back until the hashes match: that is the fork point. Roll back to it, then ingest the new branch.
 
@@ -496,3 +495,13 @@ cli generatetodescriptor 5 "raw(52)"
 **Trap.** Addresses that only existed in the replaced blocks still have ids, so ids can differ from the fresh index. Compare by script, not by id.
 
 **Done when** both match, for a reorg of 1 block and of 3.
+
+---
+
+## #58 Migrate the index to schema v3
+
+**Why.** v3 is the index we keep: which addresses exist, when each first appeared, and which addresses each tx links. Nothing else.
+
+Spec: `docs/database-schema.md`. The steps are in the issue. Do it last, once the v2 pipeline works end to end.
+
+**Done when** the fixture gives the expected `links`, `threads` and `blocks` rows, the v2 tables are gone, and `docs/database-schema-v2.md` is deleted.

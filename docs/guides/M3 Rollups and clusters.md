@@ -1,10 +1,12 @@
 # M3 Rollups and clusters (phase 2)
 
+> How-to notes, not decisions. `CLAUDE.md`, `docs/database-schema.md` and the GitHub issues win over this file. `OP_RETURN` is never indexed, and no amounts or balances are ever stored.
+
 Goal of the milestone: turn billions of rows into something a map can draw. Rollups summarise activity per time bucket, clusters group addresses that belong together.
 
 All of it is derived data. You can delete these tables and rebuild them, so get them right, not perfect.
 
-Order: settle #20 to #22, then #23, #24, #26, #28, #27, #29, #25, #30.
+Order: settle #20 and #22 (#21 is closed), then #23, #24, #26, #28, #27, #29, #25, #30.
 
 ---
 
@@ -16,7 +18,7 @@ Order: settle #20 to #22, then #23, #24, #26, #28, #27, #29, #25, #30.
 |---|---|---|
 | Size | Small | Much bigger |
 | Slider | Day steps | Block steps |
-| Detail inside a day | Read it from `addr_out` | Already there |
+| Detail inside a day | Read it from `threads` | Already there |
 
 **Suggestion:** one day. The raw tables already have block precision when someone zooms in.
 
@@ -29,18 +31,9 @@ Order: settle #20 to #22, then #23, #24, #26, #28, #27, #29, #25, #30.
 
 ---
 
-## #21 Decision: edge attribution, proportional or with change detection
+## #21 Decision: edge attribution (closed)
 
-**The problem.** A tx has many inputs and many outputs, and nothing says who paid whom.
-
-- **Proportional:** each input pays each output in proportion to its share. Simple, always adds up, never a guess.
-- **Change detection:** guess which output is change and drop it. Cleaner picture, but wrong guesses are invisible.
-
-**Suggestion:** proportional first. Change detection can come later as an extra view.
-
-**Settle at the same time:** a tx with 1000 inputs and 1000 outputs makes a million edges. Inputs of one tx usually end up in one cluster, so computing edges between clusters instead of addresses removes most of that. Set a cap for the rest.
-
-**Done when** the rule, the cap and what happens above it are written down.
+The map stores no amounts, so there is nothing to attribute. Edges are link counts, see #25.
 
 ---
 
@@ -61,25 +54,27 @@ The two mistakes are not equal:
 
 ## #23 Base-bucket rollups per address
 
-**Why.** Balance and activity per address per day, without rereading its whole history.
+**Why.** Activity per address per bucket, without rereading its whole thread.
 
-**Record:** received, sent, tx count, closing balance (`u64`, `u64`, `u32`, `u64`, big endian like the rest).
+**Record:** tx count as input, tx count as output (`u32`, `u32`, big endian like the rest).
 
 **Steps**
 
-1. During ingest you know every amount: outputs carry it, spent coins have it in the UTXO map (#11).
-2. Collect the current bucket in a `BTreeMap<AddrId, Rollup>`.
+1. During ingest, take each tx's `links` row: its input addresses and its output addresses.
+2. Add 1 to the matching count of each address in the current bucket, a `BTreeMap<AddrId, Rollup>`.
 3. When the bucket changes, write it out and start a new one.
-4. Keep a small summary per address: first seen, last active, current balance. It gives you the opening balance of the next bucket, and the map needs it later.
+
+First seen comes from `blocks` (see the schema), last active from the address's last `threads` row. Neither needs a table.
 
 **Traps**
 
-- An address used in three inputs of one tx counts as one tx. Collect the ids of a tx in a set first.
+- `links` lists each address once per side, so an address in three inputs of one tx already counts as one tx.
+- An address on both sides of a tx adds 1 to both counts.
 - `BTreeMap` writes in sorted order, which LMDB likes. `HashMap` order is random.
-- Use `checked_add` and `checked_sub`. A negative balance is always a bug, so make it loud.
+- Use `checked_add`.
 - A reorg can touch an open bucket. Simplest: only write buckets older than the undo window.
 
-**Done when** the rollups match a slow brute force recompute on the fixture.
+**Done when** the rollups match a brute force recompute from `links` on the fixture.
 
 ---
 
@@ -89,14 +84,13 @@ The two mistakes are not equal:
 
 **Steps**
 
-1. One function `merge(iter of rollups) -> rollup`: sum received, sent and tx count, take the **last** closing balance.
+1. One function `merge(iter of rollups) -> rollup`: sum both counts.
 2. One enum `Level { Day, Week, Month, Year }` with a method that maps a day to its bucket.
 3. Build each level from the one below. Weeks don't fit in months, so build months from days.
 
 **Traps**
 
 - Months and years need a real calendar (the `time` or `jiff` crate), not 30 and 365.
-- Adding up closing balances is the classic mistake.
 
 **Rust you learn:** `Iterator`, `fold`, writing the logic once for all levels.
 
@@ -106,24 +100,20 @@ The two mistakes are not equal:
 
 ## #25 Edge aggregation
 
-**Why.** These are the lines on the map: who sent how much to whom, per bucket.
+**Why.** These are the lines on the map: who is linked to whom, and how often, per bucket.
 
 **Steps**
 
-1. For one tx: total each source's input value, total each target's output value.
-2. Share of source `s` in output `o`: `o * s / total_in`, computed in `u128`.
-3. Rounding loses a few sats. Give the leftovers to the largest source, so each output adds up exactly.
-4. Add up per (source, target, bucket) and write.
+1. For one tx, take its `links` row. Each input address links to each output address.
+2. Skip self links (change going back to an input address).
+3. Add 1 per (input address, output address, bucket) and write.
 
 **Traps**
 
-- `u64 * u64` overflows here. Go through `u128`, then `u64::try_from`.
-- No floats. They won't add up, and results will differ between machines.
-- Shares add up to the outputs, not the inputs. The difference is the fee.
-- Coinbase has no source. Use a reserved id for "newly mined".
-- Run it after clustering if #21 chose cluster edges.
+- A tx with 1000 inputs and 1000 outputs makes a million links. Bound it, and say what happens above the bound.
+- A coinbase has no input address, so it makes no link.
 
-**Done when** on every fixture tx, the edges into an output add up to exactly its value.
+**Done when** the counts match a brute force expansion of `links` on every fixture tx.
 
 ---
 
@@ -133,11 +123,11 @@ The two mistakes are not equal:
 
 **Steps**
 
-1. Add a flags byte to the address summary from #23, with a `MINER` bit.
-2. Set it when an address receives a coinbase output with value above 0.
+1. Keep a flags byte per address in its own table, with a `MINER` bit.
+2. Set it for every output address of a coinbase tx (`tx_index` 0 in `links`).
 3. A cluster is a miner if any of its addresses is.
 
-**Trap.** Modern coinbase txs have a zero value `OP_RETURN` output. Don't tag that one.
+The `OP_RETURN` output of modern coinbase txs is not in `links`, so there is nothing to filter.
 
 **Done when** every address paid by a coinbase in the fixture is tagged, and nothing else is.
 
@@ -155,7 +145,7 @@ The two mistakes are not equal:
 **Steps**
 
 1. Write `find` and `union` alone, with tests, no Bitcoin in sight.
-2. For each tx in `tx_edges` that #28 doesn't reject, union all its input addresses.
+2. For each tx in `links` that #28 doesn't reject, union all its input addresses.
 3. At the end write `addr_id -> cluster_id`, and the reverse table `(cluster_id, addr_id)` so #31 can list members.
 
 **Traps**
@@ -185,7 +175,7 @@ The two mistakes are not equal:
 
 **Traps**
 
-- `tx_edges` has no values, so run this during ingest and store one bit per tx, or rerun it from the blocks.
+- The index has no amounts, so read them from the block, during ingest or by rereading it. Store the answer (one bit per tx), never the amounts.
 - Exchange payouts can have equal outputs, but usually few inputs. That's why the rule looks at both.
 
 **Done when** all samples are classified correctly, and the count of skipped txs is logged.
@@ -203,12 +193,12 @@ The two mistakes are not equal:
 
 **Traps**
 
-- Don't just add up the members' rollups. A tx between two addresses of one cluster would count twice, and the transfer isn't real income. Net it out per tx.
+- Don't just add up the members' rollups. A tx between two addresses of one cluster would count twice. Count each tx once per cluster and side.
 - Keep `ClusterId` a separate type from `AddrId`, so mixing them up doesn't compile.
 
 **Rust you learn:** traits as generic bounds, newtypes that stop real bugs.
 
-**Done when** one implementation serves both, and the sum of all balances is the same at address and cluster level.
+**Done when** one implementation serves both, and cluster counts match a brute force recompute from `links`.
 
 ---
 

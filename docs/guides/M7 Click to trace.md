@@ -1,5 +1,7 @@
 # M7 Click to trace (phase 4)
 
+> How-to notes, not decisions. `CLAUDE.md`, `docs/database-schema.md` and the GitHub issues win over this file. `OP_RETURN` is never indexed, and no amounts or balances are ever stored.
+
 Goal of the milestone: click any node, see its life and its family light up.
 
 Order: #50, #51, #52, #53, #54, #55.
@@ -67,7 +69,7 @@ Order: #50, #51, #52, #53, #54, #55.
 2. Send a request: id, mode, hops, limits (#51).
 3. The worker runs the lifeline (#31) and the walk (#32, #33), and packs the result (#35).
 4. Upload the highlight buffers. Dim everything else, brighten the trace, colour by hop.
-5. Show the details in an egui panel: address, first seen, balance, number of coins.
+5. Show the details in an egui panel: address, first seen, last active, tx count.
 
 **Traps**
 
@@ -117,7 +119,7 @@ Order: #50, #51, #52, #53, #54, #55.
 
 1. Automated: pick 1000 random nodes over all levels, put the camera on each, pick at its position, check the id comes back.
 2. For 50 of them run the full trace, and compare it with a direct call to the query crate.
-3. By hand: a miner from 2009, an exchange, an address with one coin, an unspent one, a CoinJoin.
+3. By hand: a miner from 2009, an exchange, an address seen in a single tx, a CoinJoin.
 
 **Trap.** A node can be covered by a bigger one. Count that as fine if the returned node really is on top.
 
@@ -131,6 +133,6 @@ Order: #50, #51, #52, #53, #54, #55.
 
 Leave it alone until M7 is done.
 
-When you get there, ask first what would be reused. Ethereum has accounts instead of coins, so `addr_out`, `spent_at` and `tx_edges` don't fit: there is no "this coin came from that coin". The rollups, the clusters as a concept and the whole map could carry over. The ancestry walk would mean something else.
+When you get there, ask first what would be reused. Ethereum has accounts instead of coins, so the sync UTXO map and the input side of `links` don't fit: there is no coin to trace back to an address. The rollups, the clusters as a concept and the whole map could carry over. The ancestry walk would mean something else.
 
 **Done when** there's a yes or a no, with one paragraph of reasons.
