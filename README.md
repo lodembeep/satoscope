@@ -58,7 +58,10 @@ cargo run -p index --example dump_blocks -- ./satoscope-db | wc -l
 Ctrl+C commits what is done and exits. Peers that are slow or gone are
 replaced by the run itself. If it stops anyway, run the same command again
 with the same two directories. It resumes where the last commit was. A
-reorg at the tip stops the run until rollback exists (#15).
+reorg at the tip stops the run until rollback exists (#15). If the
+directories hold an index of another chain, for instance after resetting
+the regtest fixture, it stops at once with `indexed block N is not on the
+peer's chain`. Delete both directories and start again.
 
 ### Arguments of `index_chain`
 
@@ -66,16 +69,25 @@ In this order, all optional:
 
 | # | Argument | Default |
 |---|----------|---------|
-| 1 | `seeds` (always use it), or one peer address, for debugging only | `127.0.0.1:18444`, the regtest fixture below |
+| 1 | `seeds`, or one peer address, for debugging only | `seeds` |
 | 2 | blocks requested at once (window), ignored with `seeds` | `16` |
 | 3 | main db directory | `./satoscope-db` |
 | 4 | UTXO db directory | `./satoscope-utxo-db` |
-| 5 | network (`bitcoin` for mainnet) | `regtest` |
+| 5 | network (`bitcoin` for mainnet) | `bitcoin` |
 | 6 | last height to index | none, follow the tip |
 
 To pass one, pass the ones before it: with `seeds`, the window is not used,
 but it still has to be there for the later arguments to take their place.
-So always pass `seeds` and `bitcoin`, as in the commands above.
+The commands above spell everything out, which is the clearest.
+
+**Careful: with no arguments at all,** `index_chain` starts a full mainnet
+sync in the current folder. It creates `./satoscope-db` and
+`./satoscope-utxo-db` there, downloads the whole chain from public peers,
+and then keeps following the tip. Run it from the folder where the index
+should live, and add a last height to limit it.
+
+To use the regtest fixture, spell out the address and the network, since
+the defaults are for mainnet (see "Dev tests (regtest fixture)").
 
 ## Inspect the index
 

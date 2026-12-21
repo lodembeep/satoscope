@@ -84,8 +84,9 @@ lower or missing UTXO height means blocks to replay, and a higher one is
 an error, since no crash can cause it.
 
 `Syncer::missing` returns the hashes still to fetch. It refuses to resume
-if the last indexed block is not on the peer's chain. Rolling back is
-issue #15, after the first full sync.
+if the last indexed block is not on the peer's chain, with the error
+`indexed block N is not on the peer's chain` (`ResumeError::TipNotOnChain`).
+Rolling back is issue #15, after the first full sync.
 
 A stop flag is checked between blocks. Once set, the blocks done so far
 are committed and the sync returns. A source that is waiting for a peer
@@ -264,11 +265,11 @@ kind is approved.
   - Where: `sync_headers` and `HeaderSyncError::NotOnChain`, in
     `crates/ingest/src/header_sync.rs`.
 - **`network` argument of `index_chain`.**
-  - What: an optional fifth argument that names the network: `regtest`
-    (default), `bitcoin` and so on. It sets the magic and the genesis hash
+  - What: an optional fifth argument that names the network: `bitcoin`
+    (default), `regtest` and so on. It sets the magic and the genesis hash
     passed to `follow`.
-  - Why: the example used to be regtest only, and the full mainnet sync
-    (#17) needs it to run on mainnet.
+  - Why: the same example runs the mainnet sync (#17) and the dev tests
+    against the regtest fixture.
   - Where: `crates/ingest/examples/index_chain.rs`. The command is in
     `README.md`.
 
@@ -281,11 +282,13 @@ print the `blocks` and `links` rows. The commands, and how to run a test
 sync on mainnet, are in `README.md`.
 
 **Arguments of `index_chain`,** in order, each optional: peer address
-(`127.0.0.1:18444`) or `seeds`, window (`16`), main db directory
+(`seeds`) or one address for debugging, window (`16`), main db directory
 (`./satoscope-db`), UTXO db directory (`./satoscope-utxo-db`), network
-(`regtest`, mainnet is `bitcoin`) and last height (none). A later argument
-needs the ones before it. The last height maps to `Config::last_height`
-(section 6).
+(`bitcoin`) and last height (none). A later argument needs the ones before
+it. The last height maps to `Config::last_height` (section 6). With no
+argument at all it starts a full mainnet sync in the current folder, and
+follows the tip. The regtest fixture needs its address and `regtest` spelled
+out.
 
 `seeds` as the address finds public peers through the DNS seeds and
 downloads from many of them (section 6, "Several peers"). It works on

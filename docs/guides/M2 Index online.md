@@ -8,102 +8,27 @@ Order: #6 to #10 get blocks in. #11, #12 and #58 turn them into rows. #13 and #1
 
 ---
 
-## #6 Setup: the regtest fixture
+## #6 Setup: the regtest fixture (dev tests only)
+
+> This section is about a throwaway test fixture. Satoscope never needs a Bitcoin node to sync, and nothing in it asks you to run one: mainnet comes from public peers (see `CLAUDE.md`). The fixture exists only so that tests have a real peer to talk to.
 
 **Why.** Everything after this is tested against one small chain that is identical on every machine. Nobody waits for a mainnet sync to write code.
 
-**Idea.** Mine the chain once, dump the raw blocks to `fixtures/regtest.hex`, commit that file. Anyone can then load the same blocks into a throwaway regtest node, used by dev tests only, so hashes never change between machines. This node is never part of syncing.
+**Idea.** Run a regtest peer in Docker, mine a few blocks, dump the raw blocks to `crates/ingest/fixtures/regtest-chain.hex` and commit that file. `FixtureBlockSource` reads it, so most tests need no peer at all.
 
 **Steps**
 
-1. For this dev fixture only, put Bitcoin Core (`bitcoind`, `bitcoin-cli`) in your PATH, and install `jq`.
-2. Add `.regtest/` to `.gitignore`.
-3. Create the two scripts below and `chmod +x` them.
-4. Run `scripts/fixture-build.sh` once and commit `fixtures/regtest.hex` (about 65 KB, 118 blocks).
-5. Run `scripts/regtest-up.sh` whenever a dev test needs the fixture.
-
-`scripts/fixture-build.sh`
-
-```bash
-#!/usr/bin/env bash
-# Mines the reference chain once and dumps it to fixtures/regtest.hex,
-# one raw block per line, heights 1 to tip. Run it only to change the fixture.
-set -euo pipefail
-cd "$(dirname "$0")/.."
-
-DIR=$(mktemp -d)
-cli() { bitcoin-cli -regtest -datadir="$DIR" -rpcport=18543 "$@"; }
-trap 'cli stop >/dev/null 2>&1 || true; sleep 2; rm -rf "$DIR"' EXIT
-
-bitcoind -regtest -datadir="$DIR" -rpcport=18543 -listen=0 -fallbackfee=0.0001 -daemonwait >/dev/null
-cli createwallet fixture >/dev/null
-
-MINER=$(cli getnewaddress)
-ALICE=$(cli getnewaddress)
-BOB=$(cli getnewaddress)
-mine() { cli generatetoaddress "$1" "$MINER" >/dev/null; }
-
-mine 110
-
-# Spend in the same block as its output: the second tx spends the first one.
-A=$(cli sendtoaddress "$ALICE" 10)
-VOUT=$(cli getrawtransaction "$A" 1 | jq ".vout[] | select(.scriptPubKey.address == \"$ALICE\") | .n")
-RAW=$(cli createrawtransaction "[{\"txid\":\"$A\",\"vout\":$VOUT}]" "[{\"$BOB\":9.999}]")
-cli sendrawtransaction "$(cli signrawtransactionwithwallet "$RAW" | jq -r .hex)" >/dev/null
-mine 1
-
-# One address paid twice in one tx: the change goes back to the paid address.
-cli -named send outputs="{\"$ALICE\":5}" options="{\"change_address\":\"$ALICE\"}" >/dev/null
-mine 1
-
-# OP_RETURN output.
-cli -named send outputs='{"data":"7361746f73636f7065"}' >/dev/null
-mine 1
-
-# Many inputs, one output.
-cli sendall "[\"$BOB\"]" >/dev/null
-mine 5
-
-TIP=$(cli getblockcount)
-mkdir -p fixtures
-for h in $(seq 1 "$TIP"); do
-  cli getblock "$(cli getblockhash "$h")" 0
-done > fixtures/regtest.hex
-
-echo "wrote $TIP blocks, tip $(cli getbestblockhash)"
-```
-
-`scripts/regtest-up.sh`
-
-```bash
-#!/usr/bin/env bash
-# Starts a regtest node and loads the reference chain into it.
-set -euo pipefail
-cd "$(dirname "$0")/.."
-
-DIR="$PWD/.regtest"
-cli() { bitcoin-cli -regtest -datadir="$DIR" "$@"; }
-
-cli stop >/dev/null 2>&1 && sleep 2 || true
-rm -rf "$DIR" && mkdir -p "$DIR"
-
-bitcoind -regtest -datadir="$DIR" -listen=1 -bind=127.0.0.1 -daemonwait >/dev/null
-
-while read -r block; do
-  echo "$block" | cli -stdin submitblock >/dev/null
-done < fixtures/regtest.hex
-
-echo "height $(cli getblockcount), tip $(cli getbestblockhash), P2P on 127.0.0.1:18444"
-```
-
-**Mainnet peers.** Not needed before #17. There is no node of our own: the full sync reads from public peers taken from Bitcoin Core's DNS seeds (see `CLAUDE.md`). Plan a disk for our index.
+1. `docker compose up -d bitcoind` starts the regtest peer from `docker-compose.yml`. P2P is on `127.0.0.1:18444`, RPC on `18443`.
+2. `./scripts/mine.sh` mines blocks into it (it asks how many, default 101). It does not start or stop the container.
+3. `./scripts/dump-fixture.sh` writes every block, genesis included, one hex block per line, to `crates/ingest/fixtures/regtest-chain.hex`.
+4. `docker compose down` removes the peer.
 
 **Traps**
 
-- Running `fixture-build.sh` again makes a different chain (new keys, new times). Only do it on purpose.
-- `regtest-up.sh` wipes `.regtest/` every time. That is the point.
+- Mining and dumping again makes a different chain (new keys, new times). Only do it on purpose, and commit the new file.
+- The compose file opens RPC to every address with fixed credentials. That is fine for a regtest container on a dev machine, and for nothing else.
 
-**Done when** `scripts/regtest-up.sh` prints the same height and tip hash on two different machines.
+**Done when** the fixture file is committed and the tests that read it pass without Docker running.
 
 ---
 
@@ -195,11 +120,11 @@ let raw = RawNetworkMessage::consensus_decode(&mut self.reader)?;
 
 - **Set `version.version = 70016`.** `VersionMessage::new` announces 70001. Core then sends an old `alert` message that rust-bitcoin can't parse, and you get "extra bytes after network message payload" with no hint why.
 - If you use the wrong magic, Core just hangs up, so you see an EOF and not `BadMagic`. To test `BadMagic`, start a `TcpListener` in a thread and make it answer with mainnet magic.
-- Tests that need the regtest fixture get `#[ignore]`, so CI stays green. Run them with `cargo test -- --ignored`.
+- Tests that need the regtest fixture (`docker compose up -d bitcoind`) get `#[ignore]`, so CI stays green. Run them with `cargo test -- --ignored`.
 
 **Rust you learn:** `std::net`, `Read` and `Write`, `?` with `#[from]`, `thiserror` in libraries, `anyhow` in binaries only.
 
-**Done when** the handshake works against `regtest-up.sh`, and the fake peer test returns `BadMagic`.
+**Done when** the handshake works against the regtest fixture, and the fake peer test returns `BadMagic`.
 
 ---
 
@@ -406,7 +331,7 @@ Not needed for the first full sync. Do it after #17.
 - Never treat the `inv` as "this is the next block". Just use it as a wake up, then ask for headers. That handles missed blocks and reorgs for free.
 - Reconnect when the connection drops, then catch up again.
 - `read_exact` inside `select!` can lose bytes when the other branch wins. Read in its own task and send messages over an `mpsc` channel.
-- To test, mine with `bitcoin-cli -regtest -datadir=.regtest generatetodescriptor 1 "raw(51)"`.
+- To test, mine a block into the regtest fixture with `./scripts/mine.sh` (it asks how many, answer 1).
 
 **Rust you learn:** `async`/`await`, the runtime, `spawn_blocking`, why blocking in async is bad.
 
@@ -457,8 +382,10 @@ Not needed for the first full sync. Do it after #17.
 1. Start from the fixture with the tip follower running.
 2. Force a reorg. This replaces the last 3 blocks with 5 new ones:
 
+Dev fixture only. The helper is the one `scripts/mine.sh` uses:
+
 ```bash
-cli() { bitcoin-cli -regtest -datadir=.regtest "$@"; }
+cli() { docker compose exec -T bitcoind bitcoin-cli -regtest -rpcuser=satoscope -rpcpassword=satoscope "$@"; }
 TIP=$(cli getblockcount)
 cli invalidateblock "$(cli getblockhash $((TIP - 2)))"
 cli generatetodescriptor 5 "raw(52)"
