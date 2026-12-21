@@ -19,5 +19,7 @@ pub mod indexer;
 /// Hashes blocks down to what the index needs, without a database.
 pub mod prepare;
 
+mod script_cache;
+
 /// Checkpointed, resumable indexing of a block source.
 pub mod sync;

@@ -32,8 +32,9 @@ and misses (spent coins read from disk).
 
 `ingest::indexer::Interner` turns a `scriptPubKey` into its `addr_id`:
 hash it with SHA256, look the hash up in `addr_dict`, and if it is new,
-store it with the next id. A `HashMap` of scripts already seen in this run
-saves repeated lookups.
+store it with the next id. A cache of recently used scripts saves repeated
+lookups. It keeps the last 15 to 29 million scripts, about 1.2 GB, and
+drops the ones unused for longest.
 
 Ids start at 0 (the genesis address), have no gaps and are never removed,
 so the next id is the number of `addr_dict` rows. No counter is stored.

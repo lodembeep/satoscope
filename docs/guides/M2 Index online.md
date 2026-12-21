@@ -428,7 +428,6 @@ Not needed for the first full sync. Do it after #17.
 **Traps**
 
 - Early blocks are nearly empty, so early speed means nothing.
-- The `Interner` keeps every script it has seen in a `HashMap` that never shrinks. With about 1.5 billion addresses that won't fit in RAM, so bound it before the full run.
 - Never leave a read txn open during the sync. LMDB can't reuse old pages while one is open and the file balloons.
 
 **Done when** it reaches the tip with the checks green. Post the numbers in the issue.

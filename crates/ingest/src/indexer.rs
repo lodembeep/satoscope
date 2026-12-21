@@ -4,7 +4,7 @@
 //! `OP_RETURN` outputs are not addresses. They are already gone from a
 //! [`PreparedBlock`], so they get no id and appear in no table.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use bitcoin::OutPoint;
 use bitcoin::hashes::Hash;
@@ -23,6 +23,11 @@ use index::threads::ThreadsDb;
 use index::utxo_cache::UtxoCache;
 
 use crate::prepare::{PreparedBlock, PreparedTx};
+use crate::script_cache::ScriptCache;
+
+/// Scripts in each of the cache's two generations. This is what a hash map
+/// of 2^24 slots holds, so the cache stays around 1.2 GB.
+const CACHE_GENERATION: usize = (1 << 24) / 8 * 7;
 
 /// Error produced while indexing a block.
 #[derive(Debug, thiserror::Error)]
@@ -59,7 +64,7 @@ pub enum IndexerError {
 pub struct Interner<'env> {
     addr_dict: AddrDictDb<'env>,
     next_addr_id: u64,
-    cache: HashMap<[u8; 32], AddrId>,
+    cache: ScriptCache,
 }
 
 impl<'env> Interner<'env> {
@@ -76,7 +81,7 @@ impl<'env> Interner<'env> {
         Ok(Self {
             addr_dict,
             next_addr_id,
-            cache: HashMap::new(),
+            cache: ScriptCache::new(CACHE_GENERATION),
         })
     }
 
@@ -123,7 +128,7 @@ impl<'env> Interner<'env> {
         txn: &RoTxn<'env>,
         script_hash: [u8; 32],
     ) -> Result<Option<AddrId>, IndexError> {
-        if let Some(&addr_id) = self.cache.get(&script_hash) {
+        if let Some(addr_id) = self.cache.get(&script_hash) {
             return Ok(Some(addr_id));
         }
 
