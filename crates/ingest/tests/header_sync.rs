@@ -64,7 +64,7 @@ fn sync_headers_returns_every_hash_in_chain_order() {
 }
 
 #[test]
-#[ignore = "needs a live regtest node on 127.0.0.1:18444"]
+#[ignore = "needs the regtest fixture peer on 127.0.0.1:18444"]
 fn sync_headers_matches_the_node_on_regtest() {
     // Run with: cargo test -p ingest --test header_sync -- --ignored
     let magic = Magic::REGTEST;

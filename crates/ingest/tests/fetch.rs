@@ -104,7 +104,7 @@ fn fetch_pipelines_getdata_and_skips_other_messages() {
 }
 
 #[test]
-#[ignore = "needs a live regtest node on 127.0.0.1:18444"]
+#[ignore = "needs the regtest fixture peer on 127.0.0.1:18444"]
 fn fetch_fetches_the_whole_regtest_chain_with_throughput_logged() {
     // Run with: cargo test -p ingest --test fetch -- --ignored --nocapture
     use std::time::Instant;

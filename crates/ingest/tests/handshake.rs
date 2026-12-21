@@ -88,7 +88,7 @@ fn wrong_magic_is_a_typed_error() {
 }
 
 #[test]
-#[ignore = "needs a live regtest node on 127.0.0.1:18444"]
+#[ignore = "needs the regtest fixture peer on 127.0.0.1:18444"]
 fn handshake_succeeds_against_regtest() {
     // A smoke test you run by hand once `docker compose up -d bitcoind` is
     // live: `cargo test -p ingest --test handshake -- --ignored`.
