@@ -171,6 +171,12 @@ With several, `follow` downloads blocks from many at once. The code is in
   A seed that does not answer is skipped. If none answers, `index_chain`
   stops with an error. There is no other source. `index_chain` uses it when
   its address is `seeds`, on mainnet only.
+
+  Do not confuse the two numbers. The 7 DNS seeds are host names that are
+  asked once for addresses, and each answers with a few dozen of them, so
+  the run knows over a hundred peers. The 16 is how many of those peers
+  are connected to at the same time. The seeds are never connected to for
+  blocks, unless one of the addresses they return happens to be the same.
 - **Chunks.** `multi_fetch::MultiPeerSource` cuts the blocks to fetch into
   chunks of 16 consecutive ones, like Bitcoin Core's limit per peer. Up to
   16 workers run at once, each with one peer and one chunk at a time. Only
@@ -186,8 +192,10 @@ With several, `follow` downloads blocks from many at once. The code is in
     announce `NODE_NETWORK` (a pruned peer) is dropped;
   - it is the slow one in a race: see "Slow chunks" below.
 
-  A replaced peer goes to the back of the list and is tried again once all
-  the others were. A worker waits half a second between peers.
+  A peer that was connected and is replaced for failing or being slow is
+  reported, with the reason (see section 7). A peer that never connected,
+  or is dropped as pruned, is skipped without a report. A replaced peer
+  goes to the back of the list and is tried again once all the others were. A worker waits half a second between peers.
 - **Slow chunks.** A chunk of 16 modern blocks is tens of megabytes and
   takes a long time even from a good peer, so slow has to be measured
   against what is usual.
@@ -319,7 +327,15 @@ stage.
   with Ctrl+C then is safe.
 - **Blocks**, from the first block to fetch up to the target. The speed is
   that of the whole run so far, with the megabytes per second of the data
-  received.
+  received, and the peers: `<connected>/<wanted> peers`. Wanted is the
+  number of workers, 16 at most, and fewer if there are fewer known peers
+  or fewer chunks left. Connected is how many of them have a connection
+  now, so it drops while peers are being replaced. A single address shows
+  `1/1 peers`.
+- `Peer <address> replaced: <reason>`, one line for each peer that was
+  connected and gave up its place. The reason is `too slow`, which is the
+  slow chunk rule (section 6), or the error that made it fail. The lines
+  come with the progress events and are printed above the bar.
 - `Indexed up to height <h>, UTXO cache hit rate <r>% (<hits> hits, <misses> misses)`,
   after each commit.
 - `Up to date at height <h>`, when the catch-up is done. With a last
@@ -333,7 +349,7 @@ place and removed when the stage ends:
 
 ```
 Headers [=========================>              ] 640,000/981,234 8,102/s 00:00:42 left
-Blocks [=====>                                   ] 1,520/10,000 410/s 0.9 MB/s 00:00:20 left
+Blocks [=====>                                   ] 1,520/10,000 410/s 0.9 MB/s, 16/16 peers, 00:00:20 left
 ```
 
 In a log, the same stages are plain lines:
@@ -343,7 +359,8 @@ Connecting, 140 known peer(s)...
 Connected to /Satoshi:30.0.0/, its tip is at height 981234
 Headers: 52000 of 981234, 8100/s 00:01:54 left
 Headers: 981234 of 981234, 8102/s 00:00:00 left
-Blocks: 1520 of 10000, 410/s 0.9 MB/s 00:00:20 left
+Blocks: 1520 of 10000, 410/s 0.9 MB/s, 16/16 peers, 00:00:20 left
+Peer 203.0.113.7:8333 replaced: too slow
 Indexed up to height 1800, UTXO cache hit rate 61% (1200 hits, 760 misses)
 Up to date at height 10000
 ```
@@ -393,5 +410,5 @@ heights in the `Fetched` progress events.
 
 `crates/ingest/tests/multi_fetch.rs` downloads from several fake peers, some
 of them bad: blocks come out in order and every peer helps, bad peers are
-replaced, a mute peer does not hold up the others, closing wakes up the
-reader, and an empty list of blocks is the end.
+replaced and reported once each, a mute peer does not hold up the others,
+closing wakes up the reader, and an empty list of blocks is the end.

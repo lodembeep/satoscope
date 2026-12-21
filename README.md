@@ -15,7 +15,10 @@ rustup component add clippy rustfmt
 
 With `seeds` as the address, `index_chain` finds public mainnet peers
 through the DNS seeds of Bitcoin Core and downloads blocks from up to 16 of
-them at once, replacing the ones that fail, are pruned or are slow. It only
+them at once (not the 7 seeds themselves, which are only asked for
+addresses), replacing the ones that fail, are pruned or are slow. The
+block progress shows how many are connected, such as `16/16 peers`, and a
+line `Peer <address> replaced: <reason>` tells when one is swapped. It only
 works on `bitcoin`. Use `--release`.
 
 Start with the first 10,000 blocks, so that a problem shows up in minutes
