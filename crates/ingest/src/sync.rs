@@ -42,7 +42,7 @@ pub enum ResumeError {
     UtxoAhead,
 
     /// The last indexed block is not on the given chain.
-    #[error("indexed block {height} is not on the node's chain")]
+    #[error("indexed block {height} is not on the peer's chain")]
     TipNotOnChain {
         /// Height of the last indexed block.
         height: u32,

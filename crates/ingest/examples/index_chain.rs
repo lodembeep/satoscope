@@ -1,15 +1,16 @@
-//! Indexes a live node's whole chain, then follows it and indexes
+//! Indexes the whole chain from public peers, then follows it and indexes
 //! new blocks as they come.
 //!
 //! Ctrl+C commits what is done and exits. Running it again resumes.
 //!
 //! Usage: `cargo run -p ingest --example index_chain -- [addr] [window] [main-db-dir] [utxo-db-dir] [network] [last-height]`
 //! With `seeds` as the address, it downloads from many public mainnet peers,
-//! found through the DNS seeds of Bitcoin Core.
+//! found through the DNS seeds of Bitcoin Core. Any other address is a single
+//! peer, and the window is how many blocks to request from it at once.
 //!
-//! Defaults to `127.0.0.1:18444`, window 16, `./satoscope-db`,
-//! `./satoscope-utxo-db`, `regtest`. Mainnet is `bitcoin`.
-//! With a last height, it stops there instead of following the node.
+//! Defaults to `seeds`, window 16, `./satoscope-db`, `./satoscope-utxo-db`,
+//! `bitcoin`. With a last height, it stops there instead of following the
+//! chain.
 
 use std::io::IsTerminal;
 use std::time::{Duration, Instant};
@@ -29,7 +30,7 @@ const BATCH_TXS: usize = 200_000;
 async fn main() -> anyhow::Result<()> {
     let mut args = std::env::args().skip(1);
 
-    let addr = args.next().unwrap_or_else(|| "127.0.0.1:18444".to_string());
+    let addr = args.next().unwrap_or_else(|| "seeds".to_string());
 
     let window: usize = args
         .next()
@@ -45,7 +46,7 @@ async fn main() -> anyhow::Result<()> {
         .next()
         .unwrap_or_else(|| "./satoscope-utxo-db".to_string());
 
-    let network = args.next().unwrap_or_else(|| "regtest".to_string());
+    let network = args.next().unwrap_or_else(|| "bitcoin".to_string());
     let network: Network = network
         .parse()
         .with_context(|| format!("invalid network: {network}"))?;
@@ -103,7 +104,7 @@ async fn main() -> anyhow::Result<()> {
         display.show(&event);
     })
     .await
-    .context("following the node")?;
+    .context("following the chain")?;
 
     println!("Main env at {main_dir}");
     println!("UTXO env at {utxo_dir}");

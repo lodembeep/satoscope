@@ -1,4 +1,5 @@
-//! Catches up with a node, then indexes new blocks as it announces them.
+//! Catches up with the network, then indexes new blocks as a peer announces
+//! them.
 //!
 //! One async connection only listens for announcements. An announcement is
 //! just a wake-up: the blocks themselves come from a new catch-up, which
@@ -44,10 +45,10 @@ const MESSAGE_HEADER_SIZE: usize = 24;
 /// Largest payload accepted, the same limit as Bitcoin Core.
 const MAX_PAYLOAD_SIZE: usize = 4_000_000;
 
-/// Error produced while following a node.
+/// Error produced while following the chain.
 #[derive(Debug, thiserror::Error)]
 pub enum FollowError {
-    /// Connecting to the node failed.
+    /// Connecting to a peer failed.
     #[error("could not connect: {0}")]
     Connect(#[from] HandshakeError),
 
@@ -59,7 +60,7 @@ pub enum FollowError {
     #[error("could not sync headers: {0}")]
     Headers(#[from] HeaderSyncError),
 
-    /// The databases do not fit the node's chain, or cannot be opened.
+    /// The databases do not fit the peer's chain, or cannot be opened.
     #[error(transparent)]
     Resume(#[from] ResumeError),
 
@@ -82,11 +83,11 @@ impl FollowError {
 /// Something worth telling the user.
 #[derive(Debug)]
 pub enum Event<'a> {
-    /// Connected to the node, to catch up with it.
+    /// Connected to a peer, to catch up with it.
     Connected {
-        /// What the node calls itself.
+        /// What the peer calls itself.
         user_agent: &'a str,
-        /// Height of the node's tip, as it says.
+        /// Height of the peer's tip, as it says.
         height: i32,
     },
 
@@ -94,7 +95,7 @@ pub enum Event<'a> {
     Headers {
         /// Height of the last one.
         height: usize,
-        /// Height of the node's tip, as it says.
+        /// Height of the peer's tip, as it says.
         target: i32,
     },
 
@@ -122,7 +123,7 @@ pub enum Event<'a> {
         misses: u64,
     },
 
-    /// Every block the node has, up to `last_height`, is indexed.
+    /// Every block the peer has, up to `last_height`, is indexed.
     UpToDate {
         /// Height of the last one.
         height: usize,
@@ -135,7 +136,7 @@ pub enum Event<'a> {
 /// What to follow, and how.
 #[derive(Debug, Clone)]
 pub struct Config {
-    /// Nodes to use. Blocks are downloaded from several at once, and the
+    /// Peers to use. Blocks are downloaded from several at once, and the
     /// rest comes from one of them.
     pub peers: Vec<SocketAddr>,
     /// Magic of its network.
@@ -150,7 +151,7 @@ pub struct Config {
     pub last_height: Option<usize>,
 }
 
-/// Indexes every block the node has, then each new one, until `shutdown`
+/// Indexes every block the peers have, then each new one, until `shutdown`
 /// completes. What was indexed by then is committed. With a `last_height`,
 /// it returns once that block, or the tip if it is lower, is indexed.
 ///
@@ -160,7 +161,7 @@ pub struct Config {
 /// # Errors
 ///
 /// Returns an error if a single peer refuses the first connection, a database operation
-/// fails, or the node's chain no longer holds the last indexed block.
+/// fails, or the peer's chain no longer holds the last indexed block.
 ///
 /// # Panics
 ///
@@ -255,7 +256,7 @@ struct Follower<F> {
     env: Env,
     utxo_env: Env,
 
-    /// The node's chain as last seen, from genesis up.
+    /// The chain as last seen, from genesis up.
     hashes: Vec<BlockHash>,
 
     stop: Arc<Stop>,
@@ -263,7 +264,7 @@ struct Follower<F> {
 }
 
 impl<F: FnMut(Event<'_>) + Send> Follower<F> {
-    /// Indexes every block the node has and the index does not.
+    /// Indexes every block the peer has and the index does not.
     fn catch_up(&mut self, peer: SocketAddr) -> Result<(), FollowError> {
         match self.try_catch_up(peer) {
             // Stopping cuts the connection, which is then no error.

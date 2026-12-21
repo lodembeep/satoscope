@@ -4,11 +4,11 @@ use std::collections::HashSet;
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::thread;
 
-/// Port of mainnet nodes.
+/// Port of mainnet peers.
 const PORT: u16 = 8333;
 
 /// DNS seeds of mainnet, from `src/kernel/chainparams.cpp` of Bitcoin Core
-/// v32.1. Each one answers with the addresses of a few dozen nodes.
+/// v32.1. Each one answers with the addresses of a few dozen peers.
 const DNS_SEEDS: [&str; 7] = [
     "dnsseed.bluematt.me.",
     "seed.bitcoin.jonasschnelli.ch.",

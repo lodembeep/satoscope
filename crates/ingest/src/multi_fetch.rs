@@ -259,7 +259,7 @@ impl Shared {
             return Err(FetchError::NoPeer);
         };
 
-        // Pruned nodes do not have the old blocks.
+        // Pruned peers do not have the old blocks.
         if !version.services.has(ServiceFlags::NETWORK) {
             return Err(FetchError::NoPeer);
         }

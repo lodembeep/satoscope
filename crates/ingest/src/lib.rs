@@ -16,7 +16,7 @@ pub mod header_sync;
 /// `threads`, and the UTXO map.
 pub mod indexer;
 
-/// Follows a node: catches up, then indexes new blocks as they come.
+/// Follows the chain: catches up, then indexes new blocks as they come.
 pub mod follow;
 
 /// Downloads blocks from several peers at once.
