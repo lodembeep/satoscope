@@ -138,3 +138,6 @@ pub mod tx_edges;
 
 /// The UTXO map, in its own LMDB environment.
 pub mod utxo;
+
+/// Write-back cache in front of the UTXO map.
+pub mod utxo_cache;

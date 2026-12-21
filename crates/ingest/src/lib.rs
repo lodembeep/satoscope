@@ -12,6 +12,6 @@ pub mod handshake;
 /// `getheaders` sync of the `blocks` database up to the peer's tip.
 pub mod header_sync;
 
-/// Output path: interning scripts, `addr_out`, the UTXO map, and the
-/// outputs half of `tx_edges`.
-pub mod outputs;
+/// Turns blocks into index rows: interning scripts, `addr_out`,
+/// `tx_edges` and the UTXO map.
+pub mod indexer;

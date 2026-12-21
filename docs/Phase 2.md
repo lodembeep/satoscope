@@ -1,118 +1,79 @@
-# Output Path
+# Indexing Blocks
 
 ## 1. Purpose
 
-Phase 2 starts the actual indexing logic: turning fetched blocks into
-the permanent records described in `docs/database-schema.md`. This
-first slice (issue #11) covers outputs only — interning scripts, and
-writing `addr_out`, the UTXO map, and the outputs half of `tx_edges`.
-The input path (issue #12: spending an output, filling in `tx_edges`'
-inputs) is separate, later work.
+Phase 2 turns fetched blocks into the records described in
+`docs/database-schema-v2.md`. It covers the output path (issue #11) and the
+input path (issue #12).
+
+Two rules apply everywhere:
+
+- `OP_RETURN` outputs are not addresses. They get no `addr_id` and appear
+  in no table.
+- No amounts or balances are stored, in the index or in the UTXO map.
 
 ## 2. The UTXO map
 
-An input only carries the outpoint (txid, vout) of the output it
-spends — not that output's height or tx_index, which is how `addr_out`
-is actually keyed. The UTXO map bridges that gap: `outpoint ->
-(addr_id, height, tx_index)`, written here as each output is created,
-to be read (and removed) by the input path when that output is later
-spent.
+An input only carries the outpoint (txid, vout) of the output it spends,
+not that output's height or tx_index, which is how `addr_out` is keyed.
+The UTXO map bridges that gap: `outpoint -> (addr_id, height, tx_index)`,
+written when an output is created and removed when it is spent.
 
-It is working state, not part of the schema in `database-schema.md`
-(that document is frozen), so `index::utxo` gives it its own LMDB
-environment with no layout version of its own, opened with
-`index::utxo::open_env`. `index::utxo::UtxoDb` is the typed handle, the
-same shape as every other `*Db` type in `index` (`open`/`put`/`get`,
-plus `remove` for when issue #12 needs it).
+It is working state, not part of the index schema, so
+`index::utxo` gives it its own LMDB environment with no layout version.
+
+`index::utxo_cache::UtxoCache` sits in front of it. New coins stay in
+memory until the next flush, so a coin spent before that never touches
+the disk. Spending a coin that is on disk leaves a marker in memory, and
+the flush deletes it. The cache counts hits (spent coins found in memory)
+and misses (spent coins read from disk).
 
 ## 3. Interning scripts
 
-`ingest::outputs::Interner` turns a `scriptPubKey` into a stable
-`addr_id`: hash it with SHA256, look the hash up in `addr_dict`, and if
-it is new, assign the next `addr_id` and write both `addr_dict` (hash
-to id) and `addr_rev` (id to the original script).
+`ingest::indexer::Interner` turns a `scriptPubKey` into a stable
+`addr_id`: hash it with SHA256, look the hash up in `addr_dict`, and if it
+is new, assign the next `addr_id` and write both `addr_dict` and
+`addr_rev`.
 
-Two things make repeated interning cheap and safe to resume:
+- A `HashMap` of scripts already seen in this run saves an LMDB lookup
+  for repeated scripts.
+- The counter resumes from the last key in `addr_rev`, so no separate
+  counter is stored.
 
-- A `HashMap<[u8; 32], AddrId>` cache of scripts already seen in this
-  run, so the same script appearing many times (the same address
-  receiving several outputs) costs one LMDB round trip instead of one
-  per occurrence.
-- The `addr_id` counter resumes from `AddrRevDb::max_addr_id`, rather
-  than starting at 0 every run. Since `addr_id` is assigned
-  sequentially and used as `addr_rev`'s key, the last key in byte order
-  is always the highest `addr_id` ever assigned — no separate counter
-  needs to be stored anywhere.
+## 4. Indexing a block
 
-## 4. Indexing a block's outputs
+`ingest::indexer::Indexer` handles one transaction at a time, inputs
+first, then outputs. A later transaction in the same block can therefore
+spend the outputs of an earlier one.
 
-`ingest::outputs::index_block_outputs` processes one block at a given
-height: for every output of every transaction, it interns the script,
-writes the `addr_out` row (coinbase flag set correctly, `spent_at`
-left empty since nothing has spent it yet), and inserts the UTXO map
-entry. It also builds the outputs half of that transaction's
-`tx_edges` row — every output's `addr_id`, in `vout` order, `OP_RETURN`
-included — and writes it with `inputs` left as an empty list.
+- **Inputs** (coinbase excluded): take the coin out of the UTXO map, set
+  `spent_at` on its `addr_out` row, and add it to the `tx_edges` inputs.
+  A coin that is not in the map is an error, never skipped. The old
+  `addr_out` row is not read back: an output is a coinbase output exactly
+  when its `tx_index` is 0.
+- **Outputs** (`OP_RETURN` excluded): intern the script, add the
+  `addr_out` row and the UTXO entry, and list the `addr_id` in
+  `tx_edges`.
 
-That empty `inputs` list is intentional, not a placeholder bug: issue
-#12 is expected to read this same row back and fill `inputs` in once it
-exists. For an actual coinbase transaction, `inputs` stays empty
-forever either way, since coinbase inputs do not spend anything.
+`addr_out` rows are held in a `BTreeMap` and written in key order by
+`Indexer::flush`, which also flushes the UTXO cache. A coin created and
+spent in the same batch is written once, already spent.
 
-All of `addr_out` and `tx_edges` are written in one LMDB write
-transaction per block (the main index env); the UTXO map, being a
-separate environment, is committed in its own transaction alongside it.
+The two environments are committed one after the other. Recovering from a
+crash between the two commits is issue #13.
 
-## 5. A real-world surprise caught by testing
+## 5. Dev tools
 
-The first version of the fixture test assumed every block in the
-regtest fixture chain was a single coinbase transaction with a single
-output. That held for genesis, but segwit is active on regtest from
-genesis onward, so every later block's coinbase has a second output: a
-witness commitment (`OP_RETURN`, `aa21a9ed...` payload).
+`crates/ingest/examples/index_chain.rs` runs the whole pipeline against a
+live node in batches of 1000 blocks and prints the cache hit rate after
+each one. `crates/index/examples/dump_tx_edges.rs` prints the resulting
+`tx_edges` rows with each `addr_id` resolved to its script. Commands are
+in `README.md`.
 
-A second surprise followed: that commitment script is often *identical*
-across many consecutive blocks. This is not an interning bug — a block
-containing only a coinbase and no other transactions always commits to
-the same all-zero witness root with the same reserved value, so the
-commitment script really is byte-identical block after block.
-Interning correctly collapses that to a single `addr_id`, same as any
-other repeated script.
+## 6. Testing
 
-## 6. Dev tools
-
-`crates/ingest/examples/index_outputs.rs` runs the whole pipeline
-against a live node — handshake, header sync, pipelined fetch, then
-output indexing for every block fetched — and persists the result.
-`crates/index/examples/dump_tx_edges.rs` reads the result back, one
-line per `(height, tx_index)` row, with every output (and input, once
-issue #12 exists) `addr_id` resolved to its script via `addr_rev` for
-legibility. Exact commands are in `README.md`.
-
-## 7. Testing
-
-`crates/ingest/tests/outputs.rs` has two tests:
-
-- One runs the whole pipeline against the checked-in fixture chain
-  (real block data, no live node needed, since this is pure data
-  transformation with no network I/O) and checks every height's
-  `addr_out` rows and `tx_edges` outputs are structurally correct.
-- A dedicated `Interner` test, against controlled synthetic scripts
-  rather than whatever happens to be in the fixture, checking dedup
-  (the same script reuses its `addr_id`) and counter resumption (a
-  fresh `Interner` opened against the same env does not reassign an
-  `addr_id` already on disk).
-
-## 8. Current status
-
-Phase 2 so far covers:
-
-- The UTXO map, in its own LMDB environment.
-- Script interning, with an in-memory cache and a resumable counter.
-- `addr_out` and the outputs half of `tx_edges`, written per block.
-- Dev tools for running the pipeline against a live node and
-  inspecting the result.
-
-Not yet covered: the input path (issue #12) — spending an output,
-updating `addr_out`'s `spent_at`, filling in `tx_edges`' inputs, and
-removing the UTXO map entry.
+`crates/ingest/tests/indexer.rs` uses small hand-built blocks for the
+spend cases, since the fixture chain only holds coinbase transactions: a
+normal spend, a spend inside the same block, one address paid twice in a
+transaction, `OP_RETURN` outputs, a coin spent after it was flushed, and
+unknown or already spent coins. The fixture chain is indexed as well.

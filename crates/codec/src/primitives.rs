@@ -4,15 +4,15 @@ use crate::error::CodecError;
 use crate::traits::{Decode, Encode};
 
 /// Represents a Bitcoin block height.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Height(pub u32);
 
 /// Represents a transaction index within a block.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TxIndex(pub u32);
 
 /// Represents an internal script identifier.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct AddrId(pub u64);
 
 /// Represents a raw 32-byte hash digest.

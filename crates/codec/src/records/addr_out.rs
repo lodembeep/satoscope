@@ -8,7 +8,7 @@ const FLAG_COINBASE: u8 = 0b01;
 const FLAG_SPENT: u8 = 0b10;
 
 /// Identifies an output associated with an address.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct AddrOutKey {
     /// Internal address identifier.
     pub addr_id: AddrId,

@@ -1,7 +1,7 @@
-//! Runs the output path (issue #11) against a live regtest node: syncs
-//! headers, fetches the whole chain, and indexes every block's outputs.
+//! Indexes a live regtest node's whole chain: syncs headers, fetches every
+//! block, and writes its inputs and outputs.
 //!
-//! Usage: `cargo run -p ingest --example index_outputs -- [addr] [window] [main-db-dir] [utxo-db-dir]`
+//! Usage: `cargo run -p ingest --example index_chain -- [addr] [window] [main-db-dir] [utxo-db-dir]`
 //! Defaults to `127.0.0.1:18444`, window 16, `./satoscope-db`,
 //! `./satoscope-utxo-db`.
 
@@ -16,10 +16,14 @@ use index::addr_rev::AddrRevDb;
 use index::blocks::BlocksDb;
 use index::tx_edges::TxEdgesDb;
 use index::utxo::UtxoDb;
+use index::utxo_cache::UtxoCache;
 use ingest::block_source::BlockSource;
 use ingest::fetch::P2pBlockSource;
 use ingest::header_sync::sync_headers;
-use ingest::outputs::{Interner, index_block_outputs};
+use ingest::indexer::{Indexer, Interner};
+
+/// Blocks indexed per commit.
+const BATCH_BLOCKS: u32 = 1000;
 
 fn main() -> anyhow::Result<()> {
     let mut args = std::env::args().skip(1);
@@ -80,12 +84,14 @@ fn main() -> anyhow::Result<()> {
         .with_context(|| format!("handshake with {addr} failed"))?;
 
     let mut source = P2pBlockSource::new(&mut fetch_stream, magic, hashes, window);
-    let mut interner =
+    let interner =
         Interner::open(&main_env, addr_dict, addr_rev).context("opening the interner")?;
+    let mut indexer = Indexer::new(interner, addr_out, tx_edges, UtxoCache::new(utxo));
 
-    let mut indexed = 0u32;
+    let mut height = 0u32;
+    let mut done = false;
 
-    while let Some(block) = source.next_block().context("fetching a block")? {
+    while !done {
         let mut wtxn = main_env
             .write_txn()
             .context("opening a write transaction")?;
@@ -93,27 +99,33 @@ fn main() -> anyhow::Result<()> {
             .write_txn()
             .context("opening a UTXO write transaction")?;
 
-        index_block_outputs(
-            &block,
-            Height(indexed),
-            &mut interner,
-            &addr_out,
-            &tx_edges,
-            &utxo,
-            &mut wtxn,
-            &mut utxo_wtxn,
-        )
-        .context("indexing a block's outputs")?;
+        for _ in 0..BATCH_BLOCKS {
+            let Some(block) = source.next_block().context("fetching a block")? else {
+                done = true;
+                break;
+            };
 
+            indexer
+                .index_block(&block, Height(height), &mut wtxn, &utxo_wtxn)
+                .with_context(|| format!("indexing block {height}"))?;
+            height += 1;
+        }
+
+        indexer
+            .flush(&mut wtxn, &mut utxo_wtxn)
+            .context("flushing the batch")?;
         wtxn.commit().context("committing the write transaction")?;
         utxo_wtxn
             .commit()
             .context("committing the UTXO write transaction")?;
 
-        indexed += 1;
+        let (hits, misses) = (indexer.utxo().hits(), indexer.utxo().misses());
+        let rate = (hits * 100).checked_div(hits + misses).unwrap_or(0);
+        println!(
+            "Indexed {height} blocks, UTXO cache hit rate {rate}% ({hits} hits, {misses} misses)"
+        );
     }
 
-    println!("Indexed outputs for {indexed} blocks");
     println!("Main env at {main_dir}");
     println!("UTXO env at {utxo_dir}");
 

@@ -9,7 +9,7 @@ use crate::primitives::{AddrId, Height, TxIndex};
 use crate::traits::{Decode, Encode};
 
 /// Identifies an output by the outpoint that creates it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct UtxoKey {
     /// Transaction ID of the output.
     pub txid: [u8; 32],

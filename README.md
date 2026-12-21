@@ -43,10 +43,11 @@ cargo run -p index --example dump_blocks -- ./satoscope-db
 Prints one `height: hash` line per stored block.
 
 With `bitcoind` up, sync headers, fetch the whole chain, and index every
-block's outputs (`addr_out`, the UTXO map, `tx_edges`):
+block (`addr_out`, the UTXO map, `tx_edges`), logging the UTXO cache hit
+rate:
 
 ```
-cargo run -p ingest --example index_outputs -- 127.0.0.1:18444 16 ./satoscope-db ./satoscope-utxo-db
+cargo run -p ingest --example index_chain -- 127.0.0.1:18444 16 ./satoscope-db ./satoscope-utxo-db
 ```
 
 `addr`, `window`, the main db directory and the UTXO db directory are all
