@@ -23,8 +23,10 @@
 //! not, the connection is full: the number goes back to what it was,
 //! by not replacing the next peers that leave, and stays there for
 //! [`HOLD_TIME`] before more are tried. Peers that have not connected yet
-//! are waited for, up to twice [`SETTLE_TIME`], and when the peers had to wait for the indexer, the
-//! connection is not what limits them, so more are added.
+//! are waited for, up to twice [`SETTLE_TIME`]. When the peers had to wait
+//! for the indexer, because the queue of downloaded blocks was full, their
+//! speed says nothing about the connection, so the number is held: no more
+//! are added and none are taken away.
 //!
 //! The download starts with
 //! [`START_WORKERS`] peers and keeps between [`MIN_WORKERS`] and
@@ -167,8 +169,12 @@ struct State {
     /// from all peers.
     received: VecDeque<(Instant, usize)>,
 
-    /// Whether a worker had to wait for the reader since the last change.
+    /// Whether a worker had nothing left to fetch since the last change.
     starved: bool,
+
+    /// Whether a worker had to wait for the reader to take blocks, because
+    /// the queue of downloaded blocks was full, since the last change.
+    queue_full: bool,
 
     /// When the reader last had to wait for a block.
     reader_waited: Option<Instant>,
@@ -515,8 +521,13 @@ impl Shared {
                 return Some((next, true));
             }
 
-            // Nothing to do until the reader takes some blocks.
-            state.starved = true;
+            // Nothing to do until the reader takes some blocks, or nothing
+            // left at all.
+            if state.chunks.last().map_or(0, |last| last.end) == self.hashes.len() {
+                state.starved = true;
+            } else {
+                state.queue_full = true;
+            }
 
             // Wakes up by itself too, since a chunk may become slow.
             state = self
@@ -660,8 +671,10 @@ impl State {
             now.duration_since(change.at) >= wait
         });
         if settled {
-            // `None` while too few of the peers added have connected.
+            // `None` while too few of the peers added have connected, or
+            // when the queue was full.
             let room = match self.change {
+                _ if self.queue_full => None,
                 _ if self.starved => Some(true),
                 None => Some(true),
                 Some(change) if change.added == 0 => Some(true),
@@ -694,6 +707,7 @@ impl State {
                     change.workers = self.workers;
                     self.change = Some(change);
                     self.starved = false;
+                    self.queue_full = false;
                 }
                 Some(false) => {
                     let added = self.change.map_or(0, |last| last.added);
@@ -703,6 +717,15 @@ impl State {
                         .max(MIN_WORKERS.min(self.threads));
                     self.change = Some(change);
                     self.starved = false;
+                    self.queue_full = false;
+                }
+                // A full queue holds the number, and its measure starts
+                // again, as after a change that added none.
+                None if self.queue_full => {
+                    change.workers = self.workers;
+                    self.change = Some(change);
+                    self.starved = false;
+                    self.queue_full = false;
                 }
                 None => {}
             }
@@ -852,7 +875,7 @@ mod tests {
                 }
                 buffer = (buffer - taken).max(0.0);
                 let room = buffer < 250e6;
-                state.starved |= !room;
+                state.queue_full |= !room;
 
                 // The connection is shared fairly among the peers that send.
                 let mut wants: Vec<(usize, f64)> = Vec::new();
@@ -1003,7 +1026,29 @@ mod tests {
             indexer: Some(5e6),
             ..free_link()
         };
-        seeds(&model).for_each(|wanted| climbs_and_holds(&wanted));
+        for wanted in seeds(&model) {
+            assert!(
+                wanted.iter().all(|&count| count >= START_WORKERS),
+                "{wanted:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_queue_that_stays_full_holds_the_peer_count() {
+        // The indexer takes far less than the peers send, so the queue of
+        // downloaded blocks fills within the first minute and stays full.
+        let model = Model {
+            indexer: Some(2e5),
+            ..free_link()
+        };
+        for wanted in seeds(&model) {
+            let held = wanted[60];
+            assert!(
+                wanted[60..].iter().all(|&count| count == held),
+                "{wanted:?}"
+            );
+        }
     }
 
     #[test]
@@ -1054,7 +1099,10 @@ mod tests {
             }
             .run_counting(1800);
             assert!(replaced <= 10, "{replaced} replaced, {wanted:?}");
-            assert!(wanted[600..].iter().all(|&count| count >= 40), "{wanted:?}");
+            assert!(
+                wanted.iter().all(|&count| count >= START_WORKERS),
+                "{wanted:?}"
+            );
         }
     }
 
