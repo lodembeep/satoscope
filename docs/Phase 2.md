@@ -711,11 +711,13 @@ balances (the last row of each address) at every save and rollback, in
 layout 3 UTXO map are refused with the message above and not changed by a
 byte. Round trips of the new records are in `crates/codec/tests/records.rs`.
 
-**Not run yet:** `a_regtest_reorg_is_rolled_back` in
-`crates/ingest/tests/follow.rs` also compares the unspent coins with
-`gettxoutsetinfo` on the regtest fixture (the genesis coin added, since
-Bitcoin's set leaves it out). It is written but has not run yet: it needs the
-fixture and is ignored by default.
+`a_regtest_reorg_is_rolled_back` in `crates/ingest/tests/follow.rs` also
+compares the unspent coins with `gettxoutsetinfo` on the regtest fixture (the
+genesis coin added, since Bitcoin's set leaves it out). It needs the fixture
+and is ignored by default. Mr. Meeseeks ran it on 2026-12-22 and reported that
+it passes: after the reorg, the sum of all balances equals the fixture's total
+plus the 50 BTC genesis coin, and every row matches a fresh index. The
+Scribe did not run it.
 
 `crates/ingest/tests/sync.rs` compares every row of both environments with
 an uninterrupted run, after: different batch sizes, clean stops, a crash
