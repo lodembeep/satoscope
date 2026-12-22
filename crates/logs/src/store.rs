@@ -117,11 +117,12 @@ impl Commit {
     ///
     /// # Errors
     ///
-    /// Returns [`LogError::Section`] if a section does not fit the logs, or
-    /// an error if a file cannot be written.
+    /// Returns [`LogError::Section`] if a section does not fit the logs or
+    /// one that the last list had is missing, or an error if a file cannot be
+    /// written.
     pub fn run(self, sections: &[Section]) -> Result<Committed, LogError> {
         let frozen = self.frozen;
-        check_sections(sections, frozen.marks)
+        check_sections(sections, &frozen.sections, frozen.marks)
             .map_err(|(part, what)| LogError::Section { part, what })?;
         for file in [&frozen.links, &frozen.days, &frozen.blocks] {
             file.sync_data()?;
@@ -378,7 +379,7 @@ impl Logs {
     /// A whole save on this thread.
     #[cfg(test)]
     pub(crate) fn commit(&mut self, sections: &[Section]) -> Result<(), LogError> {
-        check_sections(sections, self.head.marks)
+        check_sections(sections, &self.head.sections, self.head.marks)
             .map_err(|(part, what)| LogError::Section { part, what })?;
         let done = self.start_commit()?.run(sections)?;
 
@@ -395,7 +396,8 @@ impl Logs {
     /// under way, [`LogError::NoBlock`] if `last` is above the last block, [`LogError::TooDeep`] if it is more than
     /// [`UNDO_BLOCKS`] below it, [`LogError::BelowDays`] if a written day
     /// forbids it, or [`LogError::PartRefusesCut`] if a part holds more
-    /// than would be left. Also returns an error if a file cannot be
+    /// than would be left or the last list has a part that `sections` leaves
+    /// out. Also returns an error if a file cannot be
     /// written.
     pub fn cut_to(&mut self, last: Height, sections: &[Section]) -> Result<(), LogError> {
         if self.committing {
@@ -405,7 +407,7 @@ impl Logs {
         // `marks` are those at the first block to remove: a part may replay
         // from it and hold the ids below it, and no more. An id of a removed
         // address would be given to another one.
-        check_sections(sections, marks)
+        check_sections(sections, &self.head.sections, marks)
             .map_err(|(part, what)| LogError::PartRefusesCut { part, what })?;
         self.sync()?;
         let cuts = self.head.cuts + 1;
@@ -531,9 +533,14 @@ fn next_list(
     })
 }
 
-/// Checks that every section fits logs that end at `marks`, or says which
-/// part's does not, and why.
-fn check_sections(sections: &[Section], marks: Marks) -> Result<(), (u8, &'static str)> {
+/// Checks that every section fits logs that end at `marks`, and that no part
+/// of the `last` list is left out, or says which part's does not fit or is
+/// missing, and why.
+fn check_sections(
+    sections: &[Section],
+    last: &[Section],
+    marks: Marks,
+) -> Result<(), (u8, &'static str)> {
     let mut parts = HashSet::new();
 
     for section in sections {
@@ -547,6 +554,13 @@ fn check_sections(sections: &[Section], marks: Marks) -> Result<(), (u8, &'stati
         if section.keep_id.is_some_and(|id| id > marks.addresses) {
             return error("it holds addresses the logs do not have");
         }
+    }
+    // Without its section, what the part still needs would be deleted.
+    if let Some(held) = last.iter().find(|held| !parts.contains(&held.part)) {
+        return Err((
+            held.part,
+            "the last list has it, and these sections leave it out",
+        ));
     }
 
     Ok(())

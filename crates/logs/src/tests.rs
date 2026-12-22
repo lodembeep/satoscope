@@ -362,7 +362,7 @@ fn a_snapshot_stays_as_it_is_until_a_reorg() {
     read_all(&late, &chain).unwrap();
     assert_eq!(late.sections(), [section(1, 3, 2)]);
 
-    logs.cut_to(Height(5), &[]).unwrap();
+    logs.cut_to(Height(5), &[section(1, 3, 2)]).unwrap();
     for stale in [&early, &late] {
         assert!(matches!(
             stale.links_block(Height(0)),
@@ -526,7 +526,8 @@ fn only_what_no_part_needs_is_deleted() {
 
     // The last 100 blocks stay, whatever the sections say.
     let ids = logs.addresses();
-    logs.commit(&[section(1, 300, ids)]).unwrap();
+    logs.commit(&[section(1, 300, ids), section(2, 300, None)])
+        .unwrap();
     for height in 200..300 {
         logs.coins(Height(height)).unwrap().unwrap();
         logs.new_addresses(Height(height)).unwrap().unwrap();
@@ -824,7 +825,7 @@ fn what_is_appended_while_a_save_runs_waits_for_the_next_one() {
         chain[139].links
     );
 
-    logs.commit(&[]).unwrap();
+    logs.commit(&[section(1, 120, None)]).unwrap();
     drop(logs);
     let logs = open(dir.path()).unwrap();
     assert_eq!(logs.blocks(), 140);
@@ -856,6 +857,45 @@ fn a_save_that_failed_stays_fatal_until_the_logs_are_opened_again() {
     let mut logs = open(dir.path()).unwrap();
     read_all(&logs, &chain[..3]).unwrap();
     logs.commit(&[]).unwrap();
+}
+
+#[test]
+fn a_save_or_cut_that_leaves_a_part_out_is_refused_and_named() {
+    let chain = long_chain(300);
+    let (dir, mut logs) = logs_of(&chain);
+    let ids = logs.addresses();
+    // Part 2 still replays from far back.
+    let both = [section(1, 300, ids), section(2, 150, None)];
+    logs.commit(&both).unwrap();
+    let before = files(dir.path());
+    let one = [section(1, 300, ids), section(3, 300, None)];
+
+    let result = logs.commit(&one);
+    assert!(
+        matches!(result, Err(LogError::Section { part: 2, .. })),
+        "{result:?}"
+    );
+    let result = logs.cut_to(Height(298), &[section(1, 299, None)]);
+    assert!(
+        matches!(result, Err(LogError::PartRefusesCut { part: 2, .. })),
+        "{result:?}"
+    );
+    let result = logs.start_commit().unwrap().run(&one);
+    assert!(
+        matches!(result, Err(LogError::Section { part: 2, .. })),
+        "{result:?}"
+    );
+    drop(logs);
+    assert_eq!(files(dir.path()), before);
+
+    let mut logs = open(dir.path()).unwrap();
+    // A part the last list did not have is fine.
+    logs.commit(&[both[0].clone(), both[1].clone(), one[1].clone()])
+        .unwrap();
+    assert_eq!(
+        logs.coins(Height(150)).unwrap().unwrap().created,
+        chain[150].created
+    );
 }
 
 #[test]
@@ -937,7 +977,8 @@ fn the_new_tip_of_a_full_depth_reorg_may_have_no_coins_left() {
         let ids = logs.addresses();
         logs.commit(&[section(1, len, ids)]).unwrap();
         let last = Height(len - 101);
-        logs.cut_to(last, &[]).unwrap();
+        // It replays nothing: the coins of the new tip may be gone.
+        logs.cut_to(last, &[section(1, last.0 + 1, None)]).unwrap();
         drop(logs);
 
         let logs = open(dir.path()).unwrap();
@@ -1106,7 +1147,9 @@ fn child_that_appends_and_commits() {
         logs.finish_commit(save.join().unwrap()).unwrap();
         // Now and then a reorg of one block.
         if logs.blocks().is_multiple_of(9) {
-            logs.cut_to(Height(logs.blocks() - 2), &[]).unwrap();
+            let last = Height(logs.blocks() - 2);
+            let first = logs.block(last).unwrap().unwrap().first_addr_id;
+            logs.cut_to(last, &[section(1, last.0, first.0)]).unwrap();
         }
     }
 }
@@ -1116,13 +1159,25 @@ fn a_process_killed_at_any_moment_leaves_a_committed_state() {
     let (dir, logs) = logs_of(&[]);
     drop(logs);
 
-    for pause in (1..40).map(|run| 3 + run * 7 % 23) {
+    let blocks = || Snapshot::open_with(dir.path(), SEGMENT).unwrap().blocks();
+    for run in 1..40 {
+        let before = blocks();
         let mut child = child("child_that_appends_and_commits")
             .env(CHILD_DIR, dir.path())
             .stdout(Stdio::null())
             .spawn()
             .unwrap();
-        thread::sleep(Duration::from_millis(pause));
+        // Every other run is killed only after it has committed, however
+        // slow the disk is.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while run % 2 == 0 && blocks() == before && child.try_wait().unwrap().is_none() {
+            assert!(Instant::now() < deadline, "the child commits nothing");
+            thread::sleep(Duration::from_millis(1));
+        }
+        thread::sleep(Duration::from_millis(3 + run * 7 % 23));
+        // It may have finished, but it must not have failed.
+        let ended = child.try_wait().unwrap();
+        assert!(ended.is_none_or(|status| status.success()), "{ended:?}");
         child.kill().unwrap();
         child.wait().unwrap();
 
@@ -1343,7 +1398,8 @@ fn commit_held(dir: &Path) -> usize {
     let mut logs = open(dir).unwrap();
     assert_eq!(check(&logs), read);
     logs.append(small(logs.blocks()).block()).unwrap();
-    logs.commit(&[]).unwrap();
+    let held = logs.sections().to_vec();
+    logs.commit(&held).unwrap();
 
     read
 }

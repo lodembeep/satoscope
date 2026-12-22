@@ -106,7 +106,7 @@ pub enum LogError {
     ListChanged,
 
     /// A cut would leave a part holding blocks or addresses that the logs
-    /// would no longer have.
+    /// would no longer have, or leave out a part that the last list had.
     PartRefusesCut {
         /// The part.
         part: u8,
@@ -114,7 +114,8 @@ pub enum LogError {
         what: &'static str,
     },
 
-    /// A part's section does not fit the logs.
+    /// A part's section does not fit the logs, or is missing although the
+    /// last list had one.
     Section {
         /// The part.
         part: u8,
