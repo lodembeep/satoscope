@@ -67,7 +67,8 @@ impl Engine {
     ///
     /// Returns [`Error::Logs`] if a file cannot be written or synced.
     pub fn save(&mut self) -> Result<(), Error> {
-        Ok(self.logs.commit(&[])?)
+        let done = self.logs.start_commit()?.run(&[])?;
+        Ok(self.logs.finish_commit(done)?)
     }
 
     /// The last block, or `None` if there is none.
