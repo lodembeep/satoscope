@@ -476,7 +476,7 @@ own overhead (an estimate, not a measurement).
 - **Rollback.** A rollback leaves the edges, like the daily counts, and a
   rollback to the mark's block or below it is refused.
 - **The derived version.** `derived_version` in `metadata`, `DERIVED_VERSION`
-  = 1 in `crates/index/src/lib.rs`, covers the tables that the sweep writes:
+  = 1 in `crates/index/src/rollups.rs`, covers the tables that the sweep writes:
   `day_rollups`, `addr_flags`, `day_edges` and `big_edge_txs`. It is written
   with the mark. An index whose mark has another version, or none, was made
   by an older program: it is refused with `ResumeError::Outdated` (`the day

@@ -514,9 +514,14 @@ With several, `follow` downloads blocks from many at once. The code is in
       should have), the test waits, up to 40 seconds (twice `SETTLE_TIME`).
       After that it counts as room, since dead addresses say nothing about
       the connection.
-    - If a worker had to wait for the indexer, because the blocks handed out
-      ahead were not taken yet, the connection is not the limit, and it
-      counts as room too.
+    - If a worker had nothing to fetch because the queue of downloaded
+      blocks was full, the indexer sets the pace and the connection is not
+      the limit, so the number is held: no more peers are added and none
+      are taken away, and its measure starts again, as after a change that
+      added none. This holds only while the reader has not had to wait for
+      a block since the last change. If it did wait, the peers were slow
+      too: a full queue then counts as room, and the number may grow, up
+      to 50. Nothing left to fetch at all counts as room as well.
     - With no change yet, or after the hold, there is room.
 - **No peer works:** if no new chunk arrives for 2 minutes, the download
   fails. `follow` treats that as a lost connection, waits a second and
@@ -880,5 +885,9 @@ each with five random seeds, and with periodic saves of the indexer. They check 
 50 and stays, that a full connection keeps fewer peers without collapsing
 to the minimum, that a connection that frees up gets more peers, that
 fast peers on a full connection keep at least the minimum, and that peers
-are not replaced while a slow indexer saves. Other tests
+are not replaced while a slow indexer saves. One of them
+(`a_fast_indexer_with_regular_saves_still_gets_more_peers`) guards the
+reader rule above: a fast indexer that saves for 20 to 60 seconds every 40
+to 90 fills the queue during every save, and in all 48 runs (four patterns of
+saves, twelve seeds each) the count still reaches 40 peers or more. Other tests
 check that a chunk holds about a megabyte and the slow chunk rule.
