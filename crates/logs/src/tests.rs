@@ -15,8 +15,8 @@ use codec::records::utxo::{UtxoKey, UtxoValue};
 use faults::{Change, Fault};
 use tempfile::TempDir;
 
-use crate::frames::List;
-use crate::{Block, DayRecord, LogError, Logs, Section, Snapshot};
+use crate::frames::{List, Marks, encode_coins, encode_day, encode_day_links, encode_links};
+use crate::{Block, BlockRecord, DayLinks, DayRecord, LogError, Logs, Section, Snapshot};
 
 /// Small enough for a few blocks to fill several segments.
 const SEGMENT: u64 = 256;
@@ -1475,4 +1475,172 @@ fn a_disk_that_fills_leaves_a_commit() {
     }
 
     assert_eq!(held, 4);
+}
+
+/// The bytes written in hex, spaces and new lines aside.
+fn hex(text: &str) -> Vec<u8> {
+    let digits: Vec<u8> = text
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .map(|c| u8::try_from(c.to_digit(16).unwrap()).unwrap())
+        .collect();
+
+    digits
+        .chunks(2)
+        .map(|pair| pair[0] << 4 | pair[1])
+        .collect()
+}
+
+// The tests below write the examples of `docs/engine-file-formats.md`, so
+// the document and the code cannot drift apart.
+
+#[test]
+fn the_list_of_the_format_document() {
+    // The section of a table with one file, the example of its section 3.2.
+    let table = hex("01 00000019 0000000000000001 00000001
+                     00000000 00000001 00000000 00000001
+                     0000000000000000 0000000000000065 2c6f7ac2");
+    let list = List {
+        marks: Marks {
+            blocks: 8,
+            links_len: 62,
+            coins_len: 60,
+            addresses: 1,
+            days_len: 60,
+        },
+        cuts: 1,
+        coins_start: 0,
+        addrs_start: 0,
+        sections: vec![Section {
+            part: 1,
+            replay_from: 3,
+            keep_id: None,
+            bytes: table.clone(),
+        }],
+    };
+    let mut wanted = hex("5341544f4c495354 00000001 0000000000000001
+                          00000008
+                          000000000000003e
+                          0000000000000000
+                          000000000000003c
+                          00000000 00000001
+                          000000000000003c
+                          00000001
+                          01 00000003 00 00000000 00000035");
+    wanted.extend(table);
+    wanted.extend(hex("9e10c95b"));
+
+    assert_eq!(list.encode().unwrap(), wanted);
+}
+
+#[test]
+fn the_list_of_empty_logs_of_the_format_document() {
+    let mut wanted = hex("5341544f4c495354 00000001");
+    wanted.resize(68, 0);
+    wanted.extend(hex("f2882e8c"));
+
+    let dir = tempfile::tempdir().unwrap();
+    drop(Logs::create(dir.path()).unwrap());
+
+    assert_eq!(fs::read(dir.path().join("list")).unwrap(), wanted);
+}
+
+#[test]
+fn the_block_record_of_the_format_document() {
+    let record = BlockRecord {
+        hash: [0x11; 32],
+        header_time: 1_700_000_000,
+        bits: 0x1d00_ffff,
+        first_addr_id: AddrId(5),
+        links_offset: 1200,
+        coins_offset: 3000,
+        addr_checksum: 0xaabb_ccdd,
+    };
+    let mut wanted = vec![0x11; 32];
+    wanted.extend(hex("6553f100 1d00ffff 00000005 00000000000004b0
+                       0000000000000bb8 aabbccdd d01bd075"));
+
+    assert_eq!(record.encode(Height(7)).to_vec(), wanted);
+}
+
+#[test]
+fn the_links_frame_of_the_format_document() {
+    let entry = |addr_id, amount| LinksEntry {
+        addr_id: AddrId(addr_id),
+        amount,
+    };
+    let rows = [
+        LinksValue {
+            inputs: Vec::new(),
+            outputs: vec![entry(1, 50)],
+        },
+        LinksValue {
+            inputs: vec![entry(1, 20)],
+            outputs: vec![entry(2, 15)],
+        },
+    ];
+    let wanted = hex("00000002
+                      0000003e
+                      00b95289
+                      10 00000000 00000001 0000000000000032
+                      1c 00000001 00000001 0000000000000014
+                         00000002 000000000000000f
+                      f8376fed");
+
+    assert_eq!(encode_links(Height(7), &rows).unwrap(), wanted);
+}
+
+#[test]
+fn the_coin_frame_of_the_format_document() {
+    let coin = (
+        UtxoKey {
+            txid: [0xaa; 32],
+            vout: 0,
+        },
+        UtxoValue {
+            addr_id: AddrId(1),
+            amount: 50,
+        },
+    );
+    let mut wanted = hex("00000001 00000000");
+    wanted.extend([0xaa; 32]);
+    wanted.extend(hex("00000000 00000001 0000000000000032 e4a6a690"));
+
+    assert_eq!(encode_coins(Height(7), &[coin], &[]).unwrap(), wanted);
+}
+
+#[test]
+fn the_day_frames_of_the_format_document() {
+    let value = DayRollupValue {
+        as_input: 0,
+        as_output: 1,
+    };
+    let record = DayRecord {
+        day: Day(20_000),
+        last_height: Height(700),
+        rows: vec![(AddrId(1), value)],
+        miners: vec![AddrId(1)],
+    };
+    let edges = DayLinks::Edges(vec![(AddrId(1), AddrId(2), 3), (AddrId(2), AddrId(5), 1)]);
+    let big = DayLinks::Big(vec![(Height(650), TxIndex(4))]);
+    let wanted = hex("00004e20 000002bc 03 00 00000018 034be3e7
+                      00000001 00000002 00000003
+                      00000002 00000005 00000001 499441dc
+                      00004e20 000002bc 04 00 00000008 955cd825
+                      0000028a 00000004 1962c65b
+                      00004e20 000002bc 01 00 0000000c 0f031354
+                      00000001 00000000 00000001 b945d9a8
+                      00004e20 000002bc 02 01 00000004 8977efed
+                      00000001 fd24441d");
+
+    let frames: Vec<u8> = [
+        encode_day_links(record.day, record.last_height, &edges),
+        encode_day_links(record.day, record.last_height, &big),
+        encode_day(&record),
+    ]
+    .into_iter()
+    .flat_map(Option::unwrap)
+    .collect();
+
+    assert_eq!(frames, wanted);
 }
