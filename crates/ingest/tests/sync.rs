@@ -18,6 +18,7 @@ use index::blocks::BlocksDb;
 use index::utxo::UtxoDb;
 use ingest::block_source::BlockSource;
 use ingest::indexer::IndexerError;
+use ingest::rollback;
 use ingest::sync::{ResumeError, SyncError, Syncer};
 
 const CHILD_DIR: &str = "SATOSCOPE_TEST_SYNC_DIR";
@@ -37,10 +38,18 @@ impl BlockSource for SliceSource<'_> {
 /// spends one of the coins, and the same block spends the other half the
 /// time.
 fn chain(len: u32) -> Vec<Block> {
-    let mut blocks: Vec<Block> = Vec::new();
+    fork(&[], len, 0)
+}
 
-    for height in 0..len {
-        let mut txs = vec![coinbase(height)];
+/// `chain` continued from `prefix` up to `len` blocks, with coinbases that
+/// differ by `salt`. The new blocks spend some of the coins that the blocks
+/// of another branch from the same prefix also spend.
+fn fork(prefix: &[Block], len: u32, salt: u32) -> Vec<Block> {
+    let mut blocks: Vec<Block> = prefix.to_vec();
+    let start = u32::try_from(prefix.len()).unwrap();
+
+    for height in start..len {
+        let mut txs = vec![coinbase(height + salt)];
 
         if let Some(previous) = blocks.last() {
             let pay = tx(
@@ -142,7 +151,7 @@ fn table(env: &Env, name: &str) -> Rows {
 fn rows(dir: &Path) -> Vec<(&'static str, Rows)> {
     let (main, utxo) = open(dir);
 
-    let mut rows: Vec<_> = ["blocks", "addr_dict", "links", "threads"]
+    let mut rows: Vec<_> = ["blocks", "addr_dict", "links", "threads", "undo"]
         .map(|name| (name, table(&main, name)))
         .into();
     rows.extend(["utxo", "state"].map(|name| (name, table(&utxo, name))));
@@ -318,6 +327,102 @@ fn databases_that_do_not_fit_are_rejected() {
         Syncer::open(&empty, &utxo),
         Err(ResumeError::UtxoAhead)
     ));
+}
+
+/// Every row but the undo records, which a rollback keeps from further back
+/// than a run that never went higher.
+fn rows_but_undo(dir: &Path) -> Vec<(&'static str, Rows)> {
+    rows(dir)
+        .into_iter()
+        .filter(|(name, _)| *name != "undo")
+        .collect()
+}
+
+fn roll_back(dir: &Path, to: u32) {
+    let (main, utxo) = open(dir);
+    rollback::roll_back(&main, &utxo, Height(to)).unwrap();
+}
+
+#[test]
+fn rolling_back_then_redoing_gives_the_same_rows() {
+    // Longer than the undo records go back, so that old ones are dropped.
+    let blocks = chain(300);
+    let dir = tempfile::tempdir().unwrap();
+    sync(dir.path(), &blocks, 10);
+
+    roll_back(dir.path(), 220);
+    let clean = tempfile::tempdir().unwrap();
+    sync(clean.path(), &blocks[..221], usize::MAX);
+    assert_eq!(rows_but_undo(dir.path()), rows_but_undo(clean.path()));
+
+    sync(dir.path(), &blocks, 10);
+    assert_eq!(rows(dir.path()), clean_rows(&blocks));
+}
+
+#[test]
+fn a_rolled_back_branch_is_replaced_by_the_new_one() {
+    let blocks = chain(40);
+    // The new branch spends coins that the old one spent above the fork.
+    let other = fork(&blocks[..31], 45, 1000);
+    let dir = tempfile::tempdir().unwrap();
+    sync(dir.path(), &blocks, 10);
+
+    roll_back(dir.path(), 30);
+    sync(dir.path(), &other, 10);
+    assert_eq!(rows(dir.path()), clean_rows(&other));
+}
+
+#[test]
+fn a_rollback_deeper_than_the_undo_records_changes_nothing() {
+    let blocks = chain(150);
+    let dir = tempfile::tempdir().unwrap();
+    sync(dir.path(), &blocks, 10);
+    let before = rows(dir.path());
+
+    let (main, utxo) = open(dir.path());
+    assert!(matches!(
+        rollback::roll_back(&main, &utxo, Height(40)),
+        Err(rollback::RollbackError::TooDeep { height: 49 })
+    ));
+    drop((main, utxo));
+    assert_eq!(rows(dir.path()), before);
+}
+
+#[test]
+fn a_crash_during_a_rollback_is_finished_on_open() {
+    let blocks = chain(40);
+    let other = fork(&blocks[..31], 45, 1000);
+
+    // Stopped after step 1, after step 2, and before the UTXO map had the
+    // last batch of the index.
+    for case in 0..3 {
+        let dir = tempfile::tempdir().unwrap();
+        sync(dir.path(), &blocks, 10);
+
+        if case == 2 {
+            // The UTXO map of a run that stopped at 35.
+            let partial = tempfile::tempdir().unwrap();
+            sync(partial.path(), &blocks[..36], usize::MAX);
+            fs::copy(
+                partial.path().join("utxo").join("data.mdb"),
+                dir.path().join("utxo").join("data.mdb"),
+            )
+            .unwrap();
+        }
+
+        let (main, utxo) = open(dir.path());
+        rollback::start(&main, &utxo, Height(30)).unwrap();
+        if case == 1 {
+            rollback::finish(&main, &utxo).unwrap();
+            // Marked again, as if the crash came before the mark was
+            // removed. Starting again changes nothing else.
+            rollback::start(&main, &utxo, Height(30)).unwrap();
+        }
+        drop((main, utxo));
+
+        sync(dir.path(), &other, 10);
+        assert_eq!(rows(dir.path()), clean_rows(&other), "case {case}");
+    }
 }
 
 /// Runs in the child process of the test below, and does nothing otherwise.

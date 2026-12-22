@@ -53,9 +53,9 @@ impl std::error::Error for IndexError {}
 /// on Linux this stays virtual and sparse rather than consuming disk space.
 const MAP_SIZE: usize = 2 * 1024 * 1024 * 1024 * 1024; // 2 TiB
 
-/// Number of named databases the environment holds: the metadata database
-/// plus one database per record type.
-const MAX_DBS: u32 = 5;
+/// Number of named databases the environment holds: the metadata database,
+/// one database per record type, and the undo records.
+const MAX_DBS: u32 = 6;
 
 /// Opens an LMDB environment and validates its layout version.
 ///
@@ -132,6 +132,9 @@ pub mod links;
 
 /// The `threads` database: the transactions an address appears in.
 pub mod threads;
+
+/// The undo records of the last blocks, kept next to the index.
+pub mod undo;
 
 /// The UTXO map, in its own LMDB environment.
 pub mod utxo;

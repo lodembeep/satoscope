@@ -14,3 +14,6 @@ pub mod threads;
 
 /// UTXO map records: outpoint to `addr_id`.
 pub mod utxo;
+
+/// Undo records: what rolling a block back needs.
+pub mod undo;

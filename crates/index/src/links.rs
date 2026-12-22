@@ -1,5 +1,8 @@
 //! The `links` database: the addresses on each side of a transaction.
 
+use std::ops::Bound;
+
+use codec::primitives::{Height, TxIndex};
 use codec::records::links::{LinksKey, LinksValue};
 use codec::traits::{Decode, Encode};
 use heed::types::Bytes;
@@ -92,5 +95,56 @@ impl<'env> LinksDb<'env> {
 
             Ok((key, value))
         }))
+    }
+
+    /// Removes the rows from `height` up.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the LMDB write fails.
+    pub fn remove_from(&self, wtxn: &mut RwTxn<'env>, height: Height) -> Result<(), IndexError> {
+        let start = LinksKey {
+            height,
+            tx_index: TxIndex(0),
+        }
+        .encode();
+        self.0
+            .delete_range(wtxn, &(Bound::Included(&start[..]), Bound::Unbounded))
+            .map(|_| ())
+            .map_err(IndexError::Lmdb)
+    }
+
+    /// Reads the rows of the transactions of one block, in block order.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the LMDB read fails or a stored record cannot
+    /// be decoded.
+    pub fn block(
+        &self,
+        rtxn: &RoTxn<'env>,
+        height: Height,
+    ) -> Result<Vec<(LinksKey, LinksValue)>, IndexError> {
+        let start = LinksKey {
+            height,
+            tx_index: TxIndex(0),
+        }
+        .encode();
+        let range = (Bound::Included(&start[..]), Bound::Unbounded);
+
+        let mut rows = Vec::new();
+        for entry in self.0.range(rtxn, &range).map_err(IndexError::Lmdb)? {
+            let (key_bytes, value_bytes) = entry.map_err(IndexError::Lmdb)?;
+            let key = LinksKey::decode(key_bytes).map_err(IndexError::Codec)?;
+            if key.height != height {
+                break;
+            }
+            rows.push((
+                key,
+                LinksValue::decode(value_bytes).map_err(IndexError::Codec)?,
+            ));
+        }
+
+        Ok(rows)
     }
 }

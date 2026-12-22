@@ -36,7 +36,7 @@ fn main() -> anyhow::Result<()> {
         .with_context(|| format!("handshake with {addr} failed"))?;
 
     let mut hashes = vec![genesis];
-    sync_headers(&mut header_stream, magic, &mut hashes, None, |_| {})
+    sync_headers(&mut header_stream, magic, &mut hashes, None, |_, _| {})
         .context("syncing headers")?;
     drop(header_stream);
 

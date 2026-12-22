@@ -28,6 +28,9 @@ pub mod peers;
 /// Hashes blocks down to what the index needs, without a database.
 pub mod prepare;
 
+/// Rolls the index and the UTXO map back after a reorg.
+pub mod rollback;
+
 mod script_cache;
 
 /// Checkpointed, resumable indexing of a block source.

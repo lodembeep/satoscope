@@ -169,6 +169,12 @@ impl Display {
                 );
                 self.progress("Blocks", *height, *target, &speed);
             }
+            Event::RolledBack { height, blocks } => {
+                self.finish_bar();
+                self.line(&format!(
+                    "Reorg: rolled back {blocks} block(s), now at height {height}"
+                ));
+            }
             Event::PeerReplaced(Replaced { peer, reason }) => {
                 self.line(&format!("Peer {peer} replaced: {reason}"));
             }

@@ -4,8 +4,13 @@
 //! One async connection only listens for announcements. An announcement is
 //! just a wake-up: the blocks themselves come from a new catch-up, which
 //! asks for headers, so a missed announcement does no harm.
+//!
+//! The network has no message for a reorg. One shows up as headers that
+//! leave our chain. If the peer's chain has more work, counted from the
+//! headers' `bits`, the blocks that left it are rolled back. Otherwise the
+//! peer is left for another one.
 
-use std::net::{Shutdown, SocketAddr};
+use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -14,6 +19,7 @@ use bitcoin::consensus::encode::{deserialize_partial, serialize};
 use bitcoin::p2p::Magic;
 use bitcoin::p2p::message::{NetworkMessage, RawNetworkMessage};
 use bitcoin::p2p::message_blockdata::Inventory;
+use bitcoin::pow::Work;
 use bitcoin::{Block, BlockHash};
 use codec::primitives::Height;
 use heed::Env;
@@ -27,6 +33,7 @@ use crate::fetch::{FetchError, P2pBlockSource};
 use crate::handshake::{self, HandshakeError};
 use crate::header_sync::{HeaderSyncError, sync_headers};
 use crate::multi_fetch::{Handle, MultiPeerSource, Replaced};
+use crate::rollback::{self, RollbackError, work_of};
 use crate::sync::{ResumeError, SyncError, Syncer};
 
 /// Longest time a peer may take to answer a `getheaders` when there are other
@@ -68,6 +75,14 @@ pub enum FollowError {
     #[error(transparent)]
     Resume(#[from] ResumeError),
 
+    /// The peer's chain leaves ours, but has no more work.
+    #[error("the peer is on a chain with less work than ours")]
+    LessWork,
+
+    /// The blocks that left the chain could not be rolled back.
+    #[error("could not roll back: {0}")]
+    Rollback(#[from] RollbackError),
+
     /// Fetching or indexing blocks failed.
     #[error(transparent)]
     Sync(#[from] SyncError<FetchError>),
@@ -77,9 +92,12 @@ impl FollowError {
     /// Whether connecting again can help.
     fn is_connection(&self) -> bool {
         match self {
-            Self::Connect(_) | Self::Lost(_) | Self::Sync(SyncError::Source(_)) => true,
+            Self::Connect(_)
+            | Self::Lost(_)
+            | Self::LessWork
+            | Self::Sync(SyncError::Source(_)) => true,
             Self::Headers(error) => !matches!(error, HeaderSyncError::NotOnChain { .. }),
-            Self::Resume(_) | Self::Sync(_) => false,
+            Self::Resume(_) | Self::Rollback(_) | Self::Sync(_) => false,
         }
     }
 }
@@ -101,6 +119,14 @@ pub enum Event<'a> {
         height: usize,
         /// Height of the peer's tip, as it says.
         target: i32,
+    },
+
+    /// A reorg: blocks that left the chain were rolled back.
+    RolledBack {
+        /// Height of the last block kept.
+        height: u32,
+        /// Number of blocks rolled back.
+        blocks: u32,
     },
 
     /// Blocks are arriving. Sent a few times per second at most.
@@ -196,6 +222,7 @@ pub async fn follow(
         env,
         utxo_env,
         hashes: vec![config.genesis],
+        bits: vec![0],
         config,
         stop: Arc::clone(&stop),
         on_event,
@@ -261,6 +288,10 @@ pub async fn follow(
     }
 }
 
+fn no_work() -> Work {
+    Work::from_be_bytes([0; 32])
+}
+
 /// The blocking side: everything that touches the databases.
 struct Follower<F> {
     config: Config,
@@ -270,11 +301,22 @@ struct Follower<F> {
     /// The chain as last seen, from genesis up.
     hashes: Vec<BlockHash>,
 
+    /// The `bits` of each header in `hashes`, to weigh it against another
+    /// chain. The genesis block's is not needed.
+    bits: Vec<u32>,
+
     stop: Arc<Stop>,
     on_event: F,
 }
 
 impl<F: FnMut(Event<'_>) + Send> Follower<F> {
+    /// Work of the known chain above the block at `at`.
+    fn work_above(&self, at: usize) -> Work {
+        self.bits[at + 1..]
+            .iter()
+            .fold(no_work(), |work, &bits| work + work_of(bits))
+    }
+
     /// Indexes every block the peer has and the index does not.
     fn catch_up(&mut self, peer: SocketAddr) -> Result<(), FollowError> {
         match self.try_catch_up(peer) {
@@ -284,9 +326,68 @@ impl<F: FnMut(Event<'_>) + Send> Follower<F> {
         }
     }
 
+    /// Extends the known chain with the peer's headers. Where they leave it,
+    /// the peer's branch replaces ours: whether the index follows is
+    /// decided by [`Follower::drop_left_blocks`].
+    fn sync_headers(
+        &mut self,
+        stream: &mut TcpStream,
+        reply_limit: Option<Duration>,
+        target: i32,
+    ) -> Result<(), FollowError> {
+        let magic = self.config.magic;
+        loop {
+            let (bits, on_event) = (&mut self.bits, &mut self.on_event);
+            let result = sync_headers(
+                stream,
+                magic,
+                &mut self.hashes,
+                reply_limit,
+                |headers, count| {
+                    bits.extend(headers.iter().map(|header| header.bits.to_consensus()));
+                    on_event(Event::Headers {
+                        height: count - 1,
+                        target,
+                    });
+                },
+            );
+            match result {
+                Ok(()) => break,
+                Err(HeaderSyncError::Fork { at, headers }) => {
+                    self.hashes.truncate(at + 1);
+                    self.bits.truncate(at + 1);
+                    self.hashes
+                        .extend(headers.iter().map(bitcoin::block::Header::block_hash));
+                    self.bits
+                        .extend(headers.iter().map(|header| header.bits.to_consensus()));
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(())
+    }
+
+    /// Rolls back the indexed blocks that left the known chain, if it has
+    /// more work.
+    fn drop_left_blocks(&mut self) -> Result<(), FollowError> {
+        // They may have left it during this run or before it.
+        rollback::finish(&self.env, &self.utxo_env)?;
+        if let Some(fork) = rollback::fork(&self.env, &self.hashes)? {
+            let at = usize::try_from(fork.height).expect("a height fits in usize");
+            if self.work_above(at) <= fork.work {
+                return Err(FollowError::LessWork);
+            }
+            rollback::roll_back(&self.env, &self.utxo_env, Height(fork.height))?;
+            (self.on_event)(Event::RolledBack {
+                height: fork.height,
+                blocks: fork.blocks,
+            });
+        }
+        Ok(())
+    }
+
     fn try_catch_up(&mut self, peer: SocketAddr) -> Result<(), FollowError> {
         let magic = self.config.magic;
-        let syncer = Syncer::open(&self.env, &self.utxo_env)?;
 
         let (mut stream, version) = handshake::connect(peer, magic)?;
         let connection = stream.try_clone()?;
@@ -302,14 +403,11 @@ impl<F: FnMut(Event<'_>) + Send> Follower<F> {
         // With other peers to turn to, a slow one is not waited for.
         let reply_limit = (self.config.peers.len() > 1).then_some(HEADERS_REPLY_LIMIT);
         stream.set_read_timeout(reply_limit.or(Some(handshake::READ_TIMEOUT)))?;
-        let on_event = &mut self.on_event;
-        sync_headers(&mut stream, magic, &mut self.hashes, reply_limit, |count| {
-            on_event(Event::Headers {
-                height: count - 1,
-                target: version.start_height,
-            });
-        })?;
+        self.sync_headers(&mut stream, reply_limit, version.start_height)?;
         stream.set_read_timeout(Some(handshake::READ_TIMEOUT))?;
+
+        self.drop_left_blocks()?;
+        let syncer = Syncer::open(&self.env, &self.utxo_env)?;
 
         let tip = self.hashes.len() - 1;
         let last = self.config.last_height.map_or(tip, |last| last.min(tip));

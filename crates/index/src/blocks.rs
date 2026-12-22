@@ -1,6 +1,9 @@
 //! The `blocks` database: block height maps to hash, time and first
 //! `addr_id`.
 
+use std::ops::Bound;
+
+use codec::primitives::Height;
 use codec::records::blocks::{BlockKey, BlockValue};
 use codec::traits::{Decode, Encode};
 use heed::types::Bytes;
@@ -110,5 +113,18 @@ impl<'env> BlocksDb<'env> {
 
             Ok((key, value))
         }))
+    }
+
+    /// Removes the rows from `height` up.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the LMDB write fails.
+    pub fn remove_from(&self, wtxn: &mut RwTxn<'env>, height: Height) -> Result<(), IndexError> {
+        let start = BlockKey { height }.encode();
+        self.0
+            .delete_range(wtxn, &(Bound::Included(&start[..]), Bound::Unbounded))
+            .map(|_| ())
+            .map_err(IndexError::Lmdb)
     }
 }

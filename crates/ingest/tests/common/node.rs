@@ -132,11 +132,14 @@ impl FakeNode {
                         thread::sleep(Duration::from_secs(30));
                     }
                     let blocks = self.blocks.lock().unwrap();
-                    // Like Bitcoin Core, starts after genesis if it does not
-                    // know the block.
-                    let known = blocks
+                    // Like Bitcoin Core, starts after the first block of the
+                    // locator it has, or after genesis if none.
+                    let known = request
+                        .locator_hashes
                         .iter()
-                        .position(|block| block.block_hash() == request.locator_hashes[0])
+                        .find_map(|hash| {
+                            blocks.iter().position(|block| block.block_hash() == *hash)
+                        })
                         .unwrap_or(0);
                     let headers: Vec<Header> = blocks[known + 1..]
                         .iter()

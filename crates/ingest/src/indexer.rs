@@ -1,5 +1,6 @@
 //! Turns blocks into index rows: `blocks`, `addr_dict`, `links` and
-//! `threads`, plus the UTXO map that resolves inputs to addresses.
+//! `threads`, plus the UTXO map that resolves inputs to addresses, and an
+//! undo record for each of the last blocks.
 //!
 //! `OP_RETURN` outputs are not addresses. They are already gone from a
 //! [`PreparedBlock`], so they get no id and appear in no table.
@@ -13,6 +14,7 @@ use codec::records::addr_dict::{AddrDictKey, AddrDictValue};
 use codec::records::blocks::{BlockKey, BlockValue};
 use codec::records::links::{LinksKey, LinksValue};
 use codec::records::threads::ThreadsKey;
+use codec::records::undo::UndoValue;
 use codec::records::utxo::UtxoKey;
 use heed::{Env, RoTxn, RwTxn};
 use index::IndexError;
@@ -20,6 +22,7 @@ use index::addr_dict::AddrDictDb;
 use index::blocks::BlocksDb;
 use index::links::LinksDb;
 use index::threads::ThreadsDb;
+use index::undo::{UNDO_BLOCKS, UndoDb};
 use index::utxo_cache::UtxoCache;
 
 use crate::prepare::{PreparedBlock, PreparedTx};
@@ -155,8 +158,13 @@ pub struct Indexer<'env, 'utxo> {
     blocks: BlocksDb<'env>,
     links: LinksDb<'env>,
     threads: ThreadsDb<'env>,
+    undo_db: UndoDb<'env>,
     utxo: UtxoCache<'utxo>,
     pending_threads: Vec<ThreadsKey>,
+
+    /// The undo record of the block being indexed, and its first `addr_id`.
+    /// `None` while a block is replayed.
+    undo: Option<(UndoValue, u32)>,
 }
 
 impl<'env, 'utxo> Indexer<'env, 'utxo> {
@@ -171,8 +179,10 @@ impl<'env, 'utxo> Indexer<'env, 'utxo> {
             blocks: BlocksDb::open(env)?,
             links: LinksDb::open(env)?,
             threads: ThreadsDb::open(env)?,
+            undo_db: UndoDb::open(env)?,
             utxo,
             pending_threads: Vec::new(),
+            undo: None,
         })
     }
 
@@ -198,15 +208,22 @@ impl<'env, 'utxo> Indexer<'env, 'utxo> {
         wtxn: &mut RwTxn<'env>,
         utxo_txn: &RoTxn<'utxo>,
     ) -> Result<(), IndexerError> {
+        let first_addr_id = self.interner.next_addr_id()?;
         self.blocks.append(
             wtxn,
             &BlockKey { height },
             &BlockValue {
                 hash: block.hash.to_byte_array(),
                 header_time: block.header_time,
-                first_addr_id: self.interner.next_addr_id()?,
+                first_addr_id,
             },
         )?;
+
+        let undo = UndoValue {
+            bits: block.bits,
+            ..UndoValue::default()
+        };
+        self.undo = Some((undo, first_addr_id.0));
 
         // One transaction at a time, so that a later transaction can spend
         // the outputs of an earlier one in the same block.
@@ -234,6 +251,12 @@ impl<'env, 'utxo> Indexer<'env, 'utxo> {
                 &LinksKey { height, tx_index },
                 &LinksValue { inputs, outputs },
             )?;
+        }
+
+        let (undo, _) = self.undo.take().expect("set above");
+        self.undo_db.put(wtxn, height, &undo)?;
+        if let Some(old) = height.0.checked_sub(UNDO_BLOCKS) {
+            self.undo_db.remove(wtxn, Height(old))?;
         }
 
         Ok(())
@@ -308,14 +331,17 @@ impl<'env, 'utxo> Indexer<'env, 'utxo> {
                 vout: outpoint.vout,
             };
 
-            addr_ids.push(
-                self.utxo
-                    .take(utxo_txn, &key)?
-                    .ok_or(IndexerError::MissingCoin {
-                        height: height.0,
-                        outpoint,
-                    })?,
-            );
+            let addr_id = self
+                .utxo
+                .take(utxo_txn, &key)?
+                .ok_or(IndexerError::MissingCoin {
+                    height: height.0,
+                    outpoint,
+                })?;
+            if let Some((undo, _)) = &mut self.undo {
+                undo.spent.push((key, addr_id));
+            }
+            addr_ids.push(addr_id);
         }
 
         Ok(unique(addr_ids))
@@ -340,6 +366,17 @@ impl<'env, 'utxo> Indexer<'env, 'utxo> {
 
             self.utxo.insert(key, addr_id);
             addr_ids.push(addr_id);
+
+            if let Some((undo, first_addr_id)) = &mut self.undo {
+                undo.created.push(key);
+                // Ids are handed out one after the other, so the next new
+                // one is the only one that can be new.
+                if u64::from(addr_id.0)
+                    == u64::from(*first_addr_id) + undo.new_addresses.len() as u64
+                {
+                    undo.new_addresses.push(output.script_hash);
+                }
+            }
         }
 
         Ok(unique(addr_ids))

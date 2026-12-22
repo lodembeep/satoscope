@@ -36,7 +36,8 @@ impl<'env> AddrDictDb<'env> {
     }
 
     /// Number of addresses, which is also the next unallocated `addr_id`:
-    /// ids start at 0, have no gaps, and are never removed.
+    /// ids start at 0 and have no gaps. Only a rollback removes some, the
+    /// highest ones.
     ///
     /// # Errors
     ///
@@ -58,6 +59,18 @@ impl<'env> AddrDictDb<'env> {
     ) -> Result<(), IndexError> {
         self.0
             .put(wtxn, &key.encode(), &value.encode())
+            .map_err(IndexError::Lmdb)
+    }
+
+    /// Removes a script hash and its `addr_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the LMDB write fails.
+    pub fn remove(&self, wtxn: &mut RwTxn<'env>, key: &AddrDictKey) -> Result<(), IndexError> {
+        self.0
+            .delete(wtxn, &key.encode())
+            .map(|_| ())
             .map_err(IndexError::Lmdb)
     }
 

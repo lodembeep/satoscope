@@ -32,7 +32,7 @@ fn play_peer(mut stream: UnixStream, magic: Magic, genesis: BlockHash, headers: 
         let NetworkMessage::GetHeaders(request) = message.payload() else {
             panic!("expected getheaders, got {}", message.cmd());
         };
-        assert_eq!(request.locator_hashes, [locator]);
+        assert_eq!(request.locator_hashes[0], locator);
 
         RawNetworkMessage::new(magic, NetworkMessage::Headers(reply))
             .consensus_encode(&mut stream)
@@ -58,7 +58,7 @@ fn sync_headers_returns_every_hash_in_chain_order() {
 
     let mut progress = Vec::new();
     let mut hashes = vec![genesis];
-    sync_headers(&mut ours, magic, &mut hashes, None, |count| {
+    sync_headers(&mut ours, magic, &mut hashes, None, |_, count| {
         progress.push(count);
     })
     .unwrap();
@@ -88,13 +88,50 @@ fn a_slow_reply_fails_but_keeps_the_headers() {
 
     let mut hashes = vec![genesis];
     let limit = Some(Duration::from_millis(100));
-    let result = sync_headers(&mut ours, magic, &mut hashes, limit, |_| {});
+    let result = sync_headers(&mut ours, magic, &mut hashes, limit, |_, _| {});
     assert!(
         matches!(result, Err(HeaderSyncError::TooSlow)),
         "{result:?}"
     );
     assert_eq!(hashes, [genesis, first.block_hash(), second.block_hash()]);
     peer.join().unwrap();
+}
+
+#[test]
+fn a_chain_that_leaves_ours_is_a_fork() {
+    let (mut ours, mut theirs) = UnixStream::pair().unwrap();
+    let magic = Magic::REGTEST;
+    let genesis = bitcoin::constants::genesis_block(bitcoin::Network::Regtest).block_hash();
+    let first = header(genesis, 100);
+    let ours_second = header(first.block_hash(), 101);
+    let theirs_second = header(first.block_hash(), 102);
+    let theirs_third = header(theirs_second.block_hash(), 103);
+
+    let peer = thread::spawn(move || {
+        let message = RawNetworkMessage::consensus_decode(&mut theirs).unwrap();
+        let NetworkMessage::GetHeaders(request) = message.payload() else {
+            panic!("expected getheaders");
+        };
+        assert_eq!(
+            request.locator_hashes,
+            [ours_second.block_hash(), first.block_hash(), genesis]
+        );
+        let reply = vec![theirs_second, theirs_third];
+        RawNetworkMessage::new(magic, NetworkMessage::Headers(reply))
+            .consensus_encode(&mut theirs)
+            .unwrap();
+    });
+
+    let mut hashes = vec![genesis, first.block_hash(), ours_second.block_hash()];
+    let before = hashes.clone();
+    let result = sync_headers(&mut ours, magic, &mut hashes, None, |_, _| {});
+    peer.join().unwrap();
+
+    let Err(HeaderSyncError::Fork { at, headers }) = result else {
+        panic!("expected a fork, got {result:?}");
+    };
+    assert_eq!((at, headers), (1, vec![theirs_second, theirs_third]));
+    assert_eq!(hashes, before);
 }
 
 #[test]
@@ -108,7 +145,7 @@ fn sync_headers_matches_the_node_on_regtest() {
         ingest::handshake::connect("127.0.0.1:18444".parse().unwrap(), magic).unwrap();
 
     let mut hashes = vec![genesis];
-    sync_headers(&mut stream, magic, &mut hashes, None, |_| {}).unwrap();
+    sync_headers(&mut stream, magic, &mut hashes, None, |_, _| {}).unwrap();
 
     // The peer reported its own best height during the handshake; if we
     // synced everything, we should land on exactly that height.

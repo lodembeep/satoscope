@@ -10,9 +10,10 @@ use bitcoin::p2p::Magic;
 use bitcoin::{Block, BlockHash};
 use common::node::{Behavior, FakeNode, linked_chain as chain};
 use common::{block, coinbase};
+use heed::types::Bytes;
+use heed::{CommitOrAbort, Env};
 use index::blocks::BlocksDb;
 use ingest::follow::{Config, Event, FollowError, follow};
-use ingest::header_sync::HeaderSyncError;
 use tokio::sync::{mpsc, oneshot};
 
 const MAGIC: Magic = Magic::REGTEST;
@@ -22,7 +23,8 @@ struct Running {
     shutdown: oneshot::Sender<()>,
     task: tokio::task::JoinHandle<Result<(), FollowError>>,
     main: heed::Env,
-    _dirs: [tempfile::TempDir; 2],
+    utxo: heed::Env,
+    dirs: [tempfile::TempDir; 2],
 }
 
 impl Running {
@@ -38,6 +40,31 @@ impl Running {
         let dirs = [(); 2].map(|()| tempfile::tempdir().unwrap());
         let main = index::open_env(dirs[0].path()).unwrap();
         let utxo = index::utxo::open_env(dirs[1].path()).unwrap();
+        Self::start_in(dirs, main, utxo, peers, genesis, last_height)
+    }
+
+    /// Stops, then follows `node` on the same databases.
+    async fn restart(self, node: &FakeNode, genesis: BlockHash) -> Self {
+        self.shutdown.send(()).unwrap();
+        self.task.await.unwrap().unwrap();
+        Self::start_in(
+            self.dirs,
+            self.main,
+            self.utxo,
+            vec![node.addr],
+            genesis,
+            None,
+        )
+    }
+
+    fn start_in(
+        dirs: [tempfile::TempDir; 2],
+        main: Env,
+        utxo: Env,
+        peers: Vec<SocketAddr>,
+        genesis: BlockHash,
+        last_height: Option<usize>,
+    ) -> Self {
         let (events, up_to_date) = mpsc::unbounded_channel();
         let (shutdown, stopped) = oneshot::channel();
 
@@ -52,7 +79,7 @@ impl Running {
         let task = tokio::spawn(follow(
             config,
             main.clone(),
-            utxo,
+            utxo.clone(),
             async move {
                 let _ = stopped.await;
             },
@@ -68,7 +95,8 @@ impl Running {
             shutdown,
             task,
             main,
-            _dirs: dirs,
+            utxo,
+            dirs,
         }
     }
 
@@ -92,6 +120,35 @@ impl Running {
             .map(|entry| BlockHash::from_byte_array(entry.unwrap().1.hash))
             .collect()
     }
+}
+
+type Rows = Vec<(Vec<u8>, Vec<u8>)>;
+
+/// Every row of every table of both environments.
+fn rows(main: &Env, utxo: &Env) -> Vec<Rows> {
+    let table = |env: &Env, name: &str| -> Rows {
+        let wtxn = env.write_txn().unwrap();
+        let db = env
+            .create_databases_and_commit(wtxn, |opener, wtxn| {
+                opener
+                    .create_database::<Bytes, Bytes>(wtxn, Some(name))
+                    .map(CommitOrAbort::<_, ()>::Commit)
+            })
+            .unwrap()
+            .unwrap_commit();
+        let rtxn = env.read_txn().unwrap();
+        db.iter(&rtxn)
+            .unwrap()
+            .map(|entry| entry.map(|(key, value)| (key.to_vec(), value.to_vec())))
+            .collect::<Result<_, _>>()
+            .unwrap()
+    };
+
+    let mut rows: Vec<Rows> = ["blocks", "addr_dict", "links", "threads", "undo"]
+        .map(|name| table(main, name))
+        .into();
+    rows.extend(["utxo", "state"].map(|name| table(utxo, name)));
+    rows
 }
 
 fn hashes(blocks: &[Block]) -> Vec<BlockHash> {
@@ -139,29 +196,73 @@ async fn a_lost_connection_is_made_again() {
     running.task.await.unwrap().unwrap();
 }
 
+/// `blocks` up to `at`, then `len` new blocks.
+fn branch(blocks: &[Block], at: usize, len: u32) -> Vec<Block> {
+    let mut branch = blocks[..=at].to_vec();
+    for nonce in 0..len {
+        let mut block = block(vec![coinbase(100 + nonce)]);
+        block.header.prev_blockhash = branch.last().unwrap().block_hash();
+        branch.push(block);
+    }
+    branch
+}
+
 #[tokio::test(flavor = "multi_thread")]
-async fn a_reorg_stops_with_an_error_and_changes_nothing() {
+async fn a_reorg_rolls_back_and_indexes_the_new_branch() {
     let blocks = chain(10);
     let node = FakeNode::start(&blocks);
     let mut running = Running::start(&node, blocks[0].block_hash());
     running.wait_for(9).await;
 
-    let mut other = blocks[..9].to_vec();
-    for nonce in 0..2 {
-        let mut block = block(vec![coinbase(100 + nonce)]);
-        block.header.prev_blockhash = other.last().unwrap().block_hash();
-        other.push(block);
-    }
+    // Blocks 8 and 9 leave the chain, which goes on to 10.
+    let other = branch(&blocks, 7, 3);
     node.set_chain(&other);
+    running.wait_for(10).await;
+    assert_eq!(running.hashes(), hashes(&other));
 
-    let result = tokio::time::timeout(Duration::from_secs(10), running.task).await;
-    assert!(matches!(
-        result.expect("stops").unwrap(),
-        Err(FollowError::Headers(HeaderSyncError::NotOnChain { .. }))
-    ));
-    let blocks_db = BlocksDb::open(&running.main).unwrap();
-    let rtxn = running.main.read_txn().unwrap();
-    assert_eq!(blocks_db.entries(&rtxn).unwrap().count(), 10);
+    // The same rows as an index that only ever saw the new branch.
+    let fresh_node = FakeNode::start(&other);
+    let fresh = Running::start_until(&fresh_node, blocks[0].block_hash(), Some(10));
+    let (main, utxo) = (fresh.main.clone(), fresh.utxo.clone());
+    tokio::time::timeout(Duration::from_secs(10), fresh.task)
+        .await
+        .expect("stops")
+        .unwrap()
+        .unwrap();
+    assert_eq!(rows(&running.main, &running.utxo), rows(&main, &utxo));
+
+    running.shutdown.send(()).unwrap();
+    running.task.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_branch_without_more_work_is_ignored() {
+    let blocks = chain(10);
+    let node = FakeNode::start(&blocks);
+    let mut running = Running::start(&node, blocks[0].block_hash());
+    running.wait_for(9).await;
+
+    // As much work as ours: ours stays.
+    node.set_chain(&branch(&blocks, 8, 1));
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(running.hashes(), hashes(&blocks));
+
+    // Nor after a restart, when the old branch is only in the index.
+    let even = FakeNode::start(&branch(&blocks, 8, 1));
+    let mut running = running.restart(&even, blocks[0].block_hash()).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(running.hashes(), hashes(&blocks));
+    running.up_to_date.close();
+
+    // More work: it is taken.
+    let longer = branch(&blocks, 8, 2);
+    let mut running = running.restart(&node, blocks[0].block_hash()).await;
+    node.set_chain(&longer);
+    running.wait_for(10).await;
+    assert_eq!(running.hashes(), hashes(&longer));
+
+    running.shutdown.send(()).unwrap();
+    running.task.await.unwrap().unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -231,4 +332,74 @@ async fn the_first_connection_must_succeed() {
         running.task.await.unwrap(),
         Err(FollowError::Connect(_))
     ));
+}
+
+/// Calls the regtest fixture's RPC and returns the raw JSON `result`.
+fn rpc(method: &str, params: &str) -> String {
+    use std::io::{Read, Write};
+
+    let body = format!(r#"{{"jsonrpc":"1.0","id":0,"method":"{method}","params":[{params}]}}"#);
+    let mut stream = std::net::TcpStream::connect("127.0.0.1:18443").unwrap();
+    // satoscope:satoscope, from docker-compose.yml.
+    write!(
+        stream,
+        "POST / HTTP/1.0\r\nAuthorization: Basic c2F0b3Njb3BlOnNhdG9zY29wZQ==\r\n\
+         Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    let mut reply = String::new();
+    stream.read_to_string(&mut reply).unwrap();
+
+    let result = reply.split(r#""result":"#).nth(1).expect("a result");
+    let end = result.find(r#","error":"#).expect("an error field");
+    assert!(result[end..].starts_with(r#","error":null"#), "{reply}");
+    result[..end].trim_matches('"').to_string()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the regtest fixture peer on 127.0.0.1:18444, and changes its chain"]
+async fn a_regtest_reorg_is_rolled_back() {
+    // Run with: cargo test -p ingest --test follow -- --ignored a_regtest
+    let peer: SocketAddr = "127.0.0.1:18444".parse().unwrap();
+    let genesis = bitcoin::constants::genesis_block(bitcoin::Network::Regtest).block_hash();
+    // Each call pays to a script of its own, so that no block it mines is
+    // one that was mined and invalidated before.
+    let mine = |blocks: u32| {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let script = format!("10{nanos:032x}");
+        let info = rpc("getdescriptorinfo", &format!(r#""raw({script})""#));
+        let checksum = info.split(r#""checksum":""#).nth(1).unwrap();
+        let descriptor = format!("raw({script})#{}", &checksum[..8]);
+        rpc(
+            "generatetodescriptor",
+            &format!(r#"{blocks},"{descriptor}""#),
+        );
+    };
+
+    mine(2);
+    let tip: usize = rpc("getblockcount", "").parse().unwrap();
+    let mut running = Running::start_with(vec![peer], genesis, None);
+    running.wait_for(tip).await;
+
+    // The last two blocks leave the chain, three new ones replace them.
+    let left = rpc("getblockhash", &(tip - 1).to_string());
+    rpc("invalidateblock", &format!(r#""{left}""#));
+    mine(3);
+    running.wait_for(tip + 1).await;
+
+    let fresh = Running::start_with(vec![peer], genesis, Some(tip + 1));
+    let (main, utxo) = (fresh.main.clone(), fresh.utxo.clone());
+    tokio::time::timeout(Duration::from_secs(30), fresh.task)
+        .await
+        .expect("stops")
+        .unwrap()
+        .unwrap();
+    assert_eq!(rows(&running.main, &running.utxo), rows(&main, &utxo));
+
+    running.shutdown.send(()).unwrap();
+    running.task.await.unwrap().unwrap();
 }

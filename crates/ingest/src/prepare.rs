@@ -13,6 +13,9 @@ pub struct PreparedBlock {
     /// Unix timestamp from the block header.
     pub header_time: u32,
 
+    /// The `bits` field of the block header, its proof of work target.
+    pub bits: u32,
+
     /// Transactions, in block order.
     pub txs: Vec<PreparedTx>,
 }
@@ -52,6 +55,7 @@ impl PreparedBlock {
         Self {
             hash: block.block_hash(),
             header_time: block.header.time,
+            bits: block.header.bits.to_consensus(),
             txs: block
                 .txdata
                 .iter()

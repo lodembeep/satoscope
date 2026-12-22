@@ -26,6 +26,7 @@ use rayon::prelude::*;
 use crate::block_source::BlockSource;
 use crate::indexer::{Indexer, IndexerError};
 use crate::prepare::PreparedBlock;
+use crate::rollback::{self, RollbackError};
 
 /// Most blocks waiting in each queue. Full blocks take several MB each.
 const QUEUE_BLOCKS: usize = 64;
@@ -40,6 +41,10 @@ pub enum ResumeError {
     /// The UTXO map is ahead of the index, which no crash can cause.
     #[error("the UTXO map is ahead of the index: they do not belong together")]
     UtxoAhead,
+
+    /// A rollback that a crash interrupted could not be finished.
+    #[error("could not finish a rollback: {0}")]
+    Rollback(#[from] RollbackError),
 
     /// The last indexed block is not on the given chain.
     #[error("indexed block {height} is not on the peer's chain")]
@@ -81,13 +86,15 @@ pub struct Syncer<'env, 'utxo> {
 }
 
 impl<'env, 'utxo> Syncer<'env, 'utxo> {
-    /// Opens both environments' databases and finds where to resume.
+    /// Opens both environments' databases, finishes a rollback that a
+    /// crash interrupted, and finds where to resume.
     ///
     /// # Errors
     ///
-    /// Returns an error if a database operation fails or the UTXO map is
-    /// ahead of the index.
+    /// Returns an error if a database operation fails, the rollback cannot
+    /// be finished, or the UTXO map is ahead of the index.
     pub fn open(env: &'env Env, utxo_env: &'utxo Env) -> Result<Self, ResumeError> {
+        rollback::finish(env, utxo_env)?;
         let blocks = BlocksDb::open(env)?;
         let utxo = UtxoDb::open(utxo_env)?;
         let indexer = Indexer::open(env, UtxoCache::new(utxo))?;

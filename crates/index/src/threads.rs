@@ -46,6 +46,18 @@ impl<'env> ThreadsDb<'env> {
             .map_err(IndexError::Lmdb)
     }
 
+    /// Removes a row.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the LMDB write fails.
+    pub fn remove(&self, wtxn: &mut RwTxn<'env>, key: &ThreadsKey) -> Result<(), IndexError> {
+        self.0
+            .delete(wtxn, &key.encode())
+            .map(|_| ())
+            .map_err(IndexError::Lmdb)
+    }
+
     /// Iterates every stored row, by address, then in chain order.
     ///
     /// # Errors

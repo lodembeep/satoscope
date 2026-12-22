@@ -19,6 +19,7 @@ use crate::{IndexError, LAYOUT_VERSION};
 const DB_NAME: &str = "utxo";
 const STATE_DB: &str = "state";
 const HEIGHT_KEY: &[u8] = b"height";
+const ROLLBACK_KEY: &[u8] = b"rollback_to";
 const LAYOUT_VERSION_KEY: &[u8] = b"layout_version";
 const MAP_SIZE: usize = 2 * 1024 * 1024 * 1024 * 1024; // 2 TiB, virtual and sparse.
 const MAX_DBS: u32 = 2;
@@ -138,6 +139,39 @@ impl<'env> UtxoDb<'env> {
         self.state
             .put(wtxn, HEIGHT_KEY, &height.encode())
             .map_err(IndexError::Lmdb)
+    }
+
+    /// Reads the height a rollback in progress goes back to, or `None` if
+    /// there is none.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the LMDB read fails or the stored bytes cannot
+    /// be decoded.
+    pub fn rollback_to(&self, rtxn: &RoTxn<'env>) -> Result<Option<Height>, IndexError> {
+        self.state
+            .get(rtxn, ROLLBACK_KEY)
+            .map_err(IndexError::Lmdb)?
+            .map(Height::decode)
+            .transpose()
+            .map_err(IndexError::Codec)
+    }
+
+    /// Records a rollback in progress, or with `None`, that it is done.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the LMDB write fails.
+    pub fn set_rollback_to(
+        &self,
+        wtxn: &mut RwTxn<'env>,
+        height: Option<Height>,
+    ) -> Result<(), IndexError> {
+        match height {
+            Some(height) => self.state.put(wtxn, ROLLBACK_KEY, &height.encode()),
+            None => self.state.delete(wtxn, ROLLBACK_KEY).map(|_| ()),
+        }
+        .map_err(IndexError::Lmdb)
     }
 
     /// Records the address of an unspent coin.
