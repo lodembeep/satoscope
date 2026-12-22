@@ -9,6 +9,9 @@ use coins::{BalancesOnDisk, CoinStore, CoinsOnDisk, Error, Section};
 
 type Coins = CoinStore<CoinsOnDisk, BalancesOnDisk>;
 
+/// A budget with room left over for the tables of these tests.
+const ROOMY: u64 = 256 << 20;
+
 /// What the list keeps: the height to replay from, and the section's bytes.
 type Stored = (Height, Vec<u8>);
 
@@ -69,14 +72,14 @@ fn run(budget: u64) {
         if height % 2 == 0 {
             store.flush().unwrap();
             while store.merge_step().unwrap() {}
-            let section = store.section();
+            let section = store.section().unwrap();
             stored = Some((section.replay_from, section.to_bytes()));
             store.committed(&section).unwrap();
         }
         if height % 7 == 0 && height > 0 {
             drop(store);
             store = open(dir.path(), stored.as_ref(), budget).unwrap();
-            let from = store.section().replay_from.0;
+            let from = store.section().unwrap().replay_from.0;
             for replayed in from..=height {
                 let [created, spent] = block(replayed);
                 store.apply(Height(replayed), &created, &spent).unwrap();
@@ -102,19 +105,67 @@ fn run(budget: u64) {
 #[test]
 fn any_budget_gives_the_coins_of_a_plain_map() {
     // No room for filters, and room for everything.
-    for budget in [32_000, 64 << 20] {
+    for budget in [Coins::needs(600, 17, 100).min, ROOMY] {
         run(budget);
     }
+}
+
+/// Each save is written and merged on another thread. Blocks go on, and
+/// every coin reads right all the while.
+#[test]
+fn blocks_go_on_while_a_save_is_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = open(dir.path(), None, ROOMY).unwrap();
+    let mut unspent = BTreeMap::new();
+    let mut writing: Option<std::thread::JoinHandle<_>> = None;
+
+    for height in 0..30 {
+        let [created, spent] = block(height);
+        store.apply(Height(height), &created, &spent).unwrap();
+        unspent.extend(created);
+        for (key, _) in spent {
+            unspent.remove(&key);
+        }
+
+        if let Some(thread) = writing.take() {
+            // Read in a loop until the save is done, and once after.
+            loop {
+                let done = thread.is_finished();
+                for n in 0..height * 20 + 20 {
+                    assert_eq!(store.get(&key(n)).unwrap(), unspent.get(&key(n)).copied());
+                }
+                if done {
+                    break;
+                }
+            }
+            store.finish(thread.join().unwrap());
+            for n in 0..height * 20 + 20 {
+                assert_eq!(store.get(&key(n)).unwrap(), unspent.get(&key(n)).copied());
+            }
+        }
+
+        let mut save = store.freeze().unwrap();
+        assert!(store.saving_bytes() > 0);
+        writing = Some(std::thread::spawn(move || {
+            save.write().unwrap();
+            while save.merge_step().unwrap() {}
+            save.committed(&save.section().unwrap()).unwrap();
+            save
+        }));
+    }
+    store.finish(writing.take().unwrap().join().unwrap());
+    store.verify(64).unwrap();
+    assert_eq!(store.saving_bytes(), 0);
 }
 
 #[test]
 fn a_budget_that_cannot_hold_the_indexes_is_refused() {
     let dir = tempfile::tempdir().unwrap();
-    let mut store = open(dir.path(), None, 1 << 20).unwrap();
+    let mut store = open(dir.path(), None, ROOMY).unwrap();
     let [created, spent] = block(0);
     store.apply(Height(0), &created, &spent).unwrap();
     store.flush().unwrap();
-    let section = store.section();
+    let section = store.section().unwrap();
     let stored = (section.replay_from, section.to_bytes());
     drop(store);
 
@@ -127,7 +178,7 @@ fn a_budget_that_cannot_hold_the_indexes_is_refused() {
 #[test]
 fn files_the_section_does_not_name_are_deleted() {
     let dir = tempfile::tempdir().unwrap();
-    let mut store = open(dir.path(), None, 1 << 20).unwrap();
+    let mut store = open(dir.path(), None, ROOMY).unwrap();
     let [created, spent] = block(0);
     store.apply(Height(0), &created, &spent).unwrap();
     // Written, but the crash comes before the list is.
@@ -136,7 +187,7 @@ fn files_the_section_does_not_name_are_deleted() {
 
     let files = || std::fs::read_dir(dir.path().join("coins")).unwrap().count();
     assert_ne!(files(), 0);
-    let mut store = open(dir.path(), None, 1 << 20).unwrap();
+    let mut store = open(dir.path(), None, ROOMY).unwrap();
     assert_eq!(files(), 0);
     store.apply(Height(0), &created, &spent).unwrap();
 }

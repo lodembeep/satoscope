@@ -2,8 +2,14 @@
 //! blocks that are deep enough to be saved.
 //!
 //! Changes collect in a buffer in memory, reserved from a byte budget, over
-//! two tables of the `sorted` crate (see [`FixedTable`]). A balance changes with its coins, so
-//! the balance of an address is always the sum of its unspent coins.
+//! two tables of the `sorted` crate (see [`FixedTable`]). A balance changes
+//! with its coins, so the balance of an address is always the sum of its
+//! unspent coins.
+//!
+//! A save does not stop the blocks: [`CoinStore::freeze`] sets the full
+//! buffer aside and hands out the tables as a [`Save`], which another thread
+//! writes while a second buffer fills. Reads go through the buffer that
+//! fills, then the frozen one, then the tables.
 //!
 //! Only blocks that no reorg can remove are applied here, so nothing is
 //! ever undone. The newer blocks belong to the layer above, and so does the
@@ -13,9 +19,11 @@
 
 mod buffer;
 mod disk;
+mod save;
 mod verify;
 
 use std::fmt::Write;
+use std::sync::Arc;
 
 use codec::error::CodecError;
 use codec::primitives::{AddrId, Height};
@@ -24,6 +32,7 @@ use codec::traits::{Decode, Encode};
 
 use crate::buffer::{Buffer, Change};
 pub use crate::disk::{BalancesOnDisk, CoinsOnDisk};
+pub use crate::save::Save;
 pub use sorted::{FixedReader, FixedTable};
 
 /// Error of the coins and balances.
@@ -72,6 +81,14 @@ pub enum Error {
     #[error("coin {} does not have the address and amount the block names", outpoint(.0))]
     CoinMismatch(UtxoKey),
 
+    /// The tables are with a [`Save`] that has not come back.
+    #[error("a save of the coins and balances is still running")]
+    Saving,
+
+    /// A save failed, so the saved tables do not agree with each other.
+    #[error("a save of the coins and balances failed: save again before committing")]
+    Unsaved,
+
     /// An address's coins are worth more than its balance.
     #[error("the balance of addr_id {} would go below zero", .0.0)]
     NegativeBalance(AddrId),
@@ -100,19 +117,21 @@ fn outpoint(key: &UtxoKey) -> String {
 pub struct Needs {
     /// Below this it cannot be made.
     pub min: u64,
-    /// With this it has room for all the changes of a save, and for what
-    /// spares the saved tables reads.
+    /// With this it has room for all the changes of a save and as many while
+    /// it is written, and for what spares the saved tables reads.
     pub wanted: u64,
 }
 
-/// The bytes the buffer needs if up to `changes` coins change between two
-/// flushes. The memory of the saved tables comes on top, see
+/// The bytes the two buffers need if up to `changes` coins change between
+/// two saves. The memory of the saved tables comes on top, see
 /// [`CoinStore::needs`].
 #[must_use]
 pub fn buffer_needs(changes: usize) -> Needs {
+    let min = 2 * buffer::block_bytes();
+
     Needs {
-        min: buffer::MIN_BYTES,
-        wanted: buffer::bytes_for(changes),
+        min,
+        wanted: buffer::bytes_for(changes).saturating_mul(2).max(min),
     }
 }
 
@@ -136,6 +155,18 @@ impl Section {
             replay_from: Height(0),
             coins: Vec::new(),
             balances: Vec::new(),
+        }
+    }
+
+    fn of(
+        coins: &impl FixedTable<36, 12>,
+        balances: &impl FixedTable<4, 8>,
+        replay_from: Height,
+    ) -> Self {
+        Self {
+            replay_from,
+            coins: coins.section(),
+            balances: balances.section(),
         }
     }
 
@@ -178,40 +209,69 @@ impl Section {
 /// in the buffer. Starting again from the saved tables and replaying the
 /// coin log is then safe.
 #[derive(Debug)]
-pub struct CoinStore<C, B> {
-    coins: C,
-    balances: B,
+pub struct CoinStore<C: FixedTable<36, 12>, B: FixedTable<4, 8>> {
+    /// The saved tables, or `None` while a [`Save`] has them.
+    tables: Option<(C, B)>,
+    /// What reads of saved rows go through.
+    saved: (C::Snapshot, B::Snapshot),
+    /// The last section that holds whole saves only.
+    section: Section,
+    /// The changes that fill.
     buffer: Buffer,
+    /// The changes being saved, and the height they reach.
+    frozen: Option<(Arc<Buffer>, Height)>,
+    /// The second buffer, while none is frozen.
+    spare: Option<Buffer>,
     /// Height of the block to apply next.
     next: Height,
-    /// Height of the first block the saved tables do not hold.
-    replay_from: Height,
     /// Memory the two saved tables share, if this store opened them.
     table_bytes: Option<u64>,
 }
 
 impl<C: FixedTable<36, 12>, B: FixedTable<4, 8>> CoinStore<C, B> {
-    /// Puts a buffer of at most `budget` bytes over the saved coins and
-    /// balances, which hold the blocks below `replay_from`. The buffer is
-    /// reserved at once.
+    /// Puts two buffers of at most `budget` bytes together over the saved
+    /// coins and balances, which hold the blocks below `replay_from`. The
+    /// buffers are reserved at once, and each holds at least one block of
+    /// the largest size.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::BudgetTooSmall`] if the smallest buffer does not fit.
+    /// Returns [`Error::BudgetTooSmall`] if the smallest buffers do not fit.
     pub fn new(coins: C, balances: B, replay_from: Height, budget: u64) -> Result<Self, Error> {
-        let buffer = Buffer::new(budget).ok_or(Error::BudgetTooSmall {
-            budget,
-            needed: buffer::MIN_BYTES,
-        })?;
+        let needed = 2 * buffer::block_bytes();
+        let too_small = || Error::BudgetTooSmall { budget, needed };
+        if budget < needed {
+            return Err(too_small());
+        }
+        let buffer = Buffer::new(budget / 2).ok_or_else(too_small)?;
+        let spare = Buffer::new(budget / 2).ok_or_else(too_small)?;
 
-        Ok(Self {
+        Ok(Self::with(
             coins,
             balances,
-            buffer,
-            next: replay_from,
             replay_from,
-            table_bytes: None,
-        })
+            (buffer, spare),
+            None,
+        ))
+    }
+
+    fn with(
+        coins: C,
+        balances: B,
+        replay_from: Height,
+        (buffer, spare): (Buffer, Buffer),
+        table_bytes: Option<u64>,
+    ) -> Self {
+        Self {
+            saved: (coins.snapshot(), balances.snapshot()),
+            section: Section::of(&coins, &balances, replay_from),
+            tables: Some((coins, balances)),
+            buffer,
+            frozen: None,
+            spare: Some(spare),
+            next: replay_from,
+            table_bytes,
+        }
     }
 
     /// Reads an unspent coin, or `None` if it is unknown or spent.
@@ -220,10 +280,7 @@ impl<C: FixedTable<36, 12>, B: FixedTable<4, 8>> CoinStore<C, B> {
     ///
     /// Returns an error if the saved coins cannot be read.
     pub fn get(&self, key: &UtxoKey) -> Result<Option<UtxoValue>, Error> {
-        match self.buffer.coins.get(key) {
-            Some(change) => Ok(change.value),
-            None => self.saved_coin(key),
-        }
+        Ok(self.coin_change(key)?.value)
     }
 
     /// The balance of an address, zero if it holds no coin.
@@ -243,16 +300,13 @@ impl<C: FixedTable<36, 12>, B: FixedTable<4, 8>> CoinStore<C, B> {
     /// Returns an error if the coin is unspent already, the balance does not
     /// fit in a u64, or a saved table cannot be read.
     pub fn add(&mut self, key: UtxoKey, coin: UtxoValue) -> Result<(), Error> {
-        let saved = match self.buffer.coins.get(&key) {
-            Some(Change { value: Some(_), .. }) => return Err(Error::CoinExists(key)),
-            Some(change) => change.saved,
-            None => {
-                if self.saved_coin(&key)?.is_some() {
-                    return Err(Error::CoinExists(key));
-                }
-                false
-            }
-        };
+        let Change {
+            value: there,
+            saved,
+        } = self.coin_change(&key)?;
+        if there.is_some() {
+            return Err(Error::CoinExists(key));
+        }
         let balance = self.balance_change(coin.addr_id)?;
         let value = balance
             .value
@@ -279,10 +333,7 @@ impl<C: FixedTable<36, 12>, B: FixedTable<4, 8>> CoinStore<C, B> {
     /// Returns an error if the coin is unknown or spent, its address's
     /// balance is below its amount, or a saved table cannot be read.
     pub fn spend(&mut self, key: &UtxoKey) -> Result<UtxoValue, Error> {
-        let (coin, saved) = match self.buffer.coins.get(key) {
-            Some(change) => (change.value, change.saved),
-            None => (self.saved_coin(key)?, true),
-        };
+        let Change { value: coin, saved } = self.coin_change(key)?;
         let coin = coin.ok_or(Error::MissingCoin(*key))?;
         let balance = self.balance_change(coin.addr_id)?;
         let value = balance
@@ -337,65 +388,110 @@ impl<C: FixedTable<36, 12>, B: FixedTable<4, 8>> CoinStore<C, B> {
         Ok(())
     }
 
-    /// Writes the buffer to the saved tables and empties it. What
-    /// [`CoinStore::section`] then gives is to be committed.
+    /// Sets the changes aside and hands out the tables to write them, which
+    /// another thread can do while blocks go on being applied. Give the
+    /// [`Save`] back to [`CoinStore::finish`].
+    ///
+    /// After a save that failed, it hands out the same changes again.
     ///
     /// # Errors
     ///
-    /// Returns an error if a table cannot be written. The buffer keeps
-    /// everything then, and flushing again is safe. One table may be written
-    /// and the other not, so commit nothing until a flush succeeds.
-    pub fn flush(&mut self) -> Result<(), Error> {
-        self.share_memory(
-            self.buffer.coins.len() as u64,
-            self.buffer.balances.len() as u64,
-        )?;
-        self.buffer.flush(&mut self.coins, &mut self.balances)?;
-        self.replay_from = self.next;
+    /// Returns [`Error::Saving`] if the last save has not come back.
+    ///
+    /// # Panics
+    ///
+    /// Never: one buffer is spare whenever none is frozen.
+    pub fn freeze(&mut self) -> Result<Save<C, B>, Error> {
+        let tables = self.tables.take().ok_or(Error::Saving)?;
+        let (buffer, height) = if let Some((buffer, height)) = &self.frozen {
+            (Arc::clone(buffer), *height)
+        } else {
+            let spare = self.spare.take().expect("a buffer is spare");
+            let full = Arc::new(std::mem::replace(&mut self.buffer, spare));
+            self.frozen = Some((Arc::clone(&full), self.next));
+            (full, self.next)
+        };
 
-        Ok(())
+        Ok(Save::new(tables, buffer, height, self.table_bytes))
+    }
+
+    /// Takes a [`Save`] back. If it was written, the new files come in and
+    /// the frozen buffer goes out at once, so no read finds a change in
+    /// neither. If not, the buffer stays, and reads go on seeing it.
+    ///
+    /// # Panics
+    ///
+    /// Never for a save from this store, which holds the frozen buffer only
+    /// together with it.
+    pub fn finish(&mut self, save: Save<C, B>) {
+        let (coins, balances, written) = save.into_tables();
+        self.saved = (coins.snapshot(), balances.snapshot());
+        if written && let Some((frozen, height)) = self.frozen.take() {
+            let mut spare = Arc::into_inner(frozen).expect("the save is gone");
+            spare.clear();
+            self.spare = Some(spare);
+            self.section = Section::of(&coins, &balances, height);
+        }
+        self.tables = Some((coins, balances));
+    }
+
+    /// Saves every change before returning, on this thread.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a save is running elsewhere, or a table cannot be
+    /// written. The changes are all kept then, and flushing again is safe.
+    pub fn flush(&mut self) -> Result<(), Error> {
+        // The changes of a failed save come first, then the newer ones.
+        if self.frozen.is_some() {
+            self.save_here()?;
+        }
+        self.save_here()
+    }
+
+    fn save_here(&mut self) -> Result<(), Error> {
+        let mut save = self.freeze()?;
+        let written = save.write();
+        self.finish(save);
+
+        written
     }
 
     /// Does one step of merging in a saved table. Says whether there was
-    /// anything to do, in which case there is a new section to commit.
+    /// anything to do, in which case there is a new section to commit. After
+    /// a failed save there is none until it has been redone.
     ///
     /// # Errors
     ///
-    /// Returns an error if a table cannot be read or written.
+    /// Returns an error if a save is running, or a table cannot be read or
+    /// written.
     pub fn merge_step(&mut self) -> Result<bool, Error> {
-        self.share_memory(0, 0)?;
+        let (coins, balances) = self.tables.as_mut().ok_or(Error::Saving)?;
+        if self.frozen.is_some() {
+            return Ok(false);
+        }
+        share_memory(coins, balances, self.table_bytes, &self.buffer, (0, 0))?;
+        let merged = coins.merge_step()? || balances.merge_step()?;
 
-        Ok(self.coins.merge_step()? || self.balances.merge_step()?)
+        self.saved = (coins.snapshot(), balances.snapshot());
+        self.section = Section::of(coins, balances, self.section.replay_from);
+
+        Ok(merged)
     }
 
-    /// Gives the balances what they need for `balance_rows` more rows and
-    /// their next merge, and the coins the rest, whose filters make room.
-    fn share_memory(&mut self, coin_rows: u64, balance_rows: u64) -> Result<(), Error> {
-        let Some(bytes) = self.table_bytes else {
-            return Ok(());
-        };
-        let balances = self.balances.minimum_bytes(balance_rows);
-        let needed = balances.saturating_add(self.coins.minimum_bytes(coin_rows));
-        if needed > bytes {
-            return Err(Error::BudgetTooSmall {
-                budget: bytes + self.buffer.room(),
-                needed: needed + self.buffer.room(),
-            });
+    /// What the list has to hold for the saved tables. While a save runs,
+    /// that is what they held before it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Unsaved`] after a save that failed, until one
+    /// succeeds.
+    pub fn section(&self) -> Result<Section, Error> {
+        if self.tables.is_some() && self.frozen.is_some() {
+            return Err(Error::Unsaved);
         }
-        self.coins.set_ram_bytes(bytes - balances)?;
-        self.balances.set_ram_bytes(balances)?;
 
-        Ok(())
-    }
-
-    /// What the list has to hold for the saved tables as they are.
-    #[must_use]
-    pub fn section(&self) -> Section {
-        Section {
-            replay_from: self.replay_from,
-            coins: self.coins.section(),
-            balances: self.balances.section(),
-        }
+        Ok(self.section.clone())
     }
 
     /// Lets the tables delete the files that `stored`, the section now in
@@ -403,10 +499,11 @@ impl<C: FixedTable<36, 12>, B: FixedTable<4, 8>> CoinStore<C, B> {
     ///
     /// # Errors
     ///
-    /// Returns an error if a file cannot be deleted.
+    /// Returns an error if a save is running or a file cannot be deleted.
     pub fn committed(&mut self, stored: &Section) -> Result<(), Error> {
-        self.coins.committed(&stored.coins)?;
-        self.balances.committed(&stored.balances)?;
+        let (coins, balances) = self.tables.as_mut().ok_or(Error::Saving)?;
+        coins.committed(&stored.coins)?;
+        balances.committed(&stored.balances)?;
 
         Ok(())
     }
@@ -418,59 +515,119 @@ impl<C: FixedTable<36, 12>, B: FixedTable<4, 8>> CoinStore<C, B> {
     /// # Errors
     ///
     /// Returns [`Error::Unbalanced`] for an address that does not add up, or
-    /// an error if a table cannot be read.
+    /// an error if a save is running or a table cannot be read.
     pub fn verify(&self, budget: u64) -> Result<(), Error> {
+        let (coins, balances) = self.tables.as_ref().ok_or(Error::Saving)?;
         let width = usize::try_from(budget / 8)
             .unwrap_or(usize::MAX)
             .clamp(1, 1 << 32);
 
-        verify::balances_add_up(&self.coins, &self.balances, width)
+        verify::balances_add_up(coins, balances, width)
     }
 
-    /// Bytes of the buffer that the changes fill. Flush when this reaches
-    /// [`CoinStore::buffer_room`], or sooner.
+    /// Bytes that the changes fill in the buffer that takes them. Freeze
+    /// before this passes [`CoinStore::buffer_room`].
     #[must_use]
     pub fn buffer_bytes(&self) -> u64 {
         self.buffer.bytes()
     }
 
-    /// Bytes the changes may fill, at most the budget. One block over is
-    /// fine. Much more takes memory over the budget until the next flush.
+    /// Bytes the changes may fill in one buffer. One block over is fine.
+    /// Much more takes memory over the budget until the next save.
     #[must_use]
     pub fn buffer_room(&self) -> u64 {
         self.buffer.room()
     }
 
-    /// The saved coins and balances, without the buffer. Their snapshots
-    /// are for the lookahead.
+    /// Bytes of the changes that are frozen and not yet saved.
     #[must_use]
-    pub fn tables(&self) -> (&C, &B) {
-        (&self.coins, &self.balances)
+    pub fn saving_bytes(&self) -> u64 {
+        self.frozen.as_ref().map_or(0, |(buffer, _)| buffer.bytes())
     }
 
-    /// Gives back the saved tables and drops what was not flushed.
+    /// The saved coins and balances as of the last save that came back,
+    /// without the buffers, for reading on other threads.
     #[must_use]
-    pub fn into_tables(self) -> (C, B) {
-        (self.coins, self.balances)
+    pub fn snapshots(&self) -> (C::Snapshot, B::Snapshot) {
+        self.saved.clone()
     }
 
-    /// The balance of an address as the buffer would hold it.
+    /// Gives back the saved tables and drops what was not saved. `None`
+    /// while a [`Save`] has them.
+    #[must_use]
+    pub fn into_tables(self) -> Option<(C, B)> {
+        self.tables
+    }
+
+    /// A coin as it is now, and whether the tables will hold it once the
+    /// frozen changes are saved.
+    fn coin_change(&self, key: &UtxoKey) -> Result<Change<Option<UtxoValue>>, Error> {
+        if let Some(&change) = self.buffer.coins.get(key) {
+            return Ok(change);
+        }
+        let value =
+            if let Some(change) = self.frozen_change(|buffer| buffer.coins.get(key).copied()) {
+                change.value
+            } else {
+                let row = self.saved.0.get(&key.encode())?;
+                row.map(|row| UtxoValue::decode(&row)).transpose()?
+            };
+
+        Ok(Change {
+            value,
+            saved: value.is_some(),
+        })
+    }
+
+    /// The balance of an address, as [`CoinStore::coin_change`] gives a coin.
     fn balance_change(&self, addr_id: AddrId) -> Result<Change<u64>, Error> {
         if let Some(&change) = self.buffer.balances.get(&addr_id) {
             return Ok(change);
         }
-        let saved = self.balances.get(&addr_id.encode())?;
+        let value = if let Some(change) =
+            self.frozen_change(|buffer| buffer.balances.get(&addr_id).copied())
+        {
+            change.value
+        } else {
+            let row = self.saved.1.get(&addr_id.encode())?;
+            row.map_or(0, u64::from_be_bytes)
+        };
 
         Ok(Change {
-            value: saved.map_or(0, u64::from_be_bytes),
-            saved: saved.is_some(),
+            value,
+            saved: value != 0,
         })
     }
 
-    /// A coin as the saved table holds it.
-    fn saved_coin(&self, key: &UtxoKey) -> Result<Option<UtxoValue>, Error> {
-        let row = self.coins.get(&key.encode())?;
-
-        Ok(row.map(|row| UtxoValue::decode(&row)).transpose()?)
+    fn frozen_change<T>(&self, find: impl FnOnce(&Buffer) -> Option<T>) -> Option<T> {
+        self.frozen.as_ref().and_then(|(buffer, _)| find(buffer))
     }
+}
+
+/// Gives the balances what they need for the rows and their next merge, and
+/// the coins the rest, whose filters make room. `rows` counts coins and
+/// balances.
+fn share_memory<C: FixedTable<36, 12>, B: FixedTable<4, 8>>(
+    coins: &mut C,
+    balances: &mut B,
+    table_bytes: Option<u64>,
+    buffer: &Buffer,
+    rows: (usize, usize),
+) -> Result<(), Error> {
+    let Some(bytes) = table_bytes else {
+        return Ok(());
+    };
+    let balance_bytes = balances.minimum_bytes(rows.1 as u64);
+    let needed = balance_bytes.saturating_add(coins.minimum_bytes(rows.0 as u64));
+    if needed > bytes {
+        let buffers = 2 * buffer.room();
+        return Err(Error::BudgetTooSmall {
+            budget: bytes + buffers,
+            needed: needed + buffers,
+        });
+    }
+    coins.set_ram_bytes(bytes - balance_bytes)?;
+    balances.set_ram_bytes(balance_bytes)?;
+
+    Ok(())
 }

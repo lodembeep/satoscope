@@ -21,10 +21,10 @@ impl CoinStore<CoinsOnDisk, BalancesOnDisk> {
     #[must_use]
     pub fn needs(coins: u64, balances: u64, changes: usize) -> Needs {
         let buffer = crate::buffer_needs(changes);
-        // A flush writes up to `changes` rows, however few are saved.
-        let changes_rows = changes as u64;
-        let coins = CoinsOnDisk::needs(&Options::hashes(), coins.max(changes_rows));
-        let balances = BalancesOnDisk::needs(&Options::ids(), balances.max(changes_rows));
+        // A save writes a full buffer, however few rows are saved.
+        let rows = buffer::changes_in(buffer::block_bytes());
+        let coins = CoinsOnDisk::needs(&Options::hashes(), coins.max(rows));
+        let balances = BalancesOnDisk::needs(&Options::ids(), balances.max(rows));
 
         Needs {
             min: buffer.min + coins.minimum + balances.minimum,
@@ -35,19 +35,22 @@ impl CoinStore<CoinsOnDisk, BalancesOnDisk> {
     /// Opens both tables in `dir` as `section` has them, and deletes the
     /// files a crash left there. `section` must be the one the list holds.
     ///
-    /// Of `budget` bytes, the buffer takes room for `changes` changed coins,
-    /// but no more than half. The tables share the rest: their block indexes
+    /// Since it deletes files, only the writer may call it. A reader must
+    /// never open the coins this way.
+    ///
+    /// Of `budget` bytes, each of the two buffers takes room for `changes`
+    /// changed coins, but no more than a quarter, and never less than one
+    /// block of the largest size. The tables share the rest: their block indexes
     /// and what a flush or merge collects come first, then the filters of
     /// the coins. The split follows the tables as they grow.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::BudgetTooSmall`] if the indexes, one flush and the
-    /// smallest buffer do not fit, or an error if a table cannot be opened.
+    /// Returns [`Error::BudgetTooSmall`] if the two buffers, the indexes
+    /// and what a save of a full buffer collects do not fit, or an error if a table cannot be opened.
     pub fn open(dir: &Path, section: &Section, budget: u64, changes: usize) -> Result<Self, Error> {
-        let planned = buffer::bytes_for(changes)
-            .min(budget / 2)
-            .max(buffer::MIN_BYTES);
+        let smallest = buffer::block_bytes();
+        let planned = buffer::bytes_for(changes).min(budget / 4).max(smallest);
         let too_small = |needed| Error::BudgetTooSmall { budget, needed };
 
         // No filters, so this loads the indexes and nothing else.
@@ -64,7 +67,7 @@ impl CoinStore<CoinsOnDisk, BalancesOnDisk> {
             };
             CoinsOnDisk::open(&dir_of_coins, &section.coins, options)
         };
-        let beside = balances.held_bytes() + buffer::MIN_BYTES;
+        let beside = balances.held_bytes() + 2 * smallest;
         let mut coins = match open_coins(budget.saturating_sub(beside)) {
             // Not even the indexes fit. With room for them alone, the whole
             // amount that is missing can be told below.
@@ -72,24 +75,38 @@ impl CoinStore<CoinsOnDisk, BalancesOnDisk> {
             opened => opened?,
         };
 
-        let balance_bytes = balances.minimum_bytes(changes as u64);
-        let least = balance_bytes + coins.minimum_bytes(changes as u64);
-        let taken = buffer::taken_from(planned.min(budget.saturating_sub(least)))
-            .ok_or_else(|| too_small(least + buffer::MIN_BYTES))?;
-        // Before the buffer is made, so that the filters make room for it.
-        coins.set_ram_bytes(budget - taken - balance_bytes)?;
+        // What each table needs to save a full buffer of this size.
+        let needs = |buffer| {
+            let rows = buffer::changes_in(buffer);
+            (balances.minimum_bytes(rows), coins.minimum_bytes(rows))
+        };
+        let (mut balance_bytes, coin_bytes) = needs(planned);
+        let spare_bytes = budget.saturating_sub(balance_bytes + coin_bytes);
+        let mut taken = buffer::taken_from(planned.min(spare_bytes / 2)).unwrap_or(0);
+        if taken < smallest {
+            let coin_bytes;
+            (balance_bytes, coin_bytes) = needs(smallest);
+            let needed = balance_bytes + coin_bytes + 2 * smallest;
+            if budget < needed {
+                return Err(too_small(needed));
+            }
+            taken = smallest;
+        }
+        // Before the buffers are made, so that the filters make room.
+        coins.set_ram_bytes(budget - 2 * taken - balance_bytes)?;
         balances.set_ram_bytes(balance_bytes)?;
-        let buffer = Buffer::new(taken).ok_or_else(|| too_small(least + buffer::MIN_BYTES))?;
+        let too_small_for_both = || too_small(2 * smallest);
+        let buffer = Buffer::new(taken).ok_or_else(too_small_for_both)?;
+        let spare = Buffer::new(taken).ok_or_else(too_small_for_both)?;
         coins.sweep()?;
         balances.sweep()?;
 
-        Ok(Self {
+        Ok(Self::with(
             coins,
             balances,
-            buffer,
-            next: section.replay_from,
-            replay_from: section.replay_from,
-            table_bytes: Some(budget - taken),
-        })
+            section.replay_from,
+            (buffer, spare),
+            Some(budget - 2 * taken),
+        ))
     }
 }

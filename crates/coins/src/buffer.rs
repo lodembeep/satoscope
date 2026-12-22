@@ -42,7 +42,23 @@ const SLOT_BYTES: u64 = (size_of::<(UtxoKey, CoinChange)>()
     + 2 * size_of::<(&UtxoKey, &CoinChange)>() * 3 / 4) as u64;
 
 /// Fewest bytes a buffer can be made with.
+#[cfg(test)]
 pub(crate) const MIN_BYTES: u64 = MIN_SLOTS as u64 * SLOT_BYTES;
+
+/// The most coins one block can change: a block weighs at most 4,000,000,
+/// and no output weighs less than 36. A store's buffers each hold at least
+/// this many, so that no block makes one grow past its budget.
+pub(crate) const BLOCK_CHANGES: usize = 4_000_000 / 36;
+
+/// Fewest bytes of each buffer of a store.
+pub(crate) fn block_bytes() -> u64 {
+    bytes_for(BLOCK_CHANGES)
+}
+
+/// Changes that a buffer of `bytes` holds.
+pub(crate) fn changes_in(bytes: u64) -> u64 {
+    slots_in(bytes).map_or(0, |slots| capacity(slots) as u64)
+}
 
 /// Fewest bytes of a buffer with room for `changes` changed coins.
 pub(crate) fn bytes_for(changes: usize) -> u64 {
@@ -91,11 +107,10 @@ impl Buffer {
         self.slots as u64 * SLOT_BYTES
     }
 
-    /// Writes the changes to the tables and empties the buffer. On an error
-    /// it keeps them all, and writing them again is safe, since the newest
-    /// row of a key wins.
-    pub(crate) fn flush(
-        &mut self,
+    /// Writes the changes to the tables. The buffer keeps them, and writing
+    /// them again is safe, since the newest row of a key wins.
+    pub(crate) fn write(
+        &self,
         coins: &mut impl FixedTable<36, 12>,
         balances: &mut impl FixedTable<4, 8>,
     ) -> Result<(), sorted::Error> {
@@ -122,16 +137,18 @@ impl Buffer {
             let value = (change.value != 0).then(|| change.value.to_be_bytes());
             (addr_id.encode(), value)
         }))?;
-        drop(rows);
 
+        Ok(())
+    }
+
+    /// Empties the buffer.
+    pub(crate) fn clear(&mut self) {
         // A block larger than the room left grows a map. It goes back to its
         // reserved size here.
         self.coins.clear();
         self.coins.shrink_to(capacity(self.slots));
         self.balances.clear();
         self.balances.shrink_to(capacity(self.slots));
-
-        Ok(())
     }
 }
 

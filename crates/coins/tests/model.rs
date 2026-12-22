@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use codec::primitives::{AddrId, Height};
 use codec::records::utxo::{UtxoKey, UtxoValue};
 use codec::traits::Encode;
-use coins::{CoinStore, Error, FixedReader, FixedTable, Section, buffer_needs};
+use coins::{CoinStore, Error, FixedReader, FixedTable, Save, Section, buffer_needs};
 use proptest::prelude::*;
 
 /// A saved table held in memory, which checks what a flush writes.
@@ -141,7 +141,7 @@ fn check(store: &Store, unspent: &Unspent) {
 
 /// The saved tables hold exactly these coins and their sums.
 fn check_saved(store: &Store, unspent: &Unspent) {
-    let (coins, saved) = store.tables();
+    let (coins, saved) = store.snapshots();
     let rows: BTreeMap<_, _> = unspent
         .iter()
         .map(|(key, coin)| (key.encode(), coin.encode()))
@@ -164,6 +164,12 @@ enum Step {
         spent: Vec<u8>,
     },
     Flush,
+    /// A save starts, and blocks go on while it is away.
+    Freeze,
+    /// The save comes back, written or failed.
+    Finish {
+        fails: bool,
+    },
     /// The buffer is lost, and the blocks since the last flush replayed.
     Crash,
 }
@@ -174,6 +180,8 @@ fn step() -> impl Strategy<Value = Step> {
     prop_oneof![
         6 => (created, spent).prop_map(|(created, spent)| Step::Block { created, spent }),
         1 => Just(Step::Flush),
+        2 => Just(Step::Freeze),
+        2 => any::<bool>().prop_map(|fails| Step::Finish { fails }),
         1 => Just(Step::Crash),
     ]
 }
@@ -185,6 +193,28 @@ fn apply(store: &mut Store, height: usize, block: &Block) {
     store.apply(height, &block.0, &block.1).unwrap();
 }
 
+/// The save that is away, and the blocks it holds.
+type Away = Option<(Save<Coins, Balances>, usize)>;
+
+/// Writes the save that is away, or fails to, and gives it back.
+fn finish(store: &mut Store, away: &mut Away, flushed: &mut usize, fails: bool) {
+    let Some((mut save, blocks)) = away.take() else {
+        return;
+    };
+    let broken = Arc::clone(&store.snapshots().1.broken);
+    broken.store(fails, Ordering::Relaxed);
+    assert_eq!(save.write().is_err(), fails);
+    broken.store(false, Ordering::Relaxed);
+    store.finish(save);
+    if !fails {
+        *flushed = blocks;
+    }
+    match store.section() {
+        Ok(section) => assert_eq!(section.replay_from.0 as usize, *flushed),
+        Err(error) => assert!(fails && matches!(error, Error::Unsaved), "{error}"),
+    }
+}
+
 /// Runs `steps` with a budget of `bytes`, flushing whenever the buffer is
 /// full.
 fn run(steps: &[Step], bytes: u64) {
@@ -193,6 +223,9 @@ fn run(steps: &[Step], bytes: u64) {
     // The coin log: every block, the flushed ones included.
     let mut log: Vec<Block> = Vec::new();
     let mut flushed = 0;
+    let mut away: Away = None;
+    // The blocks a failed save holds, which it is tried again with.
+    let mut frozen = None;
 
     for step in steps {
         match step {
@@ -213,13 +246,36 @@ fn run(steps: &[Step], bytes: u64) {
                 log.push(block);
             }
             Step::Flush => {
+                finish(&mut store, &mut away, &mut flushed, false);
                 store.flush().unwrap();
                 flushed = log.len();
+                frozen = None;
+            }
+            Step::Freeze => {
+                if away.is_none() {
+                    let blocks = *frozen.get_or_insert(log.len());
+                    away = Some((store.freeze().unwrap(), blocks));
+                    assert!(matches!(store.freeze(), Err(Error::Saving)));
+                }
+            }
+            Step::Finish { fails } => {
+                if away.is_some() && !fails {
+                    frozen = None;
+                }
+                finish(&mut store, &mut away, &mut flushed, *fails);
             }
             Step::Crash => {
-                let replay_from = store.section().replay_from;
+                finish(&mut store, &mut away, &mut flushed, false);
+                // A failed save has to be done again before the list is
+                // written.
+                if store.section().is_err() {
+                    store.flush().unwrap();
+                    flushed = log.len();
+                }
+                frozen = None;
+                let replay_from = store.section().unwrap().replay_from;
                 assert_eq!(replay_from.0 as usize, flushed);
-                let (coins, saved) = store.into_tables();
+                let (coins, saved) = store.into_tables().unwrap();
                 store = CoinStore::new(coins, saved, replay_from, bytes).unwrap();
                 for (height, block) in log.iter().enumerate().skip(flushed) {
                     apply(&mut store, height, block);
@@ -227,12 +283,15 @@ fn run(steps: &[Step], bytes: u64) {
             }
         }
         if store.buffer_bytes() >= store.buffer_room() {
+            finish(&mut store, &mut away, &mut flushed, false);
             store.flush().unwrap();
             flushed = log.len();
+            frozen = None;
         }
         check(&store, &unspent);
     }
 
+    finish(&mut store, &mut away, &mut flushed, false);
     store.flush().unwrap();
     check_saved(&store, &unspent);
     // One id at a time, and all of them at once.
@@ -241,14 +300,13 @@ fn run(steps: &[Step], bytes: u64) {
 }
 
 proptest! {
-    /// The smallest buffer flushes all the time and the large one never on
-    /// its own. Both read back what the plain maps hold.
+    /// Saves, saves running beside later blocks, failed saves and crashes
+    /// all read back what the plain maps hold.
     #[test]
     fn any_budget_gives_the_coins_of_a_plain_map(
         steps in prop::collection::vec(step(), 1..60)
     ) {
         run(&steps, buffer_needs(0).min);
-        run(&steps, 1 << 20);
     }
 }
 
@@ -355,32 +413,32 @@ fn a_flush_that_fails_on_the_second_table_can_be_done_again() {
     store.flush().unwrap();
     store.apply(Height(1), &[], &created[..1]).unwrap();
 
-    let broken = Arc::clone(&store.tables().1.broken);
+    let broken = Arc::clone(&store.snapshots().1.broken);
     broken.store(true, Ordering::Relaxed);
     assert!(matches!(store.flush(), Err(Error::Table(_))));
-    assert_eq!(store.section().replay_from, Height(1));
+    assert!(matches!(store.section(), Err(Error::Unsaved)));
     let left: Unspent = created[1..].iter().copied().collect();
     check(&store, &left);
 
     broken.store(false, Ordering::Relaxed);
     store.flush().unwrap();
-    assert_eq!(store.section().replay_from, Height(2));
+    assert_eq!(store.section().unwrap().replay_from, Height(2));
     check_saved(&store, &left);
 }
 
 #[test]
 fn the_section_names_the_first_block_not_saved() {
-    let mut store = empty(1 << 16);
+    let mut store = empty(buffer_needs(0).min);
     store
         .apply(Height(0), &[(key(1), coin(1, 50))], &[])
         .unwrap();
-    assert_eq!(store.section().replay_from, Height(0));
+    assert_eq!(store.section().unwrap().replay_from, Height(0));
 
     store.flush().unwrap();
     store
         .apply(Height(1), &[], &[(key(1), coin(1, 50))])
         .unwrap();
-    let section = store.section();
+    let section = store.section().unwrap();
     assert_eq!(section.replay_from, Height(1));
     assert_eq!(
         Section::from_bytes(section.replay_from, &section.to_bytes()).unwrap(),
@@ -388,26 +446,29 @@ fn the_section_names_the_first_block_not_saved() {
     );
 
     store.committed(&section).unwrap();
-    assert_eq!(store.tables().0.committed, section.coins);
-    assert_eq!(store.tables().1.committed, section.balances);
     for short in [&[][..], &[0, 0, 0, 9, 1]] {
         assert!(matches!(
             Section::from_bytes(Height(0), short),
             Err(Error::Section)
         ));
     }
+    let (coins, balances) = store.into_tables().unwrap();
+    assert_eq!(coins.committed, section.coins);
+    assert_eq!(balances.committed, section.balances);
 }
 
+/// A block weighs at most 4,000,000 and an output at least 36.
 #[test]
-fn a_block_larger_than_the_buffer_is_still_right() {
+fn the_smallest_buffer_holds_a_block_of_the_largest_size() {
     let mut store = empty(buffer_needs(0).min);
-    let created: Vec<_> = (0..OUTPOINTS)
-        .map(|n| (key(n), coin(u32::from(n) % ADDRESSES, 1)))
+    let created: Vec<_> = (0..4_000_000 / 36_u32)
+        .map(|n| {
+            let mut txid = [0; 32];
+            txid[..4].copy_from_slice(&n.to_be_bytes());
+            (UtxoKey { txid, vout: 0 }, coin(n, 1))
+        })
         .collect();
 
     store.apply(Height(0), &created, &[]).unwrap();
-    assert!(store.buffer_bytes() > store.buffer_room());
-    store.flush().unwrap();
-    assert_eq!(store.buffer_bytes(), 0);
-    check(&store, &created.iter().copied().collect());
+    assert!(store.buffer_bytes() <= store.buffer_room());
 }
