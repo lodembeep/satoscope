@@ -66,8 +66,9 @@ impl std::error::Error for IndexError {}
 const MAP_SIZE: usize = 2 * 1024 * 1024 * 1024 * 1024; // 2 TiB
 
 /// Number of named databases the environment holds: the metadata database,
-/// one database per record type, the undo records and the day rollups.
-const MAX_DBS: u32 = 7;
+/// one database per record type, the undo records, the day rollups and the
+/// address flags.
+const MAX_DBS: u32 = 8;
 
 /// Opens an LMDB environment and validates its layout version.
 ///
@@ -141,6 +142,10 @@ pub mod addr_dict;
 
 /// The `blocks` database: block height to hash, time and first addr_id.
 pub mod blocks;
+
+/// The `addr_flags` database: the miner tag of each address a coinbase
+/// pays.
+pub mod flags;
 
 /// The `links` database: the addresses on each side of a transaction.
 pub mod links;

@@ -22,8 +22,8 @@ use crate::IndexError;
 use crate::blocks::BlocksDb;
 
 pub const DB_NAME: &str = "day_rollups";
-const METADATA_DB: &str = "metadata";
-const MARK_KEY: &[u8] = b"rollups_through";
+pub(crate) const METADATA_DB: &str = "metadata";
+pub(crate) const MARK_KEY: &[u8] = b"rollups_through";
 
 /// Typed handle to the day rollups and their mark.
 #[derive(Debug, Clone, Copy)]
