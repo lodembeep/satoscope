@@ -418,6 +418,9 @@ impl Logs {
             sections,
         )?
         .map_err(|(part, what)| LogError::PartRefusesCut { part, what })?;
+        // From here on a failure leaves the logs as a failed save does:
+        // the list may be in place already.
+        self.committing = true;
         // Readers see the new count in the list before a byte of a log
         // changes.
         write_list(&self.dir, &cut)?;
@@ -427,6 +430,7 @@ impl Logs {
         cut_files(&mut self.head)?;
         self.adopt(&cut)?;
         self.committed = watched(&self.dir, self.head.clone());
+        self.committing = false;
 
         Ok(())
     }
