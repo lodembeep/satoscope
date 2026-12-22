@@ -469,9 +469,9 @@ bigger one. Smaller batches also mean more writing in total, since fewer
 changes share a database page and fewer coins are created and spent within
 one batch, so the total speed may be lower. Nothing has been measured yet.
 A fresh sync that is killed before its first commit starts over from block
-0. The first 100,000 blocks hold about 216,000 transactions, so the first
-commit comes roughly 20,000 to 25,000 blocks in (an estimate, since later
-blocks have more transactions).
+0. Every block has at least its coinbase transaction, so the first commit
+comes at most about 50,000 blocks in. Early blocks hold little else, so it
+is probably not much sooner.
 
 **Arguments of `index_chain`,** in order, each optional: peer address
 (`seeds`) or one address for debugging, window (`16`), main db directory
