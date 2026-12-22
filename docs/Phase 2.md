@@ -284,26 +284,35 @@ With several, `follow` downloads blocks from many at once. The code is in
     on the old connection, then takes another chunk.
 - **Peer speed.** Each peer should send at least 0.5 MB/s (`MIN_SPEED`). The
   person asked for at most 50 peers, each at 0.5 MB/s or more (2026-12-22,
-  first set at 1 MB/s and lowered the same day).
-  How the number is steered is the code's design:
+  first set at 1 MB/s and lowered the same day). How the number is steered
+  is the code's design:
   - The download starts with 16 peers and keeps between 4 (`MIN_WORKERS`)
     and 50 (`WORKERS`). It never uses more than the known peers.
   - A peer's speed is judged once it has sent 8 MB in chunks of at least
-    1 MB (smaller ones take mostly the round trip), and again after each
-    further 8 MB.
-  - A peer at the speed or above makes room for one more peer, up to 50.
-  - A peer under the speed is replaced by another one, if there is one. The
-    line says `<x> MB/s, under 0.5 MB/s`. The number of peers stays.
-  - The exception is a full connection. The code keeps the total of the
-    judged speeds of all peers, and notes it each time a peer is added (before
-    the first add there is no note, so it is never full). If
-    the total is now less than 5% above that note (`FULL_MARGIN`), the
-    peers are only sharing a link that is full. The slow peer then leaves
-    without a replacement, so fewer peers get more of the connection each.
-    The line says
+    0.5 MB (`MEASURED_CHUNK`, smaller ones take mostly the round trip), and
+    again after each further 8 MB.
+  - The connection is measured as a whole: the bytes received from all
+    peers over the last 10 seconds (`RATE_WINDOW`). Each time the number of
+    peers grows, that rate is noted with the time.
+  - A peer at the speed or above always makes room for one more peer, up
+    to 50.
+  - A peer under the speed is judged against that note. Once 20 seconds
+    (`SETTLE_TIME`) have passed since the last peer was added, the new peers
+    have had time to connect and show up in the rate. If the rate has then
+    grown by at least 0.25 MB/s (half of the minimum) since the note, or
+    nothing was added yet, the connection has room: the slow peer is
+    replaced by another one, and the count grows by a quarter, at least
+    one, up to 50. This is how the count climbs while the total keeps
+    growing, every 20 seconds at most, slow peers or not. The line says
+    `<x> MB/s, under 0.5 MB/s`.
+  - If the rate has not grown by that much, the connection is full. The
+    slow peer leaves without a replacement, so fewer peers get more of the
+    connection each. The line says
     `<x> MB/s, under 0.5 MB/s with the connection full: one peer fewer`.
-  - The count never goes under 4. At 4 peers, a slow peer is replaced even
-    if the connection is full. With no other peer left to try, it stays.
+  - Before the 20 seconds have passed, a slow peer is replaced and the
+    count stays. The count never goes under 4: at 4 peers, a slow peer is
+    replaced even if the connection is full. With no other peer left to
+    try, it stays.
 - **No peer works:** if no new chunk arrives for 2 minutes, the download
   fails. `follow` treats that as a lost connection, waits a second and
   catches up again.
@@ -561,6 +570,7 @@ of them bad: blocks come out in order and every peer helps, bad peers are
 replaced and reported once each, a mute peer does not hold up the others,
 closing wakes up the reader, and an empty list of blocks is the end. Unit
 tests in `crates/ingest/src/multi_fetch.rs` check that the speed of a peer
-sets the number of peers (a peer at the speed adds one, slow peers on a
-free connection are replaced, a full connection means fewer peers) and
-that a chunk holds about a megabyte.
+and the rate of the whole connection set the number of peers (a peer at the
+speed adds one, slow peers on a free connection are replaced and the count
+grows up to 50, a full connection means fewer peers), that the rate counts
+only the last 10 seconds, and that a chunk holds about a megabyte.
