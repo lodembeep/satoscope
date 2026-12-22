@@ -50,8 +50,12 @@ impl CoinStore<CoinsOnDisk, BalancesOnDisk> {
             ..Options::hashes()
         };
         let coins = CoinsOnDisk::open(&dir.join("coins"), &section.coins, options)?;
-        let balances =
-            BalancesOnDisk::open(&dir.join("balances"), &section.balances, Options::ids())?;
+        // No filters, so its share only has to hold its indexes.
+        let balances = Options {
+            ram_bytes: budget,
+            ..Options::ids()
+        };
+        let balances = BalancesOnDisk::open(&dir.join("balances"), &section.balances, balances)?;
 
         // Indexes that take more than their share come out of the buffer.
         let held = coins.held_bytes() + balances.held_bytes();
