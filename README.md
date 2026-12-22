@@ -65,7 +65,8 @@ cargo run -p index --example dump_blocks -- ./satoscope-db | wc -l
 
 Ctrl+C commits what is done and exits. Peers that are slow or gone are
 replaced by the run itself. If it stops anyway, run the same command again
-with the same two directories. It resumes where the last commit was. A
+with the same two directories. It resumes where the last commit was, and
+asks the peers only for the headers after the last indexed block. A
 reorg at the tip is rolled back: when a peer shows a chain with more work,
 the run undoes the blocks that left the chain and indexes the new ones,
 printing `Reorg: rolled back N block(s), now at height H`. This works for

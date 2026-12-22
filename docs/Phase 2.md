@@ -113,7 +113,8 @@ If a stage fails, it drops its end of the queue and the others stop.
 announcements, on tokio. One connection only listens: it answers pings, and
 an `inv` holding a block is a wake-up. Each wake-up starts another
 catch-up, over its own connection, which asks for the headers after the
-last known block. A missed announcement is therefore harmless.
+last known block. A missed announcement is therefore harmless. A start does
+the same, from the last indexed block (see "Slow header peer").
 
 Everything that touches LMDB is blocking code, run by `spawn_blocking`.
 
@@ -290,7 +291,16 @@ With several, `follow` downloads blocks from many at once. The code is in
   to the list before the check. While headers are synced, the read timeout
   of the stream is that limit, and it goes back to 30 seconds afterwards.
   With a single peer nothing changes. The headers are kept in memory only,
-  so every start downloads them from the genesis again.
+  but a start does not download them all again. `follow` first fills its
+  list with the hashes of the indexed blocks, read from the `blocks` table
+  after any interrupted rollback is finished (`indexed_chain` in
+  `crates/ingest/src/follow.rs`), so the locator asks the peer only for the
+  headers after the last indexed block. With nothing indexed, the list
+  starts with the genesis hash. The `bits` of the indexed blocks are not
+  kept and stay 0, since only those above a fork are weighed, and they come
+  from the peer's headers and the undo records. A reorg while the follower
+  was stopped still shows up as headers that leave the list, and is rolled
+  back as usual (see "Reorgs and rollback"). The index needs no change.
 - **Stopping:** Ctrl+C cuts every connection and commits what is indexed.
 - **`window`** is used only with a single peer. With several, chunks are
   fixed at 16 blocks, and the argument is ignored.
@@ -363,6 +373,11 @@ kind is approved.
 again resumes. `crates/index/examples/dump_blocks.rs` and `dump_links.rs`
 print the `blocks` and `links` rows. The commands, and how to run a test
 sync on mainnet, are in `README.md`.
+
+**Commit size.** `index_chain` commits every 200,000 transactions
+(`BATCH_TXS` in `crates/ingest/examples/index_chain.rs`), or when it stops.
+A fresh sync that is killed before its first commit, roughly the first
+90,000 to 100,000 blocks, starts over from block 0.
 
 **Arguments of `index_chain`,** in order, each optional: peer address
 (`seeds`) or one address for debugging, window (`16`), main db directory
@@ -489,6 +504,12 @@ checks that undoing then redoing blocks gives the same rows, that a rolled
 back branch is replaced by the new one, that a rollback deeper than the undo
 records changes nothing, and that a crash during a rollback is finished when
 the databases are opened.
+
+On mainnet, the kill test (#18) ran a sync to last height 100000, killed
+several times and restarted each time. It matched an uninterrupted run
+exactly: 100,001 `blocks` rows and 216,577 `links` rows. For that test the
+commit size was lowered to 1,000 transactions, so that a kill could land
+after a commit, and it is 200,000 again.
 
 `crates/ingest/tests/header_sync.rs` also checks that a chain that leaves
 ours is reported as a fork.
