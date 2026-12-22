@@ -4,9 +4,9 @@
 
 Phase 2 turns fetched blocks into the index described in
 `docs/database-schema.md` (schema v4): `blocks`, `addr_dict`, `links` and
-`threads`, and the `undo` records kept next to them. It covers issues #11,
-#12, #13, #14, #15, #16 and #58, and the dev tools for the mainnet sync
-(#17).
+`threads`, the `undo` records kept next to them, and the day rollups
+(`day_rollups`, section 4). It covers issues #11, #12, #13, #14, #15, #16 and
+#58, the day rollups of #23, and the dev tools for the mainnet sync (#17).
 
 Two rules apply everywhere:
 
@@ -143,6 +143,34 @@ or would go, and nothing else). Nothing writes to `threads` between two
 commits, so these are the pages the writes then change. No row changes. A
 failed read only means that the write reads from the disk.
 
+**Day rollups (#23).** `day_rollups` counts, per address and UTC day, the
+transactions it was an input of and an output of (counts only, no amounts).
+The layout, the mark (`rollups_through` in `metadata`) and the rules are in
+`docs/database-schema.md`, section "day_rollups". They are built, and under
+review. Nothing is kept in memory for them. `Indexer::sweep_rollups` runs
+right after the `threads` rows are flushed, before each commit, in the
+writer's own transaction:
+
+- It reads the `blocks` rows after the mark, up to the block `UNDO_BLOCKS`
+  (100) below the tip of the index, and gives each its day: the UTC day of
+  its header time, never before the day of the block before it
+  (`Day::of_block` in `crates/codec/src/records/rollups.rs`).
+- Each day that a later block ends is counted from the `links` rows of its
+  blocks and appended, and the mark moves to that day and its last block. So
+  a day is written once a later block exists and its last block is at least
+  101 below the tip. A run stopped at a chosen last height leaves the same
+  gap, and the daily counts always end about 100 blocks, and up to a day,
+  behind the newest block.
+- An address on both sides of a transaction counts on both. The input side
+  of `tx_index` 0 is skipped, since a repeated coinbase lists its lost coin
+  there. A count over 2^32 is `IndexerError::RollupOverflow`.
+- The time it takes is part of the `threads` time on the save line (section
+  7).
+
+The same sweep is how an index made before the rollups gets them, when
+`Syncer::open` runs it (section 5). Because of the 100 block delay, a
+rollback never reaches a day that is written.
+
 ## 5. Checkpoints and resume
 
 `ingest::sync::Syncer` commits each time enough transactions are pending.
@@ -162,6 +190,11 @@ UTXO map only, using the ids already in `addr_dict`.
 `Syncer::open` compares the two heights. Equal means nothing to repair, a
 lower or missing UTXO height means blocks to replay, and a higher one is
 an error, since no crash can cause it.
+
+It also brings the day rollups up to date (section 4). An index made before
+them has no mark, and gets its rollups here, about a million transactions
+per commit (`CATCH_UP_TXS` in `sync.rs`), until none is left to write. A
+failure is `ResumeError::Rollups`.
 
 `Syncer::missing` returns the hashes still to fetch. It refuses to resume
 if the last indexed block is not on the peer's chain, with the error
@@ -279,6 +312,14 @@ from the peer that leave the chain we know, so that is how it is noticed.
   Balances need nothing more: an address's balance is its last `threads`
   row, so once the rows of the removed blocks are gone, every balance is the
   one it had at the new tip.
+
+  The day rollups are not touched by a rollback, and they never cover a
+  block that can be rolled back (section 4). A rollback to the block of the
+  rollup mark, or below it, is refused with `RollbackError::BelowRollups`,
+  and nothing changes: the block after the mark ended its day, and removing
+  it would let a new block fall into a day that is already written. The rollups written when the tip was higher stay
+  after a rollback, so two indexes of the same chain can differ in
+  `day_rollups` and in the mark until the chain grows past them again.
 - **Ids are given back.** The address ids of the removed blocks are handed
   out again by the next blocks, so ids keep following chain order and the
   next id is again the number of `addr_dict` rows (see
@@ -625,7 +666,9 @@ stage.
   with one decimal. It is the sum of four parts, in seconds, timed apart to
   show which one makes a save slow:
   - `threads`: the `threads` rows, sorted, with the read of their pages on
-    every core before they are written;
+    every core before they are written, and then the day rollups sweep
+    (section 4). Since #23 this time includes the sweep, so it cannot be
+    compared with the `threads` times of earlier runs;
   - `coins`: writing the coin changes of the UTXO map and its height;
   - `index commit`: committing the index;
   - `coin commit`: committing the UTXO map.
@@ -720,7 +763,8 @@ plus the 50 BTC genesis coin, and every row matches a fresh index. The
 Scribe did not run it.
 
 `crates/ingest/tests/sync.rs` compares every row of both environments with
-an uninterrupted run, after: different batch sizes, clean stops, a crash
+an uninterrupted run (after a rollback, the comparison leaves out the day
+rollups and their mark, which depend on how high the tip has been), after: different batch sizes, clean stops, a crash
 between the two commits, and a child process killed with `kill -9` again
 and again until it finishes. It also checks that a failing source or a bad
 block stops every stage and keeps the earlier commits. For rollback, it
@@ -731,6 +775,16 @@ the databases are opened. A test also checks that the lookups ahead of the
 writer change no row, by comparing with the indexer run alone, and that the
 writer tells which block it is on after each commit. A unit test in
 `crates/index/src/threads.rs` checks that touching keys changes no row.
+
+For the day rollups (#23), the test chain has block times over many days,
+some going back, and a gap of days with no block. At every save the rollups
+must equal a count of `links` up to the mark, and every finished day deep
+enough must be counted. Other tests cover: days with no block, an index that
+gets its rollups when it is opened, a second deep rollback that is refused
+with every table unchanged, a reorg after the chain has grown again, a
+rollback to the mark or below it that is refused (and one above it that
+works), a rollback that leaves the rollup rows and the mark as they were,
+and a repeated coinbase that counts no input. The regtest test checks the rollups too.
 
 Unit tests in `crates/ingest/src/memory.rs` check that the default is the
 old cache, that a third of what the buffers leave goes to the addresses,

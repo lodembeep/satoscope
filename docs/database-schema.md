@@ -21,6 +21,10 @@ Not stored: fees (a fee is the inputs minus the outputs of a transaction,
 and the sum per address makes it derivable), and the amounts of `OP_RETURN`
 outputs, which are not indexed at all.
 
+On top of these, `day_rollups` (see its section) holds counts of
+transactions per address per day. It is derived from `blocks` and `links`
+and can be rebuilt from them.
+
 ## General rules
 
 - Four databases share one LMDB environment.
@@ -285,6 +289,69 @@ the map reads the blocks directly.
 This changes nothing in the tables above, so the version stays 4. It needs
 no new sync.
 
+## day_rollups (issue #23)
+
+Status: built on branch `m3` and under review by the Tech Priest, so details
+may still change. Counts only, no amounts. The version stays 4: the table is
+derived, and it is rebuilt when an index that lacks it is opened.
+
+One row per address per day on which it appears in a transaction, in a
+database of its own in the main environment. The environment now holds
+seven named databases (`MAX_DBS` is 7 in `crates/index/src/lib.rs`).
+
+| Field | Size |
+|---|---:|
+| Key: day (u32 BE, see "Rollup buckets") | 4 B |
+| Key: addr_id (u32 BE) | 4 B |
+| Value: transactions with the address among their inputs (u32 BE) | 4 B |
+| Value: transactions with the address among their outputs (u32 BE) | 4 B |
+
+Key size: 8 bytes. Value size: 8 bytes.
+
+- **Counting.** A transaction counts once for an address on each side it is
+  on, however many inputs or outputs of that address it has (the `links`
+  entries already list each address once per side). An address on both
+  sides of a transaction counts on both. The input side of `tx_index` 0 is
+  skipped: a coinbase has no input of its own, and one that repeats an
+  earlier coinbase lists its lost coin as an input (see "Sync state"), which
+  is not a spend. Its output side counts like any other. A count that does
+  not fit in a u32 is an error.
+- **The mark.** The key `rollups_through` in `metadata` holds two u32 BE: the
+  last day written, and the last block of that day. It is written in the
+  same transaction as the rows, so rows and mark never disagree. Without a
+  mark nothing is written yet. Rows are appended in key order: days in
+  order, and by `addr_id` within a day.
+- **Which days are written.** A day is written once a later block exists
+  and its last block is at least `UNDO_BLOCKS` + 1 (101) below the tip of
+  the index. `UNDO_BLOCKS` is 100, the depth a rollback can reach. So no
+  rollback can remove a block of a day that is already written, and the
+  daily counts always end about 100 blocks, and up to a day, behind the
+  newest block. A run that stops at a chosen last height leaves the same
+  gap below that height. The newest stretch is for the map to read from
+  `links` directly.
+- **When.** Before each commit, the writer counts the days that qualify,
+  from `blocks` and `links`, in its own transaction, and moves the mark.
+  Nothing is held in memory between saves.
+- **Rollback.** A rollback to the block of the mark, or below it, is refused
+  with an error, and nothing changes. The block after the mark ended its day,
+  and removing it would let a new block fall into a day that is already
+  written. With the delay above this cannot
+  happen while the undo window and the delay match. Rows are never removed
+  by a rollback. After a rollback the rows stay as they were at the higher
+  tip, which are still right since they only cover blocks that cannot leave.
+  So two indexes of the same chain can differ in `day_rollups` and in the
+  mark in `metadata`, depending on how high each tip has been, until the
+  chain grows past the days one of them is missing.
+- **Crash.** Rows and mark commit with the index rows, so after a crash the
+  index is either before or after a save, whole.
+- **An older index.** An index made before the rollups has no mark. When it
+  is opened, the days that qualify are written, about 1,000,000
+  transactions per commit (it stops after the day that reaches that number),
+  until none is left. It needs no new sync.
+
+Sizes are estimates, not measurements: a few MB at 100,000 blocks, and by a
+rough guess about 100 GB on the full chain.
+
 ## Changes since the freeze
 
 - 2026-12-21: the sync state stores the height of its last applied block,
@@ -304,6 +371,10 @@ no new sync.
   Approved, built on branch `m3` and reviewed.
 - 2026-12-22: issue #20 is decided, the base bucket of the rollups is one
   day. See "Rollup buckets". No table changes, so the version stays 4.
+- 2026-12-22: `day_rollups` (#23), a derived table of daily activity counts
+  per address, built on branch `m3` and under review. It adds a database and
+  a key in `metadata`, and no change to the tables above, so the version
+  stays 4. See "day_rollups".
 
 ## Scope
 

@@ -51,6 +51,8 @@ document in the same change.
   and is built on `m3` and reviewed: the docs came first, then the code.
   `docs/Phase 2.md` describes v4. Until `m3` is merged, the code on
   `phase-1` and `main` is v3.
+  The day rollups (#23, daily counts per address, no amounts) are built on
+  `m3` as well, and under review.
 - Parsing is parallel (#14) and the tip is followed (#16). The first 10,000
   mainnet blocks were indexed and checked against the real chain. Next is the
   sync to height 100,000 (#17). Decided on 2026-12-22: 100,000 blocks are
@@ -131,6 +133,17 @@ document in the same change.
   coordinator's choice, and it passed review):
   - the transactions per save as the eighth argument of `index_chain`,
     default 200,000 (`crates/ingest/examples/index_chain.rs`).
+
+  From #23 (the day rollups), where the person said "let's go, bold" on
+  2026-12-22 after the plan was posted. The sweep and the catch-up are how
+  #23 is built, not separate approvals:
+  - `day_rollups`, its mark and the sweep that counts finished days before
+    each save, whose time is part of the `threads` part of the save time
+    (`crates/ingest/src/indexer.rs`, `sync.rs`, `crates/index/src/rollups.rs`),
+  - an index without rollups gets them when `Syncer::open` runs the same
+    sweep, a million transactions per commit (`crates/ingest/src/sync.rs`),
+  - a rollback to the mark's block or below it is refused
+    (`crates/ingest/src/rollback.rs`).
 
   From the restart speed-up, approved on 2026-12-22:
   - asking peers only for the headers after the last indexed block when
