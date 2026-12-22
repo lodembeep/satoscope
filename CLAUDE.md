@@ -54,8 +54,8 @@ document in the same change.
   The day rollups (#23, daily counts per address, no amounts) are built on
   `m3` as well, and reviewed. Weeks, months and years (#24, summed on
   request, nothing stored) are built there too, and reviewed. The miner
-  tags (#26, a flags byte per address) are built there as well, and under
-  review.
+  tags (#26, a flags byte per address) are built there as well, and
+  reviewed.
 - Parsing is parallel (#14) and the tip is followed (#16). The first 10,000
   mainnet blocks were indexed and checked against the real chain. Next is the
   sync to height 100,000 (#17). Decided on 2026-12-22: 100,000 blocks are
@@ -161,7 +161,8 @@ document in the same change.
     rollups by the same sweep (`crates/index/src/flags.rs`,
     `crates/codec/src/records/flags.rs`, `crates/ingest/src/indexer.rs`),
   - an index with day rollups but no tags is refused with
-    `ResumeError::NoMinerTags` (`crates/ingest/src/sync.rs`).
+    `ResumeError::NoMinerTags` (`crates/ingest/src/sync.rs`), and `follow`
+    makes the same check first of all (`crates/ingest/src/follow.rs`).
 
   From the restart speed-up, approved on 2026-12-22:
   - asking peers only for the headers after the last indexed block when

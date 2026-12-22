@@ -187,9 +187,11 @@ and commit, so no rollback reaches them and a crash leaves nothing to repair.
 An index without rollups gets both when `Syncer::open` runs the sweep. An
 index with rollups but no tags is refused by `Syncer::open` with
 `ResumeError::NoMinerTags` (`this index was made before the miner tags: sync
-it again from block 0 into new directories`), before it changes anything. The
+it again from block 0 into new directories`), before it changes anything.
+`follow` makes the same check before it finishes a pending rollback and
+before it connects to any peer (`crates/ingest/src/follow.rs`). The
 layout and the rules are in `docs/database-schema.md`, section "addr_flags".
-Built, and under review.
+Built, and reviewed.
 
 ## 5. Checkpoints and resume
 

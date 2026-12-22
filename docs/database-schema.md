@@ -390,8 +390,7 @@ so there is no new table, no new key, and nothing to rebuild or roll back.
 
 ## addr_flags (issue #26)
 
-Status: built on branch `m3` and under review by the Tech Priest, so details
-may still change. The version stays 4.
+Status: built on branch `m3` and reviewed. The version stays 4.
 
 One byte of flags per tagged address, in a database of its own in the main
 environment, keyed by `addr_id`.
@@ -417,7 +416,8 @@ environment, keyed by `addr_id`.
   is opened. An index that has daily counts but no tags was made before the
   tags existed: it is refused, with the message `this index was made before
   the miner tags: sync it again from block 0 into new directories`, before
-  anything is changed.
+  anything is changed. `follow` checks this first of all, before it finishes
+  a pending rollback and before it connects to any peer.
 
 ## Changes since the freeze
 
@@ -446,7 +446,7 @@ environment, keyed by `addr_id`.
   request and not stored, built on branch `m3` and reviewed. No change
   to the tables, so the version stays 4. See "Weeks, months and years".
 - 2026-12-22: `addr_flags` (#26), a flags byte per address with the miner
-  bit, written with the daily counts, built on branch `m3` and under review.
+  bit, written with the daily counts, built on branch `m3` and reviewed.
   It adds a database, and no change to the other tables, so the version
   stays 4. An index with daily counts but no tags is refused. See
   "addr_flags".
