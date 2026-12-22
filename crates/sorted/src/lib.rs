@@ -171,7 +171,7 @@ impl<T: Table> Store<T> {
             },
             dropped: Vec::new(),
         };
-        store.fit_filters()?;
+        fit_filters(&store.current, options.ram_bytes)?;
         Ok(store)
     }
 
@@ -287,45 +287,21 @@ impl<T: Table> Store<T> {
         File::open(&self.dir)
             .and_then(|dir| dir.sync_all())
             .map_err(Error::io(&self.dir))?;
-        self.current.slices = Arc::new(slices);
+        let next = Snapshot {
+            shift: self.current.shift,
+            slices: Arc::new(slices),
+        };
+        // Before the change is taken on, so that a failure changes nothing.
+        fit_filters(&next, self.options.ram_bytes)?;
+        self.current = next;
         self.next_id = next_id;
-        self.fit_filters()
-    }
-
-    /// Loads filters as far as the memory allows, smallest first: each one
-    /// spares about as many reads, so the small ones spare more per byte.
-    fn fit_filters(&self) -> Result<(), Error> {
-        let mut held = self.held_bytes();
-        let mut waiting: Vec<&Arc<Reader<T>>> = self
-            .current
-            .readers()
-            .filter(|file| !file.filter_loaded())
-            .collect();
-        waiting.sort_by_key(|file| file.filter_bytes());
-        for file in waiting {
-            held = held.saturating_add(file.filter_bytes());
-            if held > self.options.ram_bytes {
-                break;
-            }
-            file.load_filter()?;
-        }
         Ok(())
     }
 
     /// Memory the indexes and loaded filters take now.
     #[must_use]
     pub fn held_bytes(&self) -> u64 {
-        self.current
-            .readers()
-            .map(|file| {
-                let filter = if file.filter_loaded() {
-                    file.filter_bytes()
-                } else {
-                    0
-                };
-                file.index_bytes() + filter
-            })
-            .sum()
+        held_bytes(&self.current)
     }
 
     /// The memory a table of `rows` rows asks for.
@@ -419,6 +395,40 @@ impl<T: Table> Store<T> {
     pub fn verify(&self) -> Result<(), Error> {
         self.current.readers().try_for_each(|file| file.verify())
     }
+}
+
+/// Memory the indexes and loaded filters take.
+fn held_bytes<T: Table>(table: &Snapshot<T>) -> u64 {
+    table
+        .readers()
+        .map(|file| {
+            let filter = if file.filter_loaded() {
+                file.filter_bytes()
+            } else {
+                0
+            };
+            file.index_bytes() + filter
+        })
+        .sum()
+}
+
+/// Loads filters as far as the memory allows, smallest first: each one
+/// spares about as many reads, so the small ones spare more per byte.
+fn fit_filters<T: Table>(table: &Snapshot<T>, ram_bytes: u64) -> Result<(), Error> {
+    let mut held = held_bytes(table);
+    let mut waiting: Vec<&Arc<Reader<T>>> = table
+        .readers()
+        .filter(|file| !file.filter_loaded())
+        .collect();
+    waiting.sort_by_key(|file| file.filter_bytes());
+    for file in waiting {
+        held = held.saturating_add(file.filter_bytes());
+        if held > ram_bytes {
+            break;
+        }
+        file.load_filter()?;
+    }
+    Ok(())
 }
 
 /// Writes rows as the files of one run, taking numbers from `id`.

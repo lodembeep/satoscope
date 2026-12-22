@@ -169,6 +169,10 @@ proptest! {
             FixedTable::for_each(&store, |key, value| all.push((*key, *value))).unwrap();
             prop_assert!(all.into_iter().eq(model.iter().map(|(&k, &v)| (k, v))));
             store.verify().unwrap();
+            for file in fs::read_dir(dir.path()).unwrap() {
+                let bytes = file.unwrap().metadata().unwrap().len();
+                prop_assert!(bytes <= hashed(0).file_bytes);
+            }
         }
     }
 }
