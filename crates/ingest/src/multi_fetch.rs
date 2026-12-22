@@ -1,17 +1,28 @@
 //! [`BlockSource`] that downloads from several public peers at once.
 //!
-//! The blocks are cut into chunks of consecutive ones. Each worker thread
-//! has one peer and downloads one chunk at a time, and
-//! [`MultiPeerSource::next_block`] puts the blocks back in order.
+//! Each worker thread has one peer and asks it for one chunk of consecutive
+//! blocks at a time, and [`MultiPeerSource::next_block`] puts the blocks
+//! back in order. A chunk holds about [`CHUNK_BYTES`] going by the recent
+//! blocks: up to [`CHUNK_BLOCKS`] small ones, or a single big one, which
+//! then holds up nothing but itself. Blocks are only handed out up to a
+//! limit ahead of the next one, which bounds the memory.
 //!
-//! Chunks are only handed out up to a limit ahead of the next block, which
-//! bounds the memory. If the reader is waiting for a chunk that takes much
-//! longer than usual, one free worker helps by downloading it as well, so a
-//! slow peer cannot hold up the others. If the helper is faster, the slow
-//! peer is replaced.
+//! If the reader is waiting for a block that takes much longer than usual,
+//! one free worker downloads it as well, so a slow peer cannot hold up the
+//! others. If the helper is faster, the slow peer is replaced.
+//!
+//! Peers should each send at least [`MIN_SPEED`], which is judged once
+//! they have sent enough large blocks to tell. A peer that is under it and
+//! much slower than the others is replaced. If it is under it like the
+//! others, the local connection is the limit, so it leaves without a
+//! replacement: fewer peers get more of the connection each. A peer at
+//! the speed makes room for one more. The download starts with
+//! [`START_WORKERS`] peers and keeps between [`MIN_WORKERS`] and
+//! [`WORKERS`].
 
 use std::collections::{HashMap, VecDeque};
 use std::net::{Shutdown, SocketAddr, TcpStream};
+use std::ops::Range;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -23,16 +34,35 @@ use crate::block_source::BlockSource;
 use crate::fetch::{FetchError, P2pBlockSource};
 use crate::handshake;
 
-/// Blocks per chunk. Bitcoin Core also asks one peer for at most 16 blocks
-/// at a time.
+/// Blocks per chunk, at most. Bitcoin Core also asks one peer for at most
+/// 16 blocks at a time.
 const CHUNK_BLOCKS: usize = 16;
 
-/// Chunks handed out ahead of the next block, at most: 512 blocks, about
-/// 1 GB of the largest ones.
-const CHUNKS_AHEAD: usize = 32;
+/// Bytes a chunk aims at.
+const CHUNK_BYTES: f64 = 1_000_000.0;
 
-/// Peers used at once.
-const WORKERS: usize = 16;
+/// Blocks handed out ahead of the next one, at most: under 1 GB of the
+/// largest ones (4 MB each).
+const BLOCKS_AHEAD: usize = 250;
+
+/// Peers used at once, at most.
+const WORKERS: usize = 50;
+
+/// Peers used at first.
+const START_WORKERS: usize = 16;
+
+/// Peers used at once, at least, even if they are all slow.
+const MIN_WORKERS: usize = 4;
+
+/// Speed under which a peer is replaced, in bytes per second.
+pub const MIN_SPEED: f64 = 1_000_000.0;
+
+/// Only blocks at least this big count toward a peer's speed. Smaller ones
+/// take mostly the round trip.
+const MEASURED_BLOCK: usize = 1_000_000;
+
+/// Bytes of measured blocks after which a peer's speed is judged.
+const JUDGE_AFTER: usize = 8_000_000;
 
 /// A chunk is never considered slow before this time.
 const MIN_SLOW_AFTER: Duration = Duration::from_secs(3);
@@ -57,7 +87,7 @@ pub struct Handle(Arc<Shared>);
 
 struct Shared {
     magic: Magic,
-    chunks: Vec<Vec<BlockHash>>,
+    hashes: Vec<BlockHash>,
     state: Mutex<State>,
 
     /// Signalled on every change that a worker or the reader waits for.
@@ -66,6 +96,13 @@ struct Shared {
 
 #[derive(Default)]
 struct State {
+    /// The blocks of each chunk handed out so far, in order and without
+    /// gaps.
+    chunks: Vec<Range<usize>>,
+
+    /// Moving average of the size of a block.
+    block_size: Option<f64>,
+
     /// Peers to try, in turn. One in use is not in the list.
     peers: VecDeque<SocketAddr>,
 
@@ -88,11 +125,20 @@ struct State {
     /// Open connections, by worker.
     connections: HashMap<usize, TcpStream>,
 
-    /// Number of workers.
+    /// Number of workers that should have a peer.
     workers: usize,
+
+    /// Number of worker threads.
+    threads: usize,
+
+    /// Number of workers that have a peer, or are connecting to one.
+    active: usize,
 
     /// Peers replaced since the last [`Handle::take_replaced`].
     replaced: Vec<Replaced>,
+
+    /// Speed of each worker's peer, in bytes per second, once judged.
+    speeds: HashMap<usize, f64>,
 
     closed: bool,
 }
@@ -120,7 +166,7 @@ enum Outcome {
     Finished,
 
     /// The peer was too slow, and another one should take its place.
-    Slow,
+    Slow(String),
 
     /// It only helped, and lost. The rest of the chunk is still on its way,
     /// so it needs a new connection.
@@ -133,7 +179,7 @@ impl MultiPeerSource {
     pub fn new(peers: Vec<SocketAddr>, magic: Magic, hashes: &[BlockHash]) -> Self {
         let shared = Arc::new(Shared {
             magic,
-            chunks: hashes.chunks(CHUNK_BLOCKS).map(<[_]>::to_vec).collect(),
+            hashes: hashes.to_vec(),
             state: Mutex::new(State {
                 peers: peers.into(),
                 ..State::default()
@@ -141,11 +187,15 @@ impl MultiPeerSource {
             changed: Condvar::new(),
         });
 
-        let workers = WORKERS
+        let threads = WORKERS
             .min(shared.lock().peers.len())
-            .min(shared.chunks.len());
-        shared.lock().workers = workers;
-        for worker in 0..workers {
+            .min(shared.hashes.len());
+        {
+            let mut state = shared.lock();
+            state.threads = threads;
+            state.workers = START_WORKERS.min(threads);
+        }
+        for worker in 0..threads {
             let shared = Arc::clone(&shared);
             thread::spawn(move || shared.work(worker));
         }
@@ -235,7 +285,7 @@ impl Shared {
 
         loop {
             let next = state.next_read;
-            if next == self.chunks.len() {
+            if state.finished(self.hashes.len()) {
                 return Ok(None);
             }
 
@@ -258,16 +308,28 @@ impl Shared {
         }
     }
 
-    /// One worker: takes peers in turn, and downloads from each one until it
-    /// fails or is too slow.
+    /// One worker: waits for its turn to have a peer, then takes peers in
+    /// turn, and downloads from each one until it fails or is too slow.
     fn work(&self, worker: usize) {
         loop {
             let peer = {
                 let mut state = self.lock();
-                if state.closed {
+                while state.active >= state.workers
+                    && !state.closed
+                    && !state.finished(self.hashes.len())
+                {
+                    state = self
+                        .changed
+                        .wait_timeout(state, Duration::from_secs(1))
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .0;
+                }
+                if state.closed || state.finished(self.hashes.len()) {
                     return;
                 }
-                state.peers.pop_front()
+                let peer = state.peers.pop_front();
+                state.active += usize::from(peer.is_some());
+                peer
             };
             let Some(peer) = peer else {
                 return;
@@ -278,13 +340,16 @@ impl Shared {
                 match self.use_peer(worker, peer) {
                     Ok(Outcome::Reconnect) => {}
                     Ok(Outcome::Finished) => break None,
-                    Ok(Outcome::Slow) => break Some("too slow".to_string()),
+                    Ok(Outcome::Slow(reason)) => break Some(reason),
                     Err(error) => break Some(error.to_string()),
                 }
             };
 
             let mut state = self.lock();
+            state.active -= 1;
+            self.changed.notify_all();
             let was_connected = state.connections.remove(&worker).is_some();
+            state.speeds.remove(&worker);
             if let Some(reason) = reason
                 && was_connected
                 && !state.closed
@@ -294,7 +359,7 @@ impl Shared {
             // Its turn comes again once all the others were tried.
             state.peers.push_back(peer);
 
-            if state.closed || state.next_read == self.chunks.len() {
+            if state.closed || state.finished(self.hashes.len()) {
                 return;
             }
             drop(state);
@@ -323,6 +388,9 @@ impl Shared {
             state.connections.insert(worker, connection);
         }
 
+        // Bytes of measured blocks, and the time they took.
+        let (mut bytes, mut time) = (0, Duration::ZERO);
+
         while let Some((index, is_helper)) = self.take_chunk() {
             let start = Instant::now();
             let result = self.download(&mut stream, index);
@@ -335,12 +403,27 @@ impl Shared {
 
             match result? {
                 Some(blocks) if !state.is_done(index) => {
+                    let took = start.elapsed();
+                    let size: usize = blocks.iter().map(Block::total_size).sum();
+                    state.add_size(size, blocks.len());
                     state.running.remove(&index);
                     state.done.insert(index, blocks);
-                    state.add_time(start.elapsed());
+                    state.add_time(took);
+
+                    if size >= MEASURED_BLOCK {
+                        (bytes, time) = (bytes + size, time + took);
+                    }
+                    if bytes >= JUDGE_AFTER {
+                        let verdict = state.judge(worker, bytes, time);
+                        self.changed.notify_all();
+                        if let Some(reason) = verdict {
+                            return Ok(Outcome::Slow(reason));
+                        }
+                        (bytes, time) = (0, Duration::ZERO);
+                    }
                 }
                 // The other worker was faster.
-                _ if !is_helper => return Ok(Outcome::Slow),
+                _ if !is_helper => return Ok(Outcome::Slow("too slow".to_string())),
                 Some(_) => {}
                 None => return Ok(Outcome::Reconnect),
             }
@@ -355,15 +438,14 @@ impl Shared {
         let mut state = self.lock();
 
         loop {
-            if state.closed || state.next_read == self.chunks.len() {
+            if state.closed || state.finished(self.hashes.len()) {
                 return None;
             }
 
-            let limit = self.chunks.len().min(state.next_read + CHUNKS_AHEAD);
             // A chunk whose worker failed, then a new one.
             let index = state
                 .oldest_abandoned()
-                .or_else(|| (state.next_new < limit).then_some(state.next_new));
+                .or_else(|| state.new_chunk(self.hashes.len()));
 
             if let Some(index) = index {
                 state.next_new = state.next_new.max(index + 1);
@@ -397,7 +479,7 @@ impl Shared {
         stream: &mut TcpStream,
         index: usize,
     ) -> Result<Option<Vec<Block>>, FetchError> {
-        let hashes = &self.chunks[index];
+        let hashes = &self.hashes[self.lock().chunks[index].clone()];
         let mut source =
             P2pBlockSource::new(stream, self.magic, hashes.iter().copied(), CHUNK_BLOCKS);
         let mut blocks = Vec::with_capacity(hashes.len());
@@ -415,6 +497,47 @@ impl Shared {
 }
 
 impl State {
+    /// Whether the reader has every block.
+    fn finished(&self, blocks: usize) -> bool {
+        self.next_read == self.chunks.len()
+            && self.chunks.last().map_or(0, |last| last.end) == blocks
+    }
+
+    /// Hands out the next chunk of `blocks`, if it is not too far ahead.
+    fn new_chunk(&mut self, blocks: usize) -> Option<usize> {
+        let start = self.chunks.last().map_or(0, |last| last.end);
+        let reading = self
+            .chunks
+            .get(self.next_read)
+            .map_or(start, |next| next.start);
+        if start == blocks || start >= reading + BLOCKS_AHEAD {
+            return None;
+        }
+
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "the ratio is clamped to a small positive count"
+        )]
+        let len = self
+            .block_size
+            .map_or(CHUNK_BLOCKS, |size| (CHUNK_BYTES / size) as usize)
+            .clamp(1, CHUNK_BLOCKS)
+            .min(blocks - start);
+        self.chunks.push(start..start + len);
+        Some(self.chunks.len() - 1)
+    }
+
+    /// Adds the blocks of a finished chunk to the average block size.
+    fn add_size(&mut self, bytes: usize, blocks: usize) {
+        #[expect(clippy::cast_precision_loss, reason = "a size needs no precision")]
+        let size = bytes as f64 / blocks.max(1) as f64;
+        self.block_size = Some(
+            self.block_size
+                .map_or(size, |average| (average * 7.0 + size) / 8.0),
+        );
+    }
+
     fn is_done(&self, index: usize) -> bool {
         index < self.next_read || self.done.contains_key(&index)
     }
@@ -432,6 +555,36 @@ impl State {
         (self.average.unwrap_or_default() * 2).max(MIN_SLOW_AFTER)
     }
 
+    /// Records the speed of `worker`'s peer, changes the number of workers
+    /// to match, and returns why the peer should go, if it should. See the
+    /// module documentation.
+    fn judge(&mut self, worker: usize, bytes: usize, time: Duration) -> Option<String> {
+        #[expect(clippy::cast_precision_loss, reason = "a speed needs no precision")]
+        let speed = bytes as f64 / time.as_secs_f64().max(f64::MIN_POSITIVE);
+        self.speeds.insert(worker, speed);
+
+        let mut speeds: Vec<f64> = self.speeds.values().copied().collect();
+        speeds.sort_by(f64::total_cmp);
+        let median = speeds[speeds.len() / 2];
+
+        let (speed_mb, min_mb) = (speed / 1e6, MIN_SPEED / 1e6);
+        if speed >= MIN_SPEED {
+            self.workers = (self.workers + 1).min(self.threads);
+            None
+        } else if speed < median / 2.0 && !self.peers.is_empty() {
+            Some(format!(
+                "{speed_mb:.2} MB/s, under {min_mb:.0} MB/s and half the others"
+            ))
+        } else if self.workers > MIN_WORKERS {
+            self.workers -= 1;
+            Some(format!(
+                "{speed_mb:.2} MB/s, under {min_mb:.0} MB/s like the others: one peer fewer"
+            ))
+        } else {
+            None
+        }
+    }
+
     /// The oldest unfinished chunk that no worker is on any more.
     fn oldest_abandoned(&self) -> Option<usize> {
         self.running
@@ -445,6 +598,59 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_speed_of_a_peer_sets_the_number_of_peers() {
+        let addr = SocketAddr::from(([10, 0, 0, 1], 8333));
+        let mut state = State {
+            peers: [addr].into(),
+            workers: 16,
+            threads: 50,
+            ..State::default()
+        };
+        let second = Duration::from_secs(1);
+
+        // At the speed: room for one more.
+        assert_eq!(state.judge(0, 2_000_000, second), None);
+        assert_eq!(state.workers, 17);
+
+        // Much slower than the others: replaced, with no change in number.
+        assert!(state.judge(1, 400_000, second).is_some());
+        assert_eq!(state.workers, 17);
+
+        // Slow like the others: the connection is the limit, one fewer.
+        state.speeds.clear();
+        state.speeds.insert(0, 700_000.0);
+        assert!(state.judge(1, 600_000, second).is_some());
+        assert_eq!(state.workers, 16);
+
+        // Never under the minimum.
+        state.workers = MIN_WORKERS;
+        assert_eq!(state.judge(1, 600_000, second), None);
+        assert_eq!(state.workers, MIN_WORKERS);
+    }
+
+    #[test]
+    fn chunks_hold_about_a_megabyte() {
+        let mut state = State::default();
+        assert_eq!(state.new_chunk(1000), Some(0), "unknown size: 16 blocks");
+        assert_eq!(state.chunks[0], 0..16);
+
+        state.add_size(16 * 200, 16);
+        state.new_chunk(1000);
+        assert_eq!(state.chunks[1], 16..32, "small blocks: 16");
+
+        for _ in 0..50 {
+            state.add_size(1_500_000, 1);
+        }
+        state.new_chunk(1000);
+        assert_eq!(state.chunks[2], 32..33, "big blocks: one");
+
+        state.add_size(250_000, 1);
+        state.block_size = Some(250_000.0);
+        state.new_chunk(1000);
+        assert_eq!(state.chunks[3], 33..37, "in between: about 1 MB");
+    }
 
     #[test]
     fn slow_means_twice_the_recent_average() {

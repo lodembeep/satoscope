@@ -78,11 +78,11 @@ fn a_mute_peer_does_not_hold_up_the_others() {
 
 #[test]
 fn a_slow_chunk_gets_one_helper_which_keeps_its_peer() {
-    // The workers run out of work at height 512, while the first chunk takes
-    // 4 seconds. The helper joins after 3, is just as slow, and loses. The
-    // work left after that is enough for a new peer to get some.
+    // The 50 workers run out of work 250 blocks ahead, while the first chunk
+    // takes 4 seconds. The helper joins after 3, is just as slow, and loses.
+    // The work left after that is enough for a new peer to get some.
     let blocks = linked_chain(1100);
-    let slow = [(); 16].map(|()| FakeNode::start_as(&blocks, Behavior::SlowAtGenesis));
+    let slow = [(); 50].map(|()| FakeNode::start_as(&blocks, Behavior::SlowAtGenesis));
     let spare = FakeNode::start(&blocks);
 
     let mut peers: Vec<&FakeNode> = slow.iter().collect();
