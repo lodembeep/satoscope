@@ -30,7 +30,7 @@ use ingest::sync::WritingNow;
 const LINE_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Transactions indexed per commit.
-const BATCH_TXS: usize = 50_000;
+const BATCH_TXS: usize = 200_000;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
