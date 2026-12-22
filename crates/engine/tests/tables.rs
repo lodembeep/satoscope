@@ -172,3 +172,52 @@ fn a_block_that_does_not_fit_is_refused_and_nothing_follows_it() {
     ));
     assert_eq!(engine.tip(), None);
 }
+
+/// Each step of a save, and a name that must be free for it.
+const STEPS: [&str; 3] = [
+    "tables/history/0000000000000000.sorted.tmp",
+    "tables/addresses/0000000000000000.sorted.tmp",
+    "list.tmp",
+];
+
+#[test]
+fn after_a_save_that_failed_no_read_answers() {
+    // Deep enough that a save has rows for the files.
+    let expected = Expected::of(&chain_of(0)[..150]);
+
+    for step in STEPS {
+        let dir = tempfile::tempdir().unwrap();
+        let mut engine = Engine::open(dir.path()).unwrap();
+        for height in 0..expected.blocks.len() {
+            append(&mut engine, &expected, height).unwrap();
+        }
+        // A folder where the file is to be made.
+        std::fs::create_dir(dir.path().join(step)).unwrap();
+        assert!(engine.save().is_err(), "{step}");
+
+        let first = AddrId(0);
+        let script_hash = expected.addresses[0];
+        for answer in [
+            engine.addr_id(&script_hash).map(drop),
+            engine.balance(first).map(drop),
+            engine.history(first).map(drop),
+            engine.block(engine::Height(0)).map(drop),
+            engine
+                .links(engine::Height(0), engine::TxIndex(0))
+                .map(drop),
+        ] {
+            assert!(matches!(answer, Err(Error::Failed)), "{step}");
+        }
+
+        drop(engine);
+        std::fs::remove_dir(dir.path().join(step)).unwrap();
+        let mut engine = Engine::open(dir.path()).unwrap();
+        // Nothing was saved, so it all comes again.
+        assert_eq!(engine.tip(), None, "{step}");
+        for height in 0..expected.blocks.len() {
+            append(&mut engine, &expected, height).unwrap();
+        }
+        engine.save().unwrap();
+        check(&engine, &expected);
+    }
+}

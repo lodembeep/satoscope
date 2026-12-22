@@ -12,7 +12,7 @@ pub mod ram;
 
 use std::path::Path;
 
-use codec::primitives::{AddrId, Height, TxIndex};
+pub use codec::primitives::{AddrId, Height, TxIndex};
 use codec::records::links::LinksValue;
 use codec::records::threads::{ThreadsKey, ThreadsValue};
 pub use logs::{Block, BlockRecord};
@@ -84,8 +84,8 @@ fn after(count: u32, new: usize) -> Result<u32, Error> {
 ///
 /// It holds the folder until it is dropped, so a second writer is refused at
 /// once. Its reads include what is appended and not yet saved. After a write
-/// that failed it takes no more: open the folder again, and it is as last
-/// saved.
+/// that failed it takes no more and answers no reads, since it may hold half
+/// of that write: open the folder again, and it is as last saved.
 pub struct Engine {
     logs: Logs,
     tables: Tables,
@@ -149,12 +149,17 @@ impl Engine {
     /// Runs a write. A failed one may have left half of itself in memory, so
     /// none follows it.
     fn write<T>(&mut self, write: impl FnOnce(&mut Self) -> Result<T, Error>) -> Result<T, Error> {
-        if self.failed {
-            return Err(Error::Failed);
-        }
+        self.usable()?;
         let result = write(self);
         self.failed = result.is_err();
         result
+    }
+
+    fn usable(&self) -> Result<(), Error> {
+        if self.failed {
+            return Err(Error::Failed);
+        }
+        Ok(())
     }
 
     fn add(&mut self, block: Block<'_>) -> Result<Height, Error> {
@@ -185,8 +190,10 @@ impl Engine {
     ///
     /// # Errors
     ///
-    /// Returns an error if the table is damaged or cannot be read.
+    /// Returns an error if the table is damaged or cannot be read, or after
+    /// a write that failed, like every read below.
     pub fn addr_id(&self, script_hash: &[u8; 32]) -> Result<Option<AddrId>, Error> {
+        self.usable()?;
         self.tables.addr_id(script_hash)
     }
 
@@ -196,6 +203,7 @@ impl Engine {
     ///
     /// Returns an error if the table is damaged or cannot be read.
     pub fn balance(&self, addr_id: AddrId) -> Result<u64, Error> {
+        self.usable()?;
         Ok(self
             .tables
             .last(addr_id)?
@@ -209,6 +217,7 @@ impl Engine {
     ///
     /// Returns an error if the table is damaged or cannot be read.
     pub fn history(&self, addr_id: AddrId) -> Result<Vec<(ThreadsKey, ThreadsValue)>, Error> {
+        self.usable()?;
         self.tables.history(addr_id)
     }
 
@@ -230,6 +239,7 @@ impl Engine {
     ///
     /// Returns [`Error::Logs`] if the record is damaged or cannot be read.
     pub fn block(&self, height: Height) -> Result<Option<BlockRecord>, Error> {
+        self.usable()?;
         Ok(self.logs.block(height)?)
     }
 
@@ -241,6 +251,7 @@ impl Engine {
     /// Returns [`Error::Logs`] if the block's rows are damaged or cannot be
     /// read.
     pub fn links(&self, height: Height, tx: TxIndex) -> Result<Option<LinksValue>, Error> {
+        self.usable()?;
         Ok(self.logs.links(height, tx)?)
     }
 }
