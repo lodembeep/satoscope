@@ -15,6 +15,7 @@ mod background;
 mod tables;
 mod unspent;
 
+pub mod days;
 pub mod ram;
 
 use std::fs;
@@ -113,6 +114,18 @@ pub enum Error {
     /// No `addr_id` is left.
     #[error("no addr_id is left")]
     AddrIdsFull,
+
+    /// A reorg asked for blocks that a save has, or is about to have.
+    #[error(
+        "cannot go back to block {last}: the blocks below {floor} are settled, so no reorg can \
+         remove them"
+    )]
+    Settled {
+        /// The block asked for as the last.
+        last: u32,
+        /// The first block that can still be removed.
+        floor: u32,
+    },
 
     /// An earlier write failed. Open the folder again.
     #[error("an earlier write failed: open the folder again")]
@@ -379,6 +392,52 @@ impl Engine {
     /// Returns an error, and takes no more blocks, if it failed.
     pub fn wait(&mut self) -> Result<(), Error> {
         self.write(Self::finish_save)
+    }
+
+    /// Removes the blocks above `last`, for a reorg: what follows is
+    /// appended as before. It is durable when it returns, with everything
+    /// appended up to `last`. A save that runs is waited for first.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Settled`] or [`Error::Logs`], and changes nothing,
+    /// if `last` is above the tip or further back than a reorg may go.
+    /// Returns an error, and takes no more blocks, if a save or a write
+    /// fails.
+    pub fn cut_to(&mut self, last: Height) -> Result<(), Error> {
+        self.wait()?;
+
+        let first_removed = last.0.saturating_add(1);
+        let (history_from, addresses_from) = self.tables.replay_from();
+        let floor = self.unspent.next().max(history_from).max(addresses_from);
+        if first_removed < floor {
+            return Err(Error::Settled {
+                last: last.0,
+                floor,
+            });
+        }
+        // None if `last` is the tip, or above it.
+        let removed = self.logs.block(Height(first_removed))?;
+        // The files stay as they are, so each part's section does too.
+        let sections = self.logs.sections().to_vec();
+        if let Err(error) = self.logs.cut_to(last, &sections) {
+            // These change nothing.
+            self.failed = !matches!(
+                error,
+                LogError::NoBlock { .. }
+                    | LogError::TooDeep { .. }
+                    | LogError::BelowDays { .. }
+                    | LogError::PartRefusesCut { .. }
+            );
+            return Err(error.into());
+        }
+        if let Some(record) = removed {
+            self.tables.cut(first_removed, record.first_addr_id);
+            self.unspent.cut(first_removed);
+            self.blocks = first_removed;
+        }
+
+        Ok(())
     }
 
     /// Runs a write. A failed one may have left half of itself in memory, so

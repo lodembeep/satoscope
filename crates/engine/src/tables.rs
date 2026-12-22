@@ -243,6 +243,14 @@ impl Tables {
         );
     }
 
+    /// Drops the rows of the blocks from `height` on, whose addresses start
+    /// at `first`. No save may have the tables, and the files never hold
+    /// these.
+    pub(crate) fn cut(&mut self, height: u32, first: AddrId) {
+        self.rows.retain(|key, _| key.height.0 < height);
+        self.ids.retain(|_, addr_id| *addr_id < first);
+    }
+
     /// History rows and addresses that are in memory only.
     pub(crate) fn unsaved(&self) -> u64 {
         (self.rows.len() + self.ids.len()) as u64

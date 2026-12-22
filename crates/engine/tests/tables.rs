@@ -156,6 +156,106 @@ fn chain_of(seed: u64) -> Vec<Block> {
     chain
 }
 
+/// Appends blocks of `chain` from the engine's tip on, saving every `every`
+/// on the way.
+fn catch_up(engine: &mut Engine, chain: &Chain, every: usize) {
+    let from = engine.tip().map_or(0, |tip| tip.0 as usize + 1);
+    for height in from..chain.expected.blocks.len() {
+        append(engine, chain, height).unwrap();
+        if height % every == 0 {
+            engine.start_save().unwrap();
+        }
+    }
+}
+
+/// The height of the last block of a chain of `blocks` blocks, `back` blocks
+/// shorter.
+fn height_of(blocks: usize, back: usize) -> engine::Height {
+    engine::Height(u32::try_from(blocks - 1 - back).unwrap())
+}
+
+#[test]
+fn reorgs_and_restarts_keep_every_answer_right() {
+    for seed in 0..4 {
+        let dir = tempfile::tempdir().unwrap();
+        let mut engine = Engine::open(dir.path(), AMPLE).unwrap();
+        // No save at all for one seed, a save every block for another.
+        let every = [usize::MAX, 1, 9, 60][usize::try_from(seed).unwrap()];
+        let mut blocks: Vec<Block> = Vec::new();
+        let mut reorgs = 0;
+
+        for step in generate(seed).0 {
+            match step {
+                Step::Block(block) => blocks.push(block),
+                Step::Reorg(depth) => {
+                    let chain = Chain::of(&blocks);
+                    catch_up(&mut engine, &chain, every);
+                    check(&engine, &chain);
+                    engine.cut_to(height_of(blocks.len(), depth)).unwrap();
+                    blocks.truncate(blocks.len() - depth);
+                    check(&engine, &Chain::of(&blocks));
+                    reorgs += 1;
+                    // A cut is durable at once.
+                    if reorgs % 2 == 0 {
+                        drop(engine);
+                        engine = Engine::open(dir.path(), AMPLE).unwrap();
+                        check(&engine, &Chain::of(&blocks));
+                        assert_eq!(
+                            engine.tip().map_or(0, |tip| tip.0 as usize + 1),
+                            blocks.len()
+                        );
+                    }
+                }
+                Step::Refused(depth) => {
+                    let chain = Chain::of(&blocks);
+                    catch_up(&mut engine, &chain, every);
+                    assert!(
+                        engine.cut_to(height_of(blocks.len(), depth)).is_err(),
+                        "seed {seed}: a reorg of {depth} was taken"
+                    );
+                    check(&engine, &chain);
+                }
+            }
+        }
+        let chain = Chain::of(&blocks);
+        catch_up(&mut engine, &chain, every);
+        engine.save().unwrap();
+        check(&engine, &chain);
+        assert!(reorgs > 0, "seed {seed} had no reorg");
+
+        drop(engine);
+        check(&Engine::open(dir.path(), AMPLE).unwrap(), &chain);
+    }
+}
+
+#[test]
+fn a_reorg_goes_100_blocks_deep_once() {
+    let chain = Chain::of(&chain_of(2)[..300]);
+    let dir = tempfile::tempdir().unwrap();
+    let mut engine = Engine::open(dir.path(), AMPLE).unwrap();
+    catch_up(&mut engine, &chain, 40);
+
+    let height = |height| engine::Height(height);
+    // Above the tip, and one too deep.
+    assert!(engine.cut_to(height(300)).is_err());
+    assert!(engine.cut_to(height(198)).is_err());
+    check(&engine, &chain);
+    engine.cut_to(height(299)).unwrap();
+    engine.cut_to(height(199)).unwrap();
+    // The coins have the blocks below 199 now, so there is no going on.
+    assert!(matches!(
+        engine.cut_to(height(100)),
+        Err(Error::Settled { .. })
+    ));
+    let cut = Chain::of(&chain_of(2)[..200]);
+    check(&engine, &cut);
+    // A shorter one still goes, and the chain grows again.
+    engine.cut_to(height(198)).unwrap();
+    catch_up(&mut engine, &chain, 7);
+    engine.save().unwrap();
+    check(&engine, &chain);
+}
+
 fn files(dir: &Path) -> usize {
     std::fs::read_dir(dir).unwrap().count()
 }

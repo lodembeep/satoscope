@@ -33,6 +33,21 @@ struct NewBlock {
     rows: u64,
 }
 
+/// Notes in `over` what the block at `height` did to the coins it names.
+fn mark(
+    over: &mut HashMap<UtxoKey, (Option<UtxoValue>, u32)>,
+    created: &[(UtxoKey, UtxoValue)],
+    spent: &[(UtxoKey, UtxoValue)],
+    height: u32,
+) {
+    for &(key, coin) in created {
+        over.insert(key, (Some(coin), height));
+    }
+    for &(key, _) in spent {
+        over.insert(key, (None, height));
+    }
+}
+
 pub(crate) struct Unspent {
     pub(crate) store: Coins,
     /// The newer blocks, oldest first.
@@ -121,17 +136,23 @@ impl Unspent {
         rows: u64,
     ) {
         let height = self.next + u32::try_from(self.newest.len()).expect("heights fit");
-        for &(key, coin) in &created {
-            self.over.insert(key, (Some(coin), height));
-        }
-        for &(key, _) in &spent {
-            self.over.insert(key, (None, height));
-        }
+        mark(&mut self.over, &created, &spent, height);
         self.newest.push_back(NewBlock {
             created,
             spent,
             rows,
         });
+    }
+
+    /// Drops the blocks from `height` on, which the store must not hold.
+    pub(crate) fn cut(&mut self, height: u32) {
+        let keep = height.saturating_sub(self.next) as usize;
+        self.newest.truncate(keep);
+        // What the blocks left did, without those above them.
+        self.over.clear();
+        for (number, block) in (self.next..).zip(&self.newest) {
+            mark(&mut self.over, &block.created, &block.spent, number);
+        }
     }
 
     /// Moves the blocks below `end` into the store.
