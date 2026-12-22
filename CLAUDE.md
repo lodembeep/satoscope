@@ -91,11 +91,18 @@ document in the same change.
     `follow` starts, instead of from the genesis
     (`crates/ingest/src/follow.rs`).
 
+  From the peer count rule, approved on 2026-12-22:
+  - at most 50 peers, each expected to send at least 1 MB/s, with the peer
+    count steered by their speed (`crates/ingest/src/multi_fetch.rs`).
+
   From #15, approved on 2026-12-22:
   - the `Reorg: rolled back N block(s), now at height H` line that
     `index_chain` prints (`crates/ingest/examples/index_chain.rs`).
 
   This list is closed. Anything else beyond the issue text needs a decision.
+- The person runs every sync. Threads never sync from or benchmark against
+  real peers, not even briefly. Tests use the fake peers and the regtest
+  fixture. Decided on 2026-12-22.
 - Ingest talks P2P through `BlockSource`, never RPC. RPC is only for the
   regtest dev scripts.
 - Mainnet peers come only from the DNS seeds in Bitcoin Core's chainparams,

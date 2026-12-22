@@ -242,15 +242,19 @@ With several, `follow` downloads blocks from many at once. The code is in
 
   Do not confuse the two numbers. The 7 DNS seeds are host names that are
   asked once for addresses, and each answers with a few dozen of them, so
-  the run knows many more peers than 16. The 16 is how many of those
-  peers are connected to at the same time. The seeds themselves are only
-  asked for addresses, not connected to.
+  the run knows many more peers than it connects to. The download starts
+  with 16 connected at the same time and keeps between 4 and 50, see
+  "Peer speed". The seeds themselves are only asked for addresses, not
+  connected to.
 - **Chunks.** `multi_fetch::MultiPeerSource` cuts the blocks to fetch into
-  chunks of 16 consecutive ones, like Bitcoin Core's limit per peer. Up to
-  16 workers run at once, each with one peer and one chunk at a time. Only
-  32 chunks (512 blocks, about 1 GB of the largest ones) are handed out
-  ahead of the next block the indexer needs, so memory stays bounded. The
-  source returns the blocks in order, so the indexer does not change.
+  chunks of consecutive ones. A chunk aims at about 1 MB, going by a moving
+  average of the size of recent blocks: up to 16 small blocks (16 is Bitcoin
+  Core's limit per peer), or a single big one, so that a big block does not
+  wait behind 15 others on one slow peer. Before any block was seen, a
+  chunk has 16. Each worker has one peer and one chunk at a time. Only 250
+  blocks (under 1 GB of the largest ones, 4 MB each) are handed out ahead of
+  the next block the indexer needs, so memory stays bounded. The source
+  returns the blocks in order, so the indexer does not change.
 - **A peer is replaced when:**
   - it fails in any way: it does not connect, the handshake or a read
     fails, or it sends something wrong. Connecting gives up after 5 seconds
@@ -258,15 +262,16 @@ With several, `follow` downloads blocks from many at once. The code is in
     included), since many public peers are unreachable;
   - it lacks old blocks: right after the handshake, a peer that does not
     announce `NODE_NETWORK` (a pruned peer) is dropped;
-  - it is the slow one in a race: see "Slow chunks" below.
+  - it is the slow one in a race: see "Slow chunks" below;
+  - it is under the minimum speed and much slower than the others: see
+    "Peer speed" below.
 
   A peer that was connected and is replaced for failing or being slow is
   reported, with the reason (see section 7). A peer that never connected,
   or is dropped as pruned, is skipped without a report. A replaced peer
   goes to the back of the list and is tried again once all the others were. A worker waits half a second between peers.
-- **Slow chunks.** A chunk of 16 modern blocks is tens of megabytes and
-  takes a long time even from a good peer, so slow has to be measured
-  against what is usual.
+- **Slow chunks.** A chunk can still take a long time even from a good
+  peer, so slow has to be measured against what is usual.
   - The code keeps a moving average of the time recent finished chunks took
     (new average = 7/8 of the old one plus 1/8 of the new time), because
     the blocks grow a lot along the chain.
@@ -278,6 +283,23 @@ With several, `follow` downloads blocks from many at once. The code is in
     is replaced. If the first worker wins, the helper keeps its peer and
     connects to it again, since the rest of the chunk is still on its way
     on the old connection, then takes another chunk.
+- **Peer speed.** Each peer should send at least 1 MB/s (`MIN_SPEED`). The
+  person asked for at most 50 peers, each at 1 MB/s or more (2026-12-22).
+  How the number is steered is the code's design:
+  - The download starts with 16 peers and keeps between 4 (`MIN_WORKERS`)
+    and 50 (`WORKERS`). It never uses more than the known peers.
+  - A peer's speed is judged once it has sent 8 MB in chunks of at least
+    1 MB (smaller ones take mostly the round trip), and again after each
+    further 8 MB.
+  - A peer at the speed or above makes room for one more peer, up to 50.
+  - A peer under the speed and less than half the median of the judged
+    peers is replaced by another one, if there is one. The line says
+    `<x> MB/s, under 1 MB/s and half the others`.
+  - A peer under the speed like the others means the local connection is
+    the limit. It leaves without a replacement, so fewer peers get more of
+    the connection each, down to 4. The line says
+    `<x> MB/s, under 1 MB/s like the others: one peer fewer`. At 4 peers,
+    a slow peer stays.
 - **No peer works:** if no new chunk arrives for 2 minutes, the download
   fails. `follow` treats that as a lost connection, waits a second and
   catches up again.
@@ -308,7 +330,7 @@ With several, `follow` downloads blocks from many at once. The code is in
   back as usual (see "Reorgs and rollback"). The index needs no change.
 - **Stopping:** Ctrl+C cuts every connection and commits what is indexed.
 - **`window`** is used only with a single peer. With several, chunks are
-  fixed at 16 blocks, and the argument is ignored.
+  sized by block size (see "Chunks"), and the argument is ignored.
 
 ### Additions beyond issue #16
 
@@ -423,14 +445,16 @@ stage.
 - **Blocks**, from the first block to fetch up to the target. The speed is
   that of the whole run so far, with the megabytes per second of the data
   received, and the peers: `<connected>/<wanted> peers`. Wanted is the
-  number of workers, 16 at most, and fewer if there are fewer known peers
-  or fewer chunks left. Connected is how many of them have a connection
+  number of workers, between 4 and 50 as the peer speeds allow (see "Peer
+  speed"), and fewer if there are fewer known peers or fewer chunks left. Connected is how many of them have a connection
   now, so it drops while peers are being replaced. A single address shows
   `1/1 peers`.
 - `Peer <address> replaced: <reason>`, one line for each peer that was
   connected and gave up its place. The reason is `too slow`, which is the
   slow chunk rule (section 6), or the error that made it fail, such as
-  `the peer closed the connection` or `the peer stopped sending` (the
+  `the peer closed the connection` or `the peer stopped sending`. A peer
+  that leaves for being under 1 MB/s has one of the reasons in "Peer
+  speed" (the
   wording is in `docs/Phase 1.md`, section 4). The lines come with the
   progress events and are printed above the bar.
 - `Indexed up to height <h>, UTXO cache hit rate <r>% (<hits> hits, <misses> misses)`,
@@ -531,4 +555,6 @@ heights in the `Fetched` progress events.
 `crates/ingest/tests/multi_fetch.rs` downloads from several fake peers, some
 of them bad: blocks come out in order and every peer helps, bad peers are
 replaced and reported once each, a mute peer does not hold up the others,
-closing wakes up the reader, and an empty list of blocks is the end.
+closing wakes up the reader, and an empty list of blocks is the end. Unit
+tests in `crates/ingest/src/multi_fetch.rs` check that the speed of a peer
+sets the number of peers and that a chunk holds about a megabyte.
