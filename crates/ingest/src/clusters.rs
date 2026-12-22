@@ -13,16 +13,22 @@
 //! inputs belong to strangers. The state records the filter's version, so
 //! a grouping made with another filter is made again.
 
+use std::collections::BTreeMap;
+
 use codec::primitives::{AddrId, Height};
 use codec::records::blocks::BlockKey;
-use codec::records::clusters::{AddrClusterKey, ClusterId, ClusterMemberKey, ClustersState};
+use codec::records::clusters::{
+    AddrClusterKey, ClusterDayKey, ClusterId, ClusterMemberKey, ClustersState,
+};
+use codec::records::rollups::{Day, DayRollupValue, count_tx};
 use heed::Env;
 use index::IndexError;
 use index::blocks::BlocksDb;
 use index::clusters::{ClustersDb, through_for};
 use index::links::LinksDb;
+use index::rollups::RollupsDb;
 
-use crate::coinjoin::is_likely_coinjoin;
+use crate::coinjoin::{MIN_EQUAL_OUTPUTS, is_likely_coinjoin};
 
 /// The version of the filter that keeps a transaction from grouping its
 /// inputs. 0 was none, 1 is [`is_likely_coinjoin`] with five equal
@@ -34,6 +40,13 @@ pub const FILTER_VERSION: u32 = 1;
 /// group of two or more) and a bit for each group's root, rounded up.
 /// LMDB's own changed pages, tens of MB per commit, are not counted.
 pub const BYTES_PER_ADDRESS: u64 = 13;
+
+/// Bytes an entry of one day's counts takes, in a `BTreeMap` filled in
+/// random order: about 23, measured with 1,000,000 entries.
+pub const DAY_ENTRY_BYTES: u64 = 32;
+
+/// The stand-in for every lone address while a day is counted.
+const LONE: ClusterId = ClusterId(u32::MAX);
 
 /// Blocks read per read transaction, so no read holds pages for long.
 const BLOCKS_PER_READ: u32 = 1_000;
@@ -64,7 +77,16 @@ pub enum ClusterError {
         limit: u64,
     },
 
-    /// The block after the height grouped is not indexed.
+    /// A group's count of a day does not fit in a u32.
+    #[error("cluster {cluster} has more transactions on day {day} than a u32 holds")]
+    RollupOverflow {
+        /// The day.
+        day: u32,
+        /// The group.
+        cluster: u32,
+    },
+
+    /// A block up to the one after the height grouped is not indexed.
     #[error("block {height} is not in the index")]
     MissingBlock {
         /// Its height.
@@ -131,10 +153,103 @@ impl UnionFind {
     }
 }
 
+/// What a grouping starts from, all read before anything is written.
+struct Plan {
+    /// The last block grouped.
+    through: Height,
+    /// The current grouping, if any.
+    old: Option<ClustersState>,
+    /// Addresses up to `through`.
+    addresses: u32,
+    /// The day of each block up to the one after `through`.
+    days: Vec<Day>,
+    /// The last day the rollups count.
+    covered: Option<Day>,
+    /// The most addresses active on one counted day.
+    busiest: u64,
+}
+
+impl Plan {
+    /// Bytes of memory the grouping takes at most: the union-find and the
+    /// member pairs while the clusters are written, then the union-find,
+    /// the days and one day's counts while the rollups are. LMDB's own
+    /// changed pages, tens of MB per commit, are not counted.
+    fn needed(&self) -> u64 {
+        let addresses = u64::from(self.addresses);
+        let days = self.days.len() as u64 * 4;
+        let clusters = addresses * BYTES_PER_ADDRESS + days;
+        let rollups = addresses * 5 + days + self.busiest * DAY_ENTRY_BYTES;
+        clusters.max(rollups)
+    }
+}
+
+/// Reads what a grouping needs, `None` if the chain is too short.
+fn plan(env: &Env, clusters: &ClustersDb<'_>) -> Result<Option<Plan>, ClusterError> {
+    let blocks = BlocksDb::open(env)?;
+    let rollups = RollupsDb::open(env)?;
+    let rtxn = env.read_txn().map_err(IndexError::Lmdb)?;
+    let Some(through) = blocks
+        .last(&rtxn)?
+        .and_then(|(tip, _)| through_for(tip.height))
+    else {
+        return Ok(None);
+    };
+    let old = clusters.state(&rtxn)?;
+
+    let mut days = Vec::with_capacity(through.0 as usize + 2);
+    let mut addresses = 0;
+    for height in 0..=through.0 + 1 {
+        let block = blocks
+            .get(
+                &rtxn,
+                &BlockKey {
+                    height: Height(height),
+                },
+            )?
+            .ok_or(ClusterError::MissingBlock { height })?;
+        days.push(Day::of_block(days.last().copied(), block.header_time));
+        addresses = block.first_addr_id.0;
+    }
+
+    // Days whose last block is at or below both the grouping and the day
+    // rollups: a lone address reads its `day_rollups` rows up to there.
+    let covered = rollups.mark(&rtxn)?.and_then(|mark| {
+        let last = mark.height.min(through);
+        days[last.0 as usize + 1].0.checked_sub(1).map(Day)
+    });
+    drop(rtxn);
+
+    let mut busiest = 0;
+    let counted: Vec<Day> = days
+        .iter()
+        .copied()
+        .filter(|&day| covered.is_some_and(|covered| day <= covered))
+        .collect();
+    for chunk in counted
+        .chunk_by(|a, b| a == b)
+        .collect::<Vec<_>>()
+        .chunks(100)
+    {
+        let rtxn = env.read_txn().map_err(IndexError::Lmdb)?;
+        for day in chunk {
+            busiest = busiest.max(clusters.active_on(&rtxn, day[0])?);
+        }
+    }
+
+    Ok(Some(Plan {
+        through,
+        old,
+        addresses,
+        days,
+        covered,
+        busiest,
+    }))
+}
+
 /// Groups the input addresses of every transaction up to the highest block
 /// no reorg reaches, if the current grouping does not already, within
-/// `limit` bytes of memory. The old grouping stays readable until the new
-/// one is complete.
+/// `limit` bytes of memory, and counts what each group did each day. The
+/// old grouping stays readable until the new one is complete.
 ///
 /// # Errors
 ///
@@ -142,47 +257,77 @@ impl UnionFind {
 /// over `limit`, in which case nothing was changed.
 pub fn regroup(env: &Env, limit: u64) -> Result<Regrouped, ClusterError> {
     let clusters = ClustersDb::open(env)?;
-    let blocks = BlocksDb::open(env)?;
     let links = LinksDb::open(env)?;
 
-    let (through, old, addresses) = {
-        let rtxn = env.read_txn().map_err(IndexError::Lmdb)?;
-        let Some(through) = blocks
-            .last(&rtxn)?
-            .and_then(|(tip, _)| through_for(tip.height))
-        else {
-            return Ok(Regrouped::TooShort);
-        };
-        let old = clusters.state(&rtxn)?;
-        if let Some(old) = old
-            && old.through == through
-            && old.filter == FILTER_VERSION
-        {
-            drop(rtxn);
-            // What a grouping that stopped part way, or the one before
-            // the last, left.
-            delete(env, &clusters, old.generation ^ 1)?;
-            return Ok(Regrouped::Unchanged(old));
-        }
-        let next = Height(through.0 + 1);
-        let addresses = blocks
-            .get(&rtxn, &BlockKey { height: next })?
-            .ok_or(ClusterError::MissingBlock { height: next.0 })?
-            .first_addr_id
-            .0;
-        (through, old, addresses)
+    let Some(plan) = plan(env, &clusters)? else {
+        return Ok(Regrouped::TooShort);
     };
+    if let Some(old) = plan.old
+        && old.through == plan.through
+        && old.filter == FILTER_VERSION
+        && old.covered == plan.covered
+    {
+        // What a grouping that stopped part way, or the one before the
+        // last, left.
+        delete(env, &clusters, old.generation ^ 1)?;
+        return Ok(Regrouped::Unchanged(old));
+    }
 
-    let needed = u64::from(addresses) * BYTES_PER_ADDRESS;
+    let needed = plan.needed();
     if needed > limit {
         return Err(ClusterError::TooLittleMemory {
-            addresses,
+            addresses: plan.addresses,
             needed,
             limit,
         });
     }
 
-    let mut groups = UnionFind::new(addresses);
+    let mut groups = UnionFind::new(plan.addresses);
+    let skipped = join(env, &links, plan.through, &mut groups)?;
+    let generation = plan.old.map_or(0, |old| old.generation ^ 1);
+    let state = ClustersState {
+        generation,
+        through: plan.through,
+        filter: FILTER_VERSION,
+        covered: plan.covered,
+    };
+
+    // Rows of a grouping that stopped part way, and with no current
+    // grouping, of one from before the rollups.
+    delete(env, &clusters, generation)?;
+    if plan.old.is_none() {
+        delete(env, &clusters, generation ^ 1)?;
+    }
+    let grouped = Grouped::new(&mut groups);
+    write(env, &clusters, &mut groups, &grouped, generation)?;
+    count_rollups(
+        env,
+        &links,
+        &clusters,
+        &mut groups,
+        &grouped,
+        &plan,
+        generation,
+    )?;
+    let mut wtxn = env.write_txn().map_err(IndexError::Lmdb)?;
+    clusters.set_state(&mut wtxn, &state)?;
+    wtxn.commit().map_err(IndexError::Lmdb)?;
+    if let Some(old) = plan.old {
+        delete(env, &clusters, old.generation)?;
+    }
+
+    Ok(Regrouped::New(state, skipped))
+}
+
+/// Joins the input addresses of every transaction up to `through` but the
+/// coinbases and likely `CoinJoin`s, and returns how many of these it
+/// left out.
+fn join(
+    env: &Env,
+    links: &LinksDb<'_>,
+    through: Height,
+    groups: &mut UnionFind,
+) -> Result<u64, ClusterError> {
     let mut skipped = 0;
     let mut from = 0;
     while from <= through.0 {
@@ -193,11 +338,14 @@ pub fn regroup(env: &Env, limit: u64) -> Result<Regrouped, ClusterError> {
                 if key.tx_index.0 == 0 {
                     continue;
                 }
-                let amounts: Vec<u64> = value.outputs.iter().map(|entry| entry.amount).collect();
                 // One entry per address: the inputs are distinct.
-                if is_likely_coinjoin(value.inputs.len(), &amounts) {
-                    skipped += 1;
-                    continue;
+                if value.inputs.len() >= MIN_EQUAL_OUTPUTS {
+                    let amounts: Vec<u64> =
+                        value.outputs.iter().map(|entry| entry.amount).collect();
+                    if is_likely_coinjoin(value.inputs.len(), &amounts) {
+                        skipped += 1;
+                        continue;
+                    }
                 }
                 let mut inputs = value.inputs.iter().map(|entry| entry.addr_id.0);
                 if let Some(first) = inputs.next() {
@@ -210,23 +358,32 @@ pub fn regroup(env: &Env, limit: u64) -> Result<Regrouped, ClusterError> {
         from = to + 1;
     }
 
-    let generation = old.map_or(0, |old| old.generation ^ 1);
-    let state = ClustersState {
-        generation,
-        through,
-        filter: FILTER_VERSION,
-    };
-    // Rows of a grouping that stopped part way.
-    delete(env, &clusters, generation)?;
-    write(env, &clusters, &mut groups, generation, addresses)?;
-    let mut wtxn = env.write_txn().map_err(IndexError::Lmdb)?;
-    clusters.set_state(&mut wtxn, &state)?;
-    wtxn.commit().map_err(IndexError::Lmdb)?;
-    if let Some(old) = old {
-        delete(env, &clusters, old.generation)?;
+    Ok(skipped)
+}
+
+/// Which roots have another member: a bit per address.
+struct Grouped(Vec<u64>);
+
+impl Grouped {
+    /// Points every parent at its root, and marks each root with another
+    /// member.
+    fn new(groups: &mut UnionFind) -> Self {
+        let len = u32::try_from(groups.parent.len()).unwrap_or(u32::MAX);
+        let mut bits = vec![0_u64; (len as usize).div_ceil(64)];
+        for id in 0..len {
+            let root = groups.find(id);
+            if root != id {
+                bits[root as usize / 64] |= 1 << (root % 64);
+            }
+        }
+        Self(bits)
     }
 
-    Ok(Regrouped::New(state, skipped))
+    /// The group of `id`, if it has another member.
+    fn root(&self, groups: &mut UnionFind, id: u32) -> Option<ClusterId> {
+        let root = groups.find(id);
+        (root != id || self.0[id as usize / 64] & (1 << (id % 64)) != 0).then_some(ClusterId(root))
+    }
 }
 
 /// Deletes the rows of `generation`, a bounded number per commit.
@@ -247,26 +404,13 @@ fn write(
     env: &Env,
     clusters: &ClustersDb<'_>,
     groups: &mut UnionFind,
+    grouped: &Grouped,
     generation: u8,
-    addresses: u32,
 ) -> Result<(), ClusterError> {
-    // Every parent points at its root, and each root with another member
-    // gets a bit.
-    let mut has_members = vec![0_u64; (addresses as usize).div_ceil(64)];
-    for id in 0..addresses {
-        let root = groups.find(id);
-        if root != id {
-            has_members[root as usize / 64] |= 1 << (root % 64);
-        }
-    }
-    let grouped = |groups: &mut UnionFind, id: u32| {
-        let root = groups.find(id);
-        (root != id || has_members[id as usize / 64] & (1 << (id % 64)) != 0).then_some(root)
-    };
-
+    let addresses = u32::try_from(groups.parent.len()).unwrap_or(u32::MAX);
     let mut count = 0;
     for id in 0..addresses {
-        count += usize::from(grouped(groups, id).is_some());
+        count += usize::from(grouped.root(groups, id).is_some());
     }
 
     let mut wtxn = env.write_txn().map_err(IndexError::Lmdb)?;
@@ -274,14 +418,14 @@ fn write(
     // Exactly sized, so it takes the 8 bytes per address counted.
     let mut members = Vec::with_capacity(count);
     for id in 0..addresses {
-        let Some(root) = grouped(groups, id) else {
+        let Some(root) = grouped.root(groups, id) else {
             continue;
         };
         let key = AddrClusterKey {
             generation,
             addr_id: AddrId(id),
         };
-        clusters.put_addr(&mut wtxn, &key, ClusterId(root))?;
+        clusters.put_addr(&mut wtxn, &key, root)?;
         members.push((root, id));
         rows += 1;
         if rows % ROWS_PER_COMMIT == 0 {
@@ -295,7 +439,7 @@ fn write(
     for (root, id) in members {
         let key = ClusterMemberKey {
             generation,
-            cluster: ClusterId(root),
+            cluster: root,
             addr_id: AddrId(id),
         };
         clusters.put_member(&mut wtxn, &key)?;
@@ -307,6 +451,90 @@ fn write(
     }
     wtxn.commit().map_err(IndexError::Lmdb)?;
 
+    Ok(())
+}
+
+/// The second pass over `links` (#29): counts what each group of two or
+/// more did on each covered day, every transaction once per group and
+/// side, `CoinJoin`s included, and writes the days in order. A day is read
+/// in read transactions of at most [`BLOCKS_PER_READ`] blocks and written
+/// once they are closed.
+fn count_rollups(
+    env: &Env,
+    links: &LinksDb<'_>,
+    clusters: &ClustersDb<'_>,
+    groups: &mut UnionFind,
+    grouped: &Grouped,
+    plan: &Plan,
+    generation: u8,
+) -> Result<(), ClusterError> {
+    let Some(covered) = plan.covered else {
+        return Ok(());
+    };
+    let mut pending: Vec<(ClusterDayKey, DayRollupValue)> = Vec::new();
+    let mut first = 0;
+    let counted = &plan.days[..=plan.through.0 as usize];
+
+    for blocks in counted.chunk_by(|a, b| a == b) {
+        let day = blocks[0];
+        let end = first + u32::try_from(blocks.len()).unwrap_or(u32::MAX);
+        if day > covered {
+            break;
+        }
+        let mut counts: BTreeMap<ClusterId, DayRollupValue> = BTreeMap::new();
+        let mut from = first;
+        while from < end {
+            let to = from.saturating_add(BLOCKS_PER_READ).min(end);
+            let rtxn = env.read_txn().map_err(IndexError::Lmdb)?;
+            for height in from..to {
+                for (key, value) in links.block(&rtxn, Height(height))? {
+                    // Every lone address counts as one stand-in, dropped
+                    // below: its rollups are its own `day_rollups` rows.
+                    count_tx(&mut counts, &key, &value, |addr_id| {
+                        grouped.root(groups, addr_id.0).unwrap_or(LONE)
+                    })
+                    .map_err(|cluster| ClusterError::RollupOverflow {
+                        day: day.0,
+                        cluster: cluster.0,
+                    })?;
+                }
+            }
+            from = to;
+        }
+        first = end;
+
+        pending.extend(
+            counts
+                .into_iter()
+                .filter(|&(cluster, _)| cluster != LONE)
+                .map(|(cluster, value)| {
+                    let key = ClusterDayKey {
+                        generation,
+                        day,
+                        cluster,
+                    };
+                    (key, value)
+                }),
+        );
+        if pending.len() >= ROWS_PER_COMMIT {
+            put_days(env, clusters, &mut pending)?;
+        }
+    }
+
+    put_days(env, clusters, &mut pending)
+}
+
+/// Writes and empties `pending`.
+fn put_days(
+    env: &Env,
+    clusters: &ClustersDb<'_>,
+    pending: &mut Vec<(ClusterDayKey, DayRollupValue)>,
+) -> Result<(), ClusterError> {
+    let mut wtxn = env.write_txn().map_err(IndexError::Lmdb)?;
+    for (key, value) in pending.drain(..) {
+        clusters.put_day(&mut wtxn, &key, &value)?;
+    }
+    wtxn.commit().map_err(IndexError::Lmdb)?;
     Ok(())
 }
 

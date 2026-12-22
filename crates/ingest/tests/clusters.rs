@@ -11,13 +11,15 @@ use std::sync::atomic::AtomicBool;
 use bitcoin::{Block, BlockHash, OutPoint, ScriptBuf};
 use codec::primitives::{AddrId, Height};
 use codec::records::blocks::BlockKey;
-use codec::records::clusters::{AddrClusterKey, ClusterId, ClustersState};
+use codec::records::clusters::{AddrClusterKey, ClusterDayKey, ClusterId, ClustersState};
+use codec::records::rollups::{Day, DayRollupValue, Level};
 use common::{block, coinbase, outpoint, script, tx, tx_paying};
 use heed::types::Bytes;
 use heed::{CommitOrAbort, Env};
 use index::blocks::BlocksDb;
 use index::clusters::ClustersDb;
 use index::links::LinksDb;
+use index::rollups::RollupsDb;
 use index::undo::UNDO_BLOCKS;
 use ingest::block_source::BlockSource;
 use ingest::clusters::{BYTES_PER_ADDRESS, ClusterError, FILTER_VERSION, Regrouped, regroup};
@@ -122,6 +124,7 @@ fn all_rows(main: &Env) -> Vec<(&'static str, Rows)> {
         "big_edge_txs",
         "addr_clusters",
         "cluster_members",
+        "cluster_day_rollups",
         "metadata",
     ];
     let dbs: Vec<_> = names
@@ -154,7 +157,8 @@ fn all_rows(main: &Env) -> Vec<(&'static str, Rows)> {
 
 /// The groups, worked out by a graph search over `links` up to `through`:
 /// each address's group by its smallest member, and the number of
-/// addresses then.
+/// addresses then. It uses the same `CoinJoin` rule as the clusters on
+/// purpose: the hand-built chains are what check the rule itself.
 fn expected(main: &Env, through: Height) -> (Vec<u32>, u32) {
     let links = LinksDb::open(main).unwrap();
     let blocks = BlocksDb::open(main).unwrap();
@@ -242,6 +246,102 @@ fn check(main: &Env, state: ClustersState) {
             .generation_is_empty(&rtxn, state.generation ^ 1)
             .unwrap()
     );
+    drop(rtxn);
+    check_rollups(main, state, &group);
+}
+
+/// The day of every block, from the block before it.
+fn block_days(main: &Env) -> Vec<Day> {
+    let blocks = BlocksDb::open(main).unwrap();
+    let rtxn = main.read_txn().unwrap();
+    let mut days: Vec<Day> = Vec::new();
+    for height in 0.. {
+        let Some(block) = blocks
+            .get(
+                &rtxn,
+                &BlockKey {
+                    height: Height(height),
+                },
+            )
+            .unwrap()
+        else {
+            break;
+        };
+        days.push(Day::of_block(days.last().copied(), block.header_time));
+    }
+    days
+}
+
+/// Checks every bucket of the cluster rollups against a count from
+/// `links`: each transaction once per group and side, `CoinJoin`s
+/// included, up to the covered day, which ends at both the grouping and
+/// the day rollups.
+fn check_rollups(main: &Env, state: ClustersState, group: &[u32]) {
+    let days = block_days(main);
+    let links = LinksDb::open(main).unwrap();
+    let rollups = RollupsDb::open(main).unwrap();
+    let clusters = ClustersDb::open(main).unwrap();
+    let rtxn = main.read_txn().unwrap();
+
+    let Some(mark) = rollups.mark(&rtxn).unwrap() else {
+        // No day is counted yet: every bucket is empty and partial.
+        assert_eq!(state.covered, None);
+        let bucket = clusters
+            .bucket(&rtxn, Level::Year, days[0])
+            .unwrap()
+            .unwrap();
+        assert!(bucket.rows.is_empty() && !bucket.complete);
+        return;
+    };
+    let last = mark.height.min(state.through);
+    let covered = Day(days[last.0 as usize + 1].0 - 1);
+    assert_eq!(state.covered, Some(covered));
+    assert!(covered <= mark.day || days.iter().all(|&day| day <= mark.day || day > covered));
+
+    let mut want: BTreeMap<(Day, u32), DayRollupValue> = BTreeMap::new();
+    for (height, &day) in (0..=state.through.0).zip(&days) {
+        if day > covered {
+            break;
+        }
+        for (key, value) in links.block(&rtxn, Height(height)).unwrap() {
+            let side = |entries: &[codec::records::links::LinksEntry]| {
+                entries
+                    .iter()
+                    .map(|entry| group[entry.addr_id.0 as usize])
+                    .collect::<BTreeSet<u32>>()
+            };
+            if key.tx_index.0 != 0 {
+                for id in side(&value.inputs) {
+                    want.entry((day, id)).or_default().as_input += 1;
+                }
+            }
+            for id in side(&value.outputs) {
+                want.entry((day, id)).or_default().as_output += 1;
+            }
+        }
+    }
+
+    let first = days[0];
+    for level in [Level::Day, Level::Week, Level::Month, Level::Year] {
+        let mut day = level.start(first);
+        while day.0 <= covered.0 + 40 {
+            let bucket = clusters.bucket(&rtxn, level, day).unwrap().unwrap();
+            let mut sums: BTreeMap<u32, DayRollupValue> = BTreeMap::new();
+            for (&(_, id), value) in want.range((bucket.start, 0)..(bucket.next, 0)) {
+                let sum = sums.entry(id).or_default();
+                sum.as_input += value.as_input;
+                sum.as_output += value.as_output;
+            }
+            let sums: Vec<_> = sums.into_iter().map(|(id, v)| (ClusterId(id), v)).collect();
+            assert_eq!(bucket.rows, sums, "{level:?} from day {}", bucket.start.0);
+            assert_eq!(bucket.complete, bucket.next.0 - 1 <= covered.0);
+            day = bucket.next;
+        }
+    }
+    assert!(
+        want.keys()
+            .any(|&(_, id)| group.iter().filter(|&&g| g == id).count() > 1)
+    );
 }
 
 fn state(main: &Env) -> Option<ClustersState> {
@@ -327,9 +427,14 @@ fn too_little_memory_is_refused_before_anything_changes() {
     };
 
     sync(&main, &utxo, &blocks, 50);
-    let (_, addresses) = expected(&main, Height(219 - UNDO_BLOCKS - 1));
-    let needed = u64::from(addresses) * BYTES_PER_ADDRESS;
+    let through = 219 - UNDO_BLOCKS - 1;
+    let (_, addresses) = expected(&main, Height(through));
     let before = all_rows(&main);
+    let Err(ClusterError::TooLittleMemory { needed, .. }) = regroup(&main, 0) else {
+        panic!("not refused");
+    };
+    // At least the union-find and member pairs, and the day of each block.
+    assert!(needed >= u64::from(addresses) * BYTES_PER_ADDRESS + u64::from(through + 2) * 4);
     let error = regroup(&main, needed - 1).unwrap_err();
     assert!(
         matches!(
@@ -358,11 +463,15 @@ fn a_grouping_stopped_part_way_leaves_the_old_one_readable() {
 
     // The rows a grouping that stopped after its first commits left.
     let clusters = ClustersDb::open(&main).unwrap();
-    let reads = |main: &Env| -> Vec<_> {
+    let reads = |main: &Env| -> (Vec<_>, _) {
         let rtxn = main.read_txn().unwrap();
-        (0..200)
+        let years = clusters
+            .bucket(&rtxn, Level::Year, old.covered.unwrap())
+            .unwrap();
+        let groups = (0..200)
             .map(|id| clusters.cluster_of(&rtxn, AddrId(id)).unwrap())
-            .collect()
+            .collect();
+        (groups, years)
     };
     let before = reads(&main);
     let mut wtxn = main.write_txn().unwrap();
@@ -372,6 +481,16 @@ fn a_grouping_stopped_part_way_leaves_the_old_one_readable() {
             addr_id: AddrId(id),
         };
         clusters.put_addr(&mut wtxn, &key, ClusterId(0)).unwrap();
+        let day = ClusterDayKey {
+            generation: old.generation ^ 1,
+            day: old.covered.unwrap(),
+            cluster: ClusterId(id),
+        };
+        let value = DayRollupValue {
+            as_input: 9,
+            as_output: 9,
+        };
+        clusters.put_day(&mut wtxn, &day, &value).unwrap();
     }
     wtxn.commit().unwrap();
     assert_eq!(reads(&main), before, "the old grouping reads the same");
@@ -392,44 +511,53 @@ fn the_same_chain_gives_the_same_bytes() {
         regroup(&main, LIMIT).unwrap();
         all_rows(&main)
             .into_iter()
-            .filter(|(name, _)| ["addr_clusters", "cluster_members"].contains(name))
+            .filter(|(name, _)| {
+                ["addr_clusters", "cluster_members", "cluster_day_rollups"].contains(name)
+            })
             .collect::<Vec<_>>()
     };
     let one = tables(7);
-    assert_eq!(one.len(), 2);
+    assert_eq!(one.len(), 3);
     assert!(one.iter().all(|(_, rows)| !rows.is_empty()));
     assert_eq!(one, tables(1_000));
 }
 
-#[test]
-fn a_likely_coinjoin_joins_nothing_and_is_counted() {
+/// A chain where ten addresses get three coins each, then one transaction
+/// spends the coins `coins` lists (owner, which of its coins) into `equal`
+/// outputs of one amount and as many of others, five other addresses of
+/// one owner spend together, and the third coins of owners 0 and 1 are
+/// spent together.
+fn candidate_chain(coins: &[(u32, u32)], equal: u8, others: u8) -> Vec<Block> {
     let mut blocks = Vec::new();
     let first = coinbase(0);
     blocks.push(block(vec![first.clone()]));
 
-    // Ten addresses with two coins each, of different amounts.
     let owners: Vec<ScriptBuf> = (0..10_u8).map(|i| script(&[b'p', i])).collect();
     let fund = tx_paying(
         &[outpoint(&first, 1)],
-        (0..20_u64)
+        (0..30_u64)
             .map(|i| (owners[usize::try_from(i % 10).unwrap()].clone(), 1_000 + i))
             .collect(),
     );
-    let coin = |owner: u32, second: bool| outpoint(&fund, owner + if second { 10 } else { 0 });
-    // Five strangers pay five equal amounts: a likely CoinJoin.
-    let coinjoin = tx_paying(
-        &(0..5).map(|i| coin(i, false)).collect::<Vec<_>>(),
-        (0..5_u8).map(|i| (script(&[b'q', i]), 777)).collect(),
+    let coin = |owner: u32, which: u32| outpoint(&fund, owner + 10 * which);
+    let candidate = tx_paying(
+        &coins
+            .iter()
+            .map(|&(owner, which)| coin(owner, which))
+            .collect::<Vec<_>>(),
+        (0..equal)
+            .map(|i| (script(&[b'q', i]), 777))
+            .chain((0..others).map(|i| (script(&[b'o', i]), 900 + u64::from(i))))
+            .collect(),
     );
-    // Five addresses of one owner pay different amounts.
     let spend = tx_paying(
-        &(5..10).map(|i| coin(i, false)).collect::<Vec<_>>(),
+        &(5..10).map(|i| coin(i, 0)).collect::<Vec<_>>(),
         (0..5_u64).map(|i| (script(b"r"), 100 + i)).collect(),
     );
-    let pair = tx(&[coin(0, true), coin(1, true)], vec![script(b"s")]);
+    let pair = tx(&[coin(0, 2), coin(1, 2)], vec![script(b"s")]);
     for (height, txs) in [
         (1, vec![fund.clone()]),
-        (2, vec![coinjoin]),
+        (2, vec![candidate]),
         (3, vec![spend]),
         (4, vec![pair]),
     ] {
@@ -437,27 +565,159 @@ fn a_likely_coinjoin_joins_nothing_and_is_counted() {
         all.extend(txs);
         blocks.push(block(all));
     }
-    for height in 5..110 {
+    for height in 5..260 {
         blocks.push(block(vec![coinbase(height)]));
     }
     for (height, block) in (0..).zip(&mut blocks) {
         block.header.time = 1_231_006_505 + height * 600;
     }
+    blocks
+}
 
+/// Coins spent (owner, which), equal outputs, other outputs, transactions
+/// skipped, addresses grouped.
+type Case = (&'static [(u32, u32)], u8, u8, u64, usize);
+
+#[test]
+fn a_likely_coinjoin_joins_nothing_and_is_counted() {
+    // (coins spent, equal outputs, other outputs, skipped, grouped addresses)
+    let cases: [Case; 5] = [
+        (&[(0, 0), (1, 0), (2, 0), (3, 0), (4, 0)], 5, 0, 1, 7),
+        // Six coins of five addresses.
+        (
+            &[(0, 0), (1, 0), (2, 0), (3, 0), (4, 0), (0, 1)],
+            5,
+            0,
+            1,
+            7,
+        ),
+        // Five coins of four addresses.
+        (&[(0, 0), (1, 0), (2, 0), (3, 0), (0, 1)], 5, 0, 0, 9),
+        (&[(0, 0), (1, 0), (2, 0), (3, 0)], 5, 0, 0, 9),
+        // Five addresses, four equal outputs.
+        (&[(0, 0), (1, 0), (2, 0), (3, 0), (4, 0)], 4, 1, 0, 10),
+    ];
+    for (spent, equal, others, want_skipped, grouped) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let (main, utxo) = open(dir.path());
+        sync(&main, &utxo, &candidate_chain(spent, equal, others), 50);
+        let Regrouped::New(state, skipped) = regroup(&main, LIMIT).unwrap() else {
+            panic!("no grouping");
+        };
+        let case = format!("{} coins, {equal} equal outputs", spent.len());
+        assert_eq!(skipped, want_skipped, "{case}");
+        check(&main, state);
+
+        // Two groups: the five addresses of one owner, and the pair, alone
+        // when the candidate was left out, else with the candidate's.
+        let clusters = ClustersDb::open(&main).unwrap();
+        let rtxn = main.read_txn().unwrap();
+        let members = clusters.members(&rtxn).unwrap();
+        let groups: BTreeSet<ClusterId> = members.iter().map(|(cluster, _)| *cluster).collect();
+        assert_eq!((members.len(), groups.len()), (grouped, 2), "{case}");
+    }
+}
+
+#[test]
+fn a_grouping_made_with_another_filter_is_made_again() {
     let dir = tempfile::tempdir().unwrap();
     let (main, utxo) = open(dir.path());
-    sync(&main, &utxo, &blocks, 50);
-    let Regrouped::New(state, skipped) = regroup(&main, LIMIT).unwrap() else {
+    sync(&main, &utxo, &chain(200, 9), 50);
+    let Regrouped::New(made, _) = regroup(&main, LIMIT).unwrap() else {
         panic!("no grouping");
     };
-    assert_eq!(skipped, 1);
-    check(&main, state);
 
-    // Two groups: the five addresses of one owner, and the pair. Without
-    // the filter the pair would have joined the five strangers.
     let clusters = ClustersDb::open(&main).unwrap();
+    let mut wtxn = main.write_txn().unwrap();
+    let older = ClustersState { filter: 0, ..made };
+    clusters.set_state(&mut wtxn, &older).unwrap();
+    wtxn.commit().unwrap();
+
+    let Regrouped::New(again, _) = regroup(&main, LIMIT).unwrap() else {
+        panic!("not made again");
+    };
+    assert_eq!(
+        (again.filter, again.through),
+        (FILTER_VERSION, made.through)
+    );
+    check(&main, again);
+    assert_eq!(regroup(&main, LIMIT).unwrap(), Regrouped::Unchanged(again));
+}
+
+#[test]
+fn a_group_that_gets_a_smaller_id_takes_its_rollups_along() {
+    let mut blocks = candidate_chain(&[(5, 1), (6, 1)], 1, 1);
+    let dir = tempfile::tempdir().unwrap();
+    let (main, utxo) = open(dir.path());
+    sync(&main, &utxo, &blocks[..110], 50);
+    let Regrouped::New(first, _) = regroup(&main, LIMIT).unwrap() else {
+        panic!("no grouping");
+    };
+    check(&main, first);
+    let clusters = ClustersDb::open(&main).unwrap();
+    let root_of = |main: &Env, id: AddrId| {
+        let rtxn = main.read_txn().unwrap();
+        clusters.cluster_of(&rtxn, id).unwrap().unwrap().cluster
+    };
+    // Owner 5's addresses are grouped. Find its id from the members.
     let rtxn = main.read_txn().unwrap();
-    let members = clusters.members(&rtxn).unwrap();
-    let groups: BTreeSet<ClusterId> = members.iter().map(|(cluster, _)| *cluster).collect();
-    assert_eq!((members.len(), groups.len()), (7, 2));
+    let before: BTreeSet<ClusterId> = clusters
+        .members(&rtxn)
+        .unwrap()
+        .iter()
+        .map(|(cluster, _)| *cluster)
+        .collect();
+    drop(rtxn);
+
+    // A late transaction joins owner 2, an older address, to owner 6.
+    let fund = &blocks[1].txdata[1];
+    let late = tx(
+        &[outpoint(fund, 2 + 20), outpoint(fund, 6 + 20)],
+        vec![script(b"t")],
+    );
+    let late_block = block(vec![coinbase(500), late]);
+    blocks.insert(110, late_block);
+    for (height, block) in (0..).zip(&mut blocks) {
+        block.header.time = 1_231_006_505 + height * 600;
+    }
+    sync(&main, &utxo, &blocks, 50);
+    let Regrouped::New(second, _) = regroup(&main, LIMIT).unwrap() else {
+        panic!("no new grouping");
+    };
+    check(&main, second);
+    let rtxn = main.read_txn().unwrap();
+    let after: BTreeSet<ClusterId> = clusters
+        .members(&rtxn)
+        .unwrap()
+        .iter()
+        .map(|(cluster, _)| *cluster)
+        .collect();
+    drop(rtxn);
+    // The group of owners 5 and 6 now has owner 2's smaller id.
+    let moved: Vec<_> = before.difference(&after).collect();
+    assert_eq!(moved.len(), 1, "{before:?} {after:?}");
+    let smaller = root_of(&main, AddrId(moved[0].0));
+    assert!(smaller < *moved[0]);
+}
+
+#[test]
+fn a_day_longer_than_one_read_is_counted_whole() {
+    // 1,100 blocks on one day, more than one read transaction holds, then
+    // a second day.
+    let mut blocks = chain(1_250, 10);
+    for (height, block) in (0..).zip(&mut blocks) {
+        block.header.time = if height < 1_100 {
+            1_231_027_200
+        } else {
+            1_231_027_200 + 86_400 + height
+        };
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (main, utxo) = open(dir.path());
+    sync(&main, &utxo, &blocks, 500);
+    let Regrouped::New(state, _) = regroup(&main, LIMIT).unwrap() else {
+        panic!("no grouping");
+    };
+    assert_eq!(state.covered, Some(Day(1_231_027_200 / 86_400)));
+    check(&main, state);
 }
