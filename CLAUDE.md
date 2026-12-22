@@ -53,7 +53,7 @@ document in the same change.
   `phase-1` and `main` is v3.
   The day rollups (#23, daily counts per address, no amounts) are built on
   `m3` as well, and reviewed. Weeks, months and years (#24, summed on
-  request, nothing stored) are built there too, and under review.
+  request, nothing stored) are built there too, and reviewed.
 - Parsing is parallel (#14) and the tip is followed (#16). The first 10,000
   mainnet blocks were indexed and checked against the real chain. Next is the
   sync to height 100,000 (#17). Decided on 2026-12-22: 100,000 blocks are

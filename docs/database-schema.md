@@ -353,8 +353,8 @@ rough guess about 100 GB on the full chain.
 
 ## Weeks, months and years (issue #24)
 
-Status: built on branch `m3` and under review by the Tech Priest, so details
-may still change. Counts only, no amounts. The version stays 4.
+Status: built on branch `m3` and reviewed. Counts only, no amounts. The
+version stays 4.
 
 The coarser levels are not stored. They are summed from `day_rollups` when
 they are asked for (`RollupsDb::bucket` in `crates/index/src/rollups.rs`),
@@ -409,7 +409,7 @@ so there is no new table, no new key, and nothing to rebuild or roll back.
   a key in `metadata`, and no change to the tables above, so the version
   stays 4. See "day_rollups".
 - 2026-12-22: weeks, months and years (#24), summed from `day_rollups` on
-  request and not stored, built on branch `m3` and under review. No change
+  request and not stored, built on branch `m3` and reviewed. No change
   to the tables, so the version stays 4. See "Weeks, months and years".
 
 ## Scope

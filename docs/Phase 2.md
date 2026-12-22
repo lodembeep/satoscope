@@ -175,8 +175,7 @@ rollback never reaches a day that is written.
 sums the days of a bucket when asked, and says whether the bucket is
 complete (`bucket_is_complete`). Weeks start on Monday and a bucket is named
 by its first day. The rules, the overflow error and the limit are in
-`docs/database-schema.md`, section "Weeks, months and years". Built, and under
-review.
+`docs/database-schema.md`, section "Weeks, months and years". Built, and reviewed.
 
 ## 5. Checkpoints and resume
 
