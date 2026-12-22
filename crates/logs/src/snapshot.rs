@@ -14,8 +14,9 @@ use codec::records::rollups::{Day, RollupMark};
 
 use crate::LogError;
 use crate::frames::{
-    BlockRecord, CHUNK_ROWS, Coins, DAY_HEADER_LEN, DayHeader, DayKind, DayRecord, LIST_HEAD_LEN,
-    LinksHeader, List, Marks, RECORD_LEN, Section, checksum, decode_coins, links_header_len,
+    BlockRecord, CHUNK_ROWS, Coins, DAY_HEADER_LEN, DayHeader, DayKind, DayLinks, DayRecord,
+    LIST_HEAD_LEN, LinksHeader, List, Marks, RECORD_LEN, Section, checksum, decode_coins,
+    links_header_len,
 };
 use crate::segments::Segments;
 
@@ -471,10 +472,17 @@ impl Snapshot {
             if header.day != record.day {
                 return Err(damaged("a day without its last frame"));
             }
-            let body = self.day_body(offset, &header)?;
             match header.kind {
-                DayKind::Rows => record.rows.extend(header.rows(&body).map_err(damaged)?),
-                DayKind::Miners => record.miners.extend(header.miners(&body).map_err(damaged)?),
+                DayKind::Rows => {
+                    let body = self.day_body(offset, &header)?;
+                    record.rows.extend(header.rows(&body).map_err(damaged)?);
+                }
+                DayKind::Miners => {
+                    let body = self.day_body(offset, &header)?;
+                    record.miners.extend(header.miners(&body).map_err(damaged)?);
+                }
+                // Read by [`Snapshot::day_links`], a part at a time.
+                DayKind::Edges | DayKind::Big => {}
             }
             if header.last {
                 return Ok(record);
@@ -482,6 +490,49 @@ impl Snapshot {
             offset += DAY_HEADER_LEN as u64 + header.body_len();
             header = self.day_header(offset)?;
         }
+    }
+
+    /// The links between addresses written for `day`, a part at a time,
+    /// none if the day is not written. Each part is an error if it cannot be
+    /// read or is damaged, or after a reorg, and then it is the last.
+    pub fn day_links(&self, day: Day) -> impl Iterator<Item = Result<DayLinks, LogError>> + '_ {
+        let mut next = self
+            .day_index
+            .binary_search_by_key(&day, |at| at.day)
+            .ok()
+            .map(|index| self.day_index[index].offset);
+
+        std::iter::from_fn(move || {
+            loop {
+                let offset = next.take()?;
+                let part = self.read(|| {
+                    let header = self.day_header(offset)?;
+                    let damaged = |what| LogError::damaged(DAYS, offset, what);
+                    if header.day != day {
+                        return Err(damaged("a day without its last frame"));
+                    }
+                    let after = offset + DAY_HEADER_LEN as u64 + header.body_len();
+                    let after = (!header.last).then_some(after);
+                    let links = match header.kind {
+                        DayKind::Edges | DayKind::Big => {
+                            let body = self.day_body(offset, &header)?;
+                            Some(header.links(&body).map_err(damaged)?)
+                        }
+                        DayKind::Rows | DayKind::Miners => None,
+                    };
+                    Ok((links, after))
+                });
+                match part {
+                    Ok((links, after)) => {
+                        next = after;
+                        if let Some(links) = links {
+                            return Some(Ok(links));
+                        }
+                    }
+                    Err(error) => return Some(Err(error)),
+                }
+            }
+        })
     }
 
     /// Whether a day lists the address as a miner.

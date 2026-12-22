@@ -37,7 +37,7 @@ mod store;
 #[cfg(test)]
 mod tests;
 
-pub use frames::{BlockRecord, Coins, DayRecord, Section};
+pub use frames::{BlockRecord, Coins, DayLinks, DayRecord, Section};
 pub use snapshot::Snapshot;
 pub use store::{Block, Commit, Committed, Logs};
 

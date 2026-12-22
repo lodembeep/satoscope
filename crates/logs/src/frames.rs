@@ -5,7 +5,7 @@
 //! well, so that bytes read from the wrong place do not pass.
 
 use codec::checksum::crc32c;
-use codec::primitives::{AddrId, Height};
+use codec::primitives::{AddrId, Height, TxIndex};
 use codec::records::links::LinksValue;
 use codec::records::rollups::{Day, DayRollupValue};
 use codec::records::utxo::{UtxoKey, UtxoValue};
@@ -291,6 +291,56 @@ pub(crate) enum DayKind {
 
     /// The miners.
     Miners = 2,
+
+    /// Links between addresses, a part of the day's.
+    Edges = 3,
+
+    /// The transactions with too many links to count.
+    Big = 4,
+}
+
+/// Bytes of a link: from, to, count.
+const EDGE_LEN: usize = 12;
+
+/// Bytes of a big transaction: height, tx.
+const BIG_LEN: usize = 8;
+
+/// A part of the links between addresses of a day. A day has any number of
+/// them, so that none has to be held whole.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DayLinks {
+    /// Links as (from, to, the day's transactions that made it), by (from,
+    /// to). Each part goes on where the one before stopped.
+    Edges(Vec<(AddrId, AddrId, u32)>),
+
+    /// Transactions with too many links to count, as (height, tx). Their
+    /// links are worked out from their rows.
+    Big(Vec<(Height, TxIndex)>),
+}
+
+/// The frame of a part of a day's links, never the day's last.
+pub(crate) fn encode_day_links(day: Day, last_height: Height, links: &DayLinks) -> Option<Vec<u8>> {
+    let (kind, body) = match links {
+        DayLinks::Edges(edges) => {
+            let mut body = Vec::with_capacity(edges.len() * EDGE_LEN);
+            for &(from, to, count) in edges {
+                body.extend_from_slice(&from.encode());
+                body.extend_from_slice(&to.encode());
+                body.extend_from_slice(&count.to_be_bytes());
+            }
+            (DayKind::Edges, body)
+        }
+        DayLinks::Big(big) => {
+            let mut body = Vec::with_capacity(big.len() * BIG_LEN);
+            for &(height, tx) in big {
+                body.extend_from_slice(&height.encode());
+                body.extend_from_slice(&tx.0.to_be_bytes());
+            }
+            (DayKind::Big, body)
+        }
+    };
+
+    day_frame(day, last_height, kind, false, &body)
 }
 
 /// The fixed start of a frame of `days`.
@@ -320,6 +370,8 @@ impl DayHeader {
             kind: match kind {
                 1 => DayKind::Rows,
                 2 => DayKind::Miners,
+                3 => DayKind::Edges,
+                4 => DayKind::Big,
                 _ => return Err("a frame of an unknown kind"),
             },
             last: last != 0,
@@ -351,6 +403,49 @@ impl DayHeader {
                 ))
             })
             .collect()
+    }
+
+    /// The links of a frame of either kind.
+    pub(crate) fn links(&self, bytes: &[u8]) -> Result<DayLinks, &'static str> {
+        let word = |bytes: &[u8]| {
+            let mut word = [0; 4];
+            word.copy_from_slice(bytes);
+            u32::from_be_bytes(word)
+        };
+        let body = self.body(bytes)?;
+
+        match self.kind {
+            DayKind::Edges => {
+                let (edges, rest) = body.as_chunks::<EDGE_LEN>();
+                if !rest.is_empty() {
+                    return Err("half a link");
+                }
+                Ok(DayLinks::Edges(
+                    edges
+                        .iter()
+                        .map(|edge| {
+                            (
+                                AddrId(word(&edge[..4])),
+                                AddrId(word(&edge[4..8])),
+                                word(&edge[8..]),
+                            )
+                        })
+                        .collect(),
+                ))
+            }
+            DayKind::Big => {
+                let (big, rest) = body.as_chunks::<BIG_LEN>();
+                if !rest.is_empty() {
+                    return Err("half a big transaction");
+                }
+                Ok(DayLinks::Big(
+                    big.iter()
+                        .map(|tx| (Height(word(&tx[..4])), TxIndex(word(&tx[4..]))))
+                        .collect(),
+                ))
+            }
+            DayKind::Rows | DayKind::Miners => Err("not a frame of links"),
+        }
     }
 
     pub(crate) fn miners(&self, bytes: &[u8]) -> Result<Vec<AddrId>, &'static str> {

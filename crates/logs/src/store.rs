@@ -14,7 +14,8 @@ use codec::records::undo::UNDO_BLOCKS;
 use codec::records::utxo::{UtxoKey, UtxoValue};
 
 use crate::frames::{
-    BlockRecord, DayRecord, List, Marks, Section, checksum, encode_coins, encode_day, encode_links,
+    BlockRecord, DayLinks, DayRecord, List, Marks, Section, checksum, encode_coins, encode_day,
+    encode_day_links, encode_links,
 };
 use crate::segments::Unsynced;
 use crate::snapshot::{
@@ -294,6 +295,21 @@ impl Logs {
     /// the one before, if it is too close to the tip, or if rows or miners
     /// are not in `addr_id` order, and an error if the write fails.
     pub fn append_day(&mut self, record: &DayRecord) -> Result<(), LogError> {
+        self.append_day_with_links(record, [])
+    }
+
+    /// The same, with the day's links between addresses, a part at a time,
+    /// each written before the next is asked for.
+    ///
+    /// # Errors
+    ///
+    /// As [`Logs::append_day`], and the error of a part that is one. The day
+    /// is then not there.
+    pub fn append_day_with_links(
+        &mut self,
+        record: &DayRecord,
+        links: impl IntoIterator<Item = Result<DayLinks, LogError>>,
+    ) -> Result<(), LogError> {
         let head = &mut self.head;
         if head
             .day_index
@@ -313,9 +329,18 @@ impl Logs {
         }
 
         let bytes = encode_day(record).ok_or(LogError::Full("rows in one day"))?;
+        // The day is there once `days_len` is past it: until then what is
+        // written here is cut off like any unfinished write.
         let offset = head.marks.days_len;
-        head.days.write_all_at(&bytes, offset)?;
-        head.marks.days_len += bytes.len() as u64;
+        let mut end = offset;
+        for part in links {
+            let part = encode_day_links(record.day, record.last_height, &part?)
+                .ok_or(LogError::Full("links in one part of a day"))?;
+            head.days.write_all_at(&part, end)?;
+            end += part.len() as u64;
+        }
+        head.days.write_all_at(&bytes, end)?;
+        head.marks.days_len = end + bytes.len() as u64;
         Arc::make_mut(&mut head.day_index).push(DayAt {
             day: record.day,
             last_height: record.last_height,

@@ -45,6 +45,7 @@
 //!   keeps after blocks are freed. Once `ingest` obeys the queues, the peak
 //!   is to be measured at the smallest limit, and what is over reserved.
 
+use codec::records::edges::MAX_EDGE_PAIRS;
 use coins::{BalancesOnDisk, CoinStore, CoinsOnDisk};
 use sorted::{AddrDict, History, Options, Store};
 
@@ -68,6 +69,17 @@ const BLOCK_CHANGES: u64 = 4_000_000 / 36;
 /// follows, in the list of blocks it lacks and, with several peers, in the
 /// download's own, and the 4 bytes of its `bits`.
 const HEADER_BYTES: u64 = 3 * 32 + 4;
+
+/// Bytes a link takes while a slice of a day's links is counted and
+/// written.
+pub const LINK_BYTES: u64 = 96;
+
+/// The least slice of a day's links: as many as the largest transaction
+/// that is counted can make.
+pub const DAY_SLICE_MIN: u64 = MAX_EDGE_PAIRS as u64 * LINK_BYTES;
+
+/// The most of the limit a slice of a day's links takes: a fiftieth.
+const DAY_SLICE_PART: u64 = 50;
 
 /// The least the sync's buffers can be: a largest block in each place. Six
 /// decoded (the next download, a helper's copy of it, the chunk being read,
@@ -171,8 +183,11 @@ pub struct Shares {
     pub queues: Queues,
     /// The layers of the newest blocks.
     pub layers: u64,
-    /// The day index and miners of the logs.
+    /// The day index and miners of the logs, and the open day.
     pub logs: u64,
+    /// One slice of a day's links while the day is written
+    /// (`Days::set_slice_bytes`).
+    pub day_slice: u64,
     /// Old files that readers' views hold: the views cap, a third each for
     /// coins, history and addresses (`set_views_bytes`).
     pub readers: u64,
@@ -221,6 +236,7 @@ pub fn split(limit: u64, sizes: &Sizes) -> Result<Shares, TooLittle> {
         sync,
         sizes.layers,
         sizes.logs,
+        DAY_SLICE_MIN,
         coins,
         history,
         addresses,
@@ -233,7 +249,10 @@ pub fn split(limit: u64, sizes: &Sizes) -> Result<Shares, TooLittle> {
         .ok_or(TooLittle { limit, needed })?;
 
     let readers = (limit / READERS_PART).min(rest);
-    let pool = rest - readers;
+    let day_more = (limit / DAY_SLICE_PART)
+        .saturating_sub(DAY_SLICE_MIN)
+        .min(rest - readers);
+    let pool = rest - readers - day_more;
     let [for_blocks, ..] = weighted(pool, WEIGHTS);
     let queues = Queues::of(for_blocks.min(CEILING.total()));
     let [_, others @ ..] = WEIGHTS;
@@ -254,6 +273,7 @@ pub fn split(limit: u64, sizes: &Sizes) -> Result<Shares, TooLittle> {
         queues,
         layers: sizes.layers,
         logs: sizes.logs,
+        day_slice: DAY_SLICE_MIN + day_more,
         readers,
         coins: coins + coin_tables + coin_buffers,
         history,
@@ -335,6 +355,7 @@ mod tests {
             shares.sync,
             shares.layers,
             shares.logs,
+            shares.day_slice,
             shares.readers,
             shares.coins,
             shares.history,
@@ -385,6 +406,8 @@ mod tests {
                 // Only rounding is left over.
                 assert!(u128::from(limit) - total(&shares) < 16);
                 assert!(shares.readers <= limit / READERS_PART);
+                assert!(shares.day_slice >= DAY_SLICE_MIN);
+                assert!(shares.day_slice <= DAY_SLICE_MIN.max(limit / DAY_SLICE_PART));
                 assert_eq!(
                     shares.sync,
                     SYNC_FLOOR + HEADER_BYTES * sizes.chain_blocks + shares.queues.total()
