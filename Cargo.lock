@@ -216,6 +216,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "coins"
+version = "0.0.0"
+dependencies = [
+ "codec",
+ "proptest",
+ "sorted",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
 name = "console"
 version = "0.16.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
