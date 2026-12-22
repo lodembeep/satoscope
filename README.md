@@ -56,6 +56,15 @@ cargo run --release -p ingest --example index_chain -- seeds 128 ./satoscope-db 
 Without it, the address cache takes about 1.2 GB. A target under 10 GB, or
 over the machine's memory, is refused with a message.
 
+The eighth argument is how many transactions are saved at once, `200000`
+by default. Indexing stops during a save, so it sets how long the pauses
+are and how much a crash can lose. To save every 400,000 transactions,
+with 42 GB of memory:
+
+```
+cargo run --release -p ingest --example index_chain -- seeds 128 ./satoscope-db ./satoscope-utxo-db bitcoin 100000 42 400000
+```
+
 On a terminal, a line under the blocks bar says what the writer is doing,
 such as `Indexing block 43,125/100,000 (43.13%): 1,240/2,105 txs` or
 `Saving the blocks up to 43,125/100,000 (43.13%)...`, so that you can tell
@@ -111,6 +120,7 @@ In this order, all optional:
 | 5 | network (`bitcoin` for mainnet) | `bitcoin` |
 | 6 | last height to index | none, follow the tip |
 | 7 | memory target in GB, sizes the address cache | none, about 1.2 GB of cache |
+| 8 | transactions per save | `200000` |
 
 To pass one, pass the ones before it: with `seeds`, the window is not used,
 but it still has to be there for the later arguments to take their place.

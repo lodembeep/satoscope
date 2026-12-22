@@ -106,6 +106,12 @@ document in the same change.
     `sync.rs` and `crates/ingest/examples/index_chain.rs`),
   - the time of each save on the commit line.
 
+  From the save size, after the person asked on 2026-12-22 to try more than
+  200,000 transactions per save (making it an argument was the
+  coordinator's choice, and it passed review):
+  - the transactions per save as the eighth argument of `index_chain`,
+    default 200,000 (`crates/ingest/examples/index_chain.rs`).
+
   From the restart speed-up, approved on 2026-12-22:
   - asking peers only for the headers after the last indexed block when
     `follow` starts, instead of from the genesis

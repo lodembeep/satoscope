@@ -460,23 +460,25 @@ again resumes. `crates/index/examples/dump_blocks.rs` and `dump_links.rs`
 print the `blocks` and `links` rows. The commands, and how to run a test
 sync on mainnet, are in `README.md`.
 
-**Commit size.** `index_chain` commits every 50,000 transactions
-(`BATCH_TXS` in `crates/ingest/examples/index_chain.rs`), or when it stops.
-It was 200,000 before. The 50,000 is a trial, chosen for shorter saves and
-not for speed: indexing stops during a save, so a smaller batch means
-shorter pauses, and a crash loses at most one batch of work instead of a
-bigger one. Smaller batches also mean more writing in total, since fewer
-changes share a database page and fewer coins are created and spent within
-one batch, so the total speed may be lower. Nothing has been measured yet.
-A fresh sync that is killed before its first commit starts over from block
-0. Every block has at least its coinbase transaction, so the first commit
-comes at most about 50,000 blocks in. Early blocks hold little else, so it
-is probably not much sooner.
+**Commit size.** `index_chain` commits every 200,000 transactions by
+default (`BATCH_TXS` in `crates/ingest/examples/index_chain.rs`), or when it
+stops. It is the optional eighth argument, so that save sizes can be
+compared without a rebuild. It prints `Saving every <n> transactions.` at
+the start, and 0 is refused. Indexing stops during a save, so a bigger batch
+means fewer and longer pauses, and a crash loses at most one batch of work.
+A smaller batch is not necessarily faster: in a trial on mainnet at 50,000,
+each save still took 8 to 10 seconds, for only 21 to 28 blocks, so the saves
+cost more in all. No size above 200,000 has been measured yet, so none is
+recommended. A fresh sync that is killed before its first commit starts over
+from block 0. Every block has at least its coinbase transaction, so with
+the default the first commit comes at most about 200,000 blocks in, and in
+practice much sooner since later blocks hold many transactions.
 
 **Arguments of `index_chain`,** in order, each optional: peer address
 (`seeds`) or one address for debugging, window (`16`), main db directory
 (`./satoscope-db`), UTXO db directory (`./satoscope-utxo-db`), network
-(`bitcoin`), last height (none) and memory in GB (none). A later argument
+(`bitcoin`), last height (none), memory in GB (none) and transactions per
+save (`200000`). A later argument
 needs the ones before it. The last height maps to `Config::last_height`
 (section 6). The memory maps to `Config::memory` and sizes the address cache
 (section 3). It prints one line at the start: `Memory: <n> GB in all, as a
@@ -638,8 +640,7 @@ On mainnet, the kill test (#18) ran a sync to last height 100000, killed
 several times and restarted each time. It matched an uninterrupted run
 exactly: 100,001 `blocks` rows and 216,577 `links` rows. For that test the
 commit size was lowered to 1,000 transactions, so that a kill could land
-after a commit, and it was back to 200,000 afterwards (now 50,000, see
-"Commit size" in section 7).
+after a commit (see "Commit size" in section 7 for the usual size).
 
 `crates/ingest/tests/header_sync.rs` also checks that a chain that leaves
 ours is reported as a fork.
