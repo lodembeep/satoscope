@@ -1,0 +1,291 @@
+//! The days and miner tags of random chains, through reorgs, saves and
+//! crashes, against what the chains should give.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+use bitcoin::Block;
+use codec::primitives::{AddrId, Height};
+use codec::records::links::{LinksEntry, LinksValue};
+use engine::days::{Day, Days, Level, bucket};
+use logs::{Logs, Snapshot};
+use testkit::chain::{Expected, Step, generate};
+
+/// Appends block `height` of the chain and lets the days follow.
+fn append(logs: &mut Logs, days: &mut Days, expected: &Expected, height: usize) {
+    let block = &expected.blocks[height];
+    let first = block.first_addr_id as usize;
+    let next = expected
+        .blocks
+        .get(height + 1)
+        .map_or(expected.addresses.len(), |next| next.first_addr_id as usize);
+    logs.append(logs::Block {
+        hash: block.hash,
+        header_time: block.header_time,
+        bits: 0x207f_ffff,
+        links: &block.links,
+        new_addresses: &expected.addresses[first..next],
+        created: &[],
+        spent: &[],
+    })
+    .unwrap();
+    days.follow(logs).unwrap();
+}
+
+fn save(logs: &mut Logs) {
+    let commit = logs.start_commit().unwrap();
+    let done = commit.run(&[]).unwrap();
+    logs.finish_commit(done).unwrap();
+}
+
+/// The logs as after a crash: what was not saved is gone.
+fn reopen(dir: &Path, logs: Logs) -> (Logs, Days) {
+    drop(logs);
+    let logs = Logs::open(dir).unwrap();
+    let days = Days::new(&logs);
+
+    (logs, days)
+}
+
+/// Panics unless the days written are those the chain has closed, with its
+/// counts and miners.
+fn check(logs: &Snapshot, expected: &Expected) {
+    let closed = expected.closed();
+    assert_eq!(logs.rollup_mark().map(|mark| mark.height.0), closed);
+
+    let mut rows = BTreeMap::new();
+    for record in logs.days(Day(0)..Day(u32::MAX)) {
+        let record = record.unwrap();
+        for (addr_id, row) in record.rows {
+            let counts = (row.as_input, row.as_output);
+            assert_eq!(rows.insert((record.day.0, addr_id.0), counts), None);
+        }
+    }
+    assert_eq!(
+        rows,
+        closed.map_or_else(BTreeMap::new, |h| expected.rollups(h))
+    );
+
+    let addresses = u32::try_from(expected.addresses.len()).unwrap();
+    let miners: BTreeSet<u32> = (0..addresses)
+        .filter(|&addr_id| logs.is_miner(AddrId(addr_id)))
+        .collect();
+    assert_eq!(
+        miners,
+        closed.map_or_else(BTreeSet::new, |h| expected.miners(h))
+    );
+}
+
+/// Panics unless every bucket answers as the chain.
+fn check_buckets(logs: &Snapshot, expected: &Expected) {
+    let mark = expected.closed().unwrap() as usize;
+    let rows = expected.rollups(u32::try_from(mark).unwrap());
+    // The day of the block that ended the last one written.
+    let horizon = expected.blocks[mark + 1].day;
+    let first = expected.blocks[0].day;
+    let last = expected.blocks.last().unwrap().day;
+
+    for level in [Level::Day, Level::Week, Level::Month, Level::Year] {
+        for day in (first - 2..=last + 2).map(Day) {
+            let (start, next) = (level.start(day), level.next(day));
+            let mut sums = BTreeMap::<u32, (u32, u32)>::new();
+            for (&(_, addr_id), &(as_input, as_output)) in rows.range((start.0, 0)..(next.0, 0)) {
+                let sum = sums.entry(addr_id).or_default();
+                sum.0 += as_input;
+                sum.1 += as_output;
+            }
+
+            let got = bucket(logs, level, day).unwrap();
+            assert_eq!((got.start, got.next), (start, next));
+            let got_rows: Vec<_> = got
+                .rows
+                .iter()
+                .map(|&(id, row)| (id.0, (row.as_input, row.as_output)))
+                .collect();
+            assert_eq!(
+                got_rows,
+                sums.into_iter().collect::<Vec<_>>(),
+                "{level:?} {day:?}"
+            );
+            assert_eq!(got.complete, next.0 - 1 < horizon, "{level:?} {day:?}");
+        }
+    }
+}
+
+#[test]
+fn days_and_miners_stay_right_through_reorgs_saves_and_reopening() {
+    let mut late_blocks = 0;
+    let mut empty_days = 0;
+
+    for seed in 0..3 {
+        let dir = tempfile::tempdir().unwrap();
+        let mut logs = Logs::create(dir.path()).unwrap();
+        let mut days = Days::new(&logs);
+        let mut chain: Vec<Block> = Vec::new();
+        let steps = generate(seed).0;
+        let mut steps = steps.into_iter().peekable();
+        // Saves of every block for one seed, of many for another.
+        let every = [1, 7, 90][usize::try_from(seed).unwrap()];
+        let mut reopens = 0;
+
+        while let Some(step) = steps.next() {
+            match step {
+                Step::Block(block) => {
+                    // The blocks up to the next reorg, worked out at once.
+                    let from = chain.len();
+                    chain.push(block);
+                    while let Some(Step::Block(_)) = steps.peek() {
+                        let Some(Step::Block(block)) = steps.next() else {
+                            unreachable!();
+                        };
+                        chain.push(block);
+                    }
+                    let expected = Expected::of(&chain);
+                    let mut height = from;
+                    let mut saved = from;
+                    while height < chain.len() {
+                        append(&mut logs, &mut days, &expected, height);
+                        height += 1;
+                        if height.is_multiple_of(every) {
+                            save(&mut logs);
+                            saved = height;
+                        }
+                        if height.is_multiple_of(61) && reopens < height {
+                            reopens = height;
+                            (logs, days) = reopen(dir.path(), logs);
+                            // A save before these blocks may have held
+                            // fewer of them.
+                            height = logs.blocks() as usize;
+                            assert!(height >= saved.min(from));
+                        }
+                    }
+                    check(&logs, &expected);
+                }
+                Step::Reorg(depth) => {
+                    chain.truncate(chain.len() - depth);
+                    logs.cut_to(Height(u32::try_from(chain.len() - 1).unwrap()), &[])
+                        .unwrap();
+                    days.follow(&mut logs).unwrap();
+                }
+                Step::Refused(depth) => {
+                    let keep = u32::try_from(chain.len() - depth - 1).unwrap();
+                    assert!(logs.cut_to(Height(keep), &[]).is_err());
+                }
+            }
+            // A reorg leaves the logs saved, the blocks before it too.
+            save(&mut logs);
+        }
+
+        let expected = Expected::of(&chain);
+        check(&logs, &expected);
+        check_buckets(&logs, &expected);
+        // What a reader in this process sees is what is saved.
+        check_buckets(&logs.snapshot(), &expected);
+
+        late_blocks += expected
+            .blocks
+            .iter()
+            .filter(|block| block.header_time / 86_400 < block.day)
+            .count();
+        empty_days += expected
+            .blocks
+            .windows(2)
+            .filter(|pair| pair[1].day > pair[0].day + 1)
+            .count();
+    }
+
+    assert!(late_blocks > 0, "no block with a time before its day");
+    assert!(empty_days > 0, "no day without a block");
+}
+
+/// Appends a block of `day` whose coinbase pays `addr_id`, which is new if
+/// it is the next one.
+fn mine(logs: &mut Logs, days: &mut Days, day: u32, addr_id: u32) {
+    let height = logs.blocks();
+    let mut hash = [0; 32];
+    hash[..4].copy_from_slice(&height.to_be_bytes());
+    hash[4..8].copy_from_slice(&addr_id.to_be_bytes());
+    let row = LinksValue {
+        inputs: Vec::new(),
+        outputs: vec![LinksEntry {
+            addr_id: AddrId(addr_id),
+            amount: 50,
+        }],
+    };
+    let new: &[[u8; 32]] = if addr_id == logs.addresses() {
+        &[hash]
+    } else {
+        &[]
+    };
+    logs.append(logs::Block {
+        hash,
+        header_time: day * 86_400,
+        bits: 0x207f_ffff,
+        links: &[row],
+        new_addresses: new,
+        created: &[],
+        spent: &[],
+    })
+    .unwrap();
+    days.follow(logs).unwrap();
+}
+
+/// What day `day` counts: each address and its coinbase outputs.
+fn outputs(logs: &Snapshot, day: u32) -> Vec<(u32, u32)> {
+    let record = logs.day(Day(day)).unwrap().unwrap();
+
+    record
+        .rows
+        .iter()
+        .map(|&(addr_id, row)| (addr_id.0, row.as_output))
+        .collect()
+}
+
+#[test]
+fn a_day_written_and_not_saved_is_counted_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut logs = Logs::create(dir.path()).unwrap();
+    let mut days = Days::new(&logs);
+    for _ in 0..30 {
+        mine(&mut logs, &mut days, 10, 0);
+    }
+    for _ in 0..100 {
+        mine(&mut logs, &mut days, 11, 0);
+    }
+    save(&mut logs);
+    // The last block of day 10 has 100 blocks above it, not yet 101.
+    assert_eq!(logs.rollup_mark(), None);
+    mine(&mut logs, &mut days, 11, 0);
+    assert_eq!(logs.rollup_mark().unwrap().height, Height(29));
+
+    let (mut logs, mut days) = reopen(dir.path(), logs);
+    assert_eq!(logs.rollup_mark(), None);
+    assert!(!logs.is_miner(AddrId(0)));
+    mine(&mut logs, &mut days, 11, 0);
+    assert_eq!(logs.rollup_mark().unwrap().height, Height(29));
+    assert_eq!(outputs(&logs, 10), [(0, 30)]);
+    assert!(logs.is_miner(AddrId(0)));
+    assert!(days.ram_bytes() > 0);
+}
+
+#[test]
+fn a_counted_block_that_reorgs_take_away_is_not_counted() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut logs = Logs::create(dir.path()).unwrap();
+    let mut days = Days::new(&logs);
+    // Blocks 0 to 149 are counted, and nothing is written yet.
+    for _ in 0..250 {
+        mine(&mut logs, &mut days, 10, 0);
+    }
+    // Two reorgs with no block between them take counted blocks away.
+    logs.cut_to(Height(149), &[]).unwrap();
+    logs.cut_to(Height(49), &[]).unwrap();
+    for _ in 0..150 {
+        mine(&mut logs, &mut days, 10, 1);
+    }
+    for _ in 0..101 {
+        mine(&mut logs, &mut days, 11, 1);
+    }
+
+    assert_eq!(outputs(&logs, 10), [(0, 50), (1, 150)]);
+}
