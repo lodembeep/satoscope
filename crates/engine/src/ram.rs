@@ -66,8 +66,8 @@ const BLOCK_CHANGES: u64 = 4_000_000 / 36;
 
 /// Bytes `ingest` takes for each header of the chain: its hash in the list it
 /// follows, in the list of blocks it lacks and, with several peers, in the
-/// download's own.
-const HASH_BYTES: u64 = 3 * 32;
+/// download's own, and the 4 bytes of its `bits`.
+const HEADER_BYTES: u64 = 3 * 32 + 4;
 
 /// The least the sync's buffers can be: a largest block in each place. Six
 /// decoded (the next download, a helper's copy of it, the chunk being read,
@@ -164,7 +164,7 @@ pub struct Sizes {
 /// A share of the limit for each part. Together they are at most the limit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Shares {
-    /// The sync's own memory: [`SYNC_FLOOR`], the list of block hashes and
+    /// The sync's own memory: [`SYNC_FLOOR`], what it keeps of each header and
     /// the queues.
     pub sync: u64,
     /// What each queue of the sync may hold beyond the floor.
@@ -215,7 +215,7 @@ pub fn split(limit: u64, sizes: &Sizes) -> Result<Shares, TooLittle> {
     let addresses = table_minimum::<AddrDict>(&Options::hashes(), sizes.addresses, sizes);
     let buffers = 2 * sizes.rows_per_save.clamp(1, BLOCK_CHANGES) * ROW_BYTES;
 
-    let sync = SYNC_FLOOR.saturating_add(sizes.chain_blocks.saturating_mul(HASH_BYTES));
+    let sync = SYNC_FLOOR.saturating_add(sizes.chain_blocks.saturating_mul(HEADER_BYTES));
 
     let needed = [
         sync,
@@ -387,7 +387,7 @@ mod tests {
                 assert!(shares.readers <= limit / READERS_PART);
                 assert_eq!(
                     shares.sync,
-                    SYNC_FLOOR + HASH_BYTES * sizes.chain_blocks + shares.queues.total()
+                    SYNC_FLOOR + HEADER_BYTES * sizes.chain_blocks + shares.queues.total()
                 );
                 assert!(shares.queues.total() <= CEILING.total());
             }
@@ -429,7 +429,7 @@ mod tests {
         assert_eq!(
             (least.sync, least.queues),
             (
-                SYNC_FLOOR + HASH_BYTES * sizes.chain_blocks,
+                SYNC_FLOOR + HEADER_BYTES * sizes.chain_blocks,
                 Queues::default()
             )
         );
