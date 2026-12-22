@@ -3,15 +3,22 @@
 //!
 //! The rule (#22): a transaction is a likely `CoinJoin` when some output
 //! value appears at least [`MIN_EQUAL_OUTPUTS`] times and it has at least
-//! that many input addresses. An exchange payout can have equal outputs,
-//! but it spends few addresses, so the rule looks at both.
+//! that many distinct input addresses. An exchange payout can have equal
+//! outputs, but it spends few addresses, so the rule looks at both. Coins,
+//! not addresses, would make one address spending many coins look like
+//! many people.
+//!
+//! `links` keeps one amount per address and side, so two equal outputs to
+//! one address read as one of twice the value. No `CoinJoin` tool pays one
+//! address twice, and where it happens the transaction is missed, never
+//! skipped wrongly.
 
 /// The least number of outputs of one value, and of input addresses, that
 /// makes a transaction a likely `CoinJoin`.
 pub const MIN_EQUAL_OUTPUTS: usize = 5;
 
-/// Whether a transaction with `inputs` input addresses and outputs of
-/// `output_values` satoshis is likely a `CoinJoin`.
+/// Whether a transaction with `inputs` distinct input addresses and
+/// outputs of `output_values` satoshis is likely a `CoinJoin`.
 #[must_use]
 pub fn is_likely_coinjoin(inputs: usize, output_values: &[u64]) -> bool {
     if inputs < MIN_EQUAL_OUTPUTS || output_values.len() < MIN_EQUAL_OUTPUTS {
@@ -111,6 +118,24 @@ mod tests {
             ("both just enough", n, equal(n, 9), true),
             ("zero values count like any other", n, equal(n, 0), true),
             ("no outputs", 10, Vec::new(), false),
+            (
+                "one address spending many coins into equal outputs",
+                1,
+                equal(10, 50_000),
+                false,
+            ),
+            (
+                "a CoinJoin with one address twice among six coins",
+                5,
+                join(&[equal(5, 1_000_000), different(5, 3_000)]),
+                true,
+            ),
+            (
+                "five coins from four addresses",
+                4,
+                join(&[equal(5, 1_000_000), different(5, 3_000)]),
+                n <= 4,
+            ),
             ("no inputs", 0, equal(10, 9), false),
         ];
 

@@ -8,10 +8,10 @@
 //! changes.
 //!
 //! The transaction at `tx_index` 0 is a coinbase and joins nothing: the
-//! input a repeated coinbase lists is the coin it made unspendable. No
-//! other transaction is kept from joining its inputs yet: the `CoinJoin`
-//! filter is #28, and the state records its version, 0 for none, so a
-//! grouping made without it counts as outdated once it exists.
+//! input a repeated coinbase lists is the coin it made unspendable. A
+//! likely `CoinJoin` ([`crate::coinjoin`]) joins nothing either, since its
+//! inputs belong to strangers. The state records the filter's version, so
+//! a grouping made with another filter is made again.
 
 use codec::primitives::{AddrId, Height};
 use codec::records::blocks::BlockKey;
@@ -22,9 +22,12 @@ use index::blocks::BlocksDb;
 use index::clusters::{ClustersDb, through_for};
 use index::links::LinksDb;
 
+use crate::coinjoin::is_likely_coinjoin;
+
 /// The version of the filter that keeps a transaction from grouping its
-/// inputs. 0: there is none yet.
-pub const FILTER_VERSION: u32 = 0;
+/// inputs. 0 was none, 1 is [`is_likely_coinjoin`] with five equal
+/// outputs. Raise it with any change to the rule or its constant.
+pub const FILTER_VERSION: u32 = 1;
 
 /// Memory a grouping takes per address, at most: the union-find's parent
 /// (4 bytes), the member pairs to sort (8 bytes, for an address in a
@@ -76,8 +79,9 @@ pub enum Regrouped {
     TooShort,
     /// The current grouping already covers that height, with this filter.
     Unchanged(ClustersState),
-    /// A new grouping is current.
-    New(ClustersState),
+    /// A new grouping is current. It left out this many likely
+    /// `CoinJoin`s.
+    New(ClustersState, u64),
 }
 
 /// A union-find over ids `0..len`, whose roots are always the smallest id
@@ -179,6 +183,7 @@ pub fn regroup(env: &Env, limit: u64) -> Result<Regrouped, ClusterError> {
     }
 
     let mut groups = UnionFind::new(addresses);
+    let mut skipped = 0;
     let mut from = 0;
     while from <= through.0 {
         let to = from.saturating_add(BLOCKS_PER_READ - 1).min(through.0);
@@ -186,6 +191,12 @@ pub fn regroup(env: &Env, limit: u64) -> Result<Regrouped, ClusterError> {
         for height in from..=to {
             for (key, value) in links.block(&rtxn, Height(height))? {
                 if key.tx_index.0 == 0 {
+                    continue;
+                }
+                let amounts: Vec<u64> = value.outputs.iter().map(|entry| entry.amount).collect();
+                // One entry per address: the inputs are distinct.
+                if is_likely_coinjoin(value.inputs.len(), &amounts) {
+                    skipped += 1;
                     continue;
                 }
                 let mut inputs = value.inputs.iter().map(|entry| entry.addr_id.0);
@@ -215,7 +226,7 @@ pub fn regroup(env: &Env, limit: u64) -> Result<Regrouped, ClusterError> {
         delete(env, &clusters, old.generation)?;
     }
 
-    Ok(Regrouped::New(state))
+    Ok(Regrouped::New(state, skipped))
 }
 
 /// Deletes the rows of `generation`, a bounded number per commit.

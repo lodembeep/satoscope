@@ -12,7 +12,7 @@ use bitcoin::{Block, BlockHash, OutPoint, ScriptBuf};
 use codec::primitives::{AddrId, Height};
 use codec::records::blocks::BlockKey;
 use codec::records::clusters::{AddrClusterKey, ClusterId, ClustersState};
-use common::{block, coinbase, outpoint, script, tx};
+use common::{block, coinbase, outpoint, script, tx, tx_paying};
 use heed::types::Bytes;
 use heed::{CommitOrAbort, Env};
 use index::blocks::BlocksDb;
@@ -21,6 +21,7 @@ use index::links::LinksDb;
 use index::undo::UNDO_BLOCKS;
 use ingest::block_source::BlockSource;
 use ingest::clusters::{BYTES_PER_ADDRESS, ClusterError, FILTER_VERSION, Regrouped, regroup};
+use ingest::coinjoin::is_likely_coinjoin;
 use ingest::memory::Memory;
 use ingest::sync::Syncer;
 
@@ -173,7 +174,8 @@ fn expected(main: &Env, through: Height) -> (Vec<u32>, u32) {
     let mut neighbours: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
     for height in 0..=through.0 {
         for (key, value) in links.block(&rtxn, Height(height)).unwrap() {
-            if key.tx_index.0 == 0 {
+            let amounts: Vec<u64> = value.outputs.iter().map(|entry| entry.amount).collect();
+            if key.tx_index.0 == 0 || is_likely_coinjoin(value.inputs.len(), &amounts) {
                 continue;
             }
             let inputs: Vec<u32> = value.inputs.iter().map(|entry| entry.addr_id.0).collect();
@@ -256,7 +258,7 @@ fn clusters_are_the_groups_a_graph_search_of_links_finds() {
         let blocks = chain(240, seed);
 
         sync(&main, &utxo, &blocks[..180], 50);
-        let Regrouped::New(first) = regroup(&main, LIMIT).unwrap() else {
+        let Regrouped::New(first, _) = regroup(&main, LIMIT).unwrap() else {
             panic!("no grouping");
         };
         assert_eq!(first.generation, 0);
@@ -276,7 +278,7 @@ fn clusters_are_the_groups_a_graph_search_of_links_finds() {
         check(&main, first);
 
         sync(&main, &utxo, &blocks, 50);
-        let Regrouped::New(second) = regroup(&main, LIMIT).unwrap() else {
+        let Regrouped::New(second, _) = regroup(&main, LIMIT).unwrap() else {
             panic!("no new grouping");
         };
         assert_eq!(second.generation, 1);
@@ -284,7 +286,7 @@ fn clusters_are_the_groups_a_graph_search_of_links_finds() {
         check(&main, second);
 
         sync(&main, &utxo, &chain(260, seed), 50);
-        let Regrouped::New(third) = regroup(&main, LIMIT).unwrap() else {
+        let Regrouped::New(third, _) = regroup(&main, LIMIT).unwrap() else {
             panic!("no third grouping");
         };
         assert_eq!(third.generation, 0);
@@ -304,7 +306,7 @@ fn a_chain_reorgs_can_reach_is_not_grouped() {
     assert_eq!(all_rows(&main), before);
 
     sync(&main, &utxo, &blocks, 50);
-    let Regrouped::New(state) = regroup(&main, LIMIT).unwrap() else {
+    let Regrouped::New(state, _) = regroup(&main, LIMIT).unwrap() else {
         panic!("no grouping");
     };
     assert_eq!(
@@ -320,7 +322,7 @@ fn too_little_memory_is_refused_before_anything_changes() {
     let (main, utxo) = open(dir.path());
     let blocks = chain(220, 6);
     sync(&main, &utxo, &blocks[..180], 50);
-    let Regrouped::New(old) = regroup(&main, LIMIT).unwrap() else {
+    let Regrouped::New(old, _) = regroup(&main, LIMIT).unwrap() else {
         panic!("no grouping");
     };
 
@@ -340,7 +342,7 @@ fn too_little_memory_is_refused_before_anything_changes() {
     assert_eq!(all_rows(&main), before, "nothing changed");
     assert_eq!(state(&main), Some(old));
 
-    assert!(matches!(regroup(&main, needed), Ok(Regrouped::New(_))));
+    assert!(matches!(regroup(&main, needed), Ok(Regrouped::New(..))));
 }
 
 #[test]
@@ -349,7 +351,7 @@ fn a_grouping_stopped_part_way_leaves_the_old_one_readable() {
     let (main, utxo) = open(dir.path());
     let blocks = chain(220, 7);
     sync(&main, &utxo, &blocks[..180], 50);
-    let Regrouped::New(old) = regroup(&main, LIMIT).unwrap() else {
+    let Regrouped::New(old, _) = regroup(&main, LIMIT).unwrap() else {
         panic!("no grouping");
     };
     sync(&main, &utxo, &blocks, 50);
@@ -374,7 +376,7 @@ fn a_grouping_stopped_part_way_leaves_the_old_one_readable() {
     wtxn.commit().unwrap();
     assert_eq!(reads(&main), before, "the old grouping reads the same");
 
-    let Regrouped::New(new) = regroup(&main, LIMIT).unwrap() else {
+    let Regrouped::New(new, _) = regroup(&main, LIMIT).unwrap() else {
         panic!("no grouping");
     };
     check(&main, new);
@@ -397,4 +399,65 @@ fn the_same_chain_gives_the_same_bytes() {
     assert_eq!(one.len(), 2);
     assert!(one.iter().all(|(_, rows)| !rows.is_empty()));
     assert_eq!(one, tables(1_000));
+}
+
+#[test]
+fn a_likely_coinjoin_joins_nothing_and_is_counted() {
+    let mut blocks = Vec::new();
+    let first = coinbase(0);
+    blocks.push(block(vec![first.clone()]));
+
+    // Ten addresses with two coins each, of different amounts.
+    let owners: Vec<ScriptBuf> = (0..10_u8).map(|i| script(&[b'p', i])).collect();
+    let fund = tx_paying(
+        &[outpoint(&first, 1)],
+        (0..20_u64)
+            .map(|i| (owners[usize::try_from(i % 10).unwrap()].clone(), 1_000 + i))
+            .collect(),
+    );
+    let coin = |owner: u32, second: bool| outpoint(&fund, owner + if second { 10 } else { 0 });
+    // Five strangers pay five equal amounts: a likely CoinJoin.
+    let coinjoin = tx_paying(
+        &(0..5).map(|i| coin(i, false)).collect::<Vec<_>>(),
+        (0..5_u8).map(|i| (script(&[b'q', i]), 777)).collect(),
+    );
+    // Five addresses of one owner pay different amounts.
+    let spend = tx_paying(
+        &(5..10).map(|i| coin(i, false)).collect::<Vec<_>>(),
+        (0..5_u64).map(|i| (script(b"r"), 100 + i)).collect(),
+    );
+    let pair = tx(&[coin(0, true), coin(1, true)], vec![script(b"s")]);
+    for (height, txs) in [
+        (1, vec![fund.clone()]),
+        (2, vec![coinjoin]),
+        (3, vec![spend]),
+        (4, vec![pair]),
+    ] {
+        let mut all = vec![coinbase(height)];
+        all.extend(txs);
+        blocks.push(block(all));
+    }
+    for height in 5..110 {
+        blocks.push(block(vec![coinbase(height)]));
+    }
+    for (height, block) in (0..).zip(&mut blocks) {
+        block.header.time = 1_231_006_505 + height * 600;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let (main, utxo) = open(dir.path());
+    sync(&main, &utxo, &blocks, 50);
+    let Regrouped::New(state, skipped) = regroup(&main, LIMIT).unwrap() else {
+        panic!("no grouping");
+    };
+    assert_eq!(skipped, 1);
+    check(&main, state);
+
+    // Two groups: the five addresses of one owner, and the pair. Without
+    // the filter the pair would have joined the five strangers.
+    let clusters = ClustersDb::open(&main).unwrap();
+    let rtxn = main.read_txn().unwrap();
+    let members = clusters.members(&rtxn).unwrap();
+    let groups: BTreeSet<ClusterId> = members.iter().map(|(cluster, _)| *cluster).collect();
+    assert_eq!((members.len(), groups.len()), (7, 2));
 }

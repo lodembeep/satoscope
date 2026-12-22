@@ -47,9 +47,13 @@ fn group_clusters(main: &heed::Env, last: usize, target: u64) -> anyhow::Result<
     }
     match ingest::clusters::regroup(main, target).context("grouping the clusters")? {
         Regrouped::TooShort => println!("Clusters: the chain is too short to group"),
-        Regrouped::Unchanged(state) | Regrouped::New(state) => {
-            println!("Clusters: grouped up to block {}", state.through.0);
+        Regrouped::Unchanged(state) => {
+            println!("Clusters: already grouped up to block {}", state.through.0);
         }
+        Regrouped::New(state, skipped) => println!(
+            "Clusters: grouped up to block {}, {skipped} likely CoinJoins left out",
+            state.through.0
+        ),
     }
     Ok(())
 }
