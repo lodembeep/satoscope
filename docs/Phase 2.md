@@ -220,6 +220,45 @@ big_edge_txs". Built, and reviewed. What changes in how the sweep runs:
   a day), and `IndexError::EdgeOverflow` and `IndexError::MissingLinks` when
   reading.
 
+**Clusters (#27).** `ingest::clusters::regroup` groups the addresses that
+were spent together into `addr_clusters` and `cluster_members`
+(`crates/ingest/src/clusters.rs`, `crates/index/src/clusters.rs`,
+`crates/codec/src/records/clusters.rs`). The layout and the rules are in
+`docs/database-schema.md`, section "addr_clusters and cluster_members". It
+is built on `m3` and in review. It is a batch job, not part of the sync:
+
+- **When it runs.** `index_chain` runs it once, at the end of a run that
+  reached its last height (the sixth argument), after the sync has freed its
+  caches (`crates/ingest/examples/index_chain.rs`). A run stopped before
+  that height, such as with Ctrl+C, does not run it and keeps the clusters it
+  had. `follow` with no last height never runs it.
+- **What it prints.** `Clusters: grouped up to block <h>`, also when the
+  grouping was already current, or `Clusters: the chain is too short to
+  group` when no block is 101 below the tip. An error ends the run with the
+  message `grouping the clusters` and leaves the old clusters as they were.
+- **How far it goes.** Up to the tip of the index less 101 (`UNDO_BLOCKS`
+  and one), so no rollback reaches it. It reads `links` in read transactions
+  of 1,000 blocks, so no read holds pages for long, joins the input
+  addresses of each transaction except the one at `tx_index` 0 in a
+  union-find rooted at the smallest id, and writes the rows in commits of at
+  most a million. The old generation is deleted only after the new one is
+  current.
+- **Memory.** It needs 13 bytes for each address up to that height
+  (`BYTES_PER_ADDRESS`), checked against the whole memory entered when the
+  program starts (the memory argument of `index_chain`, `Memory::target_bytes`,
+  or the smallest allowed without one) before anything on disk changes. If it
+  does not fit, `ClusterError::TooLittleMemory` says how many bytes are
+  missing, and the clusters are left as they were. 13 bytes is an upper
+  figure from the code, not a measurement, and it leaves out LMDB's own
+  pages, about 20 to 40 MB per table during a write. For example, 100
+  million addresses would need 1.3 GB.
+- **While it runs.** It does not react to Ctrl+C and prints nothing until
+  it is done. At 100,000 blocks that hardly matters.
+- **No filter yet.** No transaction is kept from joining its inputs: the
+  CoinJoin filter is #28. The state records the filter version, 0 for none
+  (`FILTER_VERSION`), so a grouping made before the filter exists is made
+  again once it does.
+
 ## 5. Checkpoints and resume
 
 `ingest::sync::Syncer` commits each time enough transactions are pending.
@@ -620,7 +659,8 @@ kind is approved.
 
 `crates/ingest/examples/index_chain.rs` indexes a chain from public peers
 (`seeds`), then follows the tip. A single address is for debugging only. Ctrl+C commits and exits, and running it
-again resumes. `crates/index/examples/dump_blocks.rs` and `dump_links.rs`
+again resumes. When a run reaches its last height it also groups the clusters
+(section 4, "Clusters (#27)"). `crates/index/examples/dump_blocks.rs` and `dump_links.rs`
 print the `blocks` and `links` rows. `dump_links` prints each address with
 its amount, as `<addr_id>: <n> sat`. The commands, and how to run a test
 sync on mainnet, are in `README.md`.

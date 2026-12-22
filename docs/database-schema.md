@@ -297,9 +297,9 @@ Status: built on branch `m3` and reviewed. Counts only, no amounts. The version 
 derived, and it is rebuilt when an index that lacks it is opened.
 
 One row per address per day on which it appears in a transaction, in a
-database of its own in the main environment. With `addr_flags`, `day_edges` and
-`big_edge_txs` (below) the environment holds ten named databases (`MAX_DBS`
-is 10 in `crates/index/src/lib.rs`).
+database of its own in the main environment. With `addr_flags`, `day_edges`,
+`big_edge_txs`, `addr_clusters` and `cluster_members` (below) the environment
+holds twelve named databases (`MAX_DBS` is 12 in `crates/index/src/lib.rs`).
 
 | Field | Size |
 |---|---:|
@@ -430,7 +430,7 @@ layout version stays 4.
 
 The links between addresses, per day. In every transaction each input
 address links to each output address, once. Two databases of their own in
-the main environment (`MAX_DBS` is 10), written by the same sweep as the
+the main environment (`MAX_DBS` was 10 with them and is 12 since #27), written by the same sweep as the
 daily counts, with the same delay and the same mark.
 
 | Table | Key | Value |
@@ -487,6 +487,66 @@ own overhead (an estimate, not a measurement).
   The next derived table that the sweep writes must raise `DERIVED_VERSION`.
   The layout version of the main tables stays 4.
 
+## addr_clusters and cluster_members (issue #27)
+
+Status: built on branch `m3`, in review. No amounts are stored. The layout
+version stays 4.
+
+Groups of addresses that were spent together: the input addresses of one
+transaction likely belong to one owner. Two databases of their own in the
+main environment (`MAX_DBS` is 12), and one key in `metadata`.
+
+| Table | Key | Value |
+|---|---|---|
+| `addr_clusters` | generation (u8), `addr_id` (u32 BE): 5 B | the cluster id (u32 BE): 4 B |
+| `cluster_members` | generation (u8), cluster id (u32 BE), `addr_id` (u32 BE): 9 B | empty |
+
+- **Rows only for groups of two or more.** An address that is in a group of
+  two or more has a row in `addr_clusters` and one in `cluster_members`,
+  the smallest address of the group included. An address with no row is a
+  group of its own, and its cluster is its own `addr_id`. Rows of single
+  addresses are never written.
+- **The cluster id** is the smallest `addr_id` in the group. It does not
+  depend on the order in which transactions are read.
+- **What joins addresses.** Every input address of a transaction is joined
+  to the others of that transaction, except in the transaction at
+  `tx_index` 0: a coinbase has no input of its own, and the input that a
+  repeated coinbase lists is the coin it made unspendable, not a spend. No
+  other transaction is kept from joining its inputs yet. The CoinJoin
+  filter is #28.
+- **The state.** The key `clusters` in `metadata` holds 9 bytes: the
+  current generation (u8), `through` (u32 BE), the last block whose
+  transactions are grouped, and the filter version (u32 BE), 0 for no
+  filter. There is no state until a grouping has finished, and then
+  `ClustersDb::cluster_of` returns nothing: the cluster of an address is not
+  known, as against known to be its own.
+- **Generations.** A grouping writes its rows under a generation byte, 0 for
+  the first and the other one of 0 and 1 for each one after. The old
+  grouping stays readable while the new one is written and after a crash.
+  The order is: delete the rows a stopped grouping left under the new
+  generation, write the new rows in commits of at most 1,000,000 rows, write
+  the state (the last write, which makes the new grouping current), then
+  delete the old generation, in commits of at most 1,000,000 rows. A crash
+  leaves either the old grouping current or the new one, and rows of the
+  other generation that the next grouping deletes first.
+- **Height.** A grouping covers the blocks up to the tip of the index less
+  `UNDO_BLOCKS` (100) less one, so no rollback reaches it. If the tip is
+  lower than that, there is no block to group. A grouping that already
+  covers that height, made with the current filter version, is left as it
+  is.
+- **Memory.** Grouping needs 13 bytes for each address up to that height
+  (the parent of each address in the union-find, the pairs to sort and a bit
+  for each group's root, rounded up). It is checked against the entered
+  RAM limit before anything on disk is changed. These are estimates from
+  the code, not measurements. The 13 bytes leave out LMDB's own pages,
+  about 20 to 40 MB per table during a write.
+- **Reading.** `ClustersDb::cluster_of` is the one reader. A reader that
+  reads the `clusters` state and the rows itself must do both in one read
+  transaction, or the state may name a generation that is deleted by the time
+  the rows are read. The tables are not part of the derived version that the
+  sweep writes: an index without a `clusters` state is not refused, it has
+  no grouping.
+
 ## Changes since the freeze
 
 - 2026-12-21: the sync state stores the height of its last applied block,
@@ -525,6 +585,11 @@ own overhead (an estimate, not a measurement).
   The sweep now runs after each save, in transactions of its own, and an
   index with another derived version is refused. See "day_edges and
   big_edge_txs".
+- 2026-12-22: `addr_clusters` and `cluster_members` (#27), the groups of
+  addresses spent together, and the `clusters` state in `metadata`. Built on
+  branch `m3`, in review. It adds two databases and a key, and no change to
+  the other tables, so the layout version stays 4. See "addr_clusters and
+  cluster_members".
 
 ## Scope
 
