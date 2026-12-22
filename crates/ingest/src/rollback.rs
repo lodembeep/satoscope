@@ -61,17 +61,25 @@ pub struct Fork {
     /// Number of indexed blocks above it, which the chain does not have.
     pub blocks: u32,
 
-    /// Their work.
+    /// Their work, or at least the work of the ones that still have an undo
+    /// record, counted down from the last one.
     pub work: Work,
+
+    /// The highest of them without an undo record, if any. Rolling back to
+    /// the fork is then impossible, and `work` falls short.
+    pub too_deep: Option<u32>,
 }
 
 /// Finds where the index leaves `chain`, which holds every block hash from
 /// genesis up. Returns `None` if the last indexed block is on it.
 ///
+/// A fork deeper than the undo records is still found, so that a chain
+/// with less work can be told apart from one that cannot be rolled back to.
+///
 /// # Errors
 ///
-/// Returns an error if a database read fails, or if the blocks to compare
-/// go further back than the undo records.
+/// Returns an error if a database read fails, or if not even the genesis
+/// block is shared.
 pub fn fork(env: &Env, chain: &[BlockHash]) -> Result<Option<Fork>, RollbackError> {
     let blocks = BlocksDb::open(env)?;
     let undo = UndoDb::open(env)?;
@@ -82,6 +90,7 @@ pub fn fork(env: &Env, chain: &[BlockHash]) -> Result<Option<Fork>, RollbackErro
     };
 
     let mut work = Work::from_be_bytes([0; 32]);
+    let mut too_deep = None;
     for height in (0..=tip.height.0).rev() {
         let row = blocks.get(
             &rtxn,
@@ -98,13 +107,17 @@ pub fn fork(env: &Env, chain: &[BlockHash]) -> Result<Option<Fork>, RollbackErro
                 height,
                 blocks: tip.height.0 - height,
                 work,
+                too_deep,
             }));
         }
 
-        let record = undo
-            .get(&rtxn, Height(height))?
-            .ok_or(RollbackError::TooDeep { height })?;
-        work = work + work_of(record.bits);
+        // Records exist from the last block down, without gaps.
+        if too_deep.is_none() {
+            match undo.get(&rtxn, Height(height))? {
+                Some(record) => work = work + work_of(record.bits),
+                None => too_deep = Some(height),
+            }
+        }
     }
 
     // Not even the genesis block is shared.

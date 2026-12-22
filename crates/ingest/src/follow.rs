@@ -377,6 +377,9 @@ impl<F: FnMut(Event<'_>) + Send> Follower<F> {
             if self.work_above(at) <= fork.work {
                 return Err(FollowError::LessWork);
             }
+            if let Some(height) = fork.too_deep {
+                return Err(RollbackError::TooDeep { height }.into());
+            }
             rollback::roll_back(&self.env, &self.utxo_env, Height(fork.height))?;
             (self.on_event)(Event::RolledBack {
                 height: fork.height,

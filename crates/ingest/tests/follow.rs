@@ -14,6 +14,7 @@ use heed::types::Bytes;
 use heed::{CommitOrAbort, Env};
 use index::blocks::BlocksDb;
 use ingest::follow::{Config, Event, FollowError, follow};
+use ingest::rollback::RollbackError;
 use tokio::sync::{mpsc, oneshot};
 
 const MAGIC: Magic = Magic::REGTEST;
@@ -301,6 +302,31 @@ async fn a_slow_header_peer_is_left_for_another() {
 
     running.shutdown.send(()).unwrap();
     running.task.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peer_far_behind_is_left_and_a_deep_reorg_stops() {
+    // More blocks than have undo records.
+    let blocks = chain(150);
+    let node = FakeNode::start(&blocks);
+    let mut running = Running::start(&node, blocks[0].block_hash());
+    running.wait_for(149).await;
+
+    // An honest peer on the same chain, far behind: less work, left.
+    let behind = FakeNode::start(&blocks[..30]);
+    let running = running.restart(&behind, blocks[0].block_hash()).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(!running.task.is_finished());
+    assert_eq!(running.hashes(), hashes(&blocks));
+
+    // More work, but further back than the undo records: it stops.
+    let deep = FakeNode::start(&branch(&blocks, 20, 140));
+    let running = running.restart(&deep, blocks[0].block_hash()).await;
+    let result = tokio::time::timeout(Duration::from_secs(10), running.task).await;
+    assert!(matches!(
+        result.expect("stops").unwrap(),
+        Err(FollowError::Rollback(RollbackError::TooDeep { height: 49 }))
+    ));
 }
 
 #[tokio::test(flavor = "multi_thread")]
