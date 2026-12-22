@@ -19,6 +19,9 @@ pub mod indexer;
 /// Follows the chain: catches up, then indexes new blocks as they come.
 pub mod follow;
 
+/// How much memory the sync is given, and how it is shared.
+pub mod memory;
+
 /// Downloads blocks from several peers at once.
 pub mod multi_fetch;
 

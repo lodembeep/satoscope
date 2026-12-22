@@ -19,6 +19,7 @@ use index::utxo::UtxoDb;
 use index::utxo_cache::UtxoCache;
 use ingest::block_source::BlockSource;
 use ingest::indexer::{Indexer, IndexerError};
+use ingest::memory::Memory;
 use ingest::prepare::PreparedBlock;
 use ingest::rollback;
 use ingest::sync::{ResumeError, SyncError, Syncer};
@@ -113,7 +114,7 @@ fn sync_until(
     let (main, utxo) = open(dir);
     let hashes: Vec<BlockHash> = blocks.iter().map(Block::block_hash).collect();
 
-    let syncer = Syncer::open(&main, &utxo).unwrap();
+    let syncer = Syncer::open(&main, &utxo, Memory::default()).unwrap();
     let start = blocks.len() - syncer.missing(&hashes).unwrap().len();
     let mut source = SliceSource(blocks[start..].iter());
 
@@ -191,7 +192,7 @@ fn the_lookups_ahead_of_the_writer_change_no_row() {
     {
         let (main, utxo_env) = open(dir.path());
         let utxo = UtxoDb::open(&utxo_env).unwrap();
-        let mut indexer = Indexer::open(&main, UtxoCache::new(utxo)).unwrap();
+        let mut indexer = Indexer::open(&main, UtxoCache::new(utxo), Memory::default()).unwrap();
         let mut wtxn = main.write_txn().unwrap();
         let mut utxo_wtxn = utxo_env.write_txn().unwrap();
         for (height, block) in (0..).zip(&blocks) {
@@ -237,7 +238,7 @@ fn a_source_that_fails_after_stop_is_not_an_error() {
         let (main, utxo) = open(dir.path());
         let stop = AtomicBool::new(false);
         let mut source = CutSource(blocks[..25].iter(), &stop);
-        Syncer::open(&main, &utxo)
+        Syncer::open(&main, &utxo, Memory::default())
             .unwrap()
             .run(&mut source, usize::MAX, &stop, |_, _| {})
             .unwrap();
@@ -309,13 +310,13 @@ fn errors_stop_every_stage_and_keep_the_commits() {
 
     {
         let (main, utxo) = open(dir.path());
-        let syncer = Syncer::open(&main, &utxo).unwrap();
+        let syncer = Syncer::open(&main, &utxo, Memory::default()).unwrap();
         let mut source = FailingSource(blocks[..150].iter());
         let result = syncer.run(&mut source, 10, &AtomicBool::new(false), |_, _| {});
         assert!(matches!(result, Err(SyncError::Source(_))));
 
         // A gap in the chain, with more blocks behind it than the queues hold.
-        let syncer = Syncer::open(&main, &utxo).unwrap();
+        let syncer = Syncer::open(&main, &utxo, Memory::default()).unwrap();
         let mut source = SliceSource(blocks[160..].iter());
         let result = syncer.run(&mut source, 10, &AtomicBool::new(false), |_, _| {});
         assert!(matches!(
@@ -336,7 +337,7 @@ fn databases_that_do_not_fit_are_rejected() {
 
     let (main, utxo) = open(dir.path());
     let mut hashes: Vec<BlockHash> = blocks.iter().map(Block::block_hash).collect();
-    let syncer = Syncer::open(&main, &utxo).unwrap();
+    let syncer = Syncer::open(&main, &utxo, Memory::default()).unwrap();
 
     assert_eq!(syncer.missing(&hashes).unwrap(), []);
     assert!(matches!(
@@ -353,7 +354,7 @@ fn databases_that_do_not_fit_are_rejected() {
     let empty = tempfile::tempdir().unwrap();
     let empty = index::open_env(empty.path()).unwrap();
     assert!(matches!(
-        Syncer::open(&empty, &utxo),
+        Syncer::open(&empty, &utxo, Memory::default()),
         Err(ResumeError::UtxoAhead)
     ));
 }

@@ -25,12 +25,9 @@ use index::threads::ThreadsDb;
 use index::undo::{UNDO_BLOCKS, UndoDb};
 use index::utxo_cache::UtxoCache;
 
+use crate::memory::Memory;
 use crate::prepare::{PreparedBlock, PreparedTx};
 use crate::script_cache::ScriptCache;
-
-/// Scripts in each of the cache's two generations. This is what a hash map
-/// of 2^24 slots holds, so the cache stays around 1.2 GB.
-const CACHE_GENERATION: usize = (1 << 24) / 8 * 7;
 
 /// Error produced while indexing a block.
 #[derive(Debug, thiserror::Error)]
@@ -71,12 +68,13 @@ pub struct Interner<'env> {
 }
 
 impl<'env> Interner<'env> {
-    /// Creates an interner that continues after the ids already stored.
+    /// Creates an interner that continues after the ids already stored,
+    /// with its cache sized by `memory`.
     ///
     /// # Errors
     ///
     /// Returns an error if an LMDB operation fails.
-    pub fn open(env: &'env Env) -> Result<Self, IndexError> {
+    pub fn open(env: &'env Env, memory: Memory) -> Result<Self, IndexError> {
         let addr_dict = AddrDictDb::open(env)?;
         let rtxn = env.read_txn().map_err(IndexError::Lmdb)?;
         let next_addr_id = addr_dict.len(&rtxn)?;
@@ -84,7 +82,7 @@ impl<'env> Interner<'env> {
         Ok(Self {
             addr_dict,
             next_addr_id,
-            cache: ScriptCache::new(CACHE_GENERATION),
+            cache: ScriptCache::new(memory.generation),
         })
     }
 
@@ -168,14 +166,19 @@ pub struct Indexer<'env, 'utxo> {
 }
 
 impl<'env, 'utxo> Indexer<'env, 'utxo> {
-    /// Creates an indexer writing to the main index env and the UTXO map.
+    /// Creates an indexer writing to the main index env and the UTXO map,
+    /// with its caches sized by `memory`.
     ///
     /// # Errors
     ///
     /// Returns an error if an LMDB operation fails.
-    pub fn open(env: &'env Env, utxo: UtxoCache<'utxo>) -> Result<Self, IndexError> {
+    pub fn open(
+        env: &'env Env,
+        utxo: UtxoCache<'utxo>,
+        memory: Memory,
+    ) -> Result<Self, IndexError> {
         Ok(Self {
-            interner: Interner::open(env)?,
+            interner: Interner::open(env, memory)?,
             blocks: BlocksDb::open(env)?,
             links: LinksDb::open(env)?,
             threads: ThreadsDb::open(env)?,

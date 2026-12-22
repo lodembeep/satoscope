@@ -14,6 +14,7 @@ use index::utxo::UtxoDb;
 use index::utxo_cache::UtxoCache;
 use ingest::block_source::{BlockSource, FixtureBlockSource};
 use ingest::indexer::{Indexer, IndexerError};
+use ingest::memory::Memory;
 use ingest::prepare::PreparedBlock;
 use tempfile::TempDir;
 
@@ -45,7 +46,7 @@ impl Envs {
     fn indexer(&self) -> Indexer<'_, '_> {
         let utxo = UtxoCache::new(UtxoDb::open(&self.utxo).unwrap());
 
-        Indexer::open(&self.main, utxo).unwrap()
+        Indexer::open(&self.main, utxo, Memory::default()).unwrap()
     }
 
     /// Every `blocks` row, as (height, hash, time, first `addr_id`).

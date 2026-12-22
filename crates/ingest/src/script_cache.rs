@@ -18,14 +18,35 @@ pub(crate) struct ScriptCache {
     generation: usize,
 }
 
+/// Bytes of each slot of a generation's hash map: the script hash, the
+/// `addr_id`, and a control byte.
+const SLOT_BYTES: u64 = 32 + 4 + 1;
+
 impl ScriptCache {
     /// Creates an empty cache holding up to twice `generation` scripts.
+    ///
+    /// Both generations are reserved at once: a hash map that grows needs
+    /// its old and its new table for a while.
     pub(crate) fn new(generation: usize) -> Self {
         Self {
-            new: HashMap::new(),
-            old: HashMap::new(),
+            new: HashMap::with_capacity(generation),
+            old: HashMap::with_capacity(generation),
             generation,
         }
+    }
+
+    /// The largest generation whose cache fits in `bytes`. A hash map has a
+    /// power of two of slots, and holds up to 7 in 8 of them.
+    pub(crate) fn generation_for(bytes: u64) -> usize {
+        let slots = (bytes / 2 / SLOT_BYTES).max(8);
+        let slots = 1_u64 << slots.ilog2();
+        usize::try_from(slots / 8 * 7).unwrap_or(usize::MAX)
+    }
+
+    /// Bytes the cache takes with generations of `generation` scripts.
+    pub(crate) fn bytes(generation: usize) -> u64 {
+        let slots = (generation as u64 * 8 / 7).next_power_of_two();
+        2 * slots * SLOT_BYTES
     }
 
     pub(crate) fn get(&mut self, script_hash: &[u8; 32]) -> Option<AddrId> {

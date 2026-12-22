@@ -35,6 +35,7 @@ use crate::block_source::BlockSource;
 use crate::fetch::{FetchError, P2pBlockSource};
 use crate::handshake::{self, HandshakeError};
 use crate::header_sync::{HeaderSyncError, sync_headers};
+use crate::memory::Memory;
 use crate::multi_fetch::{Handle, MultiPeerSource, Replaced};
 use crate::rollback::{self, RollbackError, work_of};
 use crate::sync::{ResumeError, SyncError, Syncer};
@@ -189,6 +190,8 @@ pub struct Config {
     pub batch_txs: usize,
     /// Height of the last block to index, or `None` to follow the tip.
     pub last_height: Option<usize>,
+    /// How much memory the sync is given.
+    pub memory: Memory,
 }
 
 /// Indexes every block the peers have, then each new one, until `shutdown`
@@ -439,7 +442,7 @@ impl<F: FnMut(Event<'_>) + Send> Follower<F> {
         stream.set_read_timeout(Some(handshake::READ_TIMEOUT))?;
 
         self.drop_left_blocks()?;
-        let syncer = Syncer::open(&self.env, &self.utxo_env)?;
+        let syncer = Syncer::open(&self.env, &self.utxo_env, self.config.memory)?;
 
         let tip = self.hashes.len() - 1;
         let last = self.config.last_height.map_or(tip, |last| last.min(tip));

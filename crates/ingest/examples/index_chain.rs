@@ -3,14 +3,17 @@
 //!
 //! Ctrl+C commits what is done and exits. Running it again resumes.
 //!
-//! Usage: `cargo run -p ingest --example index_chain -- [addr] [window] [main-db-dir] [utxo-db-dir] [network] [last-height]`
+//! Usage: `cargo run -p ingest --example index_chain -- [addr] [window] [main-db-dir] [utxo-db-dir] [network] [last-height] [memory-gb]`
 //! With `seeds` as the address, it downloads from many public mainnet peers,
 //! found through the DNS seeds of Bitcoin Core. Any other address is a single
 //! peer, and the window is how many blocks to request from it at once.
 //!
 //! Defaults to `seeds`, window 16, `./satoscope-db`, `./satoscope-utxo-db`,
 //! `bitcoin`. With a last height, it stops there instead of following the
-//! chain.
+//! chain. The memory, in GB, is a target for the whole sync, not a hard
+//! limit: the address cache is sized from it, and what the sync does not
+//! use is left to the system to cache the database files. Without it, the
+//! address cache takes about 1.2 GB.
 
 use std::io::IsTerminal;
 use std::time::{Duration, Instant};
@@ -19,6 +22,7 @@ use anyhow::{Context, ensure};
 use bitcoin::Network;
 use indicatif::{FormattedDuration, ProgressBar, ProgressDrawTarget, ProgressStyle};
 use ingest::follow::{Config, Event, follow};
+use ingest::memory::{self, Memory};
 use ingest::multi_fetch::Replaced;
 
 /// Time between two progress lines, when there is no progress bar.
@@ -60,6 +64,21 @@ async fn main() -> anyhow::Result<()> {
         })
         .transpose()?;
 
+    let memory = if let Some(arg) = args.next() {
+        let gb = arg
+            .parse()
+            .with_context(|| format!("invalid memory in GB: {arg}"))?;
+        let memory = Memory::new(gb, memory::machine())?;
+        eprintln!(
+            "Memory: {gb} GB in all, as a target, not a hard limit. {memory}, the rest is left to the system's file cache."
+        );
+        memory
+    } else {
+        let memory = Memory::default();
+        eprintln!("Memory: no target given, {memory}.");
+        memory
+    };
+
     std::fs::create_dir_all(&main_dir).with_context(|| format!("creating {main_dir}"))?;
     std::fs::create_dir_all(&utxo_dir).with_context(|| format!("creating {utxo_dir}"))?;
 
@@ -92,6 +111,7 @@ async fn main() -> anyhow::Result<()> {
         window,
         batch_txs: BATCH_TXS,
         last_height,
+        memory,
     };
     let ctrl_c = async {
         if tokio::signal::ctrl_c().await.is_err() {

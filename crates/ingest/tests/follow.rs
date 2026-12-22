@@ -15,6 +15,7 @@ use heed::types::Bytes;
 use heed::{CommitOrAbort, Env};
 use index::blocks::BlocksDb;
 use ingest::follow::{Config, Event, FollowError, follow};
+use ingest::memory::Memory;
 use ingest::rollback::RollbackError;
 use tokio::sync::{mpsc, oneshot};
 
@@ -77,6 +78,7 @@ impl Running {
             window: 4,
             batch_txs: 5,
             last_height,
+            memory: Memory::default(),
         };
         let task = tokio::spawn(follow(
             config,

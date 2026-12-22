@@ -33,6 +33,7 @@ use rayon::prelude::*;
 
 use crate::block_source::BlockSource;
 use crate::indexer::{Indexer, IndexerError};
+use crate::memory::Memory;
 use crate::prepare::PreparedBlock;
 use crate::rollback::{self, RollbackError};
 
@@ -106,18 +107,19 @@ pub struct Syncer<'env, 'utxo> {
 
 impl<'env, 'utxo> Syncer<'env, 'utxo> {
     /// Opens both environments' databases, finishes a rollback that a
-    /// crash interrupted, and finds where to resume.
+    /// crash interrupted, and finds where to resume. `memory` sizes the
+    /// caches.
     ///
     /// # Errors
     ///
     /// Returns an error if a database operation fails, the rollback cannot
     /// be finished, or the UTXO map is ahead of the index.
-    pub fn open(env: &'env Env, utxo_env: &'utxo Env) -> Result<Self, ResumeError> {
+    pub fn open(env: &'env Env, utxo_env: &'utxo Env, memory: Memory) -> Result<Self, ResumeError> {
         rollback::finish(env, utxo_env)?;
         let blocks = BlocksDb::open(env)?;
         let utxo = UtxoDb::open(utxo_env)?;
         let addr_dict = AddrDictDb::open(env)?;
-        let indexer = Indexer::open(env, UtxoCache::new(utxo))?;
+        let indexer = Indexer::open(env, UtxoCache::new(utxo), memory)?;
 
         let tip = {
             let rtxn = env.read_txn().map_err(IndexError::Lmdb)?;
