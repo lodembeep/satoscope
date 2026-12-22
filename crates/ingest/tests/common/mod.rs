@@ -118,3 +118,108 @@ pub fn assert_coins_equal_balances(main: &heed::Env, utxo: &heed::Env) {
     let (coins, balances) = coins_and_balances(main, utxo);
     assert_eq!(coins, balances, "unspent coins against balances");
 }
+
+/// Every day rollup row, as (day, `addr_id`, as input, as output).
+pub fn rollup_rows(main: &heed::Env) -> Vec<(u32, u32, u32, u32)> {
+    let rollups = index::rollups::RollupsDb::open(main).unwrap();
+    let rtxn = main.read_txn().unwrap();
+    rollups
+        .entries(&rtxn)
+        .unwrap()
+        .map(|row| {
+            let (key, value) = row.unwrap();
+            (key.day.0, key.addr_id.0, value.as_input, value.as_output)
+        })
+        .collect()
+}
+
+/// Panics unless the day rollups are a count of `links`, one day at a
+/// time, up to their mark, which ends a day.
+pub fn assert_rollups_match_links(main: &heed::Env) {
+    check_rollups(main, false);
+}
+
+/// [`assert_rollups_match_links`], and every day that is over and more than
+/// 100 blocks below the tip is counted. This holds after every save.
+pub fn assert_rollups_are_complete(main: &heed::Env) {
+    check_rollups(main, true);
+}
+
+fn check_rollups(main: &heed::Env, complete: bool) {
+    use std::collections::BTreeMap;
+
+    // Opened before the read transaction, which would not see a database
+    // created after it began.
+    let blocks_db = index::blocks::BlocksDb::open(main).unwrap();
+    let links = index::links::LinksDb::open(main).unwrap();
+    let rollups = index::rollups::RollupsDb::open(main).unwrap();
+    let rtxn = main.read_txn().unwrap();
+    let blocks: Vec<(u32, u32)> = blocks_db
+        .entries(&rtxn)
+        .unwrap()
+        .map(|row| {
+            let (key, value) = row.unwrap();
+            (key.height.0, value.header_time)
+        })
+        .collect();
+    let mut days = Vec::new();
+    let mut previous = 0;
+    for &(_, time) in &blocks {
+        previous = if days.is_empty() {
+            time / 86_400
+        } else {
+            previous.max(time / 86_400)
+        };
+        days.push(previous);
+    }
+    let tip = blocks.len().saturating_sub(1);
+    // A day is written when a later day begins at or below tip - 100.
+    let closable = (1..days.len())
+        .rev()
+        .find(|&next| next + 100 <= tip && days[next] > days[next - 1])
+        .map(|next| next - 1);
+
+    let mark = rollups
+        .mark(&rtxn)
+        .unwrap()
+        .map(|mark| (mark.day.0, mark.height.0 as usize));
+    // After a rollback the mark can be further: what was counted when the
+    // tip was higher is still out of reach of any rollback.
+    if complete {
+        assert!(
+            mark.map(|(_, height)| height) >= closable,
+            "the rollup mark {mark:?} is behind block {closable:?}"
+        );
+    }
+    let counted = mark.map(|(_, height)| height);
+    if let Some((day, height)) = mark {
+        assert_eq!(days[height], day, "the day of the mark");
+        if let Some(&next) = days.get(height + 1) {
+            assert!(next > day, "the mark ends a day");
+        }
+    }
+
+    let mut counts: BTreeMap<(u32, u32), (u32, u32)> = BTreeMap::new();
+    for row in links.entries(&rtxn).unwrap() {
+        let (key, value) = row.unwrap();
+        let height = key.height.0 as usize;
+        if counted.is_none_or(|counted| height > counted) {
+            continue;
+        }
+        if key.tx_index.0 != 0 {
+            for entry in &value.inputs {
+                counts.entry((days[height], entry.addr_id.0)).or_default().0 += 1;
+            }
+        }
+        for entry in &value.outputs {
+            counts.entry((days[height], entry.addr_id.0)).or_default().1 += 1;
+        }
+    }
+    let expected: Vec<_> = counts
+        .into_iter()
+        .map(|((day, addr_id), (input, output))| (day, addr_id, input, output))
+        .collect();
+
+    drop(rtxn);
+    assert_eq!(rollup_rows(main), expected, "day rollups against links");
+}

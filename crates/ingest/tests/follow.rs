@@ -10,7 +10,9 @@ use bitcoin::hashes::Hash;
 use bitcoin::p2p::Magic;
 use bitcoin::{Block, BlockHash};
 use common::node::{Behavior, FakeNode, linked_chain as chain};
-use common::{assert_coins_equal_balances, block, coinbase, coins_and_balances};
+use common::{
+    assert_coins_equal_balances, assert_rollups_match_links, block, coinbase, coins_and_balances,
+};
 use heed::types::Bytes;
 use heed::{CommitOrAbort, Env};
 use index::blocks::BlocksDb;
@@ -148,9 +150,16 @@ fn rows(main: &Env, utxo: &Env) -> Vec<Rows> {
             .unwrap()
     };
 
-    let mut rows: Vec<Rows> = ["blocks", "addr_dict", "links", "threads", "undo"]
-        .map(|name| table(main, name))
-        .into();
+    let mut rows: Vec<Rows> = [
+        "blocks",
+        "addr_dict",
+        "links",
+        "threads",
+        "undo",
+        "day_rollups",
+    ]
+    .map(|name| table(main, name))
+    .into();
     rows.extend(["utxo", "state"].map(|name| table(utxo, name)));
     rows
 }
@@ -469,6 +478,7 @@ async fn a_regtest_reorg_is_rolled_back() {
     // Bitcoin's coin set leaves out the genesis coin, which can never be
     // spent. The fixture has no `OP_RETURN` with an amount and no script
     // over 10,000 bytes, which it would also leave out.
+    assert_rollups_match_links(&running.main);
     let (coins, balances) = coins_and_balances(&running.main, &running.utxo);
     assert_eq!(coins, balances);
     let info = rpc("gettxoutsetinfo", "");

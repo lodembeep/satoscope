@@ -12,7 +12,8 @@ use std::time::Duration;
 use bitcoin::{Block, BlockHash};
 use codec::primitives::Height;
 use common::{
-    assert_coins_equal_balances, block, coinbase, op_return, outpoint, script, tx, tx_paying,
+    assert_coins_equal_balances, assert_rollups_are_complete, assert_rollups_match_links, block,
+    coinbase, op_return, outpoint, rollup_rows, script, tx, tx_paying,
 };
 use heed::types::Bytes;
 use heed::{CommitOrAbort, Env};
@@ -83,10 +84,25 @@ fn fork(prefix: &[Block], len: u32, salt: u32) -> Vec<Block> {
             }
         }
 
-        blocks.push(block(txs));
+        let mut block = block(txs);
+        block.header.time = time(height);
+        blocks.push(block);
     }
 
     blocks
+}
+
+/// About four blocks a day from the genesis time. Every fifth block goes
+/// back in time, and four days have no block after height 150.
+fn time(height: u32) -> u32 {
+    let mut time = 1_231_006_505 + height * 20_000;
+    if height % 5 == 4 {
+        time -= 30_000;
+    }
+    if height >= 150 {
+        time += 5 * 86_400;
+    }
+    time
 }
 
 fn open(dir: &Path) -> (Env, Env) {
@@ -125,6 +141,7 @@ fn sync_until(
     syncer
         .run(&mut source, batch_txs, stop, |height, _| {
             commits.push(height.0);
+            assert_rollups_are_complete(&main);
             // While blocks are only replayed into the UTXO map after a
             // crash, the index is ahead of it.
             if index_tip(&main) == height.0 {
@@ -169,14 +186,32 @@ fn table(env: &Env, name: &str) -> Rows {
 
 /// Every row of every table of both environments.
 fn rows(dir: &Path) -> Vec<(&'static str, Rows)> {
+    let rows = all_rows(dir);
+
+    // Short chains have no day that is old enough for the rollups yet.
+    assert!(
+        rows.iter()
+            .all(|(name, rows)| !rows.is_empty() || *name == "day_rollups")
+    );
+    rows
+}
+
+/// [`rows`], some of which may be empty.
+fn all_rows(dir: &Path) -> Vec<(&'static str, Rows)> {
     let (main, utxo) = open(dir);
 
-    let mut rows: Vec<_> = ["blocks", "addr_dict", "links", "threads", "undo"]
-        .map(|name| (name, table(&main, name)))
-        .into();
+    let mut rows: Vec<_> = [
+        "blocks",
+        "addr_dict",
+        "links",
+        "threads",
+        "undo",
+        "day_rollups",
+        "metadata",
+    ]
+    .map(|name| (name, table(&main, name)))
+    .into();
     rows.extend(["utxo", "state"].map(|name| (name, table(&utxo, name))));
-
-    assert!(rows.iter().all(|(_, rows)| !rows.is_empty()));
     rows
 }
 
@@ -435,16 +470,20 @@ fn databases_that_do_not_fit_are_rejected() {
 
 /// Every row but the undo records, which a rollback keeps from further back
 /// than a run that never went higher.
+/// [`rows`] but the ones that depend on how high the tip has been: the
+/// undo records, and the day rollups with their mark in `metadata`, which
+/// a rollback leaves as they were.
 fn rows_but_undo(dir: &Path) -> Vec<(&'static str, Rows)> {
     rows(dir)
         .into_iter()
-        .filter(|(name, _)| *name != "undo")
+        .filter(|(name, _)| !["undo", "day_rollups", "metadata"].contains(name))
         .collect()
 }
 
 fn roll_back(dir: &Path, to: u32) {
     let (main, utxo) = open(dir);
     rollback::roll_back(&main, &utxo, Height(to)).unwrap();
+    assert_rollups_match_links(&main);
     // A UTXO map behind the index after a crash stays behind.
     let utxo_height = {
         let rtxn = utxo.read_txn().unwrap();
@@ -601,4 +640,147 @@ fn kill_dash_nine_at_any_point_resumes_cleanly() {
     println!("killed {kills} times");
     assert!(kills > 10);
     assert_eq!(rows(dir.path()), clean_rows(&blocks));
+}
+
+#[test]
+fn day_rollups_cover_the_old_days_and_skip_the_empty_ones() {
+    let blocks = chain(300);
+    let dir = tempfile::tempdir().unwrap();
+    sync(dir.path(), &blocks, 50);
+
+    let (main, _utxo) = open(dir.path());
+    let rows = rollup_rows(&main);
+    let days: std::collections::BTreeSet<u32> = rows.iter().map(|row| row.0).collect();
+    let before_gap = (0..150).map(time).max().unwrap() / 86_400;
+    let gap = (before_gap + 1..time(150) / 86_400).collect::<Vec<_>>();
+    assert!(gap.len() >= 4, "the chain has days with no block");
+    assert!(gap.iter().all(|day| !days.contains(day)));
+    assert!(days.contains(&(time(150) / 86_400)), "days after the gap");
+    assert_rollups_match_links(&main);
+}
+
+#[test]
+fn an_index_without_day_rollups_gets_them_when_opened() {
+    let blocks = chain(300);
+    let dir = tempfile::tempdir().unwrap();
+    sync(dir.path(), &blocks, usize::MAX);
+    let before = rows(dir.path());
+
+    {
+        let (main, _utxo) = open(dir.path());
+        let (rollups, metadata) = main
+            .create_databases_and_commit(main.write_txn().unwrap(), |opener, wtxn| {
+                let rollups = opener.create_database::<Bytes, Bytes>(wtxn, Some("day_rollups"))?;
+                let metadata = opener.create_database::<Bytes, Bytes>(wtxn, Some("metadata"))?;
+                Ok::<_, heed::Error>(CommitOrAbort::<_, ()>::Commit((rollups, metadata)))
+            })
+            .unwrap()
+            .unwrap_commit();
+        let mut wtxn = main.write_txn().unwrap();
+        rollups.clear(&mut wtxn).unwrap();
+        assert!(metadata.delete(&mut wtxn, b"rollups_through").unwrap());
+        wtxn.commit().unwrap();
+        assert_eq!(rollup_rows(&main), []);
+    }
+
+    sync(dir.path(), &blocks, usize::MAX);
+    assert_eq!(rows(dir.path()), before);
+}
+
+#[test]
+fn a_second_deep_rollback_is_refused_and_changes_nothing() {
+    let blocks = chain(300);
+    let dir = tempfile::tempdir().unwrap();
+    sync(dir.path(), &blocks, 10);
+
+    roll_back(dir.path(), 199);
+    let before = all_rows(dir.path());
+    let (main, utxo) = open(dir.path());
+    assert!(matches!(
+        rollback::roll_back(&main, &utxo, Height(150)),
+        Err(rollback::RollbackError::TooDeep { height: 199 })
+    ));
+    drop((main, utxo));
+    assert_eq!(all_rows(dir.path()), before);
+}
+
+#[test]
+fn a_chain_that_grows_again_after_a_deep_rollback_can_reorg_again() {
+    let blocks = chain(300);
+    let other = fork(&blocks[..200], 320, 1000);
+    let last = fork(&other[..230], 330, 2000);
+    let dir = tempfile::tempdir().unwrap();
+    sync(dir.path(), &blocks, 10);
+
+    roll_back(dir.path(), 199);
+    sync(dir.path(), &other, 10);
+    roll_back(dir.path(), 229);
+    sync(dir.path(), &last, 10);
+
+    assert_eq!(rows(dir.path()), clean_rows(&last));
+}
+
+#[test]
+fn a_rollback_below_the_day_rollups_is_refused() {
+    let blocks = chain(300);
+    let dir = tempfile::tempdir().unwrap();
+    sync(dir.path(), &blocks, usize::MAX);
+
+    let (main, utxo) = open(dir.path());
+    let mark = {
+        let rtxn = main.read_txn().unwrap();
+        index::rollups::RollupsDb::open(&main)
+            .unwrap()
+            .mark(&rtxn)
+            .unwrap()
+            .unwrap()
+    };
+    let to = mark.height.0 - 1;
+    // Within the undo records, if the two limits ever stopped matching.
+    let rollups = index::rollups::RollupsDb::open(&main).unwrap();
+    let mut wtxn = main.write_txn().unwrap();
+    rollups
+        .set_mark(
+            &mut wtxn,
+            &codec::records::rollups::RollupMark {
+                day: mark.day,
+                height: Height(250),
+            },
+        )
+        .unwrap();
+    wtxn.commit().unwrap();
+    assert!(to < 250);
+
+    assert!(matches!(
+        rollback::roll_back(&main, &utxo, Height(240)),
+        Err(rollback::RollbackError::BelowRollups { to: 240, mark: 250 })
+    ));
+}
+
+#[test]
+fn a_repeated_coinbase_is_no_input_in_the_day_rollups() {
+    // Only coinbases, the one of block 3 repeating the one of block 1
+    // while its coin is unspent.
+    let mut blocks: Vec<Block> = (0..240)
+        .map(|height| block(vec![coinbase(height)]))
+        .collect();
+    blocks[3] = blocks[1].clone();
+    for (height, block) in (0..).zip(&mut blocks) {
+        block.header.time = time(height);
+    }
+    let dir = tempfile::tempdir().unwrap();
+    sync(dir.path(), &blocks, 7);
+
+    let (main, _utxo) = open(dir.path());
+    let rows = rollup_rows(&main);
+    assert_ne!(rows, []);
+    assert!(rows.iter().all(|&(_, _, as_input, _)| as_input == 0));
+    let first_day = time(0) / 86_400;
+    let miner_outputs: u32 = rows
+        .iter()
+        .filter(|row| row.0 == first_day)
+        .map(|row| row.3)
+        .sum();
+    let first_day_blocks = (0..240).filter(|&h| time(h) / 86_400 == first_day).count();
+    assert_eq!(miner_outputs as usize, first_day_blocks);
 }
