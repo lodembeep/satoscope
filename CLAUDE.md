@@ -190,8 +190,8 @@ document in the same change.
 
   From #27 (clusters) and #28 (the CoinJoin rule), waiting for the person's
   yes: the code is built on `m3` and reviewed, but the person has not
-  confirmed these mechanics yet, so they are not approved. Do not treat them as settled until they
-  are:
+  confirmed these mechanics yet, so they are not approved. Do not treat
+  them as settled until they are:
   - `addr_clusters` and `cluster_members`, with a generation byte in their
     keys, and the `clusters` state in `metadata` (generation, through
     height, filter version) (`crates/index/src/clusters.rs`,

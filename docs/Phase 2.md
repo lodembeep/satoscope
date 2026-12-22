@@ -235,8 +235,10 @@ is built on `m3` and reviewed. It is a batch job, not part of the sync:
 - **What it prints.** `Clusters: grouped up to block <h>, <n> likely
   CoinJoins left out` after a new grouping, `Clusters: already grouped up to
   block <h>` when the grouping was already current, or `Clusters: the chain is
-  too short to group` when no block is 101 below the tip. An error ends the run with the
-  message `grouping the clusters` and leaves the old clusters as they were.
+  too short to group` when no block is 101 below the tip. An error ends the
+  run with the message `grouping the clusters` and leaves the old clusters
+  as they were. An error midway can also leave rows of a half-written
+  generation, which are never read and which the next run deletes first.
 - **How far it goes.** Up to the tip of the index less 101 (`UNDO_BLOCKS`
   and one), so no rollback reaches it. It reads `links` in read transactions
   of 1,000 blocks, so no read holds pages for long, joins the input

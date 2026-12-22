@@ -73,7 +73,11 @@ index.
   number of `addr_dict` rows. The UTXO map must then hold no entry that
   points at an id given back: the coins the block created are removed from
   it.
-- Maximum ID: u32::MAX. Exhaustion must return an error.
+- Maximum ID: u32::MAX. Exhaustion must return an error. This is what the
+  LMDB index here allows. The storage engine (#59, on the local branch
+  `engine`) can hold ids only up to `u32::MAX - 1`, since it marks a deleted
+  row with all bits set, so `u32::MAX` is never an id there
+  (`docs/engine-file-formats.md` on that branch).
 
 Because IDs follow chain order, an address's first-seen block is found from
 `blocks` alone (see below); nothing is stored per address for it.
@@ -135,6 +139,10 @@ are the numbers of entries.
   "Sync state").
 - A transaction whose outputs are all `OP_RETURN` still has a row, with no
   outputs.
+- No number in this row is variable-length: the counts are `u32` and every
+  entry is 12 bytes. The storage engine's files (#59, branch `engine`) do
+  use variable-length integers, for the length of each row in `links.log`
+  and in the blocks of its history files, and say so in their own document.
 
 ### threads
 
@@ -538,7 +546,8 @@ main environment (`MAX_DBS` is 12), and one key in `metadata`.
   The order is: delete the rows a stopped grouping left under the new
   generation, write the new rows in commits of at most 1,000,000 rows, write
   the state (the last write, which makes the new grouping current), then
-  delete the old generation, in commits of at most 1,000,000 rows. A crash
+  delete the old generation, in commits of at most 1,000,000 rows of each of
+  the two tables. A crash
   leaves either the old grouping current or the new one, and rows of the
   other generation that the next grouping deletes first. The rows of two
   groupings of the same chain are the same but for the generation byte, so a
