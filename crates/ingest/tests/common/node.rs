@@ -1,5 +1,6 @@
 //! A fake node to download from.
 
+use std::io::Write;
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -37,6 +38,20 @@ fn send(stream: &mut TcpStream, message: NetworkMessage) {
     let _ = RawNetworkMessage::new(MAGIC, message).consensus_encode(stream);
 }
 
+/// Sends at 200 kB/s.
+fn send_slowly(stream: &mut TcpStream, message: NetworkMessage) {
+    let mut bytes = Vec::new();
+    RawNetworkMessage::new(MAGIC, message)
+        .consensus_encode(&mut bytes)
+        .unwrap();
+    for piece in bytes.chunks(20_000) {
+        thread::sleep(Duration::from_millis(100));
+        if stream.write_all(piece).is_err() {
+            return;
+        }
+    }
+}
+
 /// How a fake node treats requests for blocks.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Behavior {
@@ -52,6 +67,8 @@ pub enum Behavior {
     SlowHeaders,
     /// Honest, but says that it does not have the old blocks.
     Pruned,
+    /// Honest, but sends blocks at 200 kB/s.
+    Throttled,
 }
 
 /// A node that speaks just enough of the P2P protocol.
@@ -88,10 +105,15 @@ impl FakeNode {
     }
 
     pub fn start_as(blocks: &[Block], behavior: Behavior) -> Self {
+        Self::start_sharing(&Arc::new(Mutex::new(blocks.to_vec())), behavior)
+    }
+
+    /// Starts a node with the same blocks as others, without a copy.
+    pub fn start_sharing(blocks: &Arc<Mutex<Vec<Block>>>, behavior: Behavior) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let node = Self {
             behavior,
-            blocks: Arc::new(Mutex::new(blocks.to_vec())),
+            blocks: Arc::clone(blocks),
             ..Self::at(listener.local_addr().unwrap())
         };
 
@@ -168,10 +190,11 @@ impl FakeNode {
                         Behavior::Honest
                         | Behavior::Pruned
                         | Behavior::SlowAtGenesis
-                        | Behavior::SlowHeaders => {}
+                        | Behavior::SlowHeaders
+                        | Behavior::Throttled => {}
                     }
-                    let blocks = self.blocks.lock().unwrap().clone();
-                    let at_genesis = items[0] == Inventory::WitnessBlock(blocks[0].block_hash());
+                    let genesis = self.blocks.lock().unwrap()[0].block_hash();
+                    let at_genesis = items[0] == Inventory::WitnessBlock(genesis);
                     if at_genesis {
                         self.genesis_requests.fetch_add(1, Ordering::Relaxed);
                     }
@@ -179,10 +202,16 @@ impl FakeNode {
                         let Inventory::WitnessBlock(hash) = item else {
                             panic!("unexpected request: {item:?}");
                         };
-                        let height = blocks
-                            .iter()
-                            .position(|block| block.block_hash() == hash)
-                            .unwrap();
+                        // Not locked while sending, which other nodes may
+                        // be doing with the same blocks.
+                        let (height, block) = {
+                            let blocks = self.blocks.lock().unwrap();
+                            let height = blocks
+                                .iter()
+                                .position(|block| block.block_hash() == hash)
+                                .unwrap();
+                            (height, blocks[height].clone())
+                        };
                         if self.behavior == Behavior::SlowAtGenesis {
                             let millis = match height {
                                 _ if at_genesis => 250,
@@ -191,7 +220,12 @@ impl FakeNode {
                             };
                             thread::sleep(Duration::from_millis(millis));
                         }
-                        send(&mut stream, NetworkMessage::Block(blocks[height].clone()));
+                        let message = NetworkMessage::Block(block);
+                        if self.behavior == Behavior::Throttled {
+                            send_slowly(&mut stream, message);
+                        } else {
+                            send(&mut stream, message);
+                        }
                     }
                 }
                 other => panic!("unexpected message: {}", other.cmd()),

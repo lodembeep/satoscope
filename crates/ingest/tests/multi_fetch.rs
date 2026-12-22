@@ -4,15 +4,18 @@ mod common;
 
 use std::net::SocketAddr;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use bitcoin::OutPoint;
 use bitcoin::p2p::Magic;
 use bitcoin::{Block, BlockHash};
 use common::node::{Behavior, FakeNode, linked_chain};
+use common::{script, tx};
 use ingest::block_source::BlockSource;
 use ingest::fetch::FetchError;
-use ingest::multi_fetch::MultiPeerSource;
+use ingest::multi_fetch::{MultiPeerSource, Replaced};
 
 fn source(peers: &[&FakeNode], blocks: &[Block]) -> MultiPeerSource {
     let peers: Vec<SocketAddr> = peers.iter().map(|node| node.addr).collect();
@@ -99,6 +102,56 @@ fn a_slow_chunk_gets_one_helper_which_keeps_its_peer() {
         0,
         "no peer was replaced"
     );
+}
+
+/// Blocks of about 1.1 MB, big enough to count toward a peer's speed.
+fn big_chain(len: u32) -> Vec<Block> {
+    let mut blocks = linked_chain(len);
+    for block in &mut blocks {
+        // The header, and so the hash, stays the same.
+        block
+            .txdata
+            .push(tx(&[OutPoint::null()], vec![script(&[0; 1_100_000])]));
+    }
+    blocks
+}
+
+#[test]
+fn fast_peers_make_room_for_more_and_a_slow_one_is_replaced() {
+    let blocks = big_chain(200);
+    let hashes: Vec<BlockHash> = blocks.iter().map(Block::block_hash).collect();
+    let shared = Arc::new(Mutex::new(blocks));
+    let slow = FakeNode::start_sharing(&shared, Behavior::Throttled);
+    let fast: Vec<FakeNode> = (0..24)
+        .map(|_| FakeNode::start_sharing(&shared, Behavior::Honest))
+        .collect();
+
+    let mut peers = vec![slow.addr];
+    peers.extend(fast.iter().map(|node| node.addr));
+    let mut source = MultiPeerSource::new(peers, Magic::REGTEST, &hashes);
+    let handle = source.handle();
+    assert_eq!(handle.wanted(), 16);
+
+    let mut most = 0;
+    for hash in &hashes {
+        let block = source.next_block().unwrap().expect("a block");
+        assert_eq!(block.block_hash(), *hash, "in order");
+        most = most.max(handle.wanted());
+    }
+    assert!(source.next_block().unwrap().is_none());
+    assert!(most > 16, "{most}");
+
+    // It learns that it lost once its block is done.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut replaced = Vec::new();
+    while !replaced
+        .iter()
+        .any(|gone: &Replaced| gone.peer == slow.addr)
+    {
+        assert!(Instant::now() < deadline, "{replaced:?}");
+        thread::sleep(Duration::from_millis(100));
+        replaced.extend(handle.take_replaced());
+    }
 }
 
 #[test]
