@@ -1,0 +1,14 @@
+[lints]
+workspace = true
+
+[package]
+name = "faults"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# Crash and full-disk injection for tests. Only ever a dev-dependency. It has
+# the one library in the workspace that uses `unsafe`.
+
+[dev-dependencies]
+tempfile = "3"
