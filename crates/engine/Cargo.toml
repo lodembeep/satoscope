@@ -1,0 +1,15 @@
+[lints]
+workspace = true
+
+[package]
+name = "engine"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+codec = { version = "0.0.0", path = "../codec" }
+logs = { version = "0.0.0", path = "../logs" }
+thiserror = "2.0.21"
+
+[dev-dependencies]
+tempfile = "3"
