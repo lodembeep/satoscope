@@ -171,6 +171,13 @@ The same sweep is how an index made before the rollups gets them, when
 `Syncer::open` runs it (section 5). Because of the 100 block delay, a
 rollback never reaches a day that is written.
 
+**Weeks, months and years (#24).** They are not stored. `RollupsDb::bucket`
+sums the days of a bucket when asked, and says whether the bucket is
+complete (`bucket_is_complete`). Weeks start on Monday and a bucket is named
+by its first day. The rules, the overflow error and the limit are in
+`docs/database-schema.md`, section "Weeks, months and years". Built, and under
+review.
+
 ## 5. Checkpoints and resume
 
 `ingest::sync::Syncer` commits each time enough transactions are pending.
@@ -784,7 +791,12 @@ gets its rollups when it is opened, a second deep rollback that is refused
 with every table unchanged, a reorg after the chain has grown again, a
 rollback to the mark or below it that is refused (and one above it that
 works), a rollback that leaves the rollup rows and the mark as they were,
-and a repeated coinbase that counts no input. The regtest test checks the rollups too.
+and a repeated coinbase that counts no input. The regtest test checks the rollups too. For #24, the
+buckets of every level on the test chain must sum to their days for every
+address, with every day row in exactly one bucket, and a bucket that ends in
+days with no block is complete once a block follows the gap. Unit tests in
+`crates/codec/src/records/rollups.rs` check the calendar against known dates
+and that every day is in the bucket it names.
 
 Unit tests in `crates/ingest/src/memory.rs` check that the default is the
 old cache, that a third of what the buffers leave goes to the addresses,

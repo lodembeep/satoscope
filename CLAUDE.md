@@ -52,7 +52,8 @@ document in the same change.
   `docs/Phase 2.md` describes v4. Until `m3` is merged, the code on
   `phase-1` and `main` is v3.
   The day rollups (#23, daily counts per address, no amounts) are built on
-  `m3` as well, and reviewed.
+  `m3` as well, and reviewed. Weeks, months and years (#24, summed on
+  request, nothing stored) are built there too, and under review.
 - Parsing is parallel (#14) and the tip is followed (#16). The first 10,000
   mainnet blocks were indexed and checked against the real chain. Next is the
   sync to height 100,000 (#17). Decided on 2026-12-22: 100,000 blocks are
@@ -144,6 +145,13 @@ document in the same change.
     sweep, a million transactions per commit (`crates/ingest/src/sync.rs`),
   - a rollback to the mark's block or below it is refused
     (`crates/ingest/src/rollback.rs`).
+
+  From #24 (weeks, months and years), where the person said "Yeah" on
+  2026-12-22 to the question whether to build it now:
+  - the levels are summed from `day_rollups` on request and nothing is
+    stored (`crates/index/src/rollups.rs`, `crates/codec/src/records/rollups.rs`),
+  - `IndexError::RollupOverflow` for a sum that does not fit in a u32
+    (`crates/index/src/lib.rs`).
 
   From the restart speed-up, approved on 2026-12-22:
   - asking peers only for the headers after the last indexed block when

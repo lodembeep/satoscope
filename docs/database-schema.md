@@ -351,6 +351,40 @@ Key size: 8 bytes. Value size: 8 bytes.
 Sizes are estimates, not measurements: a few MB at 100,000 blocks, and by a
 rough guess about 100 GB on the full chain.
 
+## Weeks, months and years (issue #24)
+
+Status: built on branch `m3` and under review by the Tech Priest, so details
+may still change. Counts only, no amounts. The version stays 4.
+
+The coarser levels are not stored. They are summed from `day_rollups` when
+they are asked for (`RollupsDb::bucket` in `crates/index/src/rollups.rs`),
+so there is no new table, no new key, and nothing to rebuild or roll back.
+
+- **Buckets.** A bucket is named by its first day, so every level is keyed
+  like the days, `(day, addr_id)`. Weeks run Monday to Sunday. Months and
+  years follow the Gregorian calendar, in UTC. A week that began before
+  1970-01-01 (a Thursday) starts on day 0. The calendar is computed from
+  day numbers, with no new dependency.
+- **The sum.** The rows of every day of the bucket are read in one range
+  scan, and the counts of each address are added up, checked, and returned
+  sorted by `addr_id`, with the bucket's first day and the first day of the
+  next one. A sum that does not fit in a u32 is
+  `IndexError::RollupOverflow` (`addr_id N has more than 2^32 transactions
+  in one bucket`).
+- **A complete bucket.** The result says whether every day of the bucket is
+  in the rollups. It is complete when the bucket's last day is at or before
+  the day of the mark, or before the day of the block that follows the mark
+  (that block ended the mark's day, so no day before its own can get a row
+  any more, and the days in between have no block). Without a mark, no
+  bucket is complete. A bucket that reaches past that point is partial,
+  usually the latest one: the daily counts end about 100 blocks behind the
+  newest block, and the map reads that stretch directly.
+- **The limit.** This is meant for the goal of 100,000 blocks, where a
+  bucket is a small scan. A full chain would need the levels stored. By a
+  rough estimate, not a measurement, a month near the tip of the full chain
+  would take seconds to sum and a year minutes. Storing the levels is not
+  designed and not part of #24.
+
 ## Changes since the freeze
 
 - 2026-12-21: the sync state stores the height of its last applied block,
@@ -374,6 +408,9 @@ rough guess about 100 GB on the full chain.
   per address, built on branch `m3` and reviewed. It adds a database and
   a key in `metadata`, and no change to the tables above, so the version
   stays 4. See "day_rollups".
+- 2026-12-22: weeks, months and years (#24), summed from `day_rollups` on
+  request and not stored, built on branch `m3` and under review. No change
+  to the tables, so the version stays 4. See "Weeks, months and years".
 
 ## Scope
 
