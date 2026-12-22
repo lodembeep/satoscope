@@ -15,9 +15,9 @@ use crate::IndexError;
 /// Name of the LMDB database holding undo records.
 pub const DB_NAME: &str = "undo";
 
-/// Number of blocks, counted back from the last one, that keep an undo
-/// record. This is the deepest reorg that can be rolled back.
-pub const UNDO_BLOCKS: u32 = 100;
+/// The depth of a reorg that can be rolled back, defined in `codec` so that
+/// the storage engine shares it.
+pub use codec::records::undo::UNDO_BLOCKS;
 
 /// Typed handle to the `undo` database.
 #[derive(Debug, Clone, Copy)]

@@ -6,6 +6,10 @@ use crate::error::CodecError;
 use crate::records::utxo::{UtxoKey, UtxoValue};
 use crate::traits::{Decode, Encode};
 
+/// Number of blocks, counted back from the last one, that keep an undo
+/// record. This is the deepest reorg that can be rolled back.
+pub const UNDO_BLOCKS: u32 = 100;
+
 /// What a block changed, beyond its index rows.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct UndoValue {
