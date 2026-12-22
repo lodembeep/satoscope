@@ -95,7 +95,11 @@ document in the same change.
     sizes the address cache (`crates/ingest/src/memory.rs`,
     `script_cache.rs` and `crates/ingest/examples/index_chain.rs`),
   - LMDB `NO_READ_AHEAD` on both environments (`crates/index/src/lib.rs`
-    and `utxo.rs`).
+    and `utxo.rs`),
+  - reading the pages of the sorted `threads` rows on every core at the
+    start of a save, before they are written (`crates/ingest/src/indexer.rs`
+    and `crates/index/src/threads.rs`). The person said "ok go" to it on
+    2026-12-22.
 
   From the progress display, asked for by the person on 2026-12-22 (the
   block being indexed, its share of the chain and its transactions, because

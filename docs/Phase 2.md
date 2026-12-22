@@ -86,8 +86,16 @@ block it appends the `blocks` row, with the next free id as its
 Going one transaction at a time lets a transaction spend the outputs of an
 earlier one in the same block.
 
-`Indexer::flush` sorts the queued `threads` rows, writes them, and flushes
-the UTXO cache.
+`Indexer::flush` sorts the queued `threads` rows, reads the pages they go to
+on every core, writes the rows, and flushes the UTXO cache. The rows go to
+random places, so the reads bring those pages into memory first and the
+writer then waits less for the disk. They are read in short read
+transactions of 256 keys (`READ_KEYS` in `indexer.rs`), because pages that a
+reader still sees cannot be reused, which makes the file grow, and the
+results are thrown away (`ThreadsDb::touch` reads the pages where a key is
+or would go, and nothing else). Nothing writes to `threads` between two
+commits, so these are the pages the writes then change. No row changes. A
+failed read only means that the write reads from the disk.
 
 ## 5. Checkpoints and resume
 
@@ -562,7 +570,8 @@ stage.
   <misses> misses)`, after each commit. `<s>` is how long the save took,
   with one decimal. It is the sum of four parts, in seconds, timed apart to
   show which one makes a save slow:
-  - `threads`: writing the `threads` rows (sorted first);
+  - `threads`: the `threads` rows, sorted, with the read of their pages on
+    every core before they are written;
   - `coins`: writing the coin changes of the UTXO map and its height;
   - `index commit`: committing the index;
   - `coin commit`: committing the UTXO map.
@@ -647,7 +656,8 @@ back branch is replaced by the new one, that a rollback deeper than the undo
 records changes nothing, and that a crash during a rollback is finished when
 the databases are opened. A test also checks that the lookups ahead of the
 writer change no row, by comparing with the indexer run alone, and that the
-writer tells which block it is on after each commit.
+writer tells which block it is on after each commit. A unit test in
+`crates/index/src/threads.rs` checks that touching keys changes no row.
 
 Unit tests in `crates/ingest/src/memory.rs` check that the default is the
 old cache, that a third of what the buffers leave goes to the addresses,
