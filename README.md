@@ -75,8 +75,9 @@ more work stops the run with an error, as does one that reaches a block
 indexed before undo records existed. A run limited to an old
 height, such as 100000, never meets a reorg. If the
 directories hold an index of another chain, for instance after resetting
-the regtest fixture, it stops at once with `indexed block N is not on the
-peer's chain`. Delete both directories and start again.
+the regtest fixture, it stops at once with `could not sync headers: the
+peer's chain does not continue from block <hash>`, where the hash is the
+last indexed block. Delete both directories and start again.
 
 ### Arguments of `index_chain`
 

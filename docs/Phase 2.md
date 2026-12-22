@@ -89,8 +89,13 @@ an error, since no crash can cause it.
 
 `Syncer::missing` returns the hashes still to fetch. It refuses to resume
 if the last indexed block is not on the peer's chain, with the error
-`indexed block N is not on the peer's chain` (`ResumeError::TipNotOnChain`). When the peer's chain has more work, `follow`
-rolls the index back first (section 6, "Reorgs and rollback").
+`indexed block N is not on the peer's chain` (`ResumeError::TipNotOnChain`).
+`follow` never reaches it for an index of another chain: it asks the peer
+for the headers after the last indexed block, and the peer cannot continue
+from it, so the run stops first with `could not sync headers: the peer's
+chain does not continue from block <hash>` (`HeaderSyncError::NotOnChain`,
+not retried). When the peer's chain has more work, `follow` rolls the index
+back first (section 6, "Reorgs and rollback").
 
 A stop flag is checked between blocks. Once set, the blocks done so far
 are committed and the sync returns. A source that is waiting for a peer

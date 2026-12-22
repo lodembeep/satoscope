@@ -86,6 +86,11 @@ document in the same change.
   - `dump_blocks` printing block hashes in explorer order, the reverse of
     the stored bytes (`crates/index/examples/dump_blocks.rs`).
 
+  From the restart speed-up, approved on 2026-12-22:
+  - asking peers only for the headers after the last indexed block when
+    `follow` starts, instead of from the genesis
+    (`crates/ingest/src/follow.rs`).
+
   From #15, approved on 2026-12-22:
   - the `Reorg: rolled back N block(s), now at height H` line that
     `index_chain` prints (`crates/ingest/examples/index_chain.rs`).
