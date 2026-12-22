@@ -7,10 +7,27 @@
 //! hold old files get a part of the rest up to a cap, so they never make the
 //! limit too small and never pause the sync.
 //!
+//! # The sync's queues
+//!
+//! The stages of `ingest` form one line: download, reader, prepare, lookups,
+//! writer. Each waits only for a block from the one before or for room in the
+//! one after, and nothing waits on a stage further back, so one block in each
+//! place cannot deadlock. The download must be let hand out at least the
+//! block the reader needs next (`BLOCKS_AHEAD` of 0 hands out none), and
+//! `QUEUE_BLOCKS` and `LOOKUP_BATCH` must be at least 1. That is
+//! [`SYNC_FLOOR`], with every block of the largest size. Above it each queue
+//! has a budget in bytes ([`Queues`]), which grows with the limit up to what
+//! today's queue lengths can hold. `ingest` keeps to them, and so to the
+//! limit whatever the blocks' sizes, if:
+//!
+//! - a queue takes a block while it fits its budget, and always one when it
+//!   is empty,
+//! - a block still on its way counts as [`MAX_BLOCK`].
+//!
+//! `ingest` does not do this yet (issue #60).
+//!
 //! # Assumptions
 //!
-//! - The sync's queues are those of `ingest` today, full to the last block
-//!   ([`Pipeline`]), each block as large as [`Sizes::block_bytes`].
 //! - A decoded block takes [`DECODED`] times its serialized size, and one
 //!   prepared for the writer [`PREPARED`] times. Ordinary blocks, not ones
 //!   built to be as large in memory as they can.
@@ -32,62 +49,83 @@ pub const PREPARED: u64 = 2;
 /// Bytes a change takes in the history and address write buffers.
 pub const ROW_BYTES: u64 = 64;
 
+/// The largest serialized block the protocol allows.
+pub const MAX_BLOCK: u64 = 4_000_000;
+
 /// The most outputs and inputs a block can hold: it weighs at most
 /// 4,000,000, and none weighs less than 36.
 const BLOCK_CHANGES: u64 = 4_000_000 / 36;
 
-/// How the rest is shared: table filters and row cache, write buffers,
-/// address cache, and what is left to the system's file cache.
-const WEIGHTS: [u64; 4] = [4, 3, 3, 2];
+/// The least the sync's buffers can be: a largest block in each place. Six
+/// decoded (the next download, a helper's copy of it, the chunk being read,
+/// the reader's hand, the block queue and the prepare batch), four prepared
+/// (their queue, the lookup batch, the looked up queue and the writer), and
+/// the bytes two peers are receiving.
+pub const SYNC_FLOOR: u64 = (6 * DECODED + 4 * PREPARED + 2) * MAX_BLOCK;
+
+/// The most each queue can use, from the lengths in `ingest` today:
+/// `BLOCKS_AHEAD` 250 with chunks of up to 16 blocks for a helper and the
+/// reader, and 50 peers receiving; `QUEUE_BLOCKS` 64 twice;
+/// `LOOKUP_BATCH` 8; `LOOKUP_LEAD` 24.
+const CEILING: Queues = Queues {
+    ahead: ((250 + 2 * 16) * DECODED + 50) * MAX_BLOCK,
+    downloaded: 2 * 64 * DECODED * MAX_BLOCK,
+    prepared: (64 + 8) * PREPARED * MAX_BLOCK,
+    looked_up: 24 * PREPARED * MAX_BLOCK,
+};
+
+/// How the rest is shared: the sync's queues, table filters and row cache,
+/// write buffers, address cache, and what is left to the system's file cache.
+/// The queues' part stops at [`CEILING`].
+const WEIGHTS: [u64; 5] = [3, 4, 3, 3, 2];
 
 /// Readers' old files take at most this part of the limit.
 const READERS_PART: u64 = 16;
 
-/// The sizes of the sync's queues, in blocks.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Pipeline {
-    /// Blocks handed to peers ahead of the next one to read
-    /// (`BLOCKS_AHEAD`).
-    pub blocks_ahead: u64,
-    /// Blocks of a chunk, at most (`CHUNK_BLOCKS`).
-    pub chunk_blocks: u64,
-    /// Peers used at once, at most (`WORKERS`).
-    pub peers: u64,
-    /// Blocks in each queue between stages, and in a prepare batch
-    /// (`QUEUE_BLOCKS`).
-    pub queue_blocks: u64,
-    /// Blocks looked up together (`LOOKUP_BATCH`).
-    pub lookup_batch: u64,
-    /// Blocks looked up ahead of the writer (`LOOKUP_LEAD`).
-    pub lookup_lead: u64,
+/// Bytes of memory the sync may queue beyond [`SYNC_FLOOR`], by queue.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Queues {
+    /// Every block the download holds, on its way or waiting for the reader.
+    pub ahead: u64,
+    /// The blocks between the reader and prepare.
+    pub downloaded: u64,
+    /// The prepared blocks up to the lookups' batch.
+    pub prepared: u64,
+    /// The blocks looked up ahead of the writer.
+    pub looked_up: u64,
 }
 
-impl Pipeline {
-    /// Memory the sync's buffers take with every queue full of blocks of
-    /// `block_bytes`.
+impl Queues {
+    /// All of them together.
     #[must_use]
-    pub fn bytes(&self, block_bytes: u64) -> u64 {
-        // Ahead of the reader, the chunk that runs past that, the chunk
-        // being read, the queue, the block waiting to enter it, and the
-        // batch being prepared.
-        let decoded =
-            self.blocks_ahead + 2 * self.chunk_blocks + self.queue_blocks + 1 + self.queue_blocks;
-        // The prepared batch, its queue, the lookup batch, the looked up
-        // queue, and one in the hands of the lookups and of the writer.
-        let prepared = 2 * self.queue_blocks + self.lookup_batch + self.lookup_lead + 2;
-        // Each peer also holds the bytes of the block it is receiving.
-        let per_byte = decoded * DECODED + prepared * PREPARED + self.peers;
+    pub fn total(&self) -> u64 {
+        self.ahead + self.downloaded + self.prepared + self.looked_up
+    }
 
-        per_byte.saturating_mul(block_bytes)
+    /// `bytes` among the queues, in the proportions of [`CEILING`].
+    fn of(bytes: u64) -> Self {
+        let [ahead, downloaded, prepared, looked_up] = weighted(
+            bytes,
+            [
+                CEILING.ahead,
+                CEILING.downloaded,
+                CEILING.prepared,
+                CEILING.looked_up,
+            ],
+        );
+
+        Self {
+            ahead,
+            downloaded,
+            prepared,
+            looked_up,
+        }
     }
 }
 
 /// How large everything is now.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Sizes {
-    /// Serialized bytes of the largest block to expect in the queues, such
-    /// as the largest seen lately.
-    pub block_bytes: u64,
     /// Unspent coins.
     pub coins: u64,
     /// Addresses that hold a coin.
@@ -111,8 +149,10 @@ pub struct Sizes {
 /// A share of the limit for each part. Together they are at most the limit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Shares {
-    /// The sync's own buffers.
+    /// The sync's own buffers: [`SYNC_FLOOR`] and its queues.
     pub sync: u64,
+    /// What each queue of the sync may hold beyond the floor.
+    pub queues: Queues,
     /// The layers of the newest blocks.
     pub layers: u64,
     /// The day index and miners of the logs.
@@ -152,15 +192,14 @@ pub struct TooLittle {
 ///
 /// Returns [`TooLittle`] if the sync's buffers and each part's minimum do
 /// not fit.
-pub fn split(limit: u64, pipeline: &Pipeline, sizes: &Sizes) -> Result<Shares, TooLittle> {
-    let sync = pipeline.bytes(sizes.block_bytes);
+pub fn split(limit: u64, sizes: &Sizes) -> Result<Shares, TooLittle> {
     let coins = coins_minimum(sizes);
     let history = table_minimum::<History>(&Options::ids(), sizes.history_rows, sizes);
     let addresses = table_minimum::<AddrDict>(&Options::hashes(), sizes.addresses, sizes);
     let buffers = 2 * sizes.rows_per_save.clamp(1, BLOCK_CHANGES) * ROW_BYTES;
 
     let needed = [
-        sync,
+        SYNC_FLOOR,
         sizes.layers,
         sizes.logs,
         coins,
@@ -175,7 +214,11 @@ pub fn split(limit: u64, pipeline: &Pipeline, sizes: &Sizes) -> Result<Shares, T
         .ok_or(TooLittle { limit, needed })?;
 
     let readers = sizes.pinned.min(limit / READERS_PART).min(rest);
-    let [tables, writing, address_cache, system] = weighted(rest - readers, WEIGHTS);
+    let pool = rest - readers;
+    let [for_blocks, ..] = weighted(pool, WEIGHTS);
+    let queues = Queues::of(for_blocks.min(CEILING.total()));
+    let [_, others @ ..] = WEIGHTS;
+    let [tables, writing, address_cache, system] = weighted(pool - queues.total(), others);
     // Filters and cached rows spare reads of the coins and the addresses,
     // the larger table more of them. History has neither.
     let [coin_tables, address_tables] = weighted(
@@ -188,7 +231,8 @@ pub fn split(limit: u64, pipeline: &Pipeline, sizes: &Sizes) -> Result<Shares, T
     let [coin_buffers, other_buffers] = weighted(writing, [1, 1]);
 
     Ok(Shares {
-        sync,
+        sync: SYNC_FLOOR + queues.total(),
+        queues,
         layers: sizes.layers,
         logs: sizes.logs,
         readers,
@@ -237,20 +281,9 @@ mod tests {
 
     const GB: u64 = 1_000_000_000;
 
-    /// The queues of `ingest` today.
-    const PIPELINE: Pipeline = Pipeline {
-        blocks_ahead: 250,
-        chunk_blocks: 16,
-        peers: 50,
-        queue_blocks: 64,
-        lookup_batch: 8,
-        lookup_lead: 24,
-    };
-
     /// About what the chain holds at height 100,000.
     fn normal() -> Sizes {
         Sizes {
-            block_bytes: 200_000,
             coins: 100_000,
             balances: 60_000,
             coin_changes: 500_000,
@@ -266,7 +299,6 @@ mod tests {
     /// A full chain with the largest blocks.
     fn large() -> Sizes {
         Sizes {
-            block_bytes: 4_000_000,
             coins: 180_000_000,
             balances: 60_000_000,
             coin_changes: 2_000_000,
@@ -298,7 +330,7 @@ mod tests {
     }
 
     fn needed(sizes: &Sizes) -> u64 {
-        split(0, &PIPELINE, sizes).unwrap_err().needed
+        split(0, sizes).unwrap_err().needed
     }
 
     #[test]
@@ -306,14 +338,14 @@ mod tests {
         for sizes in [Sizes::default(), normal(), large()] {
             let needed = needed(&sizes);
 
-            let shares = split(needed, &PIPELINE, &sizes).unwrap();
+            let shares = split(needed, &sizes).unwrap();
             assert!(total(&shares) <= u128::from(needed));
             assert_eq!(
                 (shares.readers, shares.address_cache, shares.system),
                 (0, 0, 0)
             );
             assert_eq!(
-                split(needed - 1, &PIPELINE, &sizes),
+                split(needed - 1, &sizes),
                 Err(TooLittle {
                     limit: needed - 1,
                     needed
@@ -328,13 +360,15 @@ mod tests {
             let needed = needed(&sizes);
             for extra in [1, 7, 1 << 20, GB, 64 * GB, u64::MAX - needed] {
                 let limit = needed + extra;
-                let shares = split(limit, &PIPELINE, &sizes).unwrap();
+                let shares = split(limit, &sizes).unwrap();
 
                 assert!(total(&shares) <= u128::from(limit), "{limit}: {shares:?}");
                 // Only rounding is left over.
                 assert!(u128::from(limit) - total(&shares) < 16);
                 assert!(shares.readers <= limit / READERS_PART);
                 assert!(shares.readers <= sizes.pinned);
+                assert_eq!(shares.sync, SYNC_FLOOR + shares.queues.total());
+                assert!(shares.queues.total() <= CEILING.total());
             }
         }
     }
@@ -349,7 +383,7 @@ mod tests {
         };
 
         assert_eq!(needed(&held), needed(&normal()));
-        let shares = split(64 * GB, &PIPELINE, &held).unwrap();
+        let shares = split(64 * GB, &held).unwrap();
         assert_eq!(shares.readers, 4 * GB);
     }
 
@@ -357,30 +391,36 @@ mod tests {
     fn a_larger_limit_gives_no_part_less() {
         let sizes = normal();
         let needed = needed(&sizes);
-        let less = split(needed + GB, &PIPELINE, &sizes).unwrap();
-        let more = split(needed + 2 * GB, &PIPELINE, &sizes).unwrap();
+        let less = split(needed + GB, &sizes).unwrap();
+        let more = split(needed + 2 * GB, &sizes).unwrap();
 
         assert!(more.coins > less.coins);
         assert!(more.addresses > less.addresses);
         assert!(more.buffers > less.buffers);
         assert!(more.address_cache > less.address_cache);
-        assert_eq!((more.sync, more.history), (less.sync, less.history));
+        assert!(more.queues.ahead > less.queues.ahead);
+        assert!(more.queues.looked_up > less.queues.looked_up);
+        assert_eq!(more.history, less.history);
     }
 
     #[test]
-    fn the_sync_buffers_follow_the_queues_and_the_blocks() {
-        assert_eq!(PIPELINE.bytes(0), 0);
-        // 411 decoded, 162 prepared and 50 being received.
-        assert_eq!(PIPELINE.bytes(1), 411 * DECODED + 162 * PREPARED + 50);
-        // With the largest blocks, about the 6 GB `ingest` sets aside today.
-        assert!((6 * GB..7 * GB).contains(&PIPELINE.bytes(4_000_000)));
+    fn the_queues_grow_from_nothing_to_todays_lengths() {
+        let sizes = normal();
+        let needed = needed(&sizes);
+        let least = split(needed, &sizes).unwrap();
+        assert_eq!((least.sync, least.queues), (SYNC_FLOOR, Queues::default()));
+        assert_eq!(SYNC_FLOOR, 112_000_000);
+
+        let most = split(needed + 1000 * GB, &sizes).unwrap();
+        assert_eq!(most.queues, CEILING);
+        assert!((5 * GB..7 * GB).contains(&most.sync));
     }
 
     #[test]
     fn the_coins_share_opens_the_coins() {
         let dir = tempfile::tempdir().unwrap();
         let sizes = Sizes::default();
-        let shares = split(needed(&sizes), &PIPELINE, &sizes).unwrap();
+        let shares = split(needed(&sizes), &sizes).unwrap();
 
         CoinStore::<CoinsOnDisk, BalancesOnDisk>::open(
             dir.path(),
