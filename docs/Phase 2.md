@@ -37,8 +37,10 @@ store it with the next id. A cache of recently used scripts saves repeated
 lookups. It keeps the last 15 to 29 million scripts, about 1.2 GB, and
 drops the ones unused for longest.
 
-Ids start at 0 (the genesis address), have no gaps and are never removed,
-so the next id is the number of `addr_dict` rows. No counter is stored.
+Ids start at 0 (the genesis address) and have no gaps, so the next id is
+the number of `addr_dict` rows. No counter is stored. Nothing removes an
+id today. Rollback (#15, planned, not built) will give back the ids of the
+blocks it removes, see `docs/database-schema.md`.
 
 ## 4. Indexing a block
 

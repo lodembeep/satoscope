@@ -48,7 +48,13 @@ index.
 - ID 0 is the genesis address (the scriptPubKey of the genesis coinbase
   output), inserted by hand.
 - IDs are allocated in chain order: by height, then tx_index, then vout.
-- IDs increase monotonically and are never reused.
+- IDs increase monotonically along the chain. They are not reused, with one
+  exception: rolling back a block (planned, #15, not built yet) gives back
+  the ids it created. Its `addr_dict` rows, from its `first addr_id` up, are
+  deleted, so IDs keep following chain order and the next id is again the
+  number of `addr_dict` rows. The UTXO map must then hold no entry that
+  points at an id given back: the coins the block created are removed from
+  it.
 - Maximum ID: u32::MAX. Exhaustion must return an error.
 
 Because IDs follow chain order, an address's first-seen block is found from
@@ -177,6 +183,10 @@ on disk.
 - 2026-12-21: the sync state stores the height of its last applied block,
   for crash resume (#13). The index tables are unchanged, so the version
   stays 3.
+- 2026-12-22: ids are no longer "never reused". A rollback gives back the
+  ids of the blocks it removes, so ids keep following chain order (decided
+  by the person, matching the plan in #15). Rollback is not built yet. The
+  tables are unchanged, so the version stays 3.
 
 ## Scope
 

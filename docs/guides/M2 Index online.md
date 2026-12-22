@@ -294,7 +294,7 @@ Planned now. Not built yet. Until it is, do not follow the tip on mainnet.
 **Steps to roll back one block**
 
 1. For each `links` row of the block, delete the `threads` row of every address in it.
-2. Delete the block's `links` rows and its `blocks` row.
+2. Delete the block's `links` rows and its `blocks` row, and the `addr_dict` rows from its `first addr_id` up, so the ids are given back.
 3. Remove the coins it created from the UTXO map, then put back the coins it spent that were created before it.
 
 **What to keep in the undo record.** Only what the index lacks: the outpoints the block created, and the outpoint and `addr_id` of each coin it spent. Keep the last 100 or so blocks, delete older records.
@@ -303,9 +303,9 @@ Planned now. Not built yet. Until it is, do not follow the tip on mainnet.
 
 **Traps**
 
-- Leave interned ids alone. An address from a rolled back block keeps its id, ids are never reused.
+- Ids are given back (decided on 2026-12-22). Roll back newest block first, so that deleting the `addr_dict` rows from the block's `first addr_id` up leaves ids in chain order and the next id is the number of rows again.
+- No UTXO entry may keep an id that was given back. The coins the block created are removed from the map (step 3), so check that none is left.
 - A coin created and spent inside the block must not come back.
-- **Settle first:** an address first seen in a rolled back block keeps its id, but `first addr_id` only finds the right block when ids follow chain order. After a reorg, those few ids point at the wrong first-seen block.
 - Roll back index first, UTXO map second, and make it restartable like #13.
 
 **Rust you learn:** modelling undo steps as an enum, and making `match` force you to handle each one.
