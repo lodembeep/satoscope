@@ -10,4 +10,5 @@ license.workspace = true
 codec = { version = "0.0.0", path = "../codec" }
 
 [dev-dependencies]
+faults = { version = "0.0.0", path = "../faults" }
 tempfile = "3"
