@@ -671,10 +671,16 @@ impl State {
             now.duration_since(change.at) >= wait
         });
         if settled {
+            // A full queue says the indexer sets the pace, unless the
+            // reader also had to wait for a block: then the peers did too.
+            let reader_waited = self
+                .reader_waited
+                .is_some_and(|at| self.change.is_none_or(|change| at >= change.at));
             // `None` while too few of the peers added have connected, or
-            // when the queue was full.
+            // when the queue was full and the reader never waited.
             let room = match self.change {
-                _ if self.queue_full => None,
+                _ if self.queue_full && !reader_waited => None,
+                _ if self.queue_full => Some(true),
                 _ if self.starved => Some(true),
                 None => Some(true),
                 Some(change) if change.added == 0 => Some(true),
@@ -1031,6 +1037,28 @@ mod tests {
                 wanted.iter().all(|&count| count >= START_WORKERS),
                 "{wanted:?}"
             );
+        }
+    }
+
+    #[test]
+    fn a_fast_indexer_with_regular_saves_still_gets_more_peers() {
+        // Peers of 0.1 to 1 MB/s on a free link: the queue fills during each
+        // save and empties after it.
+        for (every, takes) in [(40.0, 30.0), (60.0, 50.0), (45.0, 20.0), (90.0, 60.0)] {
+            for seed in 1..=12 {
+                let wanted = Model {
+                    seed,
+                    indexer: Some(50e6),
+                    saves: Some((every, takes)),
+                    ..free_link()
+                }
+                .run(1800);
+                let most = wanted.iter().copied().max().unwrap_or(0);
+                assert!(
+                    most >= 40,
+                    "saves of {takes} s every {every} s, seed {seed}: {wanted:?}"
+                );
+            }
         }
     }
 
