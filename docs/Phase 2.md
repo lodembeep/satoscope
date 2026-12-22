@@ -263,8 +263,7 @@ With several, `follow` downloads blocks from many at once. The code is in
   - it lacks old blocks: right after the handshake, a peer that does not
     announce `NODE_NETWORK` (a pruned peer) is dropped;
   - it is the slow one in a race: see "Slow chunks" below;
-  - it is under the minimum speed and much slower than the others: see
-    "Peer speed" below.
+  - it is under the minimum speed: see "Peer speed" below.
 
   A peer that was connected and is replaced for failing or being slow is
   reported, with the reason (see section 7). A peer that never connected,
@@ -292,14 +291,18 @@ With several, `follow` downloads blocks from many at once. The code is in
     1 MB (smaller ones take mostly the round trip), and again after each
     further 8 MB.
   - A peer at the speed or above makes room for one more peer, up to 50.
-  - A peer under the speed and less than half the median of the judged
-    peers is replaced by another one, if there is one. The line says
-    `<x> MB/s, under 1 MB/s and half the others`.
-  - A peer under the speed like the others means the local connection is
-    the limit. It leaves without a replacement, so fewer peers get more of
-    the connection each, down to 4. The line says
-    `<x> MB/s, under 1 MB/s like the others: one peer fewer`. At 4 peers,
-    a slow peer stays.
+  - A peer under the speed is replaced by another one, if there is one. The
+    line says `<x> MB/s, under 1 MB/s`. The number of peers stays.
+  - The exception is a full connection. The code keeps the total of the
+    judged speeds of all peers, and notes it each time a peer is added (before
+    the first add there is no note, so it is never full). If
+    the total is now less than 5% above that note (`FULL_MARGIN`), the
+    peers are only sharing a link that is full. The slow peer then leaves
+    without a replacement, so fewer peers get more of the connection each.
+    The line says
+    `<x> MB/s, under 1 MB/s with the connection full: one peer fewer`.
+  - The count never goes under 4. At 4 peers, a slow peer is replaced even
+    if the connection is full. With no other peer left to try, it stays.
 - **No peer works:** if no new chunk arrives for 2 minutes, the download
   fails. `follow` treats that as a lost connection, waits a second and
   catches up again.
@@ -557,4 +560,6 @@ of them bad: blocks come out in order and every peer helps, bad peers are
 replaced and reported once each, a mute peer does not hold up the others,
 closing wakes up the reader, and an empty list of blocks is the end. Unit
 tests in `crates/ingest/src/multi_fetch.rs` check that the speed of a peer
-sets the number of peers and that a chunk holds about a megabyte.
+sets the number of peers (a peer at the speed adds one, slow peers on a
+free connection are replaced, a full connection means fewer peers) and
+that a chunk holds about a megabyte.
