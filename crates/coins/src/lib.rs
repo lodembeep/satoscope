@@ -230,6 +230,17 @@ pub struct CoinStore<C: FixedTable<36, 12>, B: FixedTable<4, 8>> {
     table_bytes: Option<u64>,
     /// The most that readers' views of replaced files may keep.
     views_bytes: u64,
+    /// Merges that were done while a save had the tables.
+    waiting: Waiting<C, B>,
+}
+
+/// Merges to put in when the tables are back.
+struct Waiting<C: FixedTable<36, 12>, B: FixedTable<4, 8>>(Vec<Merged<C, B>>);
+
+impl<C: FixedTable<36, 12>, B: FixedTable<4, 8>> std::fmt::Debug for Waiting<C, B> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} merges", self.0.len())
+    }
 }
 
 impl<C: FixedTable<36, 12>, B: FixedTable<4, 8>> CoinStore<C, B> {
@@ -276,6 +287,7 @@ impl<C: FixedTable<36, 12>, B: FixedTable<4, 8>> CoinStore<C, B> {
             next: replay_from,
             table_bytes,
             views_bytes: u64::MAX,
+            waiting: Waiting(Vec::new()),
         }
     }
 
@@ -464,6 +476,17 @@ impl<C: FixedTable<36, 12>, B: FixedTable<4, 8>> CoinStore<C, B> {
     /// together with it.
     pub fn finish(&mut self, save: Save<C, B>) {
         let (mut coins, mut balances, written) = save.into_tables();
+        for merged in std::mem::take(&mut self.waiting.0) {
+            // A merge only spares later reads. One that does not go in is
+            // dropped, which deletes its files, and made again.
+            let _ = merge::install(
+                &mut coins,
+                &mut balances,
+                self.table_bytes,
+                &self.buffer,
+                merged,
+            );
+        }
         self.saved = (coins.keep(), balances.keep());
         if written && let Some((frozen, height)) = self.frozen.take() {
             let mut spare = Arc::into_inner(frozen).expect("the save is gone");
@@ -538,15 +561,17 @@ impl<C: FixedTable<36, 12>, B: FixedTable<4, 8>> CoinStore<C, B> {
     }
 
     /// Puts a merge that has run in place. There is then a new section to
-    /// commit.
+    /// commit. While a save has the tables, the merge is kept and goes in at
+    /// [`CoinStore::finish`]; [`Save::install`] puts it in the save itself.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Saving`] while a save has the tables, which deletes
-    /// the merge's files, so keep it until [`CoinStore::finish`] or give it
-    /// to [`Save::install`]. Returns an error if it cannot be taken on.
+    /// Returns an error if it cannot be taken on.
     pub fn install(&mut self, merged: Merged<C, B>) -> Result<(), Error> {
-        let (coins, balances) = self.tables.as_mut().ok_or(Error::Saving)?;
+        let Some((coins, balances)) = self.tables.as_mut() else {
+            self.waiting.0.push(merged);
+            return Ok(());
+        };
         merge::install(coins, balances, self.table_bytes, &self.buffer, merged)?;
 
         self.saved = (coins.keep(), balances.keep());

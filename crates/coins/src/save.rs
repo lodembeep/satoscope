@@ -65,7 +65,9 @@ impl<C: FixedTable<36, 12>, B: FixedTable<4, 8>> Save<C, B> {
     }
 
     /// Does one step of merging, once the changes are written. Says whether
-    /// there was anything to do, in which case there is a new section.
+    /// there was anything to do, in which case there is a new section. A
+    /// merge that does not fit beside what the store still reads waits until
+    /// the save is back.
     ///
     /// # Errors
     ///
@@ -74,15 +76,23 @@ impl<C: FixedTable<36, 12>, B: FixedTable<4, 8>> Save<C, B> {
         if !self.written {
             return Ok(false);
         }
-        share_memory(
+        let shared = share_memory(
             &mut self.coins,
             &mut self.balances,
             self.table_bytes,
             &self.changes,
             (0, 0),
-        )?;
+        );
+        match shared {
+            Err(Error::BudgetTooSmall { .. }) => return Ok(false),
+            shared => shared?,
+        }
 
-        Ok(self.coins.merge_step()? || self.balances.merge_step()?)
+        match self.coins.merge_step() {
+            Ok(false) => {}
+            merged => return later(merged),
+        }
+        later(self.balances.merge_step())
     }
 
     /// [`crate::CoinStore::prepare_merge`], while the tables are here.
@@ -144,5 +154,13 @@ impl<C: FixedTable<36, 12>, B: FixedTable<4, 8>> Save<C, B> {
 
     pub(crate) fn into_tables(self) -> (C, B, bool) {
         (self.coins, self.balances, self.written)
+    }
+}
+
+/// A merge that the table has no room for now is left for later.
+fn later(merged: Result<bool, sorted::Error>) -> Result<bool, Error> {
+    match merged {
+        Err(sorted::Error::Share { .. }) => Ok(false),
+        merged => Ok(merged?),
     }
 }

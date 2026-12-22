@@ -143,7 +143,7 @@ fn merges_run_beside_saves() {
     let mut store = open(dir.path(), None, ROOMY).unwrap();
     let mut unspent = BTreeMap::new();
     let mut merging: Option<std::thread::JoinHandle<_>> = None;
-    let mut installed = [0, 0];
+    let mut installed = [0, 0, 0];
 
     for height in 0..60 {
         let [created, spent] = block(height);
@@ -155,19 +155,29 @@ fn merges_run_beside_saves() {
 
         let mut save = store.freeze().unwrap();
         save.write().unwrap();
-        // Every other time the finished merge goes into the save.
-        let in_save = height % 2 == 0;
-        if in_save && let Some(thread) = merging.take() {
-            save.install(thread.join().unwrap()).unwrap();
-            installed[0] += 1;
+        // In turns, the finished merge goes into the save, into the store
+        // while the save is out, and into the store once it is back.
+        let into = height % 3;
+        if into < 2
+            && let Some(thread) = merging.take()
+        {
+            let merged = thread.join().unwrap();
+            if into == 0 {
+                save.install(merged).unwrap();
+            } else {
+                store.install(merged).unwrap();
+            }
+            installed[into as usize] += 1;
         }
         save.committed(&save.section().unwrap()).unwrap();
         store.finish(save);
-        if !in_save && let Some(thread) = merging.take() {
+        if into == 2
+            && let Some(thread) = merging.take()
+        {
             store.install(thread.join().unwrap()).unwrap();
             let section = store.section().unwrap();
             store.committed(&section).unwrap();
-            installed[1] += 1;
+            installed[2] += 1;
         }
         if merging.is_none()
             && let Some(merge) = store.prepare_merge().unwrap()
@@ -273,4 +283,30 @@ fn what_is_wanted_is_never_below_the_minimum() {
 
         assert!(needs.min <= needs.wanted);
     }
+}
+
+/// At the smallest budget that opens, every merge that is due can run
+/// beside a save.
+#[test]
+fn the_smallest_budget_leaves_room_for_a_merge() {
+    let dir = tempfile::tempdir().unwrap();
+    let Err(Error::BudgetTooSmall { needed, .. }) = open(dir.path(), None, 0) else {
+        panic!("coins in no memory");
+    };
+    let mut store = open(dir.path(), None, needed).unwrap();
+    let mut merges = 0;
+    for height in 0..30 {
+        let [created, spent] = block(height);
+        store.apply(Height(height), &created, &spent).unwrap();
+        store.flush().unwrap();
+        while let Some(merge) = store.prepare_merge().unwrap() {
+            store.install(merge.run().unwrap()).unwrap();
+            merges += 1;
+        }
+        let section = store.section().unwrap();
+        store.committed(&section).unwrap();
+    }
+    assert!(merges > 0);
+    store.verify(64).unwrap();
+    assert!(needed <= Coins::needs(600, 17, 100).min);
 }

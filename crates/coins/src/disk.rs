@@ -3,7 +3,7 @@
 
 use std::path::Path;
 
-use sorted::{Fixed, Options, Store};
+use sorted::{FAN_IN, Fixed, Options, Store, Table};
 
 use crate::buffer::{self, Buffer};
 use crate::{CoinStore, Error, Needs, Section};
@@ -17,17 +17,18 @@ pub type BalancesOnDisk = Store<Fixed<4, 8>>;
 impl CoinStore<CoinsOnDisk, BalancesOnDisk> {
     /// The bytes needed for `coins` unspent coins and `balances` addresses
     /// that hold some, with up to `changes` coins changing between two
-    /// flushes.
+    /// flushes. The smallest amount holds a save of the smallest buffer
+    /// beside one merge.
     #[must_use]
     pub fn needs(coins: u64, balances: u64, changes: usize) -> Needs {
         let buffer = crate::buffer_needs(changes);
         // A save writes a full buffer, however few rows are saved.
-        let rows = buffer::changes_in(buffer::block_bytes());
-        let coins = CoinsOnDisk::needs(&Options::hashes(), coins.max(rows));
-        let balances = BalancesOnDisk::needs(&Options::ids(), balances.max(rows));
+        let save = buffer::changes_in(buffer::block_bytes());
+        let coins = beside_a_save::<Fixed<36, 12>>(&Options::hashes(), coins, save);
+        let balances = beside_a_save::<Fixed<4, 8>>(&Options::ids(), balances, save);
 
         Needs {
-            min: buffer.min + coins.minimum + balances.minimum,
+            min: buffer.min + coins.min + balances.min,
             wanted: buffer.wanted + coins.wanted + balances.wanted,
         }
     }
@@ -75,10 +76,21 @@ impl CoinStore<CoinsOnDisk, BalancesOnDisk> {
             opened => opened?,
         };
 
-        // What each table needs to save a full buffer of this size.
+        // What each table needs to save a full buffer of this size while a
+        // merge runs: the one that is due, or one of the next saves.
         let needs = |buffer| {
             let rows = buffer::changes_in(buffer);
-            (balances.minimum_bytes(rows), coins.minimum_bytes(rows))
+            let merge = rows * FAN_IN as u64;
+            (
+                balances.minimum_bytes(rows)
+                    + BalancesOnDisk::needs(&Options::ids(), merge)
+                        .minimum
+                        .max(balances.minimum_bytes(0)),
+                coins.minimum_bytes(rows)
+                    + CoinsOnDisk::needs(&Options::hashes(), merge)
+                        .minimum
+                        .max(coins.minimum_bytes(0)),
+            )
         };
         let (mut balance_bytes, coin_bytes) = needs(planned);
         let spare_bytes = budget.saturating_sub(balance_bytes + coin_bytes);
@@ -108,5 +120,17 @@ impl CoinStore<CoinsOnDisk, BalancesOnDisk> {
             (buffer, spare),
             Some(budget - 2 * taken),
         ))
+    }
+}
+
+/// A table of `rows` rows while a merge of all of them, or of the saves that
+/// make one, runs beside a save of `save` rows.
+fn beside_a_save<T: Table>(options: &Options, rows: u64, save: u64) -> Needs {
+    let merge = Store::<T>::needs(options, rows.max(save * FAN_IN as u64));
+    let save = Store::<T>::needs(options, save).minimum;
+
+    Needs {
+        min: merge.minimum + save,
+        wanted: merge.wanted + save,
     }
 }
