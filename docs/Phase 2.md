@@ -284,35 +284,42 @@ With several, `follow` downloads blocks from many at once. The code is in
     on the old connection, then takes another chunk.
 - **Peer speed.** Each peer should send at least 0.5 MB/s (`MIN_SPEED`). The
   person asked for at most 50 peers, each at 0.5 MB/s or more (2026-12-22,
-  first set at 1 MB/s and lowered the same day). How the number is steered
-  is the code's design:
+  first set at 1 MB/s and lowered the same day). How the number of peers is
+  steered is the code's design, in `multi_fetch.rs`:
   - The download starts with 16 peers and keeps between 4 (`MIN_WORKERS`)
     and 50 (`WORKERS`). It never uses more than the known peers.
   - A peer's speed is judged once it has sent 8 MB in chunks of at least
     0.5 MB (`MEASURED_CHUNK`, smaller ones take mostly the round trip), and
     again after each further 8 MB.
-  - The connection is measured as a whole: the bytes received from all
-    peers over the last 10 seconds (`RATE_WINDOW`). Each time the number of
-    peers grows, that rate is noted with the time.
-  - A peer at the speed or above always makes room for one more peer, up
-    to 50.
-  - A peer under the speed is judged against that note. Once 20 seconds
-    (`SETTLE_TIME`) have passed since the last peer was added, the new peers
-    have had time to connect and show up in the rate. If the rate has then
-    grown by at least 0.25 MB/s (half of the minimum) since the note, or
-    nothing was added yet, the connection has room: the slow peer is
-    replaced by another one, and the count grows by a quarter, at least
-    one, up to 50. This is how the count climbs while the total keeps
-    growing, every 20 seconds at most, slow peers or not. The line says
-    `<x> MB/s, under 0.5 MB/s`.
-  - If the rate has not grown by that much, the connection is full. The
-    slow peer leaves without a replacement, so fewer peers get more of the
-    connection each. The line says
-    `<x> MB/s, under 0.5 MB/s with the connection full: one peer fewer`.
-  - Before the 20 seconds have passed, a slow peer is replaced and the
-    count stays. The count never goes under 4: at 4 peers, a slow peer is
-    replaced even if the connection is full. With no other peer left to
-    try, it stays.
+  - **A slow peer is replaced.** A peer under 0.5 MB/s leaves, and another
+    address takes its place, as long as another address is available. The
+    line says `<x> MB/s, under 0.5 MB/s`. This does not change the number of
+    peers.
+  - **The number of peers** is steered by the bytes received from all peers
+    together over the last 10 seconds (`RATE_WINDOW`). Each judgment of any
+    peer is also a chance to change the number, once the last change has
+    had time to show in that rate: 20 seconds (`SETTLE_TIME`) after peers
+    were added, 1 minute (`HOLD_TIME`) after they were taken back.
+    - With room, a quarter more peers are added (at least one, up to 50),
+      and the rate and the number of connected peers are noted.
+    - After 20 seconds, the added peers are tested once. The rate should
+      have grown by half of what the connected new peers should bring
+      (the noted rate per connected peer times their number), and by at
+      least 10% (`MIN_GROWTH`), which is more than the rate varies by
+      itself. If so, there is room again, and a quarter more are added. This
+      goes on up to 50.
+    - If not, the connection is full. The count goes back to what it was
+      before the addition: the next peers that leave are not replaced. It
+      then stays there for a minute before more are tried. It never goes
+      under 4.
+    - If most of the added peers have not connected (about half of them
+      should have), the test waits, up to 40 seconds (twice `SETTLE_TIME`).
+      After that it counts as room, since dead addresses say nothing about
+      the connection.
+    - If a worker had to wait for the indexer, because the blocks handed out
+      ahead were not taken yet, the connection is not the limit, and it
+      counts as room too.
+    - With no change yet, or after the hold, there is room.
 - **No peer works:** if no new chunk arrives for 2 minutes, the download
   fails. `follow` treats that as a lost connection, waits a second and
   catches up again.
@@ -458,16 +465,16 @@ stage.
 - **Blocks**, from the first block to fetch up to the target. The speed is
   that of the whole run so far, with the megabytes per second of the data
   received, and the peers: `<connected>/<wanted> peers`. Wanted is the
-  number of workers, between 4 and 50 as the peer speeds allow (see "Peer
-  speed"), and fewer if there are fewer known peers or fewer chunks left. Connected is how many of them have a connection
-  now, so it drops while peers are being replaced. A single address shows
+  number of workers, between 4 and 50 as the connection allows (see "Peer
+  speed"), and fewer if there are fewer known peers or fewer chunks left.
+  Connected is how many of them have a connection now, so it drops while peers are being replaced. A single address shows
   `1/1 peers`.
 - `Peer <address> replaced: <reason>`, one line for each peer that was
   connected and gave up its place. The reason is `too slow`, which is the
   slow chunk rule (section 6), or the error that made it fail, such as
   `the peer closed the connection` or `the peer stopped sending`. A peer
-  that leaves for being under 0.5 MB/s has one of the reasons in "Peer
-  speed" (the
+  that leaves for being under 0.5 MB/s has the reason `<x> MB/s, under 0.5
+  MB/s` (the
   wording is in `docs/Phase 1.md`, section 4). The lines come with the
   progress events and are printed above the bar.
 - `Indexed up to height <h>, UTXO cache hit rate <r>% (<hits> hits, <misses> misses)`,
@@ -569,8 +576,12 @@ heights in the `Fetched` progress events.
 of them bad: blocks come out in order and every peer helps, bad peers are
 replaced and reported once each, a mute peer does not hold up the others,
 closing wakes up the reader, and an empty list of blocks is the end. Unit
-tests in `crates/ingest/src/multi_fetch.rs` check that the speed of a peer
-and the rate of the whole connection set the number of peers (a peer at the
-speed adds one, slow peers on a free connection are replaced and the count
-grows up to 50, a full connection means fewer peers), that the rate counts
-only the last 10 seconds, and that a chunk holds about a megabyte.
+tests in `crates/ingest/src/multi_fetch.rs` run the real judging code
+against a model of a connection shared by the peers (chunks of 1 MB, noise
+in the speeds, late connections, half to 70% of the addresses dead, an
+indexer that pauses or is slow, a full connection, and one that frees up),
+each with five random seeds. They check that with room the count climbs to
+50 and stays, that a full connection keeps fewer peers without collapsing
+to the minimum, that a connection that frees up gets more peers, and that
+fast peers on a full connection keep at least the minimum. Other tests
+check that a chunk holds about a megabyte and the slow chunk rule.
