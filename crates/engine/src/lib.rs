@@ -203,17 +203,16 @@ fn free_bytes(dir: &Path) -> Result<u64, Error> {
 }
 
 /// What has to be free to go on: room for the changes in memory twice over,
-/// for the next save, and for a merge of the largest table.
+/// for the next save, and for merges of every table, which can run at once.
 fn disk_needed(tables: &Path, waiting: u64) -> u64 {
-    let largest = ["history", "addresses", "coins", "balances"]
+    let merged: u64 = ["history", "addresses", "coins", "balances"]
         .iter()
         .map(|table| rows_in(&tables.join(table), 1))
-        .max()
-        .unwrap_or(0);
+        .sum();
 
     waiting
         .saturating_mul(2)
-        .saturating_add(largest)
+        .saturating_add(merged)
         .saturating_add(DISK_MARGIN)
 }
 
