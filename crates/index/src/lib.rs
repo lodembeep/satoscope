@@ -28,6 +28,12 @@ pub enum IndexError {
 
     /// A stored record's bytes could not be decoded.
     Codec(codec::error::CodecError),
+
+    /// A count of a week, month or year does not fit in a u32.
+    RollupOverflow {
+        /// The address.
+        addr_id: u32,
+    },
 }
 
 impl std::fmt::Display for IndexError {
@@ -43,6 +49,10 @@ impl std::fmt::Display for IndexError {
             }
             Self::Lmdb(error) => write!(f, "LMDB error: {error}"),
             Self::Codec(error) => write!(f, "could not decode record: {error}"),
+            Self::RollupOverflow { addr_id } => write!(
+                f,
+                "addr_id {addr_id} has more than 2^32 transactions in one bucket"
+            ),
         }
     }
 }
