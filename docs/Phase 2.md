@@ -183,6 +183,10 @@ from the peer that leave the chain we know, so that is how it is noticed.
   be rolled back: only the last 100 blocks can` (`FollowError::Rollback`). It
   is not a connection error, so `follow` returns it and `index_chain` exits
   with nothing changed. A branch with no more work is skipped at any depth.
+  One limit: our side of the work comparison counts only the blocks that
+  still have an undo record, the last 100. So a competing branch that forks
+  more than 100 blocks back can stop the follower with `TooDeep` even if its
+  work is less than that of our whole branch above the fork.
 - **`NotOnChain`** now means only that the peer's headers do not link to
   each other, or start from a block we do not know at all. It is still not
   retried and still stops following.
