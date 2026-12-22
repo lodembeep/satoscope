@@ -21,7 +21,7 @@
 //! not, the connection is full: the number goes back to what it was,
 //! by not replacing the next peers that leave, and stays there for
 //! [`HOLD_TIME`] before more are tried. Peers that have not connected yet
-//! are waited for, and when the peers had to wait for the indexer, the
+//! are waited for, up to twice [`SETTLE_TIME`], and when the peers had to wait for the indexer, the
 //! connection is not what limits them, so more are added.
 //!
 //! The download starts with
@@ -180,6 +180,8 @@ struct Change {
     at: Instant,
     /// Number of workers added, 0 if they were taken away again.
     added: usize,
+    /// Number of workers after the change.
+    workers: usize,
     total: f64,
     connected: usize,
 }
@@ -660,12 +662,19 @@ impl State {
                     #[expect(clippy::cast_precision_loss, reason = "peer counts are small")]
                     let brought = change.total / change.connected.max(1) as f64 * new as f64;
                     let needed = (brought / 2.0).max(change.total * MIN_GROWTH);
-                    (new * 2 >= change.added).then_some(total - change.total >= needed)
+                    // Peers over the number wanted may still be leaving.
+                    if 2 * connected + change.added >= 2 * change.workers {
+                        Some(total - change.total >= needed)
+                    } else {
+                        // Dead addresses say nothing about the connection.
+                        (now.duration_since(change.at) >= SETTLE_TIME * 2).then_some(true)
+                    }
                 }
             };
             let mut change = Change {
                 at: now,
                 added: 0,
+                workers: 0,
                 total,
                 connected,
             };
@@ -674,12 +683,16 @@ impl State {
                 Some(true) => {
                     change.added = (self.workers / 4).max(1).min(self.threads - self.workers);
                     self.workers += change.added;
+                    change.workers = self.workers;
                     self.change = Some(change);
                     self.starved = false;
                 }
                 Some(false) => {
                     let added = self.change.map_or(0, |last| last.added);
-                    self.workers = self.workers.saturating_sub(added).max(MIN_WORKERS);
+                    self.workers = self
+                        .workers
+                        .saturating_sub(added)
+                        .max(MIN_WORKERS.min(self.threads));
                     self.change = Some(change);
                     self.starved = false;
                 }
@@ -888,19 +901,19 @@ mod tests {
         }
     }
 
-    /// `count` addresses, a third of them dead, the others between 0.1 and
-    /// 1 MB/s, most of them under the minimum.
-    fn pool(count: usize) -> Vec<Option<f64>> {
+    /// `count` addresses, the share `dead` of them dead, the others between
+    /// 0.1 and 1 MB/s, most of them under the minimum.
+    fn pool(count: usize, dead: f64) -> Vec<Option<f64>> {
         let mut random = Random(3);
         (0..count)
-            .map(|_| (random.next() > 0.33).then(|| 100_000.0 + random.next() * 900_000.0))
+            .map(|_| (random.next() > dead).then(|| 100_000.0 + random.next() * 900_000.0))
             .collect()
     }
 
     fn free_link() -> Model {
         Model {
             link: 100e6,
-            pool: pool(200),
+            pool: pool(200, 0.33),
             noise: 0.3,
             indexer: None,
             pause: None,
@@ -932,6 +945,18 @@ mod tests {
     #[test]
     fn with_room_slow_peers_climb_to_the_most_and_stay() {
         seeds(&free_link()).for_each(|wanted| climbs_and_holds(&wanted));
+    }
+
+    #[test]
+    fn half_the_addresses_dead_still_gives_the_most_peers() {
+        for dead in [0.5, 0.7] {
+            // As many addresses as the seeds give.
+            let model = Model {
+                pool: pool(212, dead),
+                ..free_link()
+            };
+            seeds(&model).for_each(|wanted| climbs_and_holds(&wanted));
+        }
     }
 
     #[test]
