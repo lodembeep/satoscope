@@ -12,6 +12,7 @@
 //! The budget decides how much the buffer holds, never what is read back.
 
 mod buffer;
+mod disk;
 mod verify;
 
 use std::fmt::Write;
@@ -22,13 +23,14 @@ use codec::records::utxo::{UtxoKey, UtxoValue};
 use codec::traits::{Decode, Encode};
 
 use crate::buffer::{Buffer, Change};
+pub use crate::disk::{BalancesOnDisk, CoinsOnDisk};
 pub use sorted::{FixedReader, FixedTable};
 
 /// Error of the coins and balances.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    /// The byte budget does not fit the smallest buffer.
-    #[error("{budget} bytes are too few for the coin buffer: it needs at least {needed}")]
+    /// The byte budget does not fit what has to be in memory.
+    #[error("{budget} bytes are too few for the coins and balances: they need at least {needed}")]
     BudgetTooSmall {
         /// The budget given.
         budget: u64,
@@ -93,20 +95,21 @@ fn outpoint(key: &UtxoKey) -> String {
     text
 }
 
-/// Buffer bytes the store needs.
+/// Bytes of memory the store needs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Needs {
     /// Below this it cannot be made.
     pub min: u64,
-    /// With this it has room for all the changes of a save.
+    /// With this it has room for all the changes of a save, and for what
+    /// spares the saved tables reads.
     pub wanted: u64,
 }
 
-/// The buffer bytes a store needs if up to `changes` coins change between
-/// two flushes. The memory of the saved tables comes on top and is theirs to
-/// say.
+/// The bytes the buffer needs if up to `changes` coins change between two
+/// flushes. The memory of the saved tables comes on top, see
+/// [`CoinStore::needs`].
 #[must_use]
-pub fn needs(changes: usize) -> Needs {
+pub fn buffer_needs(changes: usize) -> Needs {
     Needs {
         min: buffer::MIN_BYTES,
         wanted: buffer::bytes_for(changes),
@@ -126,6 +129,16 @@ pub struct Section {
 }
 
 impl Section {
+    /// The section of tables that hold nothing yet.
+    #[must_use]
+    pub fn empty() -> Self {
+        Self {
+            replay_from: Height(0),
+            coins: Vec::new(),
+            balances: Vec::new(),
+        }
+    }
+
     /// Both tables' sections as one run of bytes, without `replay_from`,
     /// which the list keeps on its own.
     ///

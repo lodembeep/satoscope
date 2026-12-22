@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use codec::primitives::{AddrId, Height};
 use codec::records::utxo::{UtxoKey, UtxoValue};
 use codec::traits::Encode;
-use coins::{CoinStore, Error, FixedReader, FixedTable, Section, needs};
+use coins::{CoinStore, Error, FixedReader, FixedTable, Section, buffer_needs};
 use proptest::prelude::*;
 
 /// A saved table held in memory, which checks what a flush writes.
@@ -239,14 +239,14 @@ proptest! {
     fn any_budget_gives_the_coins_of_a_plain_map(
         steps in prop::collection::vec(step(), 1..60)
     ) {
-        run(&steps, needs(0).min);
+        run(&steps, buffer_needs(0).min);
         run(&steps, 1 << 20);
     }
 }
 
 #[test]
 fn a_budget_below_the_minimum_is_refused() {
-    let min = needs(0).min;
+    let min = buffer_needs(0).min;
     let store = CoinStore::new(Coins::default(), Balances::default(), Height(0), min - 1);
 
     assert!(matches!(
@@ -257,7 +257,7 @@ fn a_budget_below_the_minimum_is_refused() {
 
 #[test]
 fn a_refused_change_changes_nothing() {
-    let mut store = empty(needs(0).min);
+    let mut store = empty(buffer_needs(0).min);
     store.add(key(1), coin(1, 50)).unwrap();
 
     for flushed in [false, true] {
@@ -283,7 +283,7 @@ fn a_refused_change_changes_nothing() {
 
 #[test]
 fn a_block_that_disagrees_with_the_coins_is_an_error() {
-    let mut store = empty(needs(0).min);
+    let mut store = empty(buffer_needs(0).min);
     store.add(key(1), coin(1, 50)).unwrap();
 
     assert!(matches!(
@@ -303,7 +303,7 @@ fn saved(coins: &[(u8, u32, u64)], balances: &[(u32, u64)]) -> Store {
         let row = balance.to_be_bytes();
         tables.1.rows.insert(AddrId(addr_id).encode(), row);
     }
-    CoinStore::new(tables.0, tables.1, Height(0), needs(0).min).unwrap()
+    CoinStore::new(tables.0, tables.1, Height(0), buffer_needs(0).min).unwrap()
 }
 
 #[test]
@@ -341,7 +341,7 @@ fn a_saved_coin_without_its_balance_cannot_be_spent() {
 
 #[test]
 fn a_flush_that_fails_on_the_second_table_can_be_done_again() {
-    let mut store = empty(needs(0).min);
+    let mut store = empty(buffer_needs(0).min);
     let created = [(key(1), coin(1, 50)), (key(2), coin(2, 7))];
     store.apply(Height(0), &created, &[]).unwrap();
     store.flush().unwrap();
@@ -392,7 +392,7 @@ fn the_section_names_the_first_block_not_saved() {
 
 #[test]
 fn a_block_larger_than_the_buffer_is_still_right() {
-    let mut store = empty(needs(0).min);
+    let mut store = empty(buffer_needs(0).min);
     let created: Vec<_> = (0..OUTPOINTS)
         .map(|n| (key(n), coin(u32::from(n) % ADDRESSES, 1)))
         .collect();

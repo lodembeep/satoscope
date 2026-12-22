@@ -5,24 +5,19 @@ use std::path::Path;
 
 use codec::primitives::{AddrId, Height};
 use codec::records::utxo::{UtxoKey, UtxoValue};
-use coins::{CoinStore, Section, needs};
-use sorted::{Fixed, Options, Store};
+use coins::{BalancesOnDisk, CoinStore, CoinsOnDisk, Error, Section};
 
-type Coins = CoinStore<Store<Fixed<36, 12>>, Store<Fixed<4, 8>>>;
+type Coins = CoinStore<CoinsOnDisk, BalancesOnDisk>;
 
-fn open(dir: &Path, section: Option<&(Height, Vec<u8>)>) -> Coins {
-    let section = section.map_or(
-        Section {
-            replay_from: Height(0),
-            coins: Vec::new(),
-            balances: Vec::new(),
-        },
-        |(replay_from, bytes)| Section::from_bytes(*replay_from, bytes).unwrap(),
-    );
-    let coins = Store::open(&dir.join("coins"), &section.coins, Options::hashes()).unwrap();
-    let balances = Store::open(&dir.join("balances"), &section.balances, Options::ids()).unwrap();
+/// What the list keeps: the height to replay from, and the section's bytes.
+type Stored = (Height, Vec<u8>);
 
-    CoinStore::new(coins, balances, section.replay_from, needs(100).wanted).unwrap()
+fn open(dir: &Path, stored: Option<&Stored>, budget: u64) -> Result<Coins, Error> {
+    let section = stored.map_or_else(Section::empty, |(replay_from, bytes)| {
+        Section::from_bytes(*replay_from, bytes).unwrap()
+    });
+
+    Coins::open(dir, &section, budget, 100)
 }
 
 fn key(n: u32) -> UtxoKey {
@@ -54,10 +49,10 @@ fn block(height: u32) -> [Vec<(UtxoKey, UtxoValue)>; 2] {
     [created, spent]
 }
 
-#[test]
-fn saved_merged_and_reopened_coins_are_those_of_a_plain_map() {
+/// Saves, merges and restarts over 30 blocks, and checks what is read back.
+fn run(budget: u64) {
     let dir = tempfile::tempdir().unwrap();
-    let mut store = open(dir.path(), None);
+    let mut store = open(dir.path(), None, budget).unwrap();
     let mut unspent = BTreeMap::new();
     let mut stored = None;
 
@@ -80,7 +75,7 @@ fn saved_merged_and_reopened_coins_are_those_of_a_plain_map() {
         }
         if height % 7 == 0 && height > 0 {
             drop(store);
-            store = open(dir.path(), stored.as_ref());
+            store = open(dir.path(), stored.as_ref(), budget).unwrap();
             let from = store.section().replay_from.0;
             for replayed in from..=height {
                 let [created, spent] = block(replayed);
@@ -101,5 +96,56 @@ fn saved_merged_and_reopened_coins_are_those_of_a_plain_map() {
     for addr_id in (0..17).map(AddrId) {
         let expected = balances.get(&addr_id).copied().unwrap_or(0);
         assert_eq!(store.balance(addr_id).unwrap(), expected);
+    }
+}
+
+#[test]
+fn any_budget_gives_the_coins_of_a_plain_map() {
+    // No room for filters, and room for everything.
+    for budget in [32_000, 64 << 20] {
+        run(budget);
+    }
+}
+
+#[test]
+fn a_budget_that_cannot_hold_the_indexes_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = open(dir.path(), None, 1 << 20).unwrap();
+    let [created, spent] = block(0);
+    store.apply(Height(0), &created, &spent).unwrap();
+    store.flush().unwrap();
+    let section = store.section();
+    let stored = (section.replay_from, section.to_bytes());
+    drop(store);
+
+    let Err(Error::BudgetTooSmall { needed, .. }) = open(dir.path(), Some(&stored), 100) else {
+        panic!("100 bytes hold no buffer");
+    };
+    open(dir.path(), Some(&stored), needed).unwrap();
+}
+
+#[test]
+fn files_the_section_does_not_name_are_deleted() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = open(dir.path(), None, 1 << 20).unwrap();
+    let [created, spent] = block(0);
+    store.apply(Height(0), &created, &spent).unwrap();
+    // Written, but the crash comes before the list is.
+    store.flush().unwrap();
+    drop(store);
+
+    let files = || std::fs::read_dir(dir.path().join("coins")).unwrap().count();
+    assert_ne!(files(), 0);
+    let mut store = open(dir.path(), None, 1 << 20).unwrap();
+    assert_eq!(files(), 0);
+    store.apply(Height(0), &created, &spent).unwrap();
+}
+
+#[test]
+fn what_is_wanted_is_never_below_the_minimum() {
+    for size in [0, 1, 1_000_000, 200_000_000] {
+        let needs = Coins::needs(size, size / 3, 1_000_000);
+
+        assert!(needs.min <= needs.wanted);
     }
 }
