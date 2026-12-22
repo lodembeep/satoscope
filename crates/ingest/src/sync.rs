@@ -11,7 +11,9 @@
 //! only one that writes, strictly in height order.
 //!
 //! The lookups ahead only bring the pages the writer will need into
-//! memory, so that it waits less for the disk. Their results are thrown
+//! memory, so that it waits less for the disk: the scripts, the spent
+//! coins, and the last `threads` row of each address they find, which
+//! holds the balance the writer starts from. Their results are thrown
 //! away: the writer looks everything up again, in its own transaction.
 
 use std::sync::Arc;
@@ -21,7 +23,7 @@ use std::time::{Duration, Instant};
 
 use bitcoin::hashes::Hash;
 use bitcoin::{Block, BlockHash};
-use codec::primitives::Height;
+use codec::primitives::{AddrId, Height};
 use codec::records::addr_dict::AddrDictKey;
 use codec::records::utxo::UtxoKey;
 use crossbeam_channel::{Receiver, Sender, bounded};
@@ -29,6 +31,7 @@ use heed::Env;
 use index::IndexError;
 use index::addr_dict::AddrDictDb;
 use index::blocks::BlocksDb;
+use index::threads::ThreadsDb;
 use index::utxo::UtxoDb;
 use index::utxo_cache::UtxoCache;
 use rayon::prelude::*;
@@ -199,6 +202,7 @@ pub struct Syncer<'env, 'utxo> {
     utxo_env: &'utxo Env,
     utxo: UtxoDb<'utxo>,
     addr_dict: AddrDictDb<'env>,
+    threads: ThreadsDb<'env>,
     indexer: Indexer<'env, 'utxo>,
     writing: Arc<Writing>,
 
@@ -224,6 +228,7 @@ impl<'env, 'utxo> Syncer<'env, 'utxo> {
         let blocks = BlocksDb::open(env)?;
         let utxo = UtxoDb::open(utxo_env)?;
         let addr_dict = AddrDictDb::open(env)?;
+        let threads = ThreadsDb::open(env)?;
         let indexer = Indexer::open(env, UtxoCache::new(utxo), memory)?;
 
         let tip = {
@@ -246,6 +251,7 @@ impl<'env, 'utxo> Syncer<'env, 'utxo> {
             utxo_env,
             utxo,
             addr_dict,
+            threads,
             indexer,
             writing: Arc::default(),
             tip,
@@ -310,6 +316,7 @@ impl<'env, 'utxo> Syncer<'env, 'utxo> {
                 env: self.env,
                 utxo_env: self.utxo_env,
                 addr_dict: self.addr_dict,
+                threads: self.threads,
                 utxo: self.utxo,
             };
 
@@ -440,6 +447,7 @@ struct Lookups<'env, 'utxo> {
     env: &'env Env,
     utxo_env: &'utxo Env,
     addr_dict: AddrDictDb<'env>,
+    threads: ThreadsDb<'env>,
     utxo: UtxoDb<'utxo>,
 }
 
@@ -473,17 +481,30 @@ impl Lookups<'_, '_> {
                 .collect();
 
             // A failed lookup only means the writer reads from the disk.
-            scripts.par_chunks(LOOKUP_KEYS).for_each(|keys| {
+            let mut addr_ids: Vec<AddrId> = scripts
+                .par_chunks(LOOKUP_KEYS)
+                .flat_map_iter(|keys| {
+                    let rtxn = self.env.read_txn().ok();
+                    keys.iter()
+                        .filter_map(|key| {
+                            let value = self.addr_dict.get(rtxn.as_ref()?, key).ok()??;
+                            Some(value.addr_id)
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+            addr_ids.par_extend(coins.par_chunks(LOOKUP_KEYS).flat_map_iter(|keys| {
+                let rtxn = self.utxo_env.read_txn().ok();
+                keys.iter()
+                    .filter_map(|key| Some(self.utxo.get(rtxn.as_ref()?, key).ok()??.addr_id))
+                    .collect::<Vec<_>>()
+            }));
+            addr_ids.par_sort_unstable();
+            addr_ids.dedup();
+            addr_ids.par_chunks(LOOKUP_KEYS).for_each(|ids| {
                 if let Ok(rtxn) = self.env.read_txn() {
-                    for key in keys {
-                        let _ = self.addr_dict.get(&rtxn, key);
-                    }
-                }
-            });
-            coins.par_chunks(LOOKUP_KEYS).for_each(|keys| {
-                if let Ok(rtxn) = self.utxo_env.read_txn() {
-                    for key in keys {
-                        let _ = self.utxo.get(&rtxn, key);
+                    for &addr_id in ids {
+                        let _ = self.threads.balance(&rtxn, addr_id);
                     }
                 }
             });
