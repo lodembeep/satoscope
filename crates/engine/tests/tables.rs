@@ -1,17 +1,79 @@
-//! History, addresses and balances through saves and reopening, against the
-//! expected answers of random chains.
+//! History, addresses, balances and coins through saves and reopening,
+//! against the expected answers of random chains.
 
+use std::collections::HashMap;
 use std::path::Path;
 
 use bitcoin::Block;
+use bitcoin::hashes::{Hash, sha256};
 use codec::primitives::AddrId;
 use codec::records::links::{LinksEntry, LinksValue};
-use engine::{Engine, Error};
+use engine::{Engine, Error, UtxoKey, UtxoValue};
 use testkit::chain::{Expected, Step, generate};
 
-/// Appends block `height` of the chain that `expected` describes.
-fn append(engine: &mut Engine, expected: &Expected, height: usize) -> Result<(), Error> {
+/// A limit large enough that no buffer fills.
+const AMPLE: u64 = 1 << 30;
+
+/// The coins a block creates and spends.
+type Coins = (Vec<(UtxoKey, UtxoValue)>, Vec<(UtxoKey, UtxoValue)>);
+
+/// What the chain of a seed should give.
+struct Chain {
+    expected: Expected,
+    /// Of each block.
+    coins: Vec<Coins>,
+}
+
+impl Chain {
+    fn of(blocks: &[Block]) -> Self {
+        let expected = Expected::of(blocks);
+        let ids: HashMap<[u8; 32], u32> = expected.addresses.iter().copied().zip(0..).collect();
+        let mut unspent = HashMap::new();
+        let coins = blocks
+            .iter()
+            .map(|block| {
+                let (mut created, mut spent) = Coins::default();
+                for (number, tx) in block.txdata.iter().enumerate() {
+                    let inputs = if number == 0 { &[][..] } else { &tx.input };
+                    for input in inputs {
+                        let key = UtxoKey {
+                            txid: input.previous_output.txid.to_byte_array(),
+                            vout: input.previous_output.vout,
+                        };
+                        spent.push((key, unspent.remove(&key).unwrap()));
+                    }
+                    let txid = tx.compute_txid().to_byte_array();
+                    for (vout, output) in (0..).zip(&tx.output) {
+                        let script = &output.script_pubkey;
+                        if script.is_op_return() {
+                            continue;
+                        }
+                        let script_hash = sha256::Hash::hash(script.as_bytes()).to_byte_array();
+                        let key = UtxoKey { txid, vout };
+                        let coin = UtxoValue {
+                            addr_id: AddrId(ids[&script_hash]),
+                            amount: output.value.to_sat(),
+                        };
+                        // A repeated coinbase creates nothing.
+                        if unspent.insert(key, coin).is_none() {
+                            created.push((key, coin));
+                        }
+                    }
+                }
+
+                (created, spent)
+            })
+            .collect();
+
+        Self { expected, coins }
+    }
+}
+
+/// Appends block `height` of the chain.
+fn append(engine: &mut Engine, chain: &Chain, height: usize) -> Result<(), Error> {
+    let expected = &chain.expected;
     let block = &expected.blocks[height];
+    let (created, spent) = &chain.coins[height];
     let first = block.first_addr_id as usize;
     let next = expected
         .blocks
@@ -23,16 +85,17 @@ fn append(engine: &mut Engine, expected: &Expected, height: usize) -> Result<(),
         bits: 0x207f_ffff,
         links: &block.links,
         new_addresses: &expected.addresses[first..next],
-        created: &[],
-        spent: &[],
+        created,
+        spent,
     })?;
 
     Ok(())
 }
 
-/// Panics unless the engine answers as `expected`, which may go further
-/// than its blocks.
-fn check(engine: &Engine, expected: &Expected) {
+/// Panics unless the engine answers as the chain, which may go further than
+/// its blocks.
+fn check(engine: &Engine, chain: &Chain) {
+    let expected = &chain.expected;
     let blocks = engine.tip().map_or(0, |tip| tip.0 + 1);
     let addresses = engine.next_addr_id().0;
 
@@ -65,6 +128,18 @@ fn check(engine: &Engine, expected: &Expected) {
     if let Some(script_hash) = expected.addresses.get(addresses as usize) {
         assert_eq!(engine.addr_id(script_hash).unwrap(), None);
     }
+
+    // Every coin of the chain: unspent, spent, or not made yet.
+    let mut unspent = HashMap::new();
+    for (created, spent) in &chain.coins[..blocks as usize] {
+        unspent.extend(created.iter().copied());
+        for (key, _) in spent {
+            unspent.remove(key);
+        }
+    }
+    for (key, _) in chain.coins.iter().flat_map(|(created, _)| created) {
+        assert_eq!(engine.coin(key).unwrap(), unspent.get(key).copied());
+    }
 }
 
 /// The chain of a seed once its reorgs are over.
@@ -86,29 +161,33 @@ fn files(dir: &Path) -> usize {
 }
 
 #[test]
-fn history_and_addresses_stay_right_through_saves_and_reopening() {
+fn every_answer_stays_right_through_saves_and_reopening() {
     for seed in 0..3 {
-        let expected = Expected::of(&chain_of(seed));
+        let chain = Chain::of(&chain_of(seed));
         let dir = tempfile::tempdir().unwrap();
-        let mut engine = Engine::open(dir.path()).unwrap();
+        let mut engine = Engine::open(dir.path(), AMPLE).unwrap();
         // Saves of one block for one seed, of many for another.
         let every = [1, 7, 90][usize::try_from(seed).unwrap()];
         let mut height = 0;
         let mut saved = 0;
         let mut reopened = 0;
 
-        while height < expected.blocks.len() {
-            append(&mut engine, &expected, height).unwrap();
+        while height < chain.expected.blocks.len() {
+            append(&mut engine, &chain, height).unwrap();
             height += 1;
             if height % every == 0 {
-                engine.save().unwrap();
+                // On another thread, while the next blocks come.
+                engine.start_save().unwrap();
                 saved = height;
+                if height % (every * 7) == 0 {
+                    check(&engine, &chain);
+                }
             }
             if height % 97 == 0 && reopened < height {
                 reopened = height;
-                check(&engine, &expected);
+                check(&engine, &chain);
                 drop(engine);
-                engine = Engine::open(dir.path()).unwrap();
+                engine = Engine::open(dir.path(), AMPLE).unwrap();
                 // What was not saved is gone, and comes again.
                 height = saved;
                 assert_eq!(
@@ -116,25 +195,54 @@ fn history_and_addresses_stay_right_through_saves_and_reopening() {
                     saved,
                     "seed {seed}"
                 );
-                check(&engine, &expected);
+                check(&engine, &chain);
             }
         }
         engine.save().unwrap();
-        check(&engine, &expected);
+        check(&engine, &chain);
 
         // The old blocks are in files, which were merged as they piled up.
-        for table in ["history", "addresses"] {
+        for table in ["history", "addresses", "coins", "balances"] {
             let files = files(&dir.path().join("tables").join(table));
-            // One file per save and slice without merges: up to 16 slices.
-            assert!(files > 0 && files < 16 * 12, "{files} files of {table}");
+            // One file per save and slice without merges, of 16 slices.
+            assert!(files > 0 && files < 16 * 34, "{files} files of {table}");
         }
     }
 }
 
 #[test]
+fn the_blocks_wait_for_a_save_when_memory_is_short() {
+    let dir = tempfile::tempdir().unwrap();
+    let Err(Error::Ram(too_little)) = Engine::open(dir.path(), 0) else {
+        panic!("no limit is too small");
+    };
+    // Hardly more than the least, so that the buffers fill again and again.
+    let limit = too_little.needed + (1 << 20);
+    let chain = Chain::of(&chain_of(1));
+    let mut engine = Engine::open(dir.path(), limit).unwrap();
+    for height in 0..chain.expected.blocks.len() {
+        append(&mut engine, &chain, height).unwrap();
+        if height % 50 == 0 {
+            check(&engine, &chain);
+        }
+    }
+    check(&engine, &chain);
+    // Saves began on their own.
+    let tables = dir.path().join("tables");
+    for table in ["history", "addresses"] {
+        assert!(files(&tables.join(table)) > 0, "{table} was never saved");
+    }
+
+    drop(engine);
+    let engine = Engine::open(dir.path(), limit).unwrap();
+    assert!(engine.tip().is_some());
+    check(&engine, &chain);
+}
+
+#[test]
 fn a_block_that_does_not_fit_is_refused_and_nothing_follows_it() {
     let dir = tempfile::tempdir().unwrap();
-    let mut engine = Engine::open(dir.path()).unwrap();
+    let mut engine = Engine::open(dir.path(), AMPLE).unwrap();
     let entry = |addr_id, amount| LinksEntry {
         addr_id: AddrId(addr_id),
         amount,
@@ -160,7 +268,7 @@ fn a_block_that_does_not_fit_is_refused_and_nothing_follows_it() {
     assert!(matches!(engine.save(), Err(Error::Failed)));
     drop(engine);
 
-    let mut engine = Engine::open(dir.path()).unwrap();
+    let mut engine = Engine::open(dir.path(), AMPLE).unwrap();
     let overspends = pays(vec![entry(0, 6)], vec![entry(0, 5)]);
     assert!(matches!(
         block(&overspends, &mut engine),
@@ -173,31 +281,83 @@ fn a_block_that_does_not_fit_is_refused_and_nothing_follows_it() {
     assert_eq!(engine.tip(), None);
 }
 
+#[test]
+fn a_block_whose_coins_do_not_fit_is_refused_before_it_is_taken() {
+    let key = |number| UtxoKey {
+        txid: [number; 32],
+        vout: 0,
+    };
+    let coin = |addr_id, amount| UtxoValue {
+        addr_id: AddrId(addr_id),
+        amount,
+    };
+    let block = |created: &[(UtxoKey, UtxoValue)], spent: &[(UtxoKey, UtxoValue)], new: u8| {
+        let new: Vec<[u8; 32]> = (0..new).map(|number| [number + 1; 32]).collect();
+        let dir = tempfile::tempdir().unwrap();
+        let mut engine = Engine::open(dir.path(), AMPLE).unwrap();
+        let first = engine.append(engine::Block {
+            hash: [1; 32],
+            header_time: 0,
+            bits: 0,
+            links: &[],
+            new_addresses: &[[0; 32]],
+            created: &[(key(1), coin(0, 5))],
+            spent: &[],
+        });
+        first.unwrap();
+        let second = engine.append(engine::Block {
+            hash: [2; 32],
+            header_time: 0,
+            bits: 0,
+            links: &[],
+            new_addresses: &new,
+            created,
+            spent,
+        });
+        second.map(drop)
+    };
+
+    // Created and spent in the same block.
+    let both = [(key(2), coin(0, 1))];
+    assert!(block(&both, &both, 0).is_ok());
+    let refused = |result: Result<(), Error>| result.unwrap_err().to_string();
+    assert!(refused(block(&[(key(1), coin(0, 5))], &[], 0)).contains("is there already"));
+    assert!(refused(block(&[], &[(key(3), coin(0, 5))], 0)).contains("unknown coin"));
+    assert!(refused(block(&[], &[(key(1), coin(0, 6))], 0)).contains("does not have"));
+    let twice = [(key(1), coin(0, 5)); 2];
+    assert!(refused(block(&[], &twice, 0)).contains("unknown coin"));
+    assert!(refused(block(&[(key(4), coin(1, 1))], &[], 0)).contains("has no id"));
+}
+
 /// Each step of a save, and a name that must be free for it.
-const STEPS: [&str; 3] = [
+const STEPS: [&str; 5] = [
     "tables/history/0000000000000000.sorted.tmp",
     "tables/addresses/0000000000000000.sorted.tmp",
+    "tables/coins/0000000000000000.sorted.tmp",
+    "tables/balances/0000000000000000.sorted.tmp",
     "list.tmp",
 ];
 
 #[test]
 fn after_a_save_that_failed_no_read_answers() {
     // Deep enough that a save has rows for the files.
-    let expected = Expected::of(&chain_of(0)[..150]);
+    let chain = Chain::of(&chain_of(0)[..150]);
+    let blocks = chain.expected.blocks.len();
 
     for step in STEPS {
         let dir = tempfile::tempdir().unwrap();
-        let mut engine = Engine::open(dir.path()).unwrap();
-        for height in 0..expected.blocks.len() {
-            append(&mut engine, &expected, height).unwrap();
+        let mut engine = Engine::open(dir.path(), AMPLE).unwrap();
+        for height in 0..blocks {
+            append(&mut engine, &chain, height).unwrap();
         }
         // A folder where the file is to be made.
         std::fs::create_dir(dir.path().join(step)).unwrap();
         assert!(engine.save().is_err(), "{step}");
 
         let first = AddrId(0);
-        let script_hash = expected.addresses[0];
+        let script_hash = chain.expected.addresses[0];
         for answer in [
+            engine.coin(&chain.coins[0].0[0].0).map(drop),
             engine.addr_id(&script_hash).map(drop),
             engine.balance(first).map(drop),
             engine.history(first).map(drop),
@@ -211,13 +371,13 @@ fn after_a_save_that_failed_no_read_answers() {
 
         drop(engine);
         std::fs::remove_dir(dir.path().join(step)).unwrap();
-        let mut engine = Engine::open(dir.path()).unwrap();
+        let mut engine = Engine::open(dir.path(), AMPLE).unwrap();
         // Nothing was saved, so it all comes again.
         assert_eq!(engine.tip(), None, "{step}");
-        for height in 0..expected.blocks.len() {
-            append(&mut engine, &expected, height).unwrap();
+        for height in 0..blocks {
+            append(&mut engine, &chain, height).unwrap();
         }
         engine.save().unwrap();
-        check(&engine, &expected);
+        check(&engine, &chain);
     }
 }

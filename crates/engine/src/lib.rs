@@ -3,21 +3,46 @@
 //! The storage engine (issue #59), which joins the logs, the coins and the
 //! sorted tables into the one thing the sync writes and readers ask.
 //!
-//! So far it holds blocks, links, addresses and their history. Coins, days,
-//! reorgs and readers follow.
+//! So far it holds blocks, links, addresses, their history and the unspent
+//! coins. Days, reorgs and readers follow.
+//!
+//! The files hold the blocks that no reorg can reach: all but the newest
+//! 101. A save runs on a thread of its own, and so does a merge, while
+//! blocks go on being appended. The blocks wait only when a buffer is full
+//! and the save before it is not done.
 
+mod background;
 mod tables;
+mod unspent;
 
 pub mod ram;
 
-use std::path::Path;
+use std::fs;
+use std::path::{Path, PathBuf};
 
 pub use codec::primitives::{AddrId, Height, TxIndex};
 use codec::records::links::LinksValue;
 use codec::records::threads::{ThreadsKey, ThreadsValue};
+use codec::records::undo::UNDO_BLOCKS;
+pub use codec::records::utxo::{UtxoKey, UtxoValue};
 pub use logs::{Block, BlockRecord};
-use logs::{LogError, Logs};
+use logs::{Coins, LogError, Logs};
+
+use background::{Job, Merge, Merged, Saving};
 use tables::Tables;
+use unspent::{COINS, Unspent};
+
+/// The open files a full index needs at most, rounded up.
+const OPEN_FILES: u64 = 2048;
+
+/// The most runs a slice of a table may have before the blocks wait for
+/// merges.
+const MOST_RUNS: usize = 32;
+
+/// Bytes a saved row takes, about: history, coins and balances.
+const HISTORY_ROW: u64 = 20;
+const COIN_ROW: u64 = 48;
+const BALANCE_ROW: u64 = 12;
 
 /// Errors of the engine.
 #[derive(Debug, thiserror::Error)]
@@ -30,6 +55,29 @@ pub enum Error {
     /// A table failed.
     #[error(transparent)]
     Tables(#[from] sorted::Error),
+
+    /// The unspent coins failed, or a block's coins do not fit them.
+    #[error(transparent)]
+    Coins(#[from] coins::Error),
+
+    /// The RAM limit is too small.
+    #[error(transparent)]
+    Ram(#[from] ram::TooLittle),
+
+    /// The process may not open enough files.
+    #[error(
+        "the open file limit is {limit}, and {needed} are needed: raise it with ulimit -n {needed}"
+    )]
+    OpenFiles {
+        /// The limit of the process.
+        limit: u64,
+        /// The least that works.
+        needed: u64,
+    },
+
+    /// A save or a merge thread stopped without a result.
+    #[error("a save or merge thread stopped without a result")]
+    Stopped,
 
     /// The logs lack a block they say they have.
     #[error("the logs lack block {0}")]
@@ -80,6 +128,67 @@ fn after(count: u32, new: usize) -> Result<u32, Error> {
         .ok_or(Error::AddrIdsFull)
 }
 
+/// The soft limit of open files in what Linux says of a process, or `None`
+/// if it has none or it is not said.
+fn open_files_allowed(limits: &str) -> Option<u64> {
+    limits
+        .lines()
+        .find_map(|line| line.strip_prefix("Max open files"))?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()
+}
+
+/// Refuses to start where the tables could run out of open files later.
+fn check_open_files() -> Result<(), Error> {
+    let limits = fs::read_to_string("/proc/self/limits").unwrap_or_default();
+    match open_files_allowed(&limits) {
+        Some(limit) if limit < OPEN_FILES => Err(Error::OpenFiles {
+            limit,
+            needed: OPEN_FILES,
+        }),
+        _ => Ok(()),
+    }
+}
+
+/// The rows the files of a table's folder hold, about.
+fn rows_in(dir: &Path, row_bytes: u64) -> u64 {
+    let Ok(files) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let bytes: u64 = files
+        .filter_map(|file| file.ok()?.metadata().ok())
+        .map(|metadata| metadata.len())
+        .sum();
+
+    bytes / row_bytes
+}
+
+/// What the parts are sized from, beside their files.
+#[derive(Debug, Clone, Copy, Default)]
+struct Load {
+    /// History rows and new addresses below the line that no save has taken.
+    rows: u64,
+    /// Coins that changed in the store.
+    coins: u64,
+}
+
+/// How large everything is now.
+fn sizes(tables: &Path, logs: &Logs, load: Load) -> ram::Sizes {
+    ram::Sizes {
+        chain_blocks: u64::from(logs.blocks()),
+        coins: rows_in(&tables.join("coins"), COIN_ROW),
+        balances: rows_in(&tables.join("balances"), BALANCE_ROW),
+        coin_changes: load.coins,
+        history_rows: rows_in(&tables.join("history"), HISTORY_ROW),
+        addresses: u64::from(logs.addresses()),
+        rows_per_save: load.rows,
+        layers: 0,
+        logs: logs.ram_bytes(),
+    }
+}
+
 /// The one writer of a folder.
 ///
 /// It holds the folder until it is dropped, so a second writer is refused at
@@ -87,63 +196,189 @@ fn after(count: u32, new: usize) -> Result<u32, Error> {
 /// that failed it takes no more and answers no reads, since it may hold half
 /// of that write: open the folder again, and it is as last saved.
 pub struct Engine {
+    // The threads first: dropping them waits for them, while the folder is
+    // still held.
+    save: Option<Job<Saving>>,
+    merge: Option<Job<Merged>>,
     logs: Logs,
     tables: Tables,
+    unspent: Unspent,
+    /// The folder of the tables.
+    dir: PathBuf,
+    ram_bytes: u64,
+    shares: ram::Shares,
+    /// The blocks the tables and coins have taken.
+    blocks: u32,
+    /// What has come to the line since the last save began.
+    load: Load,
+    /// What that was when the last save began.
+    last_load: Load,
+    /// The part whose merge is looked for first.
+    turn: usize,
     failed: bool,
 }
 
 impl Engine {
-    /// Opens the folder as last saved, or creates it if there is none.
+    /// Opens the folder as last saved, or creates it if there is none, to
+    /// work in `ram_bytes` of memory.
     ///
     /// What was appended after the last save is cut off.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Logs`] if another writer has the folder, and an
-    /// error if it holds damaged or unlisted logs or tables, or if a file
-    /// cannot be read or written.
-    pub fn open(dir: impl AsRef<Path>) -> Result<Self, Error> {
+    /// Returns [`Error::Logs`] if another writer has the folder,
+    /// [`Error::Ram`] or [`Error::OpenFiles`] if the process has too little
+    /// memory or too few files, and an error if it holds damaged or unlisted
+    /// logs or tables, or if a file cannot be read or written.
+    pub fn open(dir: impl AsRef<Path>, ram_bytes: u64) -> Result<Self, Error> {
+        check_open_files()?;
         let dir = dir.as_ref();
         let logs = match Logs::create(dir) {
             Err(LogError::AlreadyExists(_)) => Logs::open(dir)?,
             created => created?,
         };
-        let tables = Tables::open(dir, &logs)?;
+        let dir = dir.join("tables");
+        let tables = Tables::open(&dir, logs.sections(), ram_bytes)?;
+        let section = match logs.sections().iter().find(|section| section.part == COINS) {
+            Some(section) => {
+                coins::Section::from_bytes(Height(section.replay_from), &section.bytes)?
+            }
+            None => coins::Section::empty(),
+        };
+        let shares = ram::split(ram_bytes, &sizes(&dir, &logs, Load::default()))?;
+        // Each of the two buffers takes a quarter of the share.
+        let store = unspent::Coins::open(&dir, &section, shares.coins, usize::MAX)?;
+        let (history_from, addresses_from) = tables.replay_from();
+        let from = history_from.min(addresses_from).min(section.replay_from.0);
 
-        Ok(Self {
+        let mut engine = Self {
+            save: None,
+            merge: None,
+            unspent: Unspent::new(store, section.replay_from.0),
             logs,
             tables,
+            dir,
+            ram_bytes,
+            shares,
+            blocks: from,
+            load: Load::default(),
+            last_load: Load::default(),
+            turn: 0,
             failed: false,
-        })
+        };
+        engine.share()?;
+        engine.replay()?;
+
+        Ok(engine)
+    }
+
+    /// Makes what the files lack of the blocks in the logs, as appending
+    /// them did.
+    fn replay(&mut self) -> Result<(), Error> {
+        let (history_from, addresses_from) = self.tables.replay_from();
+        let coins_from = self.unspent.next();
+
+        for height in self.blocks..self.logs.blocks() {
+            let height = Height(height);
+            let mut rows = 0;
+            if height.0 >= addresses_from {
+                let record = self.logs.block(height)?.ok_or(Error::Missing(height.0))?;
+                let new = self
+                    .logs
+                    .new_addresses(height)?
+                    .ok_or(Error::Missing(height.0))?;
+                rows += new.len() as u64;
+                self.tables.add_addresses(record.first_addr_id, &new);
+            }
+            if height.0 >= history_from {
+                let links = self
+                    .logs
+                    .links_block(height)?
+                    .ok_or(Error::Missing(height.0))?;
+                let new = self.tables.rows_of(height, &links)?;
+                rows += new.len() as u64;
+                self.tables.add_rows(new);
+            }
+            let coins = if height.0 >= coins_from {
+                let coins = self.logs.coins(height)?;
+                Some(coins.ok_or(Error::Missing(height.0))?)
+            } else {
+                None
+            };
+            self.take(coins, rows)?;
+            self.save_if_full()?;
+        }
+
+        Ok(())
+    }
+
+    /// Counts in the next block, whose history and addresses the tables
+    /// have, and moves the block that has come to the line into the coins.
+    fn take(&mut self, coins: Option<Coins>, rows: u64) -> Result<(), Error> {
+        match coins {
+            Some(coins) => self.unspent.add(coins.created, coins.spent, rows),
+            // The coins have it already.
+            None => self.load.rows += rows,
+        }
+        self.blocks += 1;
+        let settled = self.unspent.settle(self.line())?;
+        self.load.rows += settled.rows;
+        self.load.coins += settled.coins;
+
+        Ok(())
+    }
+
+    /// The first block a reorg can still reach: what is below goes to the
+    /// files.
+    fn line(&self) -> u32 {
+        self.blocks.saturating_sub(UNDO_BLOCKS + 1)
     }
 
     /// Adds the next block and returns its height. It is kept by the next
-    /// [`Engine::save`].
+    /// save that begins after it.
     ///
     /// Its new addresses get the ids from [`Engine::next_addr_id`] on, in
-    /// order.
+    /// order. If a buffer is full after it, a save begins, and the call
+    /// first waits for the save before, if that is not done.
     ///
     /// # Errors
     ///
     /// Returns an error, and takes no more blocks, if the block does not fit
-    /// what is there or a write fails.
+    /// what is there, or a write, a save or a merge fails.
     pub fn append(&mut self, block: Block<'_>) -> Result<Height, Error> {
         self.write(|engine| engine.add(block))
     }
 
-    /// Makes everything appended so far durable, all of it or none.
+    /// Makes everything appended so far durable, all of it or none, before
+    /// it returns.
     ///
     /// # Errors
     ///
     /// Returns an error, and takes no more blocks, if a file cannot be
     /// written or synced.
     pub fn save(&mut self) -> Result<(), Error> {
-        self.write(|engine| {
-            let sections = engine.tables.write(&engine.logs)?;
-            let done = engine.logs.start_commit()?.run(&sections)?;
-            engine.logs.finish_commit(done)?;
-            engine.tables.committed(&sections)
-        })
+        self.start_save()?;
+        self.wait()
+    }
+
+    /// Begins to make everything appended so far durable, on another thread.
+    /// Waits for the save before, if there is one.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error, and takes no more blocks, if the save before failed
+    /// or this one cannot begin.
+    pub fn start_save(&mut self) -> Result<(), Error> {
+        self.write(Self::begin_save)
+    }
+
+    /// Waits for the save that runs, if one does.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error, and takes no more blocks, if it failed.
+    pub fn wait(&mut self) -> Result<(), Error> {
+        self.write(Self::finish_save)
     }
 
     /// Runs a write. A failed one may have left half of itself in memory, so
@@ -163,6 +398,11 @@ impl Engine {
     }
 
     fn add(&mut self, block: Block<'_>) -> Result<Height, Error> {
+        if self.save.as_ref().is_some_and(Job::is_done) {
+            self.finish_save()?;
+        }
+        self.merge()?;
+
         let height = Height(self.logs.blocks());
         let first = self.next_addr_id();
         let count = after(first.0, block.new_addresses.len())?;
@@ -176,14 +416,162 @@ impl Engine {
                 }
             }
         }
+        // An address taken as new twice would split its history.
+        debug_assert!(
+            block
+                .new_addresses
+                .iter()
+                .all(|script_hash| matches!(self.tables.addr_id(script_hash), Ok(None))),
+            "block {} names a known address as new",
+            height.0
+        );
         let rows = self.tables.rows_of(height, block.links)?;
+        self.unspent
+            .check(block.created, block.spent, count, height.0)?;
 
         let new_addresses = block.new_addresses;
+        let coins = Coins {
+            created: block.created.to_vec(),
+            spent: block.spent.to_vec(),
+        };
         self.logs.append(block)?;
+        let made = (rows.len() + new_addresses.len()) as u64;
         self.tables.add_addresses(first, new_addresses);
         self.tables.add_rows(rows);
+        self.take(Some(coins), made)?;
+        self.save_if_full()?;
 
         Ok(height)
+    }
+
+    /// Begins a save if a buffer of what waits for one is full. This is
+    /// where the blocks wait for a slow disk.
+    fn save_if_full(&mut self) -> Result<(), Error> {
+        let store = &self.unspent.store;
+        let rows = self.load.rows.saturating_mul(ram::ROW_BYTES);
+        if store.buffer_bytes() >= store.buffer_room()
+            || (rows > 0 && rows >= self.shares.buffers / 2)
+        {
+            self.begin_save()?;
+        }
+
+        Ok(())
+    }
+
+    fn begin_save(&mut self) -> Result<(), Error> {
+        self.finish_save()?;
+        self.merge()?;
+        self.catch_up()?;
+        self.share()?;
+
+        let line = self.line();
+        let (_, addresses_from) = self.tables.replay_from();
+        let first_kept = match self.logs.block(Height(line.max(addresses_from)))? {
+            Some(record) => record.first_addr_id,
+            None => AddrId(self.logs.addresses()),
+        };
+        let tables = self.tables.freeze(line, first_kept)?;
+        let coins = self.unspent.store.freeze()?;
+        let commit = self.logs.start_commit()?;
+        self.save = Some(background::start_save(tables, coins, commit));
+        self.last_load = std::mem::take(&mut self.load);
+
+        Ok(())
+    }
+
+    /// Waits for the save that runs, and takes its parts back.
+    fn finish_save(&mut self) -> Result<(), Error> {
+        let Some(save) = self.save.take() else {
+            return Ok(());
+        };
+        let done = save.wait()?;
+        self.logs.finish_commit(done.committed)?;
+        self.tables.finish(done.tables);
+        self.unspent.store.finish(done.coins);
+
+        Ok(())
+    }
+
+    /// Shares the RAM limit again, as large as everything is now.
+    fn share(&mut self) -> Result<(), Error> {
+        let load = Load {
+            rows: self.load.rows.max(self.last_load.rows),
+            coins: self.load.coins.max(self.last_load.coins),
+        };
+        let mut sizes = sizes(&self.dir, &self.logs, load);
+        sizes.layers = (self.tables.unsaved() + self.unspent.changes()) * ram::ROW_BYTES;
+
+        let shares = ram::split(self.ram_bytes, &sizes)?;
+        // A third of the readers' part each: history, addresses and coins.
+        let views = shares.readers / 3;
+        self.tables.share(shares.history, shares.addresses, views)?;
+        self.unspent.store.set_views_bytes(views);
+        self.unspent.store.set_budget(shares.coins)?;
+        self.shares = shares;
+
+        Ok(())
+    }
+
+    /// Puts a merge that is done in place and picks the next, while no save
+    /// has the tables.
+    fn merge(&mut self) -> Result<(), Error> {
+        if self.save.is_some() || self.merge.as_ref().is_some_and(|merge| !merge.is_done()) {
+            return Ok(());
+        }
+        self.install()?;
+        self.pick_merge()
+    }
+
+    /// Waits for the merge that runs, if one does, and puts it in place.
+    /// No save may have the tables.
+    fn install(&mut self) -> Result<(), Error> {
+        let Some(merge) = self.merge.take() else {
+            return Ok(());
+        };
+        match merge.wait()? {
+            Merged::History(merged) => self.tables.install_history(merged)?,
+            Merged::Addresses(merged) => self.tables.install_addresses(merged)?,
+            Merged::Coins(merged) => self.unspent.store.install(merged)?,
+        }
+
+        Ok(())
+    }
+
+    /// Starts the next merge that is due, taking the parts in turn.
+    fn pick_merge(&mut self) -> Result<(), Error> {
+        for number in 0..3 {
+            let part = (self.turn + number) % 3;
+            let merge = match part {
+                0 => self.tables.merge_history()?.map(Merge::History),
+                1 => self.tables.merge_addresses()?.map(Merge::Addresses),
+                _ => self.unspent.store.prepare_merge()?.map(Merge::Coins),
+            };
+            if let Some(merge) = merge {
+                self.merge = Some(background::start_merge(merge));
+                self.turn = part + 1;
+                break;
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Waits for merges while a slice has too many runs.
+    fn catch_up(&mut self) -> Result<(), Error> {
+        loop {
+            let (coins, balances) = self.unspent.store.snapshots();
+            let runs = self.tables.most_runs();
+            if runs.max(coins.most_runs()).max(balances.most_runs()) <= MOST_RUNS {
+                return Ok(());
+            }
+            if self.merge.is_none() {
+                self.pick_merge()?;
+            }
+            if self.merge.is_none() {
+                return Ok(());
+            }
+            self.install()?;
+        }
     }
 
     /// The `addr_id` of a script hash, or `None` if it has none.
@@ -201,13 +589,23 @@ impl Engine {
     ///
     /// # Errors
     ///
-    /// Returns an error if the table is damaged or cannot be read.
+    /// Returns an error if a table is damaged or cannot be read.
     pub fn balance(&self, addr_id: AddrId) -> Result<u64, Error> {
         self.usable()?;
-        Ok(self
-            .tables
-            .last(addr_id)?
-            .map_or(0, |(_, value)| value.balance))
+        match self.tables.unsaved_last(addr_id) {
+            Some((_, value)) => Ok(value.balance),
+            None => self.unspent.balance(addr_id),
+        }
+    }
+
+    /// An unspent coin, or `None` if it is unknown or spent.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the coins are damaged or cannot be read.
+    pub fn coin(&self, key: &UtxoKey) -> Result<Option<UtxoValue>, Error> {
+        self.usable()?;
+        self.unspent.get(key)
     }
 
     /// The transactions of an address with its balance after each, oldest
@@ -219,6 +617,13 @@ impl Engine {
     pub fn history(&self, addr_id: AddrId) -> Result<Vec<(ThreadsKey, ThreadsValue)>, Error> {
         self.usable()?;
         self.tables.history(addr_id)
+    }
+
+    /// How the RAM limit is shared, as of the last save that began. The
+    /// sync takes the budgets of its queues from here.
+    #[must_use]
+    pub fn shares(&self) -> &ram::Shares {
+        &self.shares
     }
 
     /// The last block, or `None` if there is none.
@@ -266,5 +671,19 @@ mod tests {
         assert_eq!(after(u32::MAX - 1, 1).unwrap(), u32::MAX);
         assert!(matches!(after(u32::MAX - 1, 2), Err(Error::AddrIdsFull)));
         assert!(matches!(after(u32::MAX, 1), Err(Error::AddrIdsFull)));
+    }
+
+    #[test]
+    fn the_open_file_limit_is_read_from_the_soft_column() {
+        let limits = "Limit                     Soft Limit           Hard Limit           Units\n\
+                      Max processes             1000                 2000                 processes\n\
+                      Max open files            1024                 524288               files\n";
+
+        assert_eq!(open_files_allowed(limits), Some(1024));
+        assert_eq!(
+            open_files_allowed("Max open files unlimited unlimited files"),
+            None
+        );
+        assert_eq!(open_files_allowed(""), None);
     }
 }

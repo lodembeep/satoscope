@@ -3,16 +3,19 @@
 //! The files hold the blocks that no reorg can reach any more: at a save,
 //! all but the newest 101. What is newer is in memory, and is made again
 //! from the logs when the folder is opened.
+//!
+//! A save takes the tables away to another thread with the rows it writes,
+//! which stay readable here until it brings the tables back.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, btree_map};
 use std::path::Path;
+use std::sync::Arc;
 
 use codec::primitives::{AddrId, Height, TxIndex};
 use codec::records::links::{LinksEntry, LinksValue};
 use codec::records::threads::{ThreadsKey, ThreadsValue};
-use codec::records::undo::UNDO_BLOCKS;
-use logs::{Logs, Section};
-use sorted::{AddrDict, History, Options, Store};
+use logs::Section;
+use sorted::{AddrDict, History, Options, Snapshot, Store};
 
 use crate::Error;
 
@@ -22,16 +25,44 @@ const ADDRESSES: u8 = 2;
 
 type Row = (ThreadsKey, ThreadsValue);
 
-pub(crate) struct Tables {
+/// The two tables' writers.
+struct Stores {
     history: Store<History>,
     addresses: Store<AddrDict>,
-    /// The history rows that are not in the files.
+}
+
+/// The rows a save writes.
+#[derive(Default)]
+struct Frozen {
     rows: BTreeMap<ThreadsKey, ThreadsValue>,
-    /// The addresses that are not in the files.
     ids: BTreeMap<[u8; 32], AddrId>,
-    /// The first block whose history rows are not in the files.
+}
+
+/// The tables and rows of one save, for the thread that writes them.
+pub(crate) struct Write {
+    stores: Stores,
+    frozen: Arc<Frozen>,
     history_from: u32,
-    /// The first block whose addresses are not in the files.
+    addresses_from: u32,
+    /// The first `addr_id` that is not in the files once they are written.
+    keep_id: u32,
+}
+
+pub(crate) struct Tables {
+    /// What reads of saved rows go through.
+    history: Snapshot<History>,
+    addresses: Snapshot<AddrDict>,
+    /// `None` while a save has them.
+    stores: Option<Stores>,
+    /// The history rows that no save has taken.
+    rows: BTreeMap<ThreadsKey, ThreadsValue>,
+    /// The addresses that no save has taken.
+    ids: BTreeMap<[u8; 32], AddrId>,
+    /// The rows of the save that runs.
+    frozen: Arc<Frozen>,
+    /// The first block whose history rows no save has taken.
+    history_from: u32,
+    /// The first block whose addresses no save has taken.
     addresses_from: u32,
 }
 
@@ -40,68 +71,69 @@ fn section(sections: &[Section], part: u8) -> Option<&Section> {
     sections.iter().find(|section| section.part == part)
 }
 
-/// The RAM split sets the tables' shares. Until then they are not limited.
-fn unlimited(options: Options) -> Options {
-    Options {
-        ram_bytes: u64::MAX,
-        ..options
-    }
+/// The rows of an address among those in memory.
+fn of_address(
+    rows: &BTreeMap<ThreadsKey, ThreadsValue>,
+    addr_id: AddrId,
+) -> btree_map::Range<'_, ThreadsKey, ThreadsValue> {
+    let key = |height, tx_index| ThreadsKey {
+        addr_id,
+        height: Height(height),
+        tx_index: TxIndex(tx_index),
+    };
+
+    rows.range(key(0, 0)..=key(u32::MAX, u32::MAX))
 }
 
 impl Tables {
-    /// Opens the tables of `dir` as the list of `logs` names them, and makes
-    /// the rows of the newer blocks again.
-    pub(crate) fn open(dir: &Path, logs: &Logs) -> Result<Self, Error> {
-        let history = section(logs.sections(), HISTORY);
-        let addresses = section(logs.sections(), ADDRESSES);
+    /// Opens the tables of `dir` as `sections`, the list, names them, each
+    /// with at most `ram_bytes` until [`Tables::share`] sets its own.
+    pub(crate) fn open(dir: &Path, sections: &[Section], ram_bytes: u64) -> Result<Self, Error> {
+        let history = section(sections, HISTORY);
+        let addresses = section(sections, ADDRESSES);
         let bytes = |section: Option<&Section>| section.map_or(Vec::new(), |s| s.bytes.clone());
+        let at_most = |options| Options {
+            ram_bytes,
+            ..options
+        };
 
-        let mut tables = Self {
+        let mut stores = Stores {
             history: Store::open(
-                &dir.join("tables/history"),
+                &dir.join("history"),
                 &bytes(history),
-                unlimited(Options::ids()),
+                at_most(Options::ids()),
             )?,
             addresses: Store::open(
-                &dir.join("tables/addresses"),
+                &dir.join("addresses"),
                 &bytes(addresses),
-                unlimited(Options::hashes()),
+                at_most(Options::hashes()),
             )?,
+        };
+        stores.history.sweep()?;
+        stores.addresses.sweep()?;
+
+        Ok(Self {
+            history: stores.history.keep(),
+            addresses: stores.addresses.keep(),
+            stores: Some(stores),
             rows: BTreeMap::new(),
             ids: BTreeMap::new(),
+            frozen: Arc::default(),
             history_from: history.map_or(0, |section| section.replay_from),
             addresses_from: addresses.map_or(0, |section| section.replay_from),
-        };
-        tables.history.sweep()?;
-        tables.addresses.sweep()?;
-        tables.replay(logs)?;
-
-        Ok(tables)
+        })
     }
 
-    fn replay(&mut self, logs: &Logs) -> Result<(), Error> {
-        for height in self.history_from.min(self.addresses_from)..logs.blocks() {
-            let height = Height(height);
-            if height.0 >= self.addresses_from {
-                let record = logs.block(height)?.ok_or(Error::Missing(height.0))?;
-                let new = logs
-                    .new_addresses(height)?
-                    .ok_or(Error::Missing(height.0))?;
-                self.add_addresses(record.first_addr_id, &new);
-            }
-            if height.0 >= self.history_from {
-                let links = logs.links_block(height)?.ok_or(Error::Missing(height.0))?;
-                let rows = self.rows_of(height, &links)?;
-                self.add_rows(rows);
-            }
-        }
-
-        Ok(())
+    /// The first blocks whose history rows and addresses are not in the
+    /// files.
+    pub(crate) fn replay_from(&self) -> (u32, u32) {
+        (self.history_from, self.addresses_from)
     }
 
     /// The id of the address, if it has one.
     pub(crate) fn addr_id(&self, script_hash: &[u8; 32]) -> Result<Option<AddrId>, Error> {
-        if let Some(&addr_id) = self.ids.get(script_hash) {
+        let unsaved = self.ids.get(script_hash);
+        if let Some(&addr_id) = unsaved.or_else(|| self.frozen.ids.get(script_hash)) {
             return Ok(Some(addr_id));
         }
 
@@ -117,31 +149,30 @@ impl Tables {
             .history
             .history(addr_id)?
             .collect::<Result<Vec<_>, _>>()?;
-        rows.extend(self.unsaved(addr_id).map(|(&key, &value)| (key, value)));
+        // A save that runs may have written its rows already, but the files
+        // read here are those from before it.
+        for unsaved in [&self.frozen.rows, &self.rows] {
+            rows.extend(of_address(unsaved, addr_id).map(|(&key, &value)| (key, value)));
+        }
 
         Ok(rows)
     }
 
+    /// The last row of an address that is not in the files read here.
+    pub(crate) fn unsaved_last(&self, addr_id: AddrId) -> Option<Row> {
+        of_address(&self.rows, addr_id)
+            .next_back()
+            .or_else(|| of_address(&self.frozen.rows, addr_id).next_back())
+            .map(|(&key, &value)| (key, value))
+    }
+
     /// The last row of an address, which holds its balance.
-    pub(crate) fn last(&self, addr_id: AddrId) -> Result<Option<Row>, Error> {
-        if let Some((&key, &value)) = self.unsaved(addr_id).next_back() {
-            return Ok(Some((key, value)));
+    fn last(&self, addr_id: AddrId) -> Result<Option<Row>, Error> {
+        if let Some(row) = self.unsaved_last(addr_id) {
+            return Ok(Some(row));
         }
 
         Ok(self.history.last(addr_id)?)
-    }
-
-    fn unsaved(
-        &self,
-        addr_id: AddrId,
-    ) -> std::collections::btree_map::Range<'_, ThreadsKey, ThreadsValue> {
-        let key = |height, tx_index| ThreadsKey {
-            addr_id,
-            height: Height(height),
-            tx_index: TxIndex(tx_index),
-        };
-
-        self.rows.range(key(0, 0)..=key(u32::MAX, u32::MAX))
     }
 
     /// The history rows of a block, from its links. Nothing changes.
@@ -212,49 +243,126 @@ impl Tables {
         );
     }
 
-    /// Writes what is out of reach of a reorg to the files, merges what is
-    /// due, and returns the sections to commit. After an error the tables
-    /// are not fit for use.
-    pub(crate) fn write(&mut self, logs: &Logs) -> Result<Vec<Section>, Error> {
-        let end = logs
-            .blocks()
-            .saturating_sub(UNDO_BLOCKS + 1)
-            .max(self.history_from)
-            .max(self.addresses_from);
-        let first_kept = match logs.block(Height(end))? {
-            Some(record) => record.first_addr_id,
-            None => AddrId(logs.addresses()),
-        };
+    /// History rows and addresses that are in memory only.
+    pub(crate) fn unsaved(&self) -> u64 {
+        (self.rows.len() + self.ids.len()) as u64
+    }
 
-        let rows: Vec<Row> = self
-            .rows
-            .extract_if(.., |key, _| key.height.0 < end)
-            .collect();
-        self.history.flush(rows)?;
-        let ids: Vec<_> = self
-            .ids
-            .extract_if(.., |_, addr_id| *addr_id < first_kept)
-            .map(|(script_hash, addr_id)| (script_hash, Some(addr_id.0.to_be_bytes())))
-            .collect();
-        self.addresses.flush(ids)?;
-        self.history_from = end;
-        self.addresses_from = end;
+    /// Sets the shares of memory of the two tables, and the most that
+    /// readers' views of each may keep.
+    pub(crate) fn share(&mut self, history: u64, addresses: u64, views: u64) -> Result<(), Error> {
+        if let Some(stores) = &mut self.stores {
+            stores.history.set_views_bytes(views);
+            stores.addresses.set_views_bytes(views);
+            stores.history.set_ram_bytes(history)?;
+            stores.addresses.set_ram_bytes(addresses)?;
+        }
 
-        while self.history.merge_step()? {}
-        while self.addresses.merge_step()? {}
+        Ok(())
+    }
 
-        Ok(vec![
+    /// Takes the tables and what is below block `end`, whose addresses end
+    /// before `keep_id`, for a save. [`Tables::finish`] brings them back.
+    pub(crate) fn freeze(&mut self, end: u32, keep_id: AddrId) -> Result<Write, Error> {
+        // A save that did not come back took them.
+        let stores = self.stores.take().ok_or(Error::Failed)?;
+        let history_from = end.max(self.history_from);
+        let addresses_from = end.max(self.addresses_from);
+        self.frozen = Arc::new(Frozen {
+            rows: self
+                .rows
+                .extract_if(.., |key, _| key.height.0 < end)
+                .collect(),
+            ids: self
+                .ids
+                .extract_if(.., |_, addr_id| *addr_id < keep_id)
+                .collect(),
+        });
+        self.history_from = history_from;
+        self.addresses_from = addresses_from;
+
+        Ok(Write {
+            stores,
+            frozen: Arc::clone(&self.frozen),
+            history_from,
+            addresses_from,
+            keep_id: keep_id.0,
+        })
+    }
+
+    /// Takes the written tables back: their new files come in and the rows
+    /// they hold go out at once.
+    pub(crate) fn finish(&mut self, mut write: Write) {
+        self.history = write.stores.history.keep();
+        self.addresses = write.stores.addresses.keep();
+        self.stores = Some(write.stores);
+        self.frozen = Arc::default();
+    }
+
+    /// Picks the next merge of the history, if the tables are here and one
+    /// is due.
+    pub(crate) fn merge_history(&mut self) -> Result<Option<sorted::Merge<History>>, Error> {
+        match &mut self.stores {
+            Some(stores) => Ok(stores.history.prepare_merge()?),
+            None => Ok(None),
+        }
+    }
+
+    /// The same for the addresses.
+    pub(crate) fn merge_addresses(&mut self) -> Result<Option<sorted::Merge<AddrDict>>, Error> {
+        match &mut self.stores {
+            Some(stores) => Ok(stores.addresses.prepare_merge()?),
+            None => Ok(None),
+        }
+    }
+
+    pub(crate) fn install_history(&mut self, merged: sorted::Merged<History>) -> Result<(), Error> {
+        let stores = self.stores.as_mut().ok_or(Error::Failed)?;
+        stores.history.install(merged)?;
+        self.history = stores.history.keep();
+        Ok(())
+    }
+
+    pub(crate) fn install_addresses(
+        &mut self,
+        merged: sorted::Merged<AddrDict>,
+    ) -> Result<(), Error> {
+        let stores = self.stores.as_mut().ok_or(Error::Failed)?;
+        stores.addresses.install(merged)?;
+        self.addresses = stores.addresses.keep();
+        Ok(())
+    }
+
+    /// The most runs a slice of either table has.
+    pub(crate) fn most_runs(&self) -> usize {
+        self.history.most_runs().max(self.addresses.most_runs())
+    }
+}
+
+impl Write {
+    /// Writes the rows to the files and returns the sections to commit.
+    pub(crate) fn run(&mut self) -> Result<[Section; 2], Error> {
+        let Stores { history, addresses } = &mut self.stores;
+        history.flush(self.frozen.rows.iter().map(|(&key, &value)| (key, value)))?;
+        addresses.flush(
+            self.frozen
+                .ids
+                .iter()
+                .map(|(&script_hash, addr_id)| (script_hash, Some(addr_id.0.to_be_bytes()))),
+        )?;
+
+        Ok([
             Section {
                 part: HISTORY,
-                replay_from: end,
+                replay_from: self.history_from,
                 keep_id: None,
-                bytes: self.history.section(),
+                bytes: history.section(),
             },
             Section {
                 part: ADDRESSES,
-                replay_from: end,
-                keep_id: Some(first_kept.0),
-                bytes: self.addresses.section(),
+                replay_from: self.addresses_from,
+                keep_id: Some(self.keep_id),
+                bytes: addresses.section(),
             },
         ])
     }
@@ -262,10 +370,10 @@ impl Tables {
     /// Deletes the files that `sections`, now committed, no longer name.
     pub(crate) fn committed(&mut self, sections: &[Section]) -> Result<(), Error> {
         if let Some(history) = section(sections, HISTORY) {
-            self.history.committed(&history.bytes)?;
+            self.stores.history.committed(&history.bytes)?;
         }
         if let Some(addresses) = section(sections, ADDRESSES) {
-            self.addresses.committed(&addresses.bytes)?;
+            self.stores.addresses.committed(&addresses.bytes)?;
         }
 
         Ok(())
