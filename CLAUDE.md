@@ -92,8 +92,9 @@ document in the same change.
     (`crates/ingest/src/follow.rs`).
 
   From the peer count rule, approved on 2026-12-22:
-  - at most 50 peers, each expected to send at least 1 MB/s, with the peer
-    count steered by their speed (`crates/ingest/src/multi_fetch.rs`).
+  - at most 50 peers, each expected to send at least 0.5 MB/s (first set at
+    1 MB/s, lowered by the person the same day), with the peer count
+    steered by their speed (`crates/ingest/src/multi_fetch.rs`).
 
   From #15, approved on 2026-12-22:
   - the `Reorg: rolled back N block(s), now at height H` line that

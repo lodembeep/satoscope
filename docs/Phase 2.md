@@ -282,8 +282,9 @@ With several, `follow` downloads blocks from many at once. The code is in
     is replaced. If the first worker wins, the helper keeps its peer and
     connects to it again, since the rest of the chunk is still on its way
     on the old connection, then takes another chunk.
-- **Peer speed.** Each peer should send at least 1 MB/s (`MIN_SPEED`). The
-  person asked for at most 50 peers, each at 1 MB/s or more (2026-12-22).
+- **Peer speed.** Each peer should send at least 0.5 MB/s (`MIN_SPEED`). The
+  person asked for at most 50 peers, each at 0.5 MB/s or more (2026-12-22,
+  first set at 1 MB/s and lowered the same day).
   How the number is steered is the code's design:
   - The download starts with 16 peers and keeps between 4 (`MIN_WORKERS`)
     and 50 (`WORKERS`). It never uses more than the known peers.
@@ -292,7 +293,7 @@ With several, `follow` downloads blocks from many at once. The code is in
     further 8 MB.
   - A peer at the speed or above makes room for one more peer, up to 50.
   - A peer under the speed is replaced by another one, if there is one. The
-    line says `<x> MB/s, under 1 MB/s`. The number of peers stays.
+    line says `<x> MB/s, under 0.5 MB/s`. The number of peers stays.
   - The exception is a full connection. The code keeps the total of the
     judged speeds of all peers, and notes it each time a peer is added (before
     the first add there is no note, so it is never full). If
@@ -300,7 +301,7 @@ With several, `follow` downloads blocks from many at once. The code is in
     peers are only sharing a link that is full. The slow peer then leaves
     without a replacement, so fewer peers get more of the connection each.
     The line says
-    `<x> MB/s, under 1 MB/s with the connection full: one peer fewer`.
+    `<x> MB/s, under 0.5 MB/s with the connection full: one peer fewer`.
   - The count never goes under 4. At 4 peers, a slow peer is replaced even
     if the connection is full. With no other peer left to try, it stays.
 - **No peer works:** if no new chunk arrives for 2 minutes, the download
@@ -456,7 +457,7 @@ stage.
   connected and gave up its place. The reason is `too slow`, which is the
   slow chunk rule (section 6), or the error that made it fail, such as
   `the peer closed the connection` or `the peer stopped sending`. A peer
-  that leaves for being under 1 MB/s has one of the reasons in "Peer
+  that leaves for being under 0.5 MB/s has one of the reasons in "Peer
   speed" (the
   wording is in `docs/Phase 1.md`, section 4). The lines come with the
   progress events and are printed above the bar.
