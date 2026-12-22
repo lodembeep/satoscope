@@ -3,7 +3,7 @@
 //!
 //! Ctrl+C commits what is done and exits. Running it again resumes.
 //!
-//! Usage: `cargo run -p ingest --example index_chain -- [addr] [window] [main-db-dir] [utxo-db-dir] [network] [last-height] [memory-gb]`
+//! Usage: `cargo run -p ingest --example index_chain -- [addr] [window] [main-db-dir] [utxo-db-dir] [network] [last-height] [memory-gb] [batch-txs]`
 //! With `seeds` as the address, it downloads from many public mainnet peers,
 //! found through the DNS seeds of Bitcoin Core. Any other address is a single
 //! peer, and the window is how many blocks to request from it at once.
@@ -13,7 +13,8 @@
 //! chain. The memory, in GB, is a target for the whole sync, not a hard
 //! limit: the address cache is sized from it, and what the sync does not
 //! use is left to the system to cache the database files. Without it, the
-//! address cache takes about 1.2 GB.
+//! address cache takes about 1.2 GB. The batch is how many transactions
+//! are saved at once, 200,000 by default.
 
 use std::io::IsTerminal;
 use std::time::{Duration, Instant};
@@ -29,7 +30,7 @@ use ingest::sync::WritingNow;
 /// Time between two progress lines, when there is no progress bar.
 const LINE_INTERVAL: Duration = Duration::from_secs(5);
 
-/// Transactions indexed per commit.
+/// Transactions indexed per commit, by default.
 const BATCH_TXS: usize = 200_000;
 
 #[tokio::main]
@@ -80,6 +81,20 @@ async fn main() -> anyhow::Result<()> {
         memory
     };
 
+    let batch_txs: usize = args
+        .next()
+        .map(|arg| {
+            arg.parse()
+                .with_context(|| format!("invalid batch size: {arg}"))
+        })
+        .transpose()?
+        .unwrap_or(BATCH_TXS);
+    ensure!(
+        batch_txs > 0,
+        "the batch must hold at least one transaction"
+    );
+    eprintln!("Saving every {batch_txs} transactions.");
+
     std::fs::create_dir_all(&main_dir).with_context(|| format!("creating {main_dir}"))?;
     std::fs::create_dir_all(&utxo_dir).with_context(|| format!("creating {utxo_dir}"))?;
 
@@ -110,7 +125,7 @@ async fn main() -> anyhow::Result<()> {
         magic,
         genesis,
         window,
-        batch_txs: BATCH_TXS,
+        batch_txs,
         last_height,
         memory,
     };
