@@ -39,12 +39,14 @@ pub(crate) struct Segments {
 }
 
 impl Segments {
-    /// Opens the files of `dir/name`, changing nothing.
+    /// Opens the files of `dir/name`, changing nothing. Only a writer asks
+    /// for `write`.
     pub(crate) fn open(
         dir: &Path,
         name: &'static str,
         unit: u64,
         limit: u64,
+        write: bool,
     ) -> Result<Self, LogError> {
         let dir = dir.join(name);
         let mut files = Vec::new();
@@ -54,7 +56,13 @@ impl Segments {
             let Some(start) = start_of(&path, unit) else {
                 continue;
             };
-            let file = OpenOptions::new().read(true).write(true).open(&path)?;
+            let file = match OpenOptions::new().read(true).write(write).open(&path) {
+                Ok(file) => file,
+                // The writer deleted it since it was listed. If the log
+                // still needs it, `check` says so.
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.into()),
+            };
             files.push(Segment {
                 start,
                 file: Arc::new(file),
@@ -226,24 +234,42 @@ impl Segments {
         Ok(())
     }
 
-    /// Makes what was written and deleted durable.
-    pub(crate) fn sync(&mut self) -> Result<(), LogError> {
-        if let Some(first) = self.unsynced {
-            for segment in &self.files[first..] {
-                segment.file.sync_data()?;
-            }
-            self.unsynced = None;
-        }
-        if self.dir_changed {
-            sync_dir(&self.dir)?;
-            self.dir_changed = false;
-        }
+    /// What was written and deleted and is not yet durable, for the caller
+    /// to sync. It counts as synced from here on.
+    pub(crate) fn take_unsynced(&mut self) -> Unsynced {
+        let files = self.unsynced.take().map_or_else(Vec::new, |first| {
+            self.files[first..]
+                .iter()
+                .map(|segment| Arc::clone(&segment.file))
+                .collect()
+        });
+        let dir = std::mem::take(&mut self.dir_changed).then(|| self.dir.clone());
 
-        Ok(())
+        Unsynced { files, dir }
     }
 
     fn path(&self, start: u64) -> PathBuf {
         self.dir.join(format!("{:020}.log", start / self.unit))
+    }
+}
+
+/// Files and a folder to sync, on any thread.
+#[derive(Debug)]
+pub(crate) struct Unsynced {
+    files: Vec<Arc<File>>,
+    dir: Option<PathBuf>,
+}
+
+impl Unsynced {
+    pub(crate) fn sync(self) -> Result<(), LogError> {
+        for file in self.files {
+            file.sync_data()?;
+        }
+        if let Some(dir) = self.dir {
+            sync_dir(&dir)?;
+        }
+
+        Ok(())
     }
 }
 

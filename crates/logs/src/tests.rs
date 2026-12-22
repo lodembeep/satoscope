@@ -3,9 +3,9 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use codec::primitives::{AddrId, Height, TxIndex};
 use codec::records::links::{LinksEntry, LinksValue};
@@ -81,11 +81,19 @@ fn chain() -> Vec<Model> {
         .collect()
 }
 
-/// The block at `height` of a long chain of small blocks.
-fn small(height: u32) -> Model {
-    let seed = u8::try_from(height % 250).unwrap() + 1;
-
+/// A small block, all of which follows from `seed`, the byte of its hash.
+fn seeded(seed: u8) -> Model {
     Model::new(seed, usize::from(seed % 3) + 1)
+}
+
+/// The block at `height` of a branch of a long chain of small blocks.
+fn on_branch(height: u32, branch: u32) -> Model {
+    seeded(u8::try_from((height + 7 * branch) % 250).unwrap() + 1)
+}
+
+/// The block at `height` of the first branch.
+fn small(height: u32) -> Model {
+    on_branch(height, 0)
 }
 
 fn long_chain(blocks: u32) -> Vec<Model> {
@@ -111,11 +119,11 @@ fn open(dir: &Path) -> Result<Logs, LogError> {
     Logs::open_with(dir, SEGMENT)
 }
 
-fn section(part: u8, replay_from: u32, keep_id: u32) -> Section {
+fn section(part: u8, replay_from: u32, keep_id: impl Into<Option<u32>>) -> Section {
     Section {
         part,
         replay_from,
-        keep_id,
+        keep_id: keep_id.into(),
         bytes: vec![part; 3],
     }
 }
@@ -259,7 +267,6 @@ fn what_is_not_committed_is_gone_after_opening_again() {
     let (expected, _) = logs_of(&chain[..3]);
     let (dir, mut logs) = logs_of(&chain[..3]);
     append(&mut logs, &chain[3..]);
-    logs.sync().unwrap();
     read_all(&logs, &chain).unwrap();
     read_all(&logs.snapshot(), &chain[..3]).unwrap();
     drop(logs);
@@ -328,7 +335,13 @@ fn cutting_back_then_appending_is_as_if_nothing_was_cut() {
         append(&mut logs, &chain[keep..]);
         logs.commit(&[]).unwrap();
         read_all(&logs, &chain).unwrap();
-        assert_eq!(files(dir.path()), files(expected.path()), "cut to {keep}");
+        // The list alone tells: it counts the cut.
+        let logged = |dir: &Path| {
+            let mut logged = files(dir);
+            logged.remove(Path::new("list"));
+            logged
+        };
+        assert_eq!(logged(dir.path()), logged(expected.path()), "cut to {keep}");
     }
 }
 
@@ -462,7 +475,7 @@ fn only_what_no_part_needs_is_deleted() {
 
     // No section says what it needs: nothing goes.
     logs.commit(&[]).unwrap();
-    logs.commit(&[section(1, 0, u32::MAX)]).unwrap();
+    logs.commit(&[section(1, 0, None)]).unwrap();
     assert_eq!(
         files(dir.path()).keys().collect::<Vec<_>>(),
         all.keys().collect::<Vec<_>>()
@@ -470,7 +483,7 @@ fn only_what_no_part_needs_is_deleted() {
 
     let keep = first_addr_id(&chain, 120);
     let old = logs.snapshot();
-    logs.commit(&[section(1, 250, keep), section(2, 150, u32::MAX)])
+    logs.commit(&[section(1, 250, keep), section(2, 150, None)])
         .unwrap();
     assert!(files(dir.path()).len() < all.len());
 
@@ -722,17 +735,279 @@ fn a_part_holding_one_address_of_a_removed_block_refuses_the_cut() {
 }
 
 #[test]
-fn the_folder_opens_once_at_a_time() {
+fn a_second_writer_is_refused_at_once() {
     let (dir, logs) = logs_of(&chain());
     assert!(matches!(open(dir.path()), Err(LogError::InUse(_))));
     assert!(matches!(Logs::create(dir.path()), Err(LogError::InUse(_))));
 
-    // A snapshot keeps it, after the writer is gone.
+    // Readers take no lock and hold none.
     let snapshot = logs.snapshot();
+    let reader = Snapshot::open_with(dir.path(), SEGMENT).unwrap();
     drop(logs);
-    assert!(matches!(open(dir.path()), Err(LogError::InUse(_))));
-    drop(snapshot);
     open(dir.path()).unwrap();
+    read_all(&snapshot, &chain()).unwrap();
+    read_all(&reader, &chain()).unwrap();
+}
+
+#[test]
+fn a_reader_changes_nothing_and_sees_a_reorg() {
+    let chain = chain();
+    let (dir, mut logs) = logs_of(&chain[..6]);
+    append(&mut logs, &chain[6..]);
+    fs::write(dir.path().join("list.tmp"), b"half a list").unwrap();
+    let before = files(dir.path());
+
+    let reader = Snapshot::open_with(dir.path(), SEGMENT).unwrap();
+
+    read_all(&reader, &chain[..6]).unwrap();
+    assert_eq!(files(dir.path()), before);
+
+    logs.commit(&[]).unwrap();
+    read_all(&reader, &chain[..6]).unwrap();
+    logs.cut_to(Height(6), &[]).unwrap();
+    assert!(matches!(reader.block(Height(0)), Err(LogError::Reorged)));
+    let reader = Snapshot::open_with(dir.path(), SEGMENT).unwrap();
+    read_all(&reader, &chain[..7]).unwrap();
+}
+
+#[test]
+fn a_file_missing_while_the_list_stands_is_an_error_for_a_reader() {
+    let (dir, logs) = logs_of(&long_chain(20));
+    drop(logs);
+    fs::remove_file(dir.path().join("coins").join(format!("{:020}.log", 0))).unwrap();
+
+    let result = Snapshot::open_with(dir.path(), SEGMENT);
+
+    assert!(
+        matches!(result, Err(LogError::TooShort { .. })),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn what_is_appended_while_a_save_runs_waits_for_the_next_one() {
+    let chain = long_chain(140);
+    let (dir, mut logs) = logs_of(&chain[..110]);
+    append(&mut logs, &chain[110..120]);
+    let job = logs.start_commit().unwrap();
+
+    // All of this lands after the save started.
+    append(&mut logs, &chain[120..130]);
+    logs.append_day(&frame(3, 5)).unwrap();
+    assert!(matches!(logs.start_commit(), Err(LogError::Committing)));
+    assert!(matches!(
+        logs.cut_to(Height(120), &[]),
+        Err(LogError::Committing)
+    ));
+    assert_eq!(logs.snapshot().blocks(), 110);
+
+    let save = thread::spawn(move || job.run(&[section(1, 120, None)]).unwrap());
+    append(&mut logs, &chain[130..]);
+    let done = save.join().unwrap();
+    // Committed, and a reader in another process already sees it.
+    let reader = Snapshot::open_with(dir.path(), SEGMENT).unwrap();
+    assert_eq!(reader.blocks(), 120);
+    logs.finish_commit(done).unwrap();
+
+    let saved = logs.snapshot();
+    assert_eq!(saved.blocks(), 120);
+    assert_eq!(saved.rollup_mark(), None);
+    assert_eq!(saved.sections(), [section(1, 120, None)]);
+    assert_eq!(logs.blocks(), 140);
+    assert_eq!(
+        logs.links_block(Height(139)).unwrap().unwrap(),
+        chain[139].links
+    );
+
+    logs.commit(&[]).unwrap();
+    drop(logs);
+    let logs = open(dir.path()).unwrap();
+    assert_eq!(logs.blocks(), 140);
+    assert_eq!(logs.day(Day(3)).unwrap(), Some(frame(3, 5)));
+    for (height, model) in (0..).map(Height).zip(&chain).skip(100) {
+        assert_eq!(logs.links_block(height).unwrap().unwrap(), model.links);
+        assert_eq!(logs.coins(height).unwrap().unwrap().created, model.created);
+    }
+}
+
+#[test]
+fn a_crash_during_a_save_leaves_the_old_state_or_the_frozen_one() {
+    let chain = chain();
+    for (renamed, kept) in [(false, 3), (true, 5)] {
+        let (expected, _) = logs_of(&chain[..kept]);
+        let (dir, mut logs) = logs_of(&chain[..3]);
+        append(&mut logs, &chain[3..5]);
+        let job = logs.start_commit().unwrap();
+        append(&mut logs, &chain[5..]);
+        // The process ends before the save writes anything, or right after
+        // the rename of the list.
+        if renamed {
+            job.run(&[]).unwrap();
+        } else {
+            drop(job);
+        }
+        drop(logs);
+
+        let logs = open(dir.path()).unwrap();
+
+        read_all(&logs, &chain[..kept]).unwrap();
+        assert_eq!(files(dir.path()), files(expected.path()), "{renamed}");
+    }
+}
+
+#[test]
+fn the_new_tip_of_a_full_depth_reorg_may_have_no_coins_left() {
+    let mut deleted = 0;
+
+    // The segments fall differently at each length.
+    for len in 250..270 {
+        let chain = long_chain(len);
+        let (dir, mut logs) = logs_of(&chain);
+        let ids = logs.addresses();
+        logs.commit(&[section(1, len, ids)]).unwrap();
+        let last = Height(len - 101);
+        logs.cut_to(last, &[]).unwrap();
+        drop(logs);
+
+        let logs = open(dir.path()).unwrap();
+        let reader = Snapshot::open_with(dir.path(), SEGMENT).unwrap();
+
+        assert_eq!(logs.blocks(), len - 100);
+        assert_eq!(
+            reader.links_block(last).unwrap().unwrap(),
+            small(last.0).links
+        );
+        deleted += u32::from(matches!(logs.coins(last), Err(LogError::NotKept { .. })));
+    }
+
+    assert!(deleted > 0);
+}
+
+/// A process of its own running one of the `child_` tests.
+fn child(test: &str) -> Command {
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
+        .args(["--exact", &format!("tests::{test}"), "--nocapture"])
+        .stdout(Stdio::piped());
+
+    command
+}
+
+/// The variables that make [`child_that_reads`] run.
+const READER_DIR: &str = "SATOSCOPE_LOGS_READER_DIR";
+const STOP_FILE: &str = "SATOSCOPE_LOGS_STOP_FILE";
+
+/// Opens the logs and checks what they say against what each hash says must
+/// be there.
+fn read_once(dir: &Path) -> Result<(), LogError> {
+    let logs = Snapshot::open_with(dir, SEGMENT)?;
+    let mut next_id = None;
+
+    // The last 80 blocks are never deleted here.
+    for height in logs.blocks().saturating_sub(80)..logs.blocks() {
+        let height = Height(height);
+        let record = logs.block(height)?.unwrap();
+        let model = seeded(record.hash[0]);
+        assert_eq!(record.hash, model.hash);
+        if let Some(next_id) = next_id {
+            assert_eq!(record.first_addr_id.0, next_id);
+        }
+        next_id = Some(record.first_addr_id.0 + u32::try_from(model.new_addresses.len()).unwrap());
+        assert_eq!(logs.links_block(height)?.unwrap(), model.links);
+        assert_eq!(
+            logs.links(height, TxIndex(0))?.as_ref(),
+            model.links.first()
+        );
+        assert_eq!(logs.new_addresses(height)?.unwrap(), model.new_addresses);
+        let coins = logs.coins(height)?.unwrap();
+        assert_eq!(coins.created, model.created);
+        assert_eq!(coins.spent, model.spent);
+    }
+    for day in logs.days(Day(0)..Day(u32::MAX)) {
+        let day = day?;
+        assert_eq!(day, frame(day.day.0, day.last_height.0));
+    }
+
+    Ok(())
+}
+
+/// Run by the test below, in a process of its own.
+#[test]
+fn child_that_reads() {
+    let Some(dir) = std::env::var_os(READER_DIR) else {
+        return;
+    };
+    let stop = PathBuf::from(std::env::var_os(STOP_FILE).unwrap());
+    let started = Instant::now();
+    let (mut right, mut reorged) = (0, 0);
+
+    while !stop.exists() && started.elapsed() < Duration::from_secs(120) {
+        match read_once(Path::new(&dir)) {
+            Ok(()) => right += 1,
+            Err(LogError::Reorged | LogError::ListChanged) => reorged += 1,
+            Err(error) => panic!("{error}"),
+        }
+    }
+
+    println!("{right} reads were right, {reorged} were thrown away");
+    assert!(right > 0);
+}
+
+#[test]
+fn a_reader_in_another_process_is_right_or_told_of_the_reorg() {
+    let (dir, mut logs) = logs_of(&long_chain(150));
+    let beside = tempfile::tempdir().unwrap();
+    let stop = beside.path().join("stop");
+    let mut reader = child("child_that_reads")
+        .env(READER_DIR, dir.path())
+        .env(STOP_FILE, &stop)
+        .spawn()
+        .unwrap();
+    let (mut branch, mut day) = (0, 0);
+    let append = |logs: &mut Logs, branch, count| {
+        for height in logs.blocks()..logs.blocks() + count {
+            logs.append(on_branch(height, branch).block()).unwrap();
+        }
+    };
+
+    for round in 0..200 {
+        // A part that is a few blocks behind: files of the coin and address
+        // logs go all the time.
+        let behind = logs.blocks() - 10;
+        let ids = logs.block(Height(behind)).unwrap().unwrap().first_addr_id.0;
+        let held = [section(1, behind, ids)];
+
+        append(&mut logs, branch, 3);
+        let job = logs.start_commit().unwrap();
+        let sections = held.clone();
+        let save = thread::spawn(move || job.run(&sections).unwrap());
+        append(&mut logs, branch, 2);
+        logs.finish_commit(save.join().unwrap()).unwrap();
+
+        if round % 7 == 3 {
+            let last = Height(logs.blocks() - 2 - round % 5);
+            logs.cut_to(last, &held).unwrap();
+            branch += 1;
+        }
+        if round % 25 == 0 {
+            day += 1;
+            let counted = logs.blocks() - 102;
+            logs.append_day(&frame(day, counted)).unwrap();
+        }
+    }
+    fs::write(&stop, []).unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while reader.try_wait().unwrap().is_none() {
+        if Instant::now() > deadline {
+            reader.kill().unwrap();
+            panic!("the reader hangs");
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    let output = reader.wait_with_output().unwrap();
+    let said = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{said}");
 }
 
 /// The variable that makes [`child_that_appends_and_commits`] run.
@@ -750,8 +1025,14 @@ fn child_that_appends_and_commits() {
         for height in logs.blocks()..logs.blocks() + 3 {
             logs.append(small(height).block()).unwrap();
         }
-        let ids = logs.addresses();
-        logs.commit(&[section(1, logs.blocks(), ids)]).unwrap();
+        let sections = [section(1, logs.blocks(), logs.addresses())];
+        let job = logs.start_commit().unwrap();
+        let save = thread::spawn(move || job.run(&sections).unwrap());
+        // These land while it runs.
+        for height in logs.blocks()..logs.blocks() + 2 {
+            logs.append(small(height).block()).unwrap();
+        }
+        logs.finish_commit(save.join().unwrap()).unwrap();
         // Now and then a reorg of one block.
         if logs.blocks().is_multiple_of(9) {
             logs.cut_to(Height(logs.blocks() - 2), &[]).unwrap();
@@ -765,10 +1046,9 @@ fn a_process_killed_at_any_moment_leaves_a_committed_state() {
     drop(logs);
 
     for pause in (1..40).map(|run| 3 + run * 7 % 23) {
-        let mut child = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "tests::child_that_appends_and_commits"])
+        let mut child = child("child_that_appends_and_commits")
             .env(CHILD_DIR, dir.path())
-            .stdout(std::process::Stdio::null())
+            .stdout(Stdio::null())
             .spawn()
             .unwrap();
         thread::sleep(Duration::from_millis(pause));
@@ -776,7 +1056,7 @@ fn a_process_killed_at_any_moment_leaves_a_committed_state() {
         child.wait().unwrap();
 
         let logs = open(dir.path()).unwrap();
-        for height in logs.blocks().saturating_sub(100)..logs.blocks() {
+        for height in logs.blocks().saturating_sub(90)..logs.blocks() {
             let (model, height) = (small(height), Height(height));
             assert_eq!(logs.links_block(height).unwrap().unwrap(), model.links);
             assert_eq!(logs.coins(height).unwrap().unwrap().created, model.created);

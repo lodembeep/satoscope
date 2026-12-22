@@ -12,18 +12,18 @@
 //! - `addrs/`: the script hash of each address, at its `addr_id`.
 //! - `coins/`: one frame per block, with the coins it created and spent.
 //!
-//! - `lock`: held while the folder is open.
+//! - `lock`: held by the writer.
 //!
-//! One process opens a folder of logs, and only once: a reorg marks the
-//! older snapshots stale in memory, which no other process would see. A
-//! second opening is refused with [`LogError::InUse`].
+//! There is one writer, [`Logs`], and any number of readers in any process.
+//! A second writer is refused at once with [`LogError::InUse`]. A reader
+//! takes a [`Snapshot`] of what is committed, takes no lock and never waits,
+//! and the writer never waits for it. The list counts the times the logs
+//! were cut: a reader looks at the count after each read, and throws away
+//! what it read if it moved. Every read is checked against a checksum, so
+//! damage is an error and never data.
 //!
-//! [`Logs`] is the one writer. Readers take a [`Snapshot`] of what is
-//! committed. Every read is checked against a checksum, so damage is an
-//! error and never data.
-//!
-//! A save is: [`Logs::append`], [`Logs::sync`], the other parts write and
-//! sync their own files, then [`Logs::commit`] with a [`Section`] of each.
+//! A save does not hold up appending: [`Logs::start_commit`], then
+//! [`Commit::run`] on any thread, then [`Logs::finish_commit`].
 
 use std::fmt;
 use std::fs::File;
@@ -39,7 +39,7 @@ mod tests;
 
 pub use frames::{BlockRecord, Coins, DayRecord, Section};
 pub use snapshot::Snapshot;
-pub use store::{Block, Logs};
+pub use store::{Block, Commit, Committed, Logs};
 
 /// Errors of the logs.
 #[derive(Debug)]
@@ -94,8 +94,16 @@ pub enum LogError {
         mark: u32,
     },
 
-    /// The logs are open, in this process or another.
+    /// Another writer has the logs open.
     InUse(PathBuf),
+
+    /// A save is under way, or one failed and the logs must be opened
+    /// again.
+    Committing,
+
+    /// The writer kept changing the list while a reader opened the logs:
+    /// try again.
+    ListChanged,
 
     /// A cut would leave a part holding blocks or addresses that the logs
     /// would no longer have.
@@ -169,11 +177,12 @@ impl fmt::Display for LogError {
                 "cannot cut back to block {to}: the days count the blocks up to {mark}, \
                  and the block after them ended their last day"
             ),
-            Self::InUse(dir) => write!(
+            Self::InUse(dir) => write!(f, "{} already has a writer", dir.display()),
+            Self::Committing => write!(
                 f,
-                "{} is already open: one process uses it at a time",
-                dir.display()
+                "a save is under way, or one failed and the logs must be opened again"
             ),
+            Self::ListChanged => write!(f, "the logs changed while being opened: try again"),
             Self::PartRefusesCut { part, what } => {
                 write!(f, "cannot cut the logs back, part {part} refuses: {what}")
             }

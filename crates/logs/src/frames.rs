@@ -419,10 +419,9 @@ pub struct Section {
     /// keeps the blocks from here on.
     pub replay_from: u32,
 
-    /// The first `addr_id` the part has not stored itself, or `u32::MAX`
-    /// if it needs no address log. The address log keeps the ids from here
-    /// on.
-    pub keep_id: u32,
+    /// The first `addr_id` the part has not stored itself, or `None` if it
+    /// needs no address log. The address log keeps the ids from here on.
+    pub keep_id: Option<u32>,
 
     /// The part's own bytes: its files, their sizes and checksums.
     pub bytes: Vec<u8>,
@@ -452,6 +451,10 @@ pub(crate) struct Marks {
 pub(crate) struct List {
     pub(crate) marks: Marks,
 
+    /// How many times the logs have been cut. A reader that sees it move
+    /// throws away what it read.
+    pub(crate) cuts: u64,
+
     /// Where the coin log starts: what is before has been deleted.
     pub(crate) coins_start: u64,
 
@@ -464,11 +467,26 @@ pub(crate) struct List {
 const LIST_MAGIC: &[u8; 8] = b"SATOLIST";
 const LIST_FORMAT: u32 = 1;
 
+/// Bytes of the list up to the end of its cut counter: magic, format, cuts.
+pub(crate) const LIST_HEAD_LEN: usize = 20;
+
 impl List {
+    /// The cut counter in the first bytes of a list, or `None` if they are
+    /// not those of one.
+    pub(crate) fn cuts_in(head: &[u8; LIST_HEAD_LEN]) -> Option<u64> {
+        let mut reader = Reader(head);
+        if &reader.take().ok()? != LIST_MAGIC || reader.u32().ok()? != LIST_FORMAT {
+            return None;
+        }
+
+        reader.u64().ok()
+    }
+
     pub(crate) fn encode(&self) -> Option<Vec<u8>> {
         let mut bytes = Vec::new();
         bytes.extend_from_slice(LIST_MAGIC);
         bytes.extend_from_slice(&LIST_FORMAT.to_be_bytes());
+        bytes.extend_from_slice(&self.cuts.to_be_bytes());
         bytes.extend_from_slice(&self.marks.blocks.to_be_bytes());
         bytes.extend_from_slice(&self.marks.links_len.to_be_bytes());
         bytes.extend_from_slice(&self.coins_start.to_be_bytes());
@@ -480,7 +498,8 @@ impl List {
         for section in &self.sections {
             bytes.push(section.part);
             bytes.extend_from_slice(&section.replay_from.to_be_bytes());
-            bytes.extend_from_slice(&section.keep_id.to_be_bytes());
+            bytes.push(u8::from(section.keep_id.is_some()));
+            bytes.extend_from_slice(&section.keep_id.unwrap_or(0).to_be_bytes());
             bytes.extend_from_slice(&u32::try_from(section.bytes.len()).ok()?.to_be_bytes());
             bytes.extend_from_slice(&section.bytes);
         }
@@ -499,6 +518,7 @@ impl List {
             return Err("a list of another format");
         }
 
+        let cuts = reader.u64()?;
         let blocks = reader.u32()?;
         let links_len = reader.u64()?;
         let coins_start = reader.u64()?;
@@ -510,7 +530,11 @@ impl List {
             .map(|_| {
                 let [part] = reader.take()?;
                 let replay_from = reader.u32()?;
-                let keep_id = reader.u32()?;
+                let keep_id = match (reader.take()?, reader.u32()?) {
+                    ([0], 0) => None,
+                    ([1], id) => Some(id),
+                    _ => return Err("a section with a bad address"),
+                };
                 let len = reader.u32()? as usize;
                 let (bytes, rest) = reader.0.split_at_checked(len).ok_or("too short")?;
                 reader.0 = rest;
@@ -535,6 +559,7 @@ impl List {
                 addresses,
                 days_len,
             },
+            cuts,
             coins_start,
             addrs_start,
             sections,

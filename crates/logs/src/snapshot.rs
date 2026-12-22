@@ -1,12 +1,12 @@
 //! Reading the logs.
 
 use std::collections::HashSet;
-use std::fs::File;
+use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::ops::Range;
 use std::os::unix::fs::FileExt;
+use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use codec::primitives::{AddrId, Height, TxIndex};
 use codec::records::links::LinksValue;
@@ -14,30 +14,26 @@ use codec::records::rollups::{Day, RollupMark};
 
 use crate::LogError;
 use crate::frames::{
-    BlockRecord, CHUNK_ROWS, Coins, DAY_HEADER_LEN, DayHeader, DayKind, DayRecord, LinksHeader,
-    Marks, RECORD_LEN, Section, checksum, decode_coins, links_header_len,
+    BlockRecord, CHUNK_ROWS, Coins, DAY_HEADER_LEN, DayHeader, DayKind, DayRecord, LIST_HEAD_LEN,
+    LinksHeader, List, Marks, RECORD_LEN, Section, checksum, decode_coins, links_header_len,
 };
 use crate::segments::Segments;
 
 pub(crate) const BLOCKS: &str = "blocks.log";
 pub(crate) const LINKS: &str = "links.log";
 pub(crate) const DAYS: &str = "days.log";
+pub(crate) const LIST: &str = "list";
+pub(crate) const ADDRS: &str = "addrs";
+pub(crate) const COINS: &str = "coins";
+
+/// Size at which the address and coin logs start a new file.
+pub(crate) const SEGMENT_BYTES: u64 = 256 << 20;
+
+/// How often a reader starts over when the list changes while it opens.
+const OPEN_TRIES: u32 = 16;
 
 /// Bytes of an address hash.
 pub(crate) const HASH_LEN: u64 = 32;
-
-/// The lock of the folder.
-#[derive(Debug)]
-pub(crate) struct Lock(pub(crate) File);
-
-impl Drop for Lock {
-    fn drop(&mut self) {
-        // Closing alone would leave it held by the copy of the file that a
-        // process being started has for a moment. If this fails, closing
-        // still gives it up.
-        let _ = self.0.unlock();
-    }
-}
 
 /// Where a day's first frame is.
 #[derive(Debug, Clone, Copy)]
@@ -49,11 +45,13 @@ pub(crate) struct DayAt {
 
 /// The logs as far as one point, for reading.
 ///
-/// A [`Snapshot`] from [`crate::Logs::snapshot`] holds what was committed
-/// then, and stays as it is while the writer goes on, until a reorg cuts
-/// the logs: from then on every read returns [`LogError::Reorged`]. While a
-/// snapshot lives, the folder cannot be opened again, since a new writer
-/// could not tell it of a reorg.
+/// A snapshot takes no lock and never waits. It holds what was committed
+/// when it was taken, and stays as it is while the writer goes on, until a
+/// reorg cuts the logs: from then on every read returns
+/// [`LogError::Reorged`].
+///
+/// The writer's process takes one with [`crate::Logs::snapshot`], any other
+/// with [`Snapshot::open`].
 #[derive(Debug, Clone)]
 pub struct Snapshot {
     pub(crate) blocks: Arc<File>,
@@ -73,14 +71,55 @@ pub struct Snapshot {
     /// Every address a day lists as a miner.
     pub(crate) miners: Arc<HashSet<AddrId>>,
 
-    /// Set once a reorg has cut what this reads.
-    pub(crate) stale: Arc<AtomicBool>,
+    /// The cut counter of the list this was taken from.
+    pub(crate) cuts: u64,
 
-    /// Held so that the folder is not opened again.
-    pub(crate) _lock: Arc<Lock>,
+    /// The list, to see whether the logs were cut since. The writer's own
+    /// view has none.
+    pub(crate) watch: Option<Arc<Path>>,
 }
 
 impl Snapshot {
+    /// Opens the logs of `dir` for reading, as last committed. It creates,
+    /// cuts and deletes nothing, and works while a writer, in any process,
+    /// goes on.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LogError::ListChanged`] if the writer kept changing the
+    /// list while the files were opened, and the errors of
+    /// [`crate::Logs::open`] for logs that are missing or damaged.
+    pub fn open(dir: impl AsRef<Path>) -> Result<Self, LogError> {
+        Self::open_with(dir.as_ref(), SEGMENT_BYTES)
+    }
+
+    pub(crate) fn open_with(dir: &Path, segment_bytes: u64) -> Result<Self, LogError> {
+        let path: Arc<Path> = dir.join(LIST).into();
+
+        for _ in 0..OPEN_TRIES {
+            let bytes = list_bytes(dir, segment_bytes)?;
+            let loaded = decode_list(&bytes).and_then(|list| load(dir, segment_bytes, list, false));
+            match loaded {
+                // A cut while the files were being opened starts over.
+                Ok(mut snapshot) => {
+                    if cuts_now(&path)? == snapshot.cuts {
+                        snapshot.watch = Some(path);
+                        return Ok(snapshot);
+                    }
+                }
+                // A file that is gone or short is an error only if the list
+                // still says it is there.
+                Err(error) => {
+                    if fs::read(&path)? == bytes {
+                        return Err(error);
+                    }
+                }
+            }
+        }
+
+        Err(LogError::ListChanged)
+    }
+
     /// Number of blocks.
     #[must_use]
     pub fn blocks(&self) -> u32 {
@@ -100,16 +139,18 @@ impl Snapshot {
     }
 
     /// Runs `read`, and throws its result away if a reorg cut the logs
-    /// before it ended. The writer marks the snapshot before it changes a
-    /// byte, and the mark is looked at after the bytes are read, so bytes of
-    /// a new branch, or a file cut short, are never returned as they are.
+    /// before it ended. The new list is renamed in before the writer changes
+    /// a byte, and it is looked at after the bytes are read, so bytes of a
+    /// new branch, or a file cut short, are never returned as they are.
     pub(crate) fn read<T>(
         &self,
         read: impl FnOnce() -> Result<T, LogError>,
     ) -> Result<T, LogError> {
         let result = read();
 
-        if self.stale.load(Ordering::Acquire) {
+        if let Some(list) = &self.watch
+            && cuts_now(list)? != self.cuts
+        {
             return Err(LogError::Reorged);
         }
 
@@ -433,14 +474,15 @@ impl Snapshot {
 
     /// The RAM the logs keep, in bytes: the day index and the miners. It is
     /// both the least they need and all they want, and grows with the
-    /// chain. Reads add one frame at a time.
+    /// chain. It counts two copies, since what is committed keeps its own
+    /// while the writer adds days. Reads add one frame at a time.
     #[must_use]
     pub fn ram_bytes(&self) -> u64 {
         let days = self.day_index.capacity() * size_of::<DayAt>();
         // A hash set slot and its control byte.
         let miners = self.miners.capacity() * (size_of::<AddrId>() + 1);
 
-        (days + miners) as u64
+        2 * (days + miners) as u64
     }
 }
 
@@ -469,4 +511,180 @@ fn read_at(file: &File, name: &str, offset: u64, bytes: &mut [u8]) -> Result<(),
 
 pub(crate) fn record_offset(height: u32) -> u64 {
     u64::from(height) * RECORD_LEN as u64
+}
+
+/// The bytes of the list of `dir`.
+pub(crate) fn list_bytes(dir: &Path, segment_bytes: u64) -> Result<Vec<u8>, LogError> {
+    match fs::read(dir.join(LIST)) {
+        Ok(bytes) => Ok(bytes),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            if holds_nothing(dir, segment_bytes)? {
+                Err(error.into())
+            } else {
+                Err(LogError::NoList(dir.to_path_buf()))
+            }
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+pub(crate) fn decode_list(bytes: &[u8]) -> Result<List, LogError> {
+    List::decode(bytes).map_err(|what| LogError::damaged(LIST, 0, what))
+}
+
+/// The cut counter of the list as it is now.
+fn cuts_now(path: &Path) -> Result<u64, LogError> {
+    let mut head = [0; LIST_HEAD_LEN];
+    read_at(&File::open(path)?, LIST, 0, &mut head)?;
+
+    List::cuts_in(&head).ok_or_else(|| LogError::damaged(LIST, 0, "not a list"))
+}
+
+pub(crate) fn holds_nothing(dir: &Path, segment_bytes: u64) -> Result<bool, LogError> {
+    for name in [BLOCKS, LINKS, DAYS] {
+        match fs::metadata(dir.join(name)) {
+            Ok(metadata) if metadata.len() > 0 => return Ok(false),
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error.into()),
+            _ => {}
+        }
+    }
+
+    for (name, unit) in [(ADDRS, HASH_LEN), (COINS, 1)] {
+        if dir.join(name).try_exists()?
+            && !Segments::open(dir, name, unit, segment_bytes, false)?.holds_nothing()?
+        {
+            return Ok(false);
+        }
+    }
+
+    Ok(true)
+}
+
+/// Opens the files of `list` and checks the length of every log, the last
+/// block and the last day, changing nothing.
+pub(crate) fn load(
+    dir: &Path,
+    segment_bytes: u64,
+    list: List,
+    write: bool,
+) -> Result<Snapshot, LogError> {
+    let open = |name| {
+        OpenOptions::new()
+            .read(true)
+            .write(write)
+            .open(dir.join(name))
+            .map(Arc::new)
+    };
+    let mut logs = Snapshot {
+        blocks: open(BLOCKS)?,
+        links: open(LINKS)?,
+        days: open(DAYS)?,
+        addrs: Segments::open(dir, ADDRS, HASH_LEN, segment_bytes, write)?,
+        coins: Segments::open(dir, COINS, 1, segment_bytes, write)?,
+        marks: list.marks,
+        coins_start: list.coins_start,
+        addrs_start: list.addrs_start,
+        sections: Arc::new(list.sections),
+        day_index: Arc::default(),
+        miners: Arc::default(),
+        cuts: list.cuts,
+        watch: None,
+    };
+
+    check_lengths(&logs)?;
+    load_days(&mut logs)?;
+    if let Some(last) = logs.marks.blocks.checked_sub(1).map(Height) {
+        logs.rows(last)?;
+        // After a reorg of the full depth, what the last block added to
+        // these two may have been deleted already.
+        kept(logs.coin_frame(last))?;
+        kept(logs.hashes(last))?;
+    }
+
+    Ok(logs)
+}
+
+fn kept<T>(read: Result<T, LogError>) -> Result<(), LogError> {
+    match read {
+        Ok(_) | Err(LogError::NotKept { .. }) => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+/// Fails unless every log holds what the list says.
+fn check_lengths(head: &Snapshot) -> Result<(), LogError> {
+    let marks = head.marks;
+
+    for (name, file, expected) in [
+        (BLOCKS, &head.blocks, record_offset(marks.blocks)),
+        (LINKS, &head.links, marks.links_len),
+        (DAYS, &head.days, marks.days_len),
+    ] {
+        let actual = file.metadata()?.len();
+        if actual < expected {
+            return Err(LogError::TooShort {
+                file: name.into(),
+                expected,
+                actual,
+            });
+        }
+    }
+    head.addrs.check(
+        u64::from(head.addrs_start) * HASH_LEN,
+        u64::from(marks.addresses) * HASH_LEN,
+    )?;
+    head.coins.check(head.coins_start, marks.coins_len)
+}
+
+/// Finds every day and reads its miners, then checks the last day whole.
+fn load_days(head: &mut Snapshot) -> Result<(), LogError> {
+    let mut index: Vec<DayAt> = Vec::new();
+    let mut miners = HashSet::new();
+    let mut offset = 0;
+    // The day whose last frame is still to come.
+    let mut open: Option<DayAt> = None;
+
+    while offset < head.marks.days_len {
+        let header = head.day_header(offset)?;
+        let damaged = |what| LogError::damaged(DAYS, offset, what);
+        let end = offset
+            .checked_add(DAY_HEADER_LEN as u64 + header.body_len())
+            .filter(|&end| end <= head.marks.days_len)
+            .ok_or_else(|| damaged("frame past the log"))?;
+        let day = *open.get_or_insert(DayAt {
+            day: header.day,
+            last_height: header.last_height,
+            offset,
+        });
+        if (header.day, header.last_height) != (day.day, day.last_height) {
+            return Err(damaged("a day without its last frame"));
+        }
+        if header.kind == DayKind::Miners {
+            let body = head.day_body(offset, &header)?;
+            miners.extend(header.miners(&body).map_err(damaged)?);
+        }
+        if header.last {
+            if index.last().is_some_and(|last| day.day <= last.day) {
+                return Err(damaged("days out of order"));
+            }
+            index.push(day);
+            open = None;
+        }
+        offset = end;
+    }
+    if open.is_some() {
+        return Err(LogError::damaged(
+            DAYS,
+            offset,
+            "a day without its last frame",
+        ));
+    }
+    if let Some(last) = index.last() {
+        head.day_record(last.offset)?;
+    }
+
+    head.day_index = Arc::new(index);
+    head.miners = Arc::new(miners);
+
+    Ok(())
 }

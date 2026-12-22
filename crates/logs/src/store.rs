@@ -7,7 +7,6 @@ use std::ops::Deref;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use codec::primitives::{AddrId, Height};
 use codec::records::links::LinksValue;
@@ -15,21 +14,30 @@ use codec::records::undo::UNDO_BLOCKS;
 use codec::records::utxo::{UtxoKey, UtxoValue};
 
 use crate::frames::{
-    BlockRecord, DAY_HEADER_LEN, DayKind, DayRecord, List, Marks, Section, checksum, encode_coins,
-    encode_day, encode_links,
+    BlockRecord, DayRecord, List, Marks, Section, checksum, encode_coins, encode_day, encode_links,
 };
-use crate::segments::Segments;
-use crate::snapshot::{BLOCKS, DAYS, DayAt, HASH_LEN, LINKS, Lock, Snapshot, record_offset};
+use crate::segments::Unsynced;
+use crate::snapshot::{
+    ADDRS, BLOCKS, COINS, DAYS, DayAt, HASH_LEN, LINKS, LIST, SEGMENT_BYTES, Snapshot, decode_list,
+    holds_nothing, list_bytes, load, record_offset,
+};
 use crate::{LogError, sync_dir};
 
-const LIST: &str = "list";
 const NEW_LIST: &str = "list.tmp";
 const LOCK: &str = "lock";
-const ADDRS: &str = "addrs";
-const COINS: &str = "coins";
 
-/// Size at which the address and coin logs start a new file.
-const SEGMENT_BYTES: u64 = 256 << 20;
+/// The lock that keeps a second writer out.
+#[derive(Debug)]
+struct Lock(File);
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        // Closing alone would leave it held by the copy of the file that a
+        // process being started has for a moment. If this fails, closing
+        // still gives it up.
+        let _ = self.0.unlock();
+    }
+}
 
 /// What a block adds to the logs.
 #[derive(Debug, Clone, Copy)]
@@ -59,8 +67,12 @@ pub struct Block<'a> {
 /// The logs of one directory and their list, for the one writer.
 ///
 /// It reads as a [`Snapshot`] does, what is appended and not yet committed
-/// included. After a call that failed, open the logs again: they are then
-/// as last committed.
+/// included. After a call that failed, a [`Commit::run`] too, open the logs
+/// again: they are then as last committed.
+///
+/// A save is: [`Logs::start_commit`], then on any thread the other parts
+/// write and sync their files and [`Commit::run`] takes a [`Section`] of
+/// each, then [`Logs::finish_commit`]. Blocks can be appended all along.
 #[derive(Debug)]
 pub struct Logs {
     dir: PathBuf,
@@ -70,6 +82,58 @@ pub struct Logs {
 
     /// The logs as last committed.
     committed: Snapshot,
+
+    /// Set from [`Logs::start_commit`] to [`Logs::finish_commit`].
+    committing: bool,
+
+    lock: Arc<Lock>,
+}
+
+/// A save under way: what was appended when it started, to be made durable
+/// and committed, on any thread.
+#[derive(Debug)]
+pub struct Commit {
+    dir: PathBuf,
+    frozen: Snapshot,
+    unsynced: [Unsynced; 2],
+
+    /// Held so that no other writer opens the logs while this writes.
+    _lock: Arc<Lock>,
+}
+
+/// A list that is committed, for [`Logs::finish_commit`].
+#[derive(Debug)]
+pub struct Committed {
+    list: List,
+    frozen: Snapshot,
+}
+
+impl Commit {
+    /// Commits what was appended before [`Logs::start_commit`], and nothing
+    /// appended since, with the section of every part. The other parts must
+    /// have synced their new files.
+    ///
+    /// The rename of the list is the commit point.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LogError::Section`] if a section does not fit the logs, or
+    /// an error if a file cannot be written.
+    pub fn run(self, sections: &[Section]) -> Result<Committed, LogError> {
+        let frozen = self.frozen;
+        check_sections(sections, frozen.marks)
+            .map_err(|(part, what)| LogError::Section { part, what })?;
+        for file in [&frozen.links, &frozen.days, &frozen.blocks] {
+            file.sync_data()?;
+        }
+        for unsynced in self.unsynced {
+            unsynced.sync()?;
+        }
+        let list = next_list(&frozen, frozen.marks, frozen.cuts, sections)?;
+        write_list(&self.dir, &list)?;
+
+        Ok(Committed { list, frozen })
+    }
 }
 
 impl Deref for Logs {
@@ -86,8 +150,8 @@ impl Logs {
     /// # Errors
     ///
     /// Returns [`LogError::AlreadyExists`] if `dir` holds a list or any
-    /// logged byte, which are left as they are, [`LogError::InUse`] if it
-    /// is open, or an error if a file cannot be written.
+    /// logged byte, which are left as they are, [`LogError::InUse`] if a
+    /// writer has it open, or an error if a file cannot be written.
     pub fn create(dir: impl AsRef<Path>) -> Result<Self, LogError> {
         Self::create_with(dir.as_ref(), SEGMENT_BYTES)
     }
@@ -108,16 +172,16 @@ impl Logs {
         Self::open_locked(dir, segment_bytes, lock)
     }
 
-    /// Opens the logs of `dir` as last committed, and deletes what a save
-    /// that did not finish left behind.
+    /// Opens the logs of `dir` for writing, as last committed, and deletes
+    /// what a save that did not finish left behind.
     ///
     /// The list, the length of every log, the last block and the last day
     /// are checked first. If any is wrong, nothing is changed.
     ///
     /// # Errors
     ///
-    /// Returns [`LogError::InUse`] if they are open, in this process or
-    /// another, [`LogError::NoList`] if there are logs without a list,
+    /// Returns [`LogError::InUse`] at once if another writer has them open,
+    /// [`LogError::NoList`] if there are logs without a list,
     /// [`LogError::TooShort`] or [`LogError::Damaged`] if a file does not
     /// hold what was written, or an error if a file cannot be read or cut.
     pub fn open(dir: impl AsRef<Path>) -> Result<Self, LogError> {
@@ -131,37 +195,8 @@ impl Logs {
     }
 
     fn open_locked(dir: &Path, segment_bytes: u64, lock: Arc<Lock>) -> Result<Self, LogError> {
-        let list = read_list(dir, segment_bytes)?;
-        let open = |name| {
-            OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(dir.join(name))
-                .map(Arc::new)
-        };
-        let mut head = Snapshot {
-            blocks: open(BLOCKS)?,
-            links: open(LINKS)?,
-            days: open(DAYS)?,
-            addrs: Segments::open(dir, ADDRS, HASH_LEN, segment_bytes)?,
-            coins: Segments::open(dir, COINS, 1, segment_bytes)?,
-            marks: list.marks,
-            coins_start: list.coins_start,
-            addrs_start: list.addrs_start,
-            sections: Arc::new(list.sections),
-            day_index: Arc::default(),
-            miners: Arc::default(),
-            stale: Arc::default(),
-            _lock: lock,
-        };
-
-        check_lengths(&head)?;
-        load_days(&mut head)?;
-        if let Some(last) = head.marks.blocks.checked_sub(1).map(Height) {
-            head.rows(last)?;
-            head.coin_frame(last)?;
-            head.hashes(last)?;
-        }
+        let list = decode_list(&list_bytes(dir, segment_bytes)?)?;
+        let mut head = load(dir, segment_bytes, list, true)?;
 
         cut_files(&mut head)?;
         delete_old(&mut head)?;
@@ -172,13 +207,15 @@ impl Logs {
 
         Ok(Self {
             dir: dir.to_path_buf(),
-            committed: head.clone(),
+            committed: watched(dir, head.clone()),
             head,
+            committing: false,
+            lock,
         })
     }
 
-    /// What is committed now, for a reader. None can be taken while
-    /// [`Logs::cut_to`] runs, since that borrows the logs for itself.
+    /// What is committed now, for a reader in this process. It does not
+    /// wait for a save that is under way.
     #[must_use]
     pub fn snapshot(&self) -> Snapshot {
         self.committed.clone()
@@ -196,7 +233,8 @@ impl Logs {
         let marks = head.marks;
         let height = Height(marks.blocks);
         let blocks = height.0.checked_add(1).ok_or(LogError::Full("blocks"))?;
-        // `u32::MAX` means "none" in a section.
+        // `u32::MAX` is not an `addr_id`: the tables use it to mark a
+        // deleted row.
         let addresses = u32::try_from(block.new_addresses.len())
             .ok()
             .and_then(|new| marks.addresses.checked_add(new))
@@ -282,41 +320,62 @@ impl Logs {
         Ok(())
     }
 
-    /// Makes everything appended so far durable, without committing it.
+    /// Starts a save of what is appended so far. Nothing is written or
+    /// synced here: that is [`Commit::run`], which can go on another thread
+    /// while this one appends. The next save takes what is appended from
+    /// now on.
     ///
     /// # Errors
     ///
-    /// Returns an error if a file cannot be synced.
-    pub fn sync(&mut self) -> Result<(), LogError> {
+    /// Returns [`LogError::Committing`] at once if a save is under way.
+    pub fn start_commit(&mut self) -> Result<Commit, LogError> {
+        if self.committing {
+            return Err(LogError::Committing);
+        }
+        self.committing = true;
         let head = &mut self.head;
-        head.links.sync_data()?;
-        head.days.sync_data()?;
-        head.addrs.sync()?;
-        head.coins.sync()?;
-        head.blocks.sync_data()?;
+
+        Ok(Commit {
+            dir: self.dir.clone(),
+            unsynced: [head.addrs.take_unsynced(), head.coins.take_unsynced()],
+            frozen: head.clone(),
+            _lock: Arc::clone(&self.lock),
+        })
+    }
+
+    /// Ends a save that [`Commit::run`] committed: snapshots taken from now
+    /// on see it, and the address and coin files that no section needs are
+    /// deleted. The other parts may then delete the files their sections no
+    /// longer name.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a file cannot be deleted.
+    pub fn finish_commit(&mut self, done: Committed) -> Result<(), LogError> {
+        let Committed { list, frozen } = done;
+        self.adopt(&list)?;
+        self.committed = watched(
+            &self.dir,
+            Snapshot {
+                marks: list.marks,
+                day_index: frozen.day_index,
+                miners: frozen.miners,
+                ..self.head.clone()
+            },
+        );
+        self.committing = false;
 
         Ok(())
     }
 
-    /// Commits what is appended, with the section of every part. The other
-    /// parts must have synced their new files. When this returns, they may
-    /// delete the files their sections no longer name.
-    ///
-    /// The rename of the list is the commit point. After it, the address and
-    /// coin files that no section needs are deleted.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`LogError::Section`] if a section does not fit the logs, or
-    /// an error if a file cannot be written.
-    pub fn commit(&mut self, sections: &[Section]) -> Result<(), LogError> {
+    /// A whole save on this thread.
+    #[cfg(test)]
+    pub(crate) fn commit(&mut self, sections: &[Section]) -> Result<(), LogError> {
         check_sections(sections, self.head.marks)
             .map_err(|(part, what)| LogError::Section { part, what })?;
-        self.sync()?;
-        let list = self.list(self.head.marks, sections)?;
-        write_list(&self.dir, &list)?;
+        let done = self.start_commit()?.run(sections)?;
 
-        self.adopt(list)
+        self.finish_commit(done)
     }
 
     /// Commits a reorg: `last` becomes the last block, and the sections are
@@ -325,13 +384,16 @@ impl Logs {
     ///
     /// # Errors
     ///
-    /// Changes nothing and returns [`LogError::NoBlock`] if `last` is above
-    /// the last block, [`LogError::TooDeep`] if it is more than
+    /// Changes nothing and returns [`LogError::Committing`] while a save is
+    /// under way, [`LogError::NoBlock`] if `last` is above the last block, [`LogError::TooDeep`] if it is more than
     /// [`UNDO_BLOCKS`] below it, [`LogError::BelowDays`] if a written day
     /// forbids it, or [`LogError::PartRefusesCut`] if a part holds more
     /// than would be left. Also returns an error if a file cannot be
     /// written.
     pub fn cut_to(&mut self, last: Height, sections: &[Section]) -> Result<(), LogError> {
+        if self.committing {
+            return Err(LogError::Committing);
+        }
         let marks = self.marks_at(last)?;
         // `marks` are those at the first block to remove: a part may replay
         // from it and hold the ids below it, and no more. An id of a removed
@@ -339,17 +401,29 @@ impl Logs {
         check_sections(sections, marks)
             .map_err(|(part, what)| LogError::PartRefusesCut { part, what })?;
         self.sync()?;
-        let cut = self.list(marks, sections)?;
+        let cuts = self.head.cuts + 1;
+        let cut = next_list(&self.head, marks, cuts, sections)?;
+        // Readers see the new count in the list before a byte of a log
+        // changes.
         write_list(&self.dir, &cut)?;
 
-        // The list is renamed: mark the older snapshots before the first
-        // byte of a log changes.
-        self.head.stale.store(true, Ordering::SeqCst);
-        self.head.stale = Arc::new(AtomicBool::new(false));
+        self.head.cuts = cuts;
         self.head.marks = marks;
         cut_files(&mut self.head)?;
+        self.adopt(&cut)?;
+        self.committed = watched(&self.dir, self.head.clone());
 
-        self.adopt(cut)
+        Ok(())
+    }
+
+    /// Makes everything appended so far durable.
+    fn sync(&mut self) -> Result<(), LogError> {
+        let head = &mut self.head;
+        for file in [&head.links, &head.days, &head.blocks] {
+            file.sync_data()?;
+        }
+        head.addrs.take_unsynced().sync()?;
+        head.coins.take_unsynced().sync()
     }
 
     /// The marks with `last` as the last block, if a reorg may cut to it.
@@ -384,52 +458,58 @@ impl Logs {
         })
     }
 
-    /// The list that commits `marks` and `sections`, with where the address
-    /// and coin logs then start.
-    fn list(&self, marks: Marks, sections: &[Section]) -> Result<List, LogError> {
-        let head = &self.head;
-        // The first of the last `UNDO_BLOCKS` blocks, which always stay.
-        let recent = marks.blocks.saturating_sub(UNDO_BLOCKS);
-        let record = |height| head.record(Height(height));
-
-        let mut coins_start = head.coins_start;
-        if let Some(replay) = sections.iter().map(|section| section.replay_from).min() {
-            let floor =
-                record(replay.min(recent))?.map_or(marks.coins_len, |record| record.coins_offset);
-            coins_start = coins_start.max(head.coins.start_for(floor));
-        }
-
-        let mut addrs_start = head.addrs_start;
-        let keep = sections
-            .iter()
-            .map(|section| section.keep_id)
-            .filter(|&id| id != u32::MAX)
-            .min();
-        if let Some(keep) = keep {
-            let recent = record(recent)?.map_or(marks.addresses, |record| record.first_addr_id.0);
-            let floor = u64::from(keep.min(recent)) * HASH_LEN;
-            let start = head.addrs.start_for(floor) / HASH_LEN;
-            addrs_start = addrs_start.max(u32::try_from(start).unwrap_or(u32::MAX));
-        }
-
-        Ok(List {
-            marks,
-            coins_start,
-            addrs_start,
-            sections: sections.to_vec(),
-        })
-    }
-
-    /// Takes on a list that was just committed.
-    fn adopt(&mut self, list: List) -> Result<(), LogError> {
+    /// Takes on where a committed list says the logs start.
+    fn adopt(&mut self, list: &List) -> Result<(), LogError> {
         self.head.coins_start = list.coins_start;
         self.head.addrs_start = list.addrs_start;
-        self.head.sections = Arc::new(list.sections);
-        delete_old(&mut self.head)?;
-        self.committed = self.head.clone();
+        self.head.sections = Arc::new(list.sections.clone());
 
-        Ok(())
+        delete_old(&mut self.head)
     }
+}
+
+/// `logs` as a reader takes them, watching for a cut.
+fn watched(dir: &Path, logs: Snapshot) -> Snapshot {
+    Snapshot {
+        watch: Some(dir.join(LIST).into()),
+        ..logs
+    }
+}
+
+/// The list that commits `marks` and `sections`, with where the address and
+/// coin logs then start.
+fn next_list(
+    logs: &Snapshot,
+    marks: Marks,
+    cuts: u64,
+    sections: &[Section],
+) -> Result<List, LogError> {
+    // The first of the last `UNDO_BLOCKS` blocks, which always stay.
+    let recent = marks.blocks.saturating_sub(UNDO_BLOCKS);
+    let record = |height| logs.record(Height(height));
+
+    let mut coins_start = logs.coins_start;
+    if let Some(replay) = sections.iter().map(|section| section.replay_from).min() {
+        let floor =
+            record(replay.min(recent))?.map_or(marks.coins_len, |record| record.coins_offset);
+        coins_start = coins_start.max(logs.coins.start_for(floor));
+    }
+
+    let mut addrs_start = logs.addrs_start;
+    if let Some(keep) = sections.iter().filter_map(|section| section.keep_id).min() {
+        let recent = record(recent)?.map_or(marks.addresses, |record| record.first_addr_id.0);
+        let floor = u64::from(keep.min(recent)) * HASH_LEN;
+        let start = logs.addrs.start_for(floor) / HASH_LEN;
+        addrs_start = addrs_start.max(u32::try_from(start).unwrap_or(u32::MAX));
+    }
+
+    Ok(List {
+        marks,
+        cuts,
+        coins_start,
+        addrs_start,
+        sections: sections.to_vec(),
+    })
 }
 
 /// Checks that every section fits logs that end at `marks`, or says which
@@ -445,7 +525,7 @@ fn check_sections(sections: &[Section], marks: Marks) -> Result<(), (u8, &'stati
         if section.replay_from > marks.blocks {
             return error("it replays from above the last block");
         }
-        if section.keep_id != u32::MAX && section.keep_id > marks.addresses {
+        if section.keep_id.is_some_and(|id| id > marks.addresses) {
             return error("it holds addresses the logs do not have");
         }
     }
@@ -468,40 +548,6 @@ fn lock(dir: &Path) -> Result<Arc<Lock>, LogError> {
     }
 }
 
-fn holds_nothing(dir: &Path, segment_bytes: u64) -> Result<bool, LogError> {
-    for name in [BLOCKS, LINKS, DAYS] {
-        match fs::metadata(dir.join(name)) {
-            Ok(metadata) if metadata.len() > 0 => return Ok(false),
-            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error.into()),
-            _ => {}
-        }
-    }
-
-    for (name, unit) in [(ADDRS, HASH_LEN), (COINS, 1)] {
-        if dir.join(name).try_exists()?
-            && !Segments::open(dir, name, unit, segment_bytes)?.holds_nothing()?
-        {
-            return Ok(false);
-        }
-    }
-
-    Ok(true)
-}
-
-fn read_list(dir: &Path, segment_bytes: u64) -> Result<List, LogError> {
-    match fs::read(dir.join(LIST)) {
-        Ok(bytes) => List::decode(&bytes).map_err(|what| LogError::damaged(LIST, 0, what)),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            if holds_nothing(dir, segment_bytes)? {
-                Err(error.into())
-            } else {
-                Err(LogError::NoList(dir.to_path_buf()))
-            }
-        }
-        Err(error) => Err(error.into()),
-    }
-}
-
 /// Replaces the list: written beside it, synced, renamed over it, and the
 /// rename synced.
 fn write_list(dir: &Path, list: &List) -> Result<(), LogError> {
@@ -512,84 +558,6 @@ fn write_list(dir: &Path, list: &List) -> Result<(), LogError> {
     file.sync_all()?;
     fs::rename(new, dir.join(LIST))?;
     sync_dir(dir)?;
-
-    Ok(())
-}
-
-/// Fails unless every log holds what the list says.
-fn check_lengths(head: &Snapshot) -> Result<(), LogError> {
-    let marks = head.marks;
-
-    for (name, file, expected) in [
-        (BLOCKS, &head.blocks, record_offset(marks.blocks)),
-        (LINKS, &head.links, marks.links_len),
-        (DAYS, &head.days, marks.days_len),
-    ] {
-        let actual = file.metadata()?.len();
-        if actual < expected {
-            return Err(LogError::TooShort {
-                file: name.into(),
-                expected,
-                actual,
-            });
-        }
-    }
-    head.addrs.check(
-        u64::from(head.addrs_start) * HASH_LEN,
-        u64::from(marks.addresses) * HASH_LEN,
-    )?;
-    head.coins.check(head.coins_start, marks.coins_len)
-}
-
-/// Finds every day and reads its miners, then checks the last day whole.
-fn load_days(head: &mut Snapshot) -> Result<(), LogError> {
-    let mut index: Vec<DayAt> = Vec::new();
-    let mut miners = HashSet::new();
-    let mut offset = 0;
-    // The day whose last frame is still to come.
-    let mut open: Option<DayAt> = None;
-
-    while offset < head.marks.days_len {
-        let header = head.day_header(offset)?;
-        let damaged = |what| LogError::damaged(DAYS, offset, what);
-        let end = offset
-            .checked_add(DAY_HEADER_LEN as u64 + header.body_len())
-            .filter(|&end| end <= head.marks.days_len)
-            .ok_or_else(|| damaged("frame past the log"))?;
-        let day = *open.get_or_insert(DayAt {
-            day: header.day,
-            last_height: header.last_height,
-            offset,
-        });
-        if (header.day, header.last_height) != (day.day, day.last_height) {
-            return Err(damaged("a day without its last frame"));
-        }
-        if header.kind == DayKind::Miners {
-            let body = head.day_body(offset, &header)?;
-            miners.extend(header.miners(&body).map_err(damaged)?);
-        }
-        if header.last {
-            if index.last().is_some_and(|last| day.day <= last.day) {
-                return Err(damaged("days out of order"));
-            }
-            index.push(day);
-            open = None;
-        }
-        offset = end;
-    }
-    if open.is_some() {
-        return Err(LogError::damaged(
-            DAYS,
-            offset,
-            "a day without its last frame",
-        ));
-    }
-    if let Some(last) = index.last() {
-        head.day_record(last.offset)?;
-    }
-
-    head.day_index = Arc::new(index);
-    head.miners = Arc::new(miners);
 
     Ok(())
 }
