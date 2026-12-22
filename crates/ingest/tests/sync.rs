@@ -330,6 +330,37 @@ impl BlockSource for CutSource<'_> {
 }
 
 #[test]
+fn a_crash_with_the_utxo_map_further_behind_than_the_undo_records_is_repaired() {
+    let blocks = chain(160);
+    // A fork above the height of the UTXO map, within the undo records.
+    let other = fork(&blocks[..61], 170, 1000);
+
+    for reorg in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let utxo = dir.path().join("utxo");
+        let saved = dir.path().join("saved");
+
+        // The UTXO map at height 19, the index at 149 in a single batch:
+        // 130 blocks behind, more than the 100 undo records.
+        sync(dir.path(), &blocks[..20], usize::MAX);
+        fs::create_dir(&saved).unwrap();
+        fs::copy(utxo.join("data.mdb"), saved.join("data.mdb")).unwrap();
+        sync(dir.path(), &blocks[..150], usize::MAX);
+        fs::remove_dir_all(&utxo).unwrap();
+        fs::rename(&saved, &utxo).unwrap();
+
+        if reorg {
+            roll_back(dir.path(), 60);
+            sync(dir.path(), &other, 10);
+            assert_eq!(rows(dir.path()), clean_rows(&other));
+        } else {
+            sync(dir.path(), &blocks, 10);
+            assert_eq!(rows(dir.path()), clean_rows(&blocks));
+        }
+    }
+}
+
+#[test]
 fn errors_stop_every_stage_and_keep_the_commits() {
     let blocks = chain(200);
     let dir = tempfile::tempdir().unwrap();
