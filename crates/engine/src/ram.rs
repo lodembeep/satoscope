@@ -428,7 +428,10 @@ mod tests {
         let least = split(needed, &sizes).unwrap();
         assert_eq!(
             (least.sync, least.queues),
-            (SYNC_FLOOR + HASH_BYTES * sizes.chain_blocks, Queues::default())
+            (
+                SYNC_FLOOR + HASH_BYTES * sizes.chain_blocks,
+                Queues::default()
+            )
         );
         assert_eq!(SYNC_FLOOR, 112_000_000);
 
