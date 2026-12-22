@@ -11,13 +11,14 @@
 //! received, minus what it sent.
 
 use std::collections::hash_map::Entry;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use bitcoin::OutPoint;
 use bitcoin::hashes::Hash;
 use codec::primitives::{AddrId, Height, TxIndex};
 use codec::records::addr_dict::{AddrDictKey, AddrDictValue};
 use codec::records::blocks::{BlockKey, BlockValue};
+use codec::records::edges::{BigEdgeTxKey, DayEdges, EdgeKey};
 use codec::records::flags::AddrFlags;
 use codec::records::links::{LinksEntry, LinksKey, LinksValue};
 use codec::records::rollups::{Day, DayRollupKey, DayRollupValue, RollupMark};
@@ -28,6 +29,7 @@ use heed::{Env, RoTxn, RwTxn};
 use index::IndexError;
 use index::addr_dict::AddrDictDb;
 use index::blocks::BlocksDb;
+use index::edges::EdgesDb;
 use index::flags::FlagsDb;
 use index::links::LinksDb;
 use index::rollups::RollupsDb;
@@ -88,6 +90,17 @@ pub enum IndexerError {
         height: u32,
         /// The address.
         addr_id: u32,
+    },
+
+    /// A count of a link on a day does not fit in a u32.
+    #[error("addr_id {from} links to {to} in more than 2^32 transactions on day {day}")]
+    EdgeOverflow {
+        /// The day.
+        day: u32,
+        /// The input address.
+        from: u32,
+        /// The output address.
+        to: u32,
     },
 
     /// A day rollup count does not fit in a u32.
@@ -204,6 +217,9 @@ pub struct Indexer<'env, 'utxo> {
     threads: ThreadsDb<'env>,
     rollups: RollupsDb<'env>,
     flags: FlagsDb<'env>,
+    edges: EdgesDb<'env>,
+    edge_bound: usize,
+    edge_slice_pairs: usize,
     undo_db: UndoDb<'env>,
     utxo: UtxoCache<'utxo>,
     pending_threads: Vec<(ThreadsKey, ThreadsValue)>,
@@ -243,6 +259,9 @@ impl<'env, 'utxo> Indexer<'env, 'utxo> {
             threads: ThreadsDb::open(env)?,
             rollups: RollupsDb::open(env)?,
             flags: FlagsDb::open(env)?,
+            edges: EdgesDb::open(env)?,
+            edge_bound: memory.edge_bound,
+            edge_slice_pairs: memory.edge_slice_pairs,
             undo_db: UndoDb::open(env)?,
             utxo,
             pending_threads: Vec::new(),
@@ -444,48 +463,55 @@ impl<'env, 'utxo> Indexer<'env, 'utxo> {
         Ok(())
     }
 
-    /// Writes the day rollups of the days that are over and out of reach
-    /// of a rollback, from their `blocks` and `links` rows, and moves the
-    /// mark. It stops after the day that reaches `max_txs` transactions,
-    /// and returns whether a day may be left.
+    /// Writes the day rollups, miner tags and edges of the days that are
+    /// over and out of reach of a rollback, from their `blocks` and `links`
+    /// rows, and moves the mark. It stops after the day that reaches
+    /// `max_txs` transactions, and returns whether a day may be left.
     ///
     /// A day is over once a block of a later day is indexed. It is out of
     /// reach once its last block is more than [`UNDO_BLOCKS`] below the tip
     /// of the index, since no rollback can go further than that.
     ///
+    /// It commits its own transactions, so no other write transaction of
+    /// the index may be open. The edges of a day go in slices of input
+    /// addresses, one commit each, sized by the memory target. The last
+    /// slice commits with the day's rollups, tags and mark. Edge rows of a
+    /// day after the mark are what a stopped sweep left, and are deleted
+    /// first.
+    ///
     /// # Errors
     ///
     /// Returns an error if a database operation fails or a count does not
-    /// fit in a u32.
-    pub fn sweep_rollups(
-        &self,
-        wtxn: &mut RwTxn<'env>,
-        max_txs: usize,
-    ) -> Result<bool, IndexerError> {
-        let Some((tip, _)) = self.blocks.last(wtxn)? else {
+    /// fit in a u32. Nothing after the last committed slice is written.
+    pub fn sweep(&self, max_txs: usize) -> Result<bool, IndexerError> {
+        let mut wtxn = self.env.write_txn().map_err(IndexError::Lmdb)?;
+        let Some((tip, _)) = self.blocks.last(&wtxn)? else {
             return Ok(false);
         };
+        let mark = self.rollups.mark(&wtxn)?;
+        self.edges
+            .delete_from(&mut wtxn, mark.map_or(Day(0), |mark| Day(mark.day.0 + 1)))?;
         // The block that starts the next day may be up to here.
         let Some(last_start) = tip.height.0.checked_sub(UNDO_BLOCKS) else {
+            wtxn.commit().map_err(IndexError::Lmdb)?;
             return Ok(false);
         };
-        let mark = self.rollups.mark(wtxn)?;
         let (start, mut previous) =
             mark.map_or((0, None), |mark| (mark.height.0 + 1, Some(mark.day)));
-        if start > last_start {
-            return Ok(false);
-        }
 
         let mut days = Vec::new();
-        for row in self.blocks.from(wtxn, Height(start))? {
-            let (key, value) = row?;
-            if key.height.0 > last_start {
-                break;
+        if start <= last_start {
+            for row in self.blocks.from(&wtxn, Height(start))? {
+                let (key, value) = row?;
+                if key.height.0 > last_start {
+                    break;
+                }
+                let day = Day::of_block(previous, value.header_time);
+                previous = Some(day);
+                days.push((key.height.0, day));
             }
-            let day = Day::of_block(previous, value.header_time);
-            previous = Some(day);
-            days.push((key.height.0, day));
         }
+        wtxn.commit().map_err(IndexError::Lmdb)?;
 
         let mut txs = 0;
         let mut first = 0;
@@ -494,14 +520,7 @@ impl<'env, 'utxo> Indexer<'env, 'utxo> {
             if day == days[first].1 {
                 continue;
             }
-            txs += self.write_day(wtxn, days[first].1, days[first].0..height)?;
-            self.rollups.set_mark(
-                wtxn,
-                &RollupMark {
-                    day: days[first].1,
-                    height: Height(height - 1),
-                },
-            )?;
+            txs += self.write_day(days[first].1, days[first].0..height)?;
             first = next;
             if txs >= max_txs {
                 return Ok(true);
@@ -511,50 +530,86 @@ impl<'env, 'utxo> Indexer<'env, 'utxo> {
         Ok(false)
     }
 
-    /// Counts the transactions of each address in `heights`, the blocks of
-    /// `day`, and appends the rows. Returns the number of transactions.
-    fn write_day(
-        &self,
-        wtxn: &mut RwTxn<'env>,
-        day: Day,
-        heights: std::ops::Range<u32>,
-    ) -> Result<usize, IndexerError> {
-        let mut counts: BTreeMap<AddrId, DayRollupValue> = BTreeMap::new();
-        let mut txs = 0;
-        let overflow = |addr_id: AddrId| IndexerError::RollupOverflow {
-            day: day.0,
-            addr_id: addr_id.0,
-        };
+    /// Writes the edges of `day`, whose blocks are `heights`, a slice per
+    /// commit, then with the last one its rollups, its tags and the mark.
+    /// Returns the number of transactions.
+    fn write_day(&self, day: Day, heights: std::ops::Range<u32>) -> Result<usize, IndexerError> {
+        let mut start = AddrId(0);
 
-        for height in heights {
-            for (key, value) in self.links.block(wtxn, Height(height))? {
-                txs += 1;
-                // A coinbase has no input of its own. The input of one that
-                // repeats an earlier coinbase is the coin it made
-                // unspendable, not a spend.
-                if key.tx_index.0 != 0 {
-                    for entry in &value.inputs {
-                        let count = &mut counts.entry(entry.addr_id).or_default().as_input;
-                        *count = count.checked_add(1).ok_or(overflow(entry.addr_id))?;
+        loop {
+            let mut wtxn = self.env.write_txn().map_err(IndexError::Lmdb)?;
+            let mut edges = DayEdges::new(self.edge_bound, start, self.edge_slice_pairs);
+            let mut counts: BTreeMap<AddrId, DayRollupValue> = BTreeMap::new();
+            let mut miners = BTreeSet::new();
+            let mut txs = 0;
+            let overflow = |addr_id: AddrId| IndexerError::RollupOverflow {
+                day: day.0,
+                addr_id: addr_id.0,
+            };
+
+            for height in heights.clone() {
+                for (key, value) in self.links.block(&wtxn, Height(height))? {
+                    txs += 1;
+                    edges = edges.add(&key, &value).map_err(|(from, to)| {
+                        IndexerError::EdgeOverflow {
+                            day: day.0,
+                            from: from.0,
+                            to: to.0,
+                        }
+                    })?;
+                    // A coinbase has no input of its own. The input of one
+                    // that repeats an earlier coinbase is the coin it made
+                    // unspendable, not a spend.
+                    if key.tx_index.0 != 0 {
+                        for entry in &value.inputs {
+                            let count = &mut counts.entry(entry.addr_id).or_default().as_input;
+                            *count = count.checked_add(1).ok_or(overflow(entry.addr_id))?;
+                        }
                     }
-                }
-                for entry in &value.outputs {
-                    let count = &mut counts.entry(entry.addr_id).or_default().as_output;
-                    *count = count.checked_add(1).ok_or(overflow(entry.addr_id))?;
-                    // Every address a coinbase pays is a miner.
-                    if key.tx_index.0 == 0 {
-                        self.flags.put(wtxn, entry.addr_id, AddrFlags::MINER)?;
+                    for entry in &value.outputs {
+                        let count = &mut counts.entry(entry.addr_id).or_default().as_output;
+                        *count = count.checked_add(1).ok_or(overflow(entry.addr_id))?;
+                        // Every address a coinbase pays is a miner.
+                        if key.tx_index.0 == 0 {
+                            miners.insert(entry.addr_id);
+                        }
                     }
                 }
             }
-        }
 
-        for (addr_id, value) in counts {
-            self.rollups
-                .append(wtxn, &DayRollupKey { day, addr_id }, &value)?;
-        }
+            for (&(from, to), &count) in &edges.counts {
+                self.edges
+                    .append(&mut wtxn, &EdgeKey { day, from, to }, count)?;
+            }
+            for &tx in &edges.big {
+                self.edges
+                    .append_big(&mut wtxn, &BigEdgeTxKey { day, tx })?;
+            }
 
-        Ok(txs)
+            if let Some(end) = edges.end() {
+                wtxn.commit().map_err(IndexError::Lmdb)?;
+                start = end;
+                continue;
+            }
+
+            for (addr_id, value) in counts {
+                self.rollups
+                    .append(&mut wtxn, &DayRollupKey { day, addr_id }, &value)?;
+            }
+            for addr_id in miners {
+                self.flags.put(&mut wtxn, addr_id, AddrFlags::MINER)?;
+            }
+            self.rollups.set_mark_and_version(
+                &mut wtxn,
+                &RollupMark {
+                    day,
+                    height: Height(heights.end - 1),
+                },
+            )?;
+            wtxn.commit().map_err(IndexError::Lmdb)?;
+
+            return Ok(txs);
+        }
     }
 
     /// The UTXO cache, for its hit and miss counts.

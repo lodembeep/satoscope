@@ -158,6 +158,8 @@ fn rows(main: &Env, utxo: &Env) -> Vec<Rows> {
         "undo",
         "day_rollups",
         "addr_flags",
+        "day_edges",
+        "big_edge_txs",
     ]
     .map(|name| table(main, name))
     .into();
@@ -411,7 +413,7 @@ async fn the_first_connection_must_succeed() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn an_index_made_before_the_miner_tags_is_refused_before_anything() {
+async fn an_index_from_another_version_is_refused_before_anything() {
     let dirs = [(); 2].map(|()| tempfile::tempdir().unwrap());
     let main = index::open_env(dirs[0].path()).unwrap();
     let utxo = index::utxo::open_env(dirs[1].path()).unwrap();
@@ -437,7 +439,7 @@ async fn an_index_made_before_the_miner_tags_is_refused_before_anything() {
     let running = Running::start_in(dirs, main, utxo, vec![unused], BlockHash::all_zeros(), None);
     assert!(matches!(
         running.task.await.unwrap(),
-        Err(FollowError::Resume(ingest::sync::ResumeError::NoMinerTags))
+        Err(FollowError::Resume(ingest::sync::ResumeError::Outdated))
     ));
     assert_eq!(rows(&running.main, &running.utxo), before);
 }

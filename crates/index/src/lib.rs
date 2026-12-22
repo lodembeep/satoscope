@@ -34,6 +34,22 @@ pub enum IndexError {
         /// The address.
         addr_id: u32,
     },
+
+    /// A big transaction of `big_edge_txs` has no `links` row.
+    MissingLinks {
+        /// Height of its block.
+        height: u32,
+        /// Its position in the block.
+        tx_index: u32,
+    },
+
+    /// A count of a link does not fit in a u32.
+    EdgeOverflow {
+        /// The input address.
+        from: u32,
+        /// The output address.
+        to: u32,
+    },
 }
 
 impl std::fmt::Display for IndexError {
@@ -53,6 +69,14 @@ impl std::fmt::Display for IndexError {
                 f,
                 "addr_id {addr_id} has more than 2^32 transactions in one bucket"
             ),
+            Self::MissingLinks { height, tx_index } => write!(
+                f,
+                "big transaction {tx_index} of block {height} has no links row"
+            ),
+            Self::EdgeOverflow { from, to } => write!(
+                f,
+                "addr_id {from} links to {to} in more than 2^32 transactions of one bucket"
+            ),
         }
     }
 }
@@ -66,9 +90,9 @@ impl std::error::Error for IndexError {}
 const MAP_SIZE: usize = 2 * 1024 * 1024 * 1024 * 1024; // 2 TiB
 
 /// Number of named databases the environment holds: the metadata database,
-/// one database per record type, the undo records, the day rollups and the
-/// address flags.
-const MAX_DBS: u32 = 8;
+/// one database per record type, the undo records, the day rollups, the
+/// address flags, the day edges and the big transactions.
+const MAX_DBS: u32 = 10;
 
 /// Opens an LMDB environment and validates its layout version.
 ///
@@ -146,6 +170,10 @@ pub mod blocks;
 /// The `addr_flags` database: the miner tag of each address a coinbase
 /// pays.
 pub mod flags;
+
+/// The `day_edges` and `big_edge_txs` databases: the links between
+/// addresses per day.
+pub mod edges;
 
 /// The `links` database: the addresses on each side of a transaction.
 pub mod links;

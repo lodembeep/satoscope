@@ -55,7 +55,8 @@ document in the same change.
   `m3` as well, and reviewed. Weeks, months and years (#24, summed on
   request, nothing stored) are built there too, and reviewed. The miner
   tags (#26, a flags byte per address) are built there as well, and
-  reviewed.
+  reviewed. So are the links between addresses per day (#25, `day_edges`
+  and `big_edge_txs`).
 - Parsing is parallel (#14) and the tip is followed (#16). The first 10,000
   mainnet blocks were indexed and checked against the real chain. Next is the
   sync to height 100,000 (#17). Decided on 2026-12-22: 100,000 blocks are
@@ -162,7 +163,28 @@ document in the same change.
     `crates/codec/src/records/flags.rs`, `crates/ingest/src/indexer.rs`),
   - an index with day rollups but no tags is refused with
     `ResumeError::NoMinerTags` (`crates/ingest/src/sync.rs`), and `follow`
-    makes the same check first of all (`crates/ingest/src/follow.rs`).
+    makes the same check first of all (`crates/ingest/src/follow.rs`). The
+    "From #25" entry below replaced this check.
+
+  From #25 (edges between addresses), waiting for the person's yes: the
+  code is built on `m3` and reviewed, but the person has not confirmed
+  these mechanics yet, so they are not approved. Do not treat them as
+  settled until they are:
+  - `day_edges` and `big_edge_txs`, with a transaction of more than 10,000
+    links (`MAX_EDGE_PAIRS`) kept as a `big_edge_txs` row whose links are
+    worked out on request (`crates/index/src/edges.rs`,
+    `crates/codec/src/records/edges.rs`),
+  - the edges of a day written in slices of input addresses, each slice up
+    to a fiftieth of the entered RAM limit (`crates/ingest/src/memory.rs`,
+    `crates/ingest/src/indexer.rs`),
+  - the sweep running after the save, in its own commits, and no longer
+    inside the save (`crates/ingest/src/sync.rs`),
+  - the derived version, `DERIVED_VERSION` in `metadata` (in
+    `crates/index/src/rollups.rs`), which replaced #26's tag check: an
+    index whose rollups, tags and edges are from another version of the
+    program is refused with `ResumeError::Outdated`
+    (`crates/ingest/src/sync.rs`), and `follow` makes the same check first
+    of all (`crates/ingest/src/follow.rs`).
 
   From the restart speed-up, approved on 2026-12-22:
   - asking peers only for the headers after the last indexed block when

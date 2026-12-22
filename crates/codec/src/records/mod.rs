@@ -25,3 +25,6 @@ pub mod rollups;
 
 /// Address flags records: the miner tag.
 pub mod flags;
+
+/// The links between addresses that a transaction makes.
+pub mod edges;

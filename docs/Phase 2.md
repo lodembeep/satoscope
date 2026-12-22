@@ -149,9 +149,9 @@ failed read only means that the write reads from the disk.
 transactions it was an input of and an output of (counts only, no amounts).
 The layout, the mark (`rollups_through` in `metadata`) and the rules are in
 `docs/database-schema.md`, section "day_rollups". They are built on `m3`
-and reviewed. Nothing is kept in memory for them. `Indexer::sweep_rollups` runs
-right after the `threads` rows are flushed, before each commit, in the
-writer's own transaction:
+and reviewed. Nothing is kept in memory for them. `Indexer::sweep` runs
+after each save, once both commits are done, in transactions of its own (one
+slice of a day's edges per commit, see "Edges (#25)" below):
 
 - It reads the `blocks` rows after the mark, up to the block `UNDO_BLOCKS`
   (100) below the tip of the index, and gives each its day: the UTC day of
@@ -185,13 +185,40 @@ every output address of the transaction at `tx_index` 0 of its blocks with
 `crates/codec/src/records/flags.rs`). The tags share the rollups' mark, delay
 and commit, so no rollback reaches them and a crash leaves nothing to repair.
 An index without rollups gets both when `Syncer::open` runs the sweep. An
-index with rollups but no tags is refused by `Syncer::open` with
-`ResumeError::NoMinerTags` (`this index was made before the miner tags: sync
-it again from block 0 into new directories`), before it changes anything.
-`follow` makes the same check before it finishes a pending rollback and
-before it connects to any peer (`crates/ingest/src/follow.rs`). The
+index with another derived version is refused (see "Edges (#25)" below). The
 layout and the rules are in `docs/database-schema.md`, section "addr_flags".
 Built, and reviewed.
+
+**Edges (#25).** The same sweep also counts the links between addresses of
+each day, in `day_edges` and `big_edge_txs`
+(`crates/index/src/edges.rs`, `crates/codec/src/records/edges.rs`). The
+layout and the rules (what a self link is, `MAX_EDGE_PAIRS` = 10,000, the
+big transactions) are in `docs/database-schema.md`, section "day_edges and
+big_edge_txs". Built, and reviewed. What changes in how the sweep runs:
+
+- **After the save, in its own commits.** It no longer runs inside the save.
+  Once both commits are done, `Syncer::run` calls `Indexer::sweep`. Its time
+  still counts in the `threads` part of the save line. A crash between the
+  save and the sweep leaves the index at the save with the old mark, and the
+  next sweep catches up: it is always safe, since a day is written only when
+  its last block is more than `UNDO_BLOCKS` below the committed tip.
+- **One slice per commit.** A day's edges go a slice of input addresses at a
+  time, each slice up to a fiftieth of the entered memory target at 64 B a
+  link (`EDGE_SLICE_SHARE` and `EDGE_PAIR_BYTES` in `memory.rs`). The last
+  slice commits with the day's rollups, tags and the mark. The sweep first
+  deletes edge rows of days after the mark, which only a stopped sweep
+  leaves. One input address is never cut, so a very busy wallet can make a
+  slice larger than its share. Each slice reads the whole day again.
+- **The derived version.** `Syncer::open` and `follow` refuse an index whose
+  rollup mark has another derived version, or none, with
+  `ResumeError::Outdated` (`the day rollups, miner tags and edges of this
+  index are from another version: sync it again from block 0 into new
+  directories`), before they change anything. It replaces the earlier
+  `NoMinerTags`. `follow` checks it before it finishes a pending rollback
+  and before it connects to any peer (`crates/ingest/src/follow.rs`).
+- **Errors.** `IndexerError::EdgeOverflow` (a count of a link over 2^32 in
+  a day), and `IndexError::EdgeOverflow` and `IndexError::MissingLinks` when
+  reading.
 
 ## 5. Checkpoints and resume
 
@@ -487,9 +514,14 @@ With several, `follow` downloads blocks from many at once. The code is in
       should have), the test waits, up to 40 seconds (twice `SETTLE_TIME`).
       After that it counts as room, since dead addresses say nothing about
       the connection.
-    - If a worker had to wait for the indexer, because the blocks handed out
-      ahead were not taken yet, the connection is not the limit, and it
-      counts as room too.
+    - If a worker had nothing to fetch because the queue of downloaded
+      blocks was full, the indexer sets the pace and the connection is not
+      the limit, so the number is held: no more peers are added and none
+      are taken away, and its measure starts again, as after a change that
+      added none. This holds only while the reader has not had to wait for
+      a block since the last change. If it did wait, the peers were slow
+      too: a full queue then counts as room, and the number may grow, up
+      to 50. Nothing left to fetch at all counts as room as well.
     - With no change yet, or after the hold, there is room.
 - **No peer works:** if no new chunk arrives for 2 minutes, the download
   fails. `follow` treats that as a lost connection, waits a second and
@@ -853,5 +885,9 @@ each with five random seeds, and with periodic saves of the indexer. They check 
 50 and stays, that a full connection keeps fewer peers without collapsing
 to the minimum, that a connection that frees up gets more peers, that
 fast peers on a full connection keep at least the minimum, and that peers
-are not replaced while a slow indexer saves. Other tests
+are not replaced while a slow indexer saves. One of them
+(`a_fast_indexer_with_regular_saves_still_gets_more_peers`) guards the
+reader rule above: a fast indexer that saves for 20 to 60 seconds every 40
+to 90 fills the queue during every save, and in all 48 runs (four patterns of
+saves, twelve seeds each) the count still reaches 40 peers or more. Other tests
 check that a chunk holds about a megabyte and the slow chunk rule.

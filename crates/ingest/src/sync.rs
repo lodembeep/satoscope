@@ -176,12 +176,13 @@ pub enum ResumeError {
     #[error("could not write the day rollups: {0}")]
     Rollups(#[from] IndexerError),
 
-    /// The index has day rollups but no miner tags: it was made before
-    /// them. It is left as it is.
+    /// The day rollups, miner tags and edges of the index were made by
+    /// another version of the program. It is left as it is.
     #[error(
-        "this index was made before the miner tags: sync it again from block 0 into new directories"
+        "the day rollups, miner tags and edges of this index are from another version: \
+         sync it again from block 0 into new directories"
     )]
-    NoMinerTags,
+    Outdated,
 
     /// The last indexed block is not on the given chain.
     #[error("indexed block {height} is not on the peer's chain")]
@@ -239,8 +240,8 @@ impl<'env, 'utxo> Syncer<'env, 'utxo> {
     /// Returns an error if a database operation fails, the rollback cannot
     /// be finished, or the UTXO map is ahead of the index.
     pub fn open(env: &'env Env, utxo_env: &'utxo Env, memory: Memory) -> Result<Self, ResumeError> {
-        if index::flags::missing(env)? {
-            return Err(ResumeError::NoMinerTags);
+        if index::rollups::outdated(env)? {
+            return Err(ResumeError::Outdated);
         }
         rollback::finish(env, utxo_env)?;
         let blocks = BlocksDb::open(env)?;
@@ -249,16 +250,9 @@ impl<'env, 'utxo> Syncer<'env, 'utxo> {
         let threads = ThreadsDb::open(env)?;
         let indexer = Indexer::open(env, UtxoCache::new(utxo), memory)?;
 
-        // An index made before the day rollups gets them here, a few days
-        // per commit.
-        loop {
-            let mut wtxn = env.write_txn().map_err(IndexError::Lmdb)?;
-            let more = indexer.sweep_rollups(&mut wtxn, CATCH_UP_TXS)?;
-            wtxn.commit().map_err(IndexError::Lmdb)?;
-            if !more {
-                break;
-            }
-        }
+        // An index made before the day rollups, or stopped during a sweep,
+        // gets them here, a few days at a time.
+        while indexer.sweep(CATCH_UP_TXS)? {}
 
         let tip = {
             let rtxn = env.read_txn().map_err(IndexError::Lmdb)?;
@@ -419,8 +413,6 @@ impl<'env, 'utxo> Syncer<'env, 'utxo> {
                 part_start = Instant::now();
             };
             self.indexer.flush_threads(&mut wtxn)?;
-            // The day rollups count in the `threads` part of the save time.
-            self.indexer.sweep_rollups(&mut wtxn, usize::MAX)?;
             lap(&mut times.threads);
             self.indexer.flush_utxo(&mut utxo_wtxn)?;
             self.utxo.set_height(&mut utxo_wtxn, height)?;
@@ -431,6 +423,11 @@ impl<'env, 'utxo> Syncer<'env, 'utxo> {
             lap(&mut times.index_commit);
             utxo_wtxn.commit().map_err(IndexError::Lmdb)?;
             lap(&mut times.coin_commit);
+            // The day rollups, tags and edges commit on their own, after
+            // the save, and count in its `threads` part.
+            let sweep_start = Instant::now();
+            self.indexer.sweep(usize::MAX)?;
+            times.threads += sweep_start.elapsed();
             self.writing.saved(&times);
 
             on_commit(height, self.indexer.utxo());

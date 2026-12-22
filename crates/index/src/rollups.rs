@@ -24,6 +24,50 @@ use crate::blocks::BlocksDb;
 pub const DB_NAME: &str = "day_rollups";
 pub(crate) const METADATA_DB: &str = "metadata";
 pub(crate) const MARK_KEY: &[u8] = b"rollups_through";
+const VERSION_KEY: &[u8] = b"derived_version";
+
+/// The version of the tables the rollup sweep writes: `day_rollups`,
+/// `addr_flags`, `day_edges` and `big_edge_txs`. It is written with the
+/// mark, and an index whose mark has another version, or none, was made
+/// by an older program and is refused.
+///
+/// Raise it with any new table the sweep writes, or any change to what
+/// these hold, so indexes made before are refused, not half filled.
+pub const DERIVED_VERSION: u32 = 1;
+
+/// Whether the index has a rollup mark from another version of the
+/// derived tables, or with no version, so it must be synced again. Only
+/// reads: it changes nothing.
+///
+/// # Errors
+///
+/// Returns an error if an LMDB read fails.
+pub fn outdated(env: &Env) -> Result<bool, IndexError> {
+    let rtxn = env.read_txn().map_err(IndexError::Lmdb)?;
+
+    // Nothing is opened for later: the answer comes back as the abort.
+    let answer = env
+        .open_databases_and_commit(rtxn, |opener, rtxn| {
+            let Some(metadata) = opener.open_database::<Bytes, Bytes>(rtxn, Some(METADATA_DB))?
+            else {
+                return Ok(CommitOrAbort::<(), _>::Abort(false));
+            };
+            if metadata.get(rtxn, MARK_KEY)?.is_none() {
+                return Ok(CommitOrAbort::Abort(false));
+            }
+            let version = metadata.get(rtxn, VERSION_KEY)?;
+
+            Ok::<_, heed::Error>(CommitOrAbort::Abort(
+                version != Some(&DERIVED_VERSION.to_be_bytes()[..]),
+            ))
+        })
+        .map_err(IndexError::Lmdb)?;
+
+    Ok(match answer {
+        CommitOrAbort::Abort(outdated) => outdated,
+        CommitOrAbort::Commit(()) => false,
+    })
+}
 
 /// Typed handle to the day rollups and their mark.
 #[derive(Debug, Clone, Copy)]
@@ -119,6 +163,22 @@ impl<'env> RollupsDb<'env> {
             .map_err(IndexError::Lmdb)
     }
 
+    /// Sets the mark and, with it, the version of the derived tables.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the LMDB write fails.
+    pub fn set_mark_and_version(
+        &self,
+        wtxn: &mut RwTxn<'env>,
+        mark: &RollupMark,
+    ) -> Result<(), IndexError> {
+        self.set_mark(wtxn, mark)?;
+        self.metadata
+            .put(wtxn, VERSION_KEY, &DERIVED_VERSION.to_be_bytes())
+            .map_err(IndexError::Lmdb)
+    }
+
     /// Every row, in key order.
     ///
     /// # Errors
@@ -190,6 +250,26 @@ impl<'env> RollupsDb<'env> {
         let rows =
             sum_by_id(days).map_err(|addr_id| IndexError::RollupOverflow { addr_id: addr_id.0 })?;
 
+        Ok(Bucket {
+            start,
+            next,
+            rows,
+            complete: self.is_complete(rtxn, level, day)?,
+        })
+    }
+
+    /// Whether every day of the bucket of `level` that holds `day` is
+    /// written.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the LMDB read fails or a row cannot be decoded.
+    pub fn is_complete(
+        &self,
+        rtxn: &RoTxn<'env>,
+        level: Level,
+        day: Day,
+    ) -> Result<bool, IndexError> {
         let mark = self.mark(rtxn)?;
         let horizon = match mark {
             Some(mark) => self
@@ -204,11 +284,6 @@ impl<'env> RollupsDb<'env> {
             None => None,
         };
 
-        Ok(Bucket {
-            start,
-            next,
-            rows,
-            complete: bucket_is_complete(level, day, mark, horizon),
-        })
+        Ok(bucket_is_complete(level, day, mark, horizon))
     }
 }

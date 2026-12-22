@@ -139,6 +139,55 @@ pub fn assert_rollups_match_links(main: &heed::Env) {
     check_rollups(main, false);
 }
 
+/// The edges of every written day, as [`index::edges::EdgesDb::bucket`]
+/// reads them, against every input address to every output address of
+/// each transaction in `links`, once per transaction, never to itself.
+fn check_edges(
+    edges: &index::edges::EdgesDb<'_>,
+    links: &index::links::LinksDb<'_>,
+    rtxn: &heed::RoTxn<'_>,
+    days: &[u32],
+    counted: Option<usize>,
+) {
+    use codec::records::rollups::{Day, Level};
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let mut expected: BTreeMap<(u32, u32, u32), u32> = BTreeMap::new();
+    for row in links.entries(rtxn).unwrap() {
+        let (key, value) = row.unwrap();
+        let height = key.height.0 as usize;
+        if key.tx_index.0 == 0 || counted.is_none_or(|counted| height > counted) {
+            continue;
+        }
+        let side = |entries: &[codec::records::links::LinksEntry]| {
+            entries
+                .iter()
+                .map(|entry| entry.addr_id.0)
+                .collect::<BTreeSet<_>>()
+        };
+        for &from in &side(&value.inputs) {
+            for &to in &side(&value.outputs) {
+                if from != to {
+                    *expected.entry((days[height], from, to)).or_default() += 1;
+                }
+            }
+        }
+    }
+
+    let mut read = BTreeMap::new();
+    let written: BTreeSet<u32> = counted.map_or(BTreeSet::new(), |counted| {
+        days[..=counted].iter().copied().collect()
+    });
+    for &day in &written {
+        let bucket = edges.bucket(rtxn, Level::Day, Day(day)).unwrap();
+        assert!(bucket.complete, "day {day} is written");
+        for ((from, to), count) in bucket.rows {
+            read.insert((day, from.0, to.0), count);
+        }
+    }
+    assert_eq!(read, expected, "edges against links");
+}
+
 /// [`assert_rollups_match_links`], and every day that is over and more than
 /// 100 blocks below the tip is counted. This holds after every save.
 pub fn assert_rollups_are_complete(main: &heed::Env) {
@@ -154,6 +203,7 @@ fn check_rollups(main: &heed::Env, complete: bool) {
     let links = index::links::LinksDb::open(main).unwrap();
     let rollups = index::rollups::RollupsDb::open(main).unwrap();
     let flags = index::flags::FlagsDb::open(main).unwrap();
+    let edges = index::edges::EdgesDb::open(main).unwrap();
     let rtxn = main.read_txn().unwrap();
     let blocks: Vec<(u32, u32)> = blocks_db
         .entries(&rtxn)
@@ -229,6 +279,8 @@ fn check_rollups(main: &heed::Env, complete: bool) {
         })
         .collect();
     assert_eq!(tagged, miners, "miner tags against the coinbases in links");
+
+    check_edges(&edges, &links, &rtxn, &days, counted);
     let expected: Vec<_> = counts
         .into_iter()
         .map(|((day, addr_id), (input, output))| (day, addr_id, input, output))
