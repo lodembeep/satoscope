@@ -157,6 +157,7 @@ fn rows(main: &Env, utxo: &Env) -> Vec<Rows> {
         "threads",
         "undo",
         "day_rollups",
+        "addr_flags",
     ]
     .map(|name| table(main, name))
     .into();

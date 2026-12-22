@@ -153,6 +153,7 @@ fn check_rollups(main: &heed::Env, complete: bool) {
     let blocks_db = index::blocks::BlocksDb::open(main).unwrap();
     let links = index::links::LinksDb::open(main).unwrap();
     let rollups = index::rollups::RollupsDb::open(main).unwrap();
+    let flags = index::flags::FlagsDb::open(main).unwrap();
     let rtxn = main.read_txn().unwrap();
     let blocks: Vec<(u32, u32)> = blocks_db
         .entries(&rtxn)
@@ -199,6 +200,7 @@ fn check_rollups(main: &heed::Env, complete: bool) {
     }
 
     let mut counts: BTreeMap<(u32, u32), (u32, u32)> = BTreeMap::new();
+    let mut miners = std::collections::BTreeSet::new();
     for row in links.entries(&rtxn).unwrap() {
         let (key, value) = row.unwrap();
         let height = key.height.0 as usize;
@@ -212,8 +214,21 @@ fn check_rollups(main: &heed::Env, complete: bool) {
         }
         for entry in &value.outputs {
             counts.entry((days[height], entry.addr_id.0)).or_default().1 += 1;
+            if key.tx_index.0 == 0 {
+                miners.insert(entry.addr_id.0);
+            }
         }
     }
+    let tagged: std::collections::BTreeSet<u32> = flags
+        .entries(&rtxn)
+        .unwrap()
+        .map(|row| {
+            let (addr_id, flags) = row.unwrap();
+            assert_eq!(flags, codec::records::flags::AddrFlags::MINER);
+            addr_id.0
+        })
+        .collect();
+    assert_eq!(tagged, miners, "miner tags against the coinbases in links");
     let expected: Vec<_> = counts
         .into_iter()
         .map(|((day, addr_id), (input, output))| (day, addr_id, input, output))

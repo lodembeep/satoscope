@@ -191,7 +191,7 @@ fn rows(dir: &Path) -> Vec<(&'static str, Rows)> {
     // Short chains have no day that is old enough for the rollups yet.
     assert!(
         rows.iter()
-            .all(|(name, rows)| !rows.is_empty() || *name == "day_rollups")
+            .all(|(name, rows)| !rows.is_empty() || ["day_rollups", "addr_flags"].contains(name))
     );
     rows
 }
@@ -207,6 +207,7 @@ fn all_rows(dir: &Path) -> Vec<(&'static str, Rows)> {
         "threads",
         "undo",
         "day_rollups",
+        "addr_flags",
         "metadata",
     ]
     .map(|name| (name, table(&main, name)))
@@ -476,7 +477,7 @@ fn databases_that_do_not_fit_are_rejected() {
 fn rows_but_undo(dir: &Path) -> Vec<(&'static str, Rows)> {
     rows(dir)
         .into_iter()
-        .filter(|(name, _)| !["undo", "day_rollups"].contains(name))
+        .filter(|(name, _)| !["undo", "day_rollups", "addr_flags"].contains(name))
         .map(|(name, rows)| {
             let rows = rows
                 .into_iter()
@@ -487,20 +488,26 @@ fn rows_but_undo(dir: &Path) -> Vec<(&'static str, Rows)> {
         .collect()
 }
 
-/// The day rollups and their mark.
-fn rollups(main: &Env) -> (Vec<(u32, u32, u32, u32)>, Rows) {
+type DayRows = Vec<(u32, u32, u32, u32)>;
+
+/// The day rollups, their mark and the miner tags.
+fn rollups(main: &Env) -> (DayRows, Rows, Rows) {
     let mark = table(main, "metadata")
         .into_iter()
         .filter(|(key, _)| key == b"rollups_through")
         .collect();
-    (rollup_rows(main), mark)
+    (rollup_rows(main), mark, table(main, "addr_flags"))
 }
 
 fn roll_back(dir: &Path, to: u32) {
     let (main, utxo) = open(dir);
     let before = rollups(&main);
     rollback::roll_back(&main, &utxo, Height(to)).unwrap();
-    assert_eq!(rollups(&main), before, "a rollback leaves the day rollups");
+    assert_eq!(
+        rollups(&main),
+        before,
+        "a rollback leaves the day rollups and the miner tags"
+    );
     assert_rollups_match_links(&main);
     // A UTXO map behind the index after a crash stays behind.
     let utxo_height = {
@@ -686,16 +693,10 @@ fn an_index_without_day_rollups_gets_them_when_opened() {
 
     {
         let (main, _utxo) = open(dir.path());
-        let (rollups, metadata) = main
-            .create_databases_and_commit(main.write_txn().unwrap(), |opener, wtxn| {
-                let rollups = opener.create_database::<Bytes, Bytes>(wtxn, Some("day_rollups"))?;
-                let metadata = opener.create_database::<Bytes, Bytes>(wtxn, Some("metadata"))?;
-                Ok::<_, heed::Error>(CommitOrAbort::<_, ()>::Commit((rollups, metadata)))
-            })
-            .unwrap()
-            .unwrap_commit();
+        let (rollups, metadata, flags) = derived_tables(&main);
         let mut wtxn = main.write_txn().unwrap();
         rollups.clear(&mut wtxn).unwrap();
+        flags.clear(&mut wtxn).unwrap();
         assert!(metadata.delete(&mut wtxn, b"rollups_through").unwrap());
         wtxn.commit().unwrap();
         assert_eq!(rollup_rows(&main), []);
@@ -703,6 +704,43 @@ fn an_index_without_day_rollups_gets_them_when_opened() {
 
     sync(dir.path(), &blocks, usize::MAX);
     assert_eq!(rows(dir.path()), before);
+}
+
+type Table<'env> = heed::Database<'env, Bytes, Bytes>;
+
+/// `day_rollups`, `metadata` and `addr_flags`, to change them by hand.
+fn derived_tables(main: &Env) -> (Table<'_>, Table<'_>, Table<'_>) {
+    main.create_databases_and_commit(main.write_txn().unwrap(), |opener, wtxn| {
+        let rollups = opener.create_database::<Bytes, Bytes>(wtxn, Some("day_rollups"))?;
+        let metadata = opener.create_database::<Bytes, Bytes>(wtxn, Some("metadata"))?;
+        let flags = opener.create_database::<Bytes, Bytes>(wtxn, Some("addr_flags"))?;
+        Ok::<_, heed::Error>(CommitOrAbort::<_, ()>::Commit((rollups, metadata, flags)))
+    })
+    .unwrap()
+    .unwrap_commit()
+}
+
+#[test]
+fn an_index_with_day_rollups_but_no_miner_tags_is_refused_and_left_as_it_is() {
+    let blocks = chain(300);
+    let dir = tempfile::tempdir().unwrap();
+    sync(dir.path(), &blocks, usize::MAX);
+    {
+        let (main, _utxo) = open(dir.path());
+        let (_, _, flags) = derived_tables(&main);
+        let mut wtxn = main.write_txn().unwrap();
+        flags.clear(&mut wtxn).unwrap();
+        wtxn.commit().unwrap();
+    }
+    let before = all_rows(dir.path());
+
+    let (main, utxo) = open(dir.path());
+    assert!(matches!(
+        Syncer::open(&main, &utxo, Memory::default()),
+        Err(ResumeError::NoMinerTags)
+    ));
+    drop((main, utxo));
+    assert_eq!(all_rows(dir.path()), before);
 }
 
 #[test]
@@ -802,6 +840,8 @@ fn a_repeated_coinbase_is_no_input_in_the_day_rollups() {
         .sum();
     let first_day_blocks = (0..240).filter(|&h| time(h) / 86_400 == first_day).count();
     assert_eq!(miner_outputs as usize, first_day_blocks);
+    // The repeated coinbase pays the same address: it is tagged once.
+    assert_ne!(table(&main, "addr_flags"), []);
 }
 
 /// Each week, month and year must be the sum of its days, for every
