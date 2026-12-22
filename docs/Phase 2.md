@@ -64,7 +64,9 @@ target:
 - A third of the rest goes to the address cache. The rest is left to the
   system, which caches the database files in it, and may give it more or
   less. A hash map has a power of two of slots, so the cache takes the
-  largest size that fits: at 42 GB it takes about 9.9 GB.
+  largest size that fits: for example, at a target of 42 GB it takes about
+  9.9 GB. 42 is only an example value for the command, not a limit of the
+  program: the target is whatever is entered.
 - A target under 10 GB (`MIN_GB`) is refused, since the cache would be
   smaller than without a target. So is one over the machine's memory,
   read from `/proc/meminfo`. The messages are `<n> GB of memory is too

@@ -170,6 +170,10 @@ document in the same change.
     `index_chain` prints (`crates/ingest/examples/index_chain.rs`).
 
   This list is closed. Anything else beyond the issue text needs a decision.
+- The RAM limit is the one entered when the program starts (the memory
+  argument of `index_chain`). No code or doc treats a number such as 42 GB
+  as fixed: it is only an example value. Standing rule from the person,
+  2026-12-22, as the coordinator read it.
 - The person runs every sync. Threads never sync from or benchmark against
   real peers, not even briefly. Tests use the fake peers and the regtest
   fixture. Decided on 2026-12-22.
