@@ -64,9 +64,10 @@ pub const MAX_BLOCK: u64 = 4_000_000;
 /// 4,000,000, and none weighs less than 36.
 const BLOCK_CHANGES: u64 = 4_000_000 / 36;
 
-/// Bytes of a block's hash in the list `ingest` downloads from, which it
-/// holds twice.
-const HASH_BYTES: u64 = 2 * 32;
+/// Bytes `ingest` takes for each header of the chain: its hash in the list it
+/// follows, in the list of blocks it lacks and, with several peers, in the
+/// download's own.
+const HASH_BYTES: u64 = 3 * 32;
 
 /// The least the sync's buffers can be: a largest block in each place. Six
 /// decoded (the next download, a helper's copy of it, the chunk being read,
@@ -138,7 +139,9 @@ impl Queues {
 /// How large everything is now.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Sizes {
-    /// Blocks of the chain the sync follows.
+    /// Block headers on the chain the sync follows, about 930,000 on mainnet
+    /// today. Not the blocks indexed: `ingest` keeps the hash of every
+    /// header, also when the sync stops far below the tip.
     pub chain_blocks: u64,
     /// Unspent coins.
     pub coins: u64,
@@ -300,7 +303,7 @@ mod tests {
     /// About what the chain holds at height 100,000.
     fn normal() -> Sizes {
         Sizes {
-            chain_blocks: 100_000,
+            chain_blocks: 930_000,
             coins: 100_000,
             balances: 60_000,
             coin_changes: 500_000,
@@ -384,7 +387,7 @@ mod tests {
                 assert!(shares.readers <= limit / READERS_PART);
                 assert_eq!(
                     shares.sync,
-                    SYNC_FLOOR + 64 * sizes.chain_blocks + shares.queues.total()
+                    SYNC_FLOOR + HASH_BYTES * sizes.chain_blocks + shares.queues.total()
                 );
                 assert!(shares.queues.total() <= CEILING.total());
             }
@@ -425,7 +428,7 @@ mod tests {
         let least = split(needed, &sizes).unwrap();
         assert_eq!(
             (least.sync, least.queues),
-            (SYNC_FLOOR + 6_400_000, Queues::default())
+            (SYNC_FLOOR + HASH_BYTES * sizes.chain_blocks, Queues::default())
         );
         assert_eq!(SYNC_FLOOR, 112_000_000);
 
