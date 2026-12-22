@@ -248,6 +248,43 @@ schema. In v4 its records keep the value with each spent coin, next to its
 address id, so that a rollback can give the coin back. They still hold no
 txids beyond what the coin map keys need.
 
+## Rollup buckets (issue #20)
+
+The rollups of milestone M3 (#23 and the ones after it) add up activity per
+bucket. The base bucket is one day. The person chose it in the plan for M3
+("issue 20: day is the choice"). The rest of this section (UTC, the rule for
+the day, the u32 width, the key order) was recommended in the plan for #20
+and accepted on 2026-12-22. The person has not confirmed it word by word.
+
+Why one day and not one block: `threads` and `links` already hold the detail
+of every block. `threads` keys carry the height, so the blocks of one
+address are a range scan, and `links` is keyed by height, so everything in a
+block is one scan. A rollup per block would mostly repeat `threads` in time
+order. The tip has about 6,560 days, which suits a time slider. A per-block
+rollup would have almost one row per `threads` row, very roughly 150 GB on
+the full chain, a guess and not a measurement. Zoomed in further than a day,
+the map reads the blocks directly.
+
+- **The day of a block** is `max(day of the previous block, header_time /
+  86400)`, in UTC, with integer division. Block times can go back by up to
+  about two hours, so a block never lands on an earlier day than the block
+  before it, and days never go back. The first block is on the day of its
+  own time.
+- **The day number** is a u32 counting days from 1970-01-01 UTC, big-endian
+  like every other number in this schema.
+- **Nothing new is stored for it.** The day of a block is derived from the
+  `blocks` table alone, by one pass over its rows in height order. A
+  rollback or a crash needs nothing special: the day of a removed block goes
+  away with it, and the days of the blocks that remain are the same as
+  before.
+- **Rollup keys** start with the day, then the id: `(day, id)`, both
+  big-endian, so a window of time is one range scan.
+- **The rollups stay activity counts.** They hold no amounts, even though the
+  index stores them from v4. This is the rule of #23 and #25.
+
+This changes nothing in the tables above, so the version stays 4. It needs
+no new sync.
+
 ## Changes since the freeze
 
 - 2026-12-21: the sync state stores the height of its last applied block,
@@ -265,6 +302,8 @@ txids beyond what the coin map keys need.
   an amount, `threads` rows gain the balance after the transaction, and the
   coin map gains the coin's value. A v3 index is refused, not migrated.
   Approved, built on branch `m3` and reviewed.
+- 2026-12-22: issue #20 is decided, the base bucket of the rollups is one
+  day. See "Rollup buckets". No table changes, so the version stays 4.
 
 ## Scope
 
