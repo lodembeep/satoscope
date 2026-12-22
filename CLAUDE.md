@@ -10,10 +10,14 @@ Settled decisions. Do not reopen them, ask about them, or plan around them.
 - **`OP_RETURN` is never indexed.** An output whose script starts with
   `OP_RETURN` is not an address: no `addr_id`, no row in any table, no UTXO
   entry, not listed among a transaction's outputs.
-- **No amounts and no balances are stored.** Not in the index, not in the
-  sync UTXO map, not in rollups, not in undo records. If a feature needs an
-  amount, it reads the block on demand and keeps only its result.
-  A balance index may come later as an optional toggle. Do not prepare for it.
+- **Amounts and balances are stored (schema v4).** Decided on 2026-12-22:
+  the person lifted the old rule that none were stored. `links` keeps the
+  amount of each address per transaction, `threads` the balance after it,
+  the sync UTXO map the value of each coin, and undo records the value of
+  each spent coin. There is no separate balance table. Fees and the amounts
+  of `OP_RETURN` outputs are not stored. The detail is in
+  `docs/database-schema.md`. Schema v4 is approved and being built on
+  branch `m3`, and a v3 index is refused, not migrated.
 - **No full node.** Satoscope never requires or suggests running a Bitcoin
   node. It syncs from public peers via the chainparams DNS seeds, and
   `seeds` is the only sync path. A single peer address exists only as a
@@ -30,7 +34,8 @@ Read these before planning. When two disagree, the higher one wins:
 
 1. What the user says now.
 2. This file.
-3. `docs/database-schema.md` (schema v3).
+3. `docs/database-schema.md` (schema v4, approved and being built on `m3`;
+   the code on `phase-1` and `main` still writes v3).
 4. The GitHub issue being worked on.
 5. `docs/Phase *.md` (what is built today).
 6. `docs/guides/*.md` (how-to notes only, never a source of decisions).
@@ -41,18 +46,23 @@ document in the same change.
 ## Where things stand
 
 - The index is on schema v3 (#58), and syncing resumes after a crash (#13).
+  Schema v4, which stores amounts and balances, was approved on 2026-12-22
+  and is being built on `m3`: the docs come first, then the code. Until it
+  lands, the code and `docs/Phase *.md` are v3.
 - Parsing is parallel (#14) and the tip is followed (#16). The first 10,000
   mainnet blocks were indexed and checked against the real chain. Next is the
   sync to height 100,000 (#17). Decided on 2026-12-22: 100,000 blocks are
   enough, so a full mainnet sync is no longer the goal.
 - Reorg rollback (#15) is built, and its test (#19) with it, including a
   reorg on the regtest fixture. A peer whose chain has more work makes the
-  follower roll back up to 100 blocks (undo records, no amounts) and index the
+  follower roll back up to 100 blocks (undo records) and index the
   new branch. A peer with less work is skipped at any depth. Only a deeper
   fork with more work stops the follower. Blocks indexed before the
   undo records existed cannot be rolled back.
 - Build order: sync to height 100,000 first, fast and solid, with minimal
   data. Range and fast scan modes and other toggles come after.
+  Approved on 2026-12-22 and added to this scope: schema v4 (amounts and
+  balances), built on `m3` after the docs.
 
 ## Working here
 

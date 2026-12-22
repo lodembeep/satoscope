@@ -1,15 +1,25 @@
 # Satoscope Database Schema
 
-Version: 3
-Status: Frozen
+Version: 4
+Status: Approved by the person on 2026-12-22, being built on branch `m3`.
+Details may change until the build is reviewed. Frozen once it is built.
+
+Schema v3 is what the code writes today, and what `docs/Phase *.md`
+describe. v4 adds amounts and balances. A v3 index or UTXO map is not
+migrated: it is refused (see "Layout version").
 
 ## What is stored
 
-The index holds the map and nothing else: which addresses exist, when each
-first appeared, and which addresses each transaction links. It stores no
-txids, amounts, scripts or coin-level data. Transaction details are fetched
-from a peer on demand, by the block at the transaction's height and the
+The index holds the map: which addresses exist, when each first appeared,
+which addresses each transaction links, how much each address sent and
+received in it, and each address's balance after it. It stores no txids,
+scripts or coin-level data. Other transaction details are fetched from a
+peer on demand, by the block at the transaction's height and the
 transaction at its index.
+
+Not stored: fees (a fee is the inputs minus the outputs of a transaction,
+and the sum per address makes it derivable), and the amounts of `OP_RETURN`
+outputs, which are not indexed at all.
 
 ## General rules
 
@@ -36,6 +46,8 @@ No byte reversal is performed during storage.
 | Height | u32 BE |
 | TxIndex | u32 BE |
 | AddrId | u32 BE |
+| Amount | u64 BE, in satoshis |
+| Balance | u64 BE, in satoshis |
 
 ## Addresses
 
@@ -88,25 +100,33 @@ Value size: 4 bytes.
 
 ### links
 
-One row per transaction: the addresses on each side of it.
+One row per transaction: the addresses on each side of it, with their
+amounts.
 
 | Field | Size |
 |---|---:|
 | Key: height | 4 B |
 | Key: tx_index | 4 B |
 | Value: input count (u32 BE) | 4 B |
-| Value: input addr_ids | 4 B each |
-| Value: output addr_ids | 4 B each |
+| Value: input entries (addr_id, amount) | 12 B each |
+| Value: output entries (addr_id, amount) | 12 B each |
 
 Key size: 8 bytes.
-Value size: 4 + 4 * inputs + 4 * outputs bytes.
+Value size: 4 + 12 * inputs + 12 * outputs bytes, where inputs and outputs
+are the numbers of entries.
 
-- Input addr_ids are the addresses of the coins spent by the inputs.
+- Input addr_ids are the addresses of the coins spent by the inputs. The
+  amount of an entry is the sum of the values of the coins that address
+  spent in this transaction.
 - Output addr_ids are the addresses of the outputs, `OP_RETURN` excluded.
+  The amount of an entry is the sum of the outputs that pay that address in
+  this transaction.
 - Each side lists each address once, in order of first appearance (vin
-  order for inputs, vout order for outputs).
-- The output count is implied by the value size.
-- A coinbase transaction has an input count of 0.
+  order for inputs, vout order for outputs), with its amounts summed.
+- The output entry count is implied by the value size.
+- A coinbase transaction has an input count of 0, except one that repeats
+  an earlier coinbase: the coin it replaces is listed as its input (see
+  "Sync state").
 - A transaction whose outputs are all `OP_RETURN` still has a row, with no
   outputs.
 
@@ -120,33 +140,52 @@ side is read from the `links` row.
 | Key: addr_id | 4 B |
 | Key: height | 4 B |
 | Key: tx_index | 4 B |
-| Value | Empty |
+| Value: the address's balance after this transaction | 8 B |
 
 Key size: 12 bytes.
+Value size: 8 bytes.
 
 All rows of an address are contiguous and in chain order, so an address's
-whole thread is one range scan.
+whole thread is one range scan, and its balance at any point of it is the
+value of the row at that point.
+
+- The balance after a transaction is the balance after the address's
+  previous row, plus the amount it received in this transaction, minus the
+  amount it sent. An address on both sides gets the net. Its first row
+  starts from 0.
+- There is no separate balance table: the last row of an address is its
+  current balance.
+- The two coinbase transactions that repeat an earlier one (see "Sync
+  state") subtract their lost coin, so a balance is what can still be spent.
+  The genesis coin is counted in the balance of the genesis address, though
+  it cannot be spent.
 
 ## Write order
 
 - `blocks` and `links` are written in key order (append).
 - `threads` rows are sorted by key within each commit batch before writing,
-  so pages fill instead of splitting half empty.
+  so pages fill instead of splitting half empty. Balances are worked out
+  in chain order first, since each one depends on the address's previous
+  row.
 
 ## Storage estimate
 
 Mainnet at the end of 2026: about 1.45B transactions, 1.56B addresses,
 952k blocks. Estimate, assuming about 4 distinct addresses per transaction.
+The v3 figures were 166 GB in all (links 40 GB, threads 70 GB). The v4
+figures below are scaled from them for the bigger rows (12 B instead of 4 B
+per `links` entry, 20 B instead of 12 B per `threads` row). They are not
+measured.
 
 | Database | Raw |
 |---|---:|
 | blocks | 0.04 GB |
 | addr_dict | 56 GB |
-| links | 40 GB |
-| threads | 70 GB |
-| Total | about 166 GB |
+| links | about 108 GB |
+| threads | about 117 GB |
+| Total | about 281 GB |
 
-Expect 150 to 200 GB on disk with LMDB overhead. Measure on a real sync
+Expect more than that on disk with LMDB overhead. Measure on a real sync
 before shrinking anything.
 
 ## Sync state (not part of the index)
@@ -159,11 +198,26 @@ a separate LMDB environment maps each unspent coin to its address:
 | Key: txid | 32 B |
 | Key: vout (u32 BE) | 4 B |
 | Value: addr_id | 4 B |
+| Value: amount of the coin, in satoshis (u64 BE) | 8 B |
+
+Value size: 12 bytes.
 
 - An entry is deleted when its coin is spent.
 - `OP_RETURN` outputs are never inserted.
-- For the two duplicated coinbase txids (heights 91722/91880 and
-  91812/91842), the later one overwrites, as in Bitcoin Core.
+- A coinbase can repeat the txid of an earlier one (two cases, heights
+  91722/91880 and 91812/91842). It is recognised because its coin already
+  exists in the map, not by its height. As in Bitcoin Core, the later one
+  overwrites. The transaction is the same, so the overwritten coin has the
+  same address and amount as the new one, and it can never be spent: its
+  50 BTC is lost. The map and the undo records are unchanged by this. The
+  lost amount is subtracted from the balance, and it is listed as an input
+  of the repeating transaction in `links`, with its address and amount. So
+  the balance after that coinbase is unchanged by the block. This is the
+  case at blocks 91,842 and 91,880.
+- The genesis coin is in this map, since the genesis block is indexed like
+  any other. Bitcoin Core's own coin set does not have it, because it can
+  never be spent. It is the one known difference between this map and
+  Bitcoin's.
 
 The same environment also stores the height of the last block applied to it,
 so that a crash between the two environments' commits can be repaired.
@@ -175,8 +229,22 @@ the last `blocks` row. On start the two are compared:
   only. The index is not touched.
 - **Higher:** no crash can cause this, so it is an error.
 
-About 164M entries at the end of 2026 (peak 188M in late 2024), 12 to 16 GB
-on disk.
+About 164M entries at the end of 2026 (peak 188M in late 2024). In v3 the
+map took 12 to 16 GB on disk. With 8 B more per entry, scaled and not
+measured, about 14 to 19 GB.
+
+## Layout version
+
+The layout version of both environments is 4. An index or a UTXO map at
+version 3 is refused with a message that says so, and left untouched: there
+is no migration. A sync from block 0 is needed, in new directories.
+
+## Undo records
+
+The `undo` database (see `docs/Phase 2.md`, section 6) is not part of this
+schema. In v4 its records keep the value with each spent coin, next to its
+address id, so that a rollback can give the coin back. They still hold no
+txids beyond what the coin map keys need.
 
 ## Changes since the freeze
 
@@ -189,6 +257,12 @@ on disk.
   tables are unchanged, so the version stays 3. The undo records it needs
   live in their own `undo` database in the same environment. They are not
   part of this schema and are described in `docs/Phase 2.md`, section 6.
+
+- 2026-12-22: schema v4. The person approved storing amounts and balances,
+  lifting the rule that nothing of the kind is stored. `links` entries gain
+  an amount, `threads` rows gain the balance after the transaction, and the
+  coin map gains the coin's value. A v3 index is refused, not migrated.
+  Approved and being built on branch `m3`.
 
 ## Scope
 

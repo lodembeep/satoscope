@@ -1,6 +1,6 @@
 # M4 Queries live (phase 3)
 
-> How-to notes, not decisions. `CLAUDE.md`, `docs/database-schema.md` and the GitHub issues win over this file. `OP_RETURN` is never indexed, and no amounts or balances are ever stored.
+> How-to notes, not decisions. `CLAUDE.md`, `docs/database-schema.md` and the GitHub issues win over this file. `OP_RETURN` is never indexed. Amounts and balances are stored from schema v4 on (approved on 2026-12-22, being built), see `CLAUDE.md`.
 
 Goal of the milestone: ask about any address and get its life and its family tree, fast enough to feel instant.
 
@@ -76,7 +76,7 @@ pub fn lifeline<'t>(
 
 - **Fan-out cap:** at most N neighbours per tx or address.
 - **Total cap:** at most M nodes for the whole walk.
-- **Dust floor:** ignore flows below X sats. The index has no amounts, so this reads them on demand through #34. Apply it last, on what survived the caps, or you'll fetch thousands of blocks.
+- **Dust floor:** ignore flows below X sats. The index has no amounts, so this reads them on demand through #34. Apply it last, on what survived the caps, or you'll fetch thousands of blocks. (Schema v3 wording. From v4 the index stores amounts, see `CLAUDE.md`. This note has not been redone for it.)
 
 **Steps**
 
@@ -94,7 +94,7 @@ pub fn lifeline<'t>(
 
 ## #34 Values on demand with LRU
 
-**Why.** The index stores no amounts. When you need one, fetch the block from a public peer and read it there.
+**Why.** The index stores no amounts. When you need one, fetch the block from a public peer and read it there. (Schema v3 wording. From v4 the index stores amounts, see `CLAUDE.md`. This note has not been redone for it.)
 
 **Steps**
 

@@ -12,7 +12,9 @@ Two rules apply everywhere:
 
 - `OP_RETURN` outputs are not addresses. They get no `addr_id` and appear
   in no table.
-- No amounts or balances are stored, in the index or in the UTXO map.
+- No amounts or balances are stored yet, in the index or in the UTXO map:
+  this is schema v3, which the code writes today. Schema v4 stores them
+  (approved on 2026-12-22, being built), see `docs/database-schema.md`.
 
 ## 2. The UTXO map
 
