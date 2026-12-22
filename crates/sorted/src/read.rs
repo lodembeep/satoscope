@@ -44,6 +44,14 @@ impl<T: Table> Run<T> {
         Ok(Some((file, file.block_of(key)?)))
     }
 
+    /// Whether the run can have a row from `from` to `to`. It reads nothing.
+    fn reaches(&self, from: &T::Key, to: &T::Key) -> bool {
+        let after = self.files.partition_point(|file| file.first_key() <= *to);
+        after
+            .checked_sub(1)
+            .is_some_and(|file| self.files[file].last >= *from)
+    }
+
     /// The row with the largest key at or before `key`.
     fn at_or_before(&self, key: &T::Key) -> Result<Option<Row<T>>, Error> {
         let Some((file, block)) = self.block_at_or_before(key)? else {
@@ -192,12 +200,7 @@ impl Snapshot<History> {
     /// Returns an error if a file cannot be read or is damaged, here or
     /// while iterating.
     pub fn history(&self, addr_id: AddrId) -> Result<Scan<'_, History>, Error> {
-        let first = ThreadsKey {
-            addr_id,
-            height: Height(0),
-            tx_index: TxIndex(0),
-        };
-        self.range(first, last_key_of(addr_id))
+        self.range(first_key_of(addr_id), last_key_of(addr_id))
     }
 
     /// The last row of an address, which holds its balance.
@@ -206,12 +209,15 @@ impl Snapshot<History> {
     ///
     /// Returns an error if a file cannot be read or is damaged.
     pub fn last(&self, addr_id: AddrId) -> Result<Option<(ThreadsKey, ThreadsValue)>, Error> {
-        let key = last_key_of(addr_id);
+        let (first, key) = (first_key_of(addr_id), last_key_of(addr_id));
         let mut best: Option<(ThreadsKey, ThreadsValue)> = None;
         // Oldest first: of a key stored twice, the newer row wins, as in
         // every other read.
         for run in self.runs(&key) {
-            if let Some(row) = run.at_or_before(&key)?
+            // So that an address with no row, such as a new one, costs no
+            // read of a run that cannot have it.
+            if run.reaches(&first, &key)
+                && let Some(row) = run.at_or_before(&key)?
                 && row.0.addr_id == addr_id
                 && best.is_none_or(|(best, _)| row.0 >= best)
             {
@@ -219,6 +225,14 @@ impl Snapshot<History> {
             }
         }
         Ok(best)
+    }
+}
+
+fn first_key_of(addr_id: AddrId) -> ThreadsKey {
+    ThreadsKey {
+        addr_id,
+        height: Height(0),
+        tx_index: TxIndex(0),
     }
 }
 
