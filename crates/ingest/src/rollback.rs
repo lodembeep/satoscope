@@ -2,8 +2,9 @@
 //!
 //! Each of the last [`UNDO_BLOCKS`] blocks has an undo record next to the
 //! index, written in the same transaction as its index rows. It names the
-//! coins the block created and spent, and the addresses it saw first. A
-//! rollback undoes the blocks from the last one down:
+//! coins the block created and spent, the spent ones with their address and
+//! value, and the addresses it saw first. A rollback undoes the blocks from
+//! the last one down:
 //!
 //! 1. The UTXO map gets back the coins the blocks spent and loses the ones
 //!    they created. In the same transaction it lowers its height and marks
@@ -18,6 +19,10 @@
 //!
 //! The ids of the removed addresses are handed out again by the next
 //! blocks, so ids keep following chain order.
+//!
+//! Balances need nothing more: the balance of an address is its last
+//! `threads` row, so once the rows of the removed blocks are gone, every
+//! balance is the one it had at the new tip.
 
 use std::collections::BTreeSet;
 
@@ -177,8 +182,8 @@ pub fn start(env: &Env, utxo_env: &Env, to: Height) -> Result<(), RollbackError>
         {
             // Spent first: a coin created and spent within the blocks rolled
             // back comes back, then goes away with the block that made it.
-            for (key, addr_id) in &record.spent {
-                utxo.put(&mut wtxn, key, addr_id)?;
+            for (key, coin) in &record.spent {
+                utxo.put(&mut wtxn, key, coin)?;
             }
             for key in &record.created {
                 utxo.remove(&mut wtxn, key)?;
@@ -227,8 +232,13 @@ pub fn finish(env: &Env, utxo_env: &Env) -> Result<(), RollbackError> {
             .ok_or(RollbackError::TooDeep { height: height.0 })?;
 
         for (key, value) in links.block(&wtxn, height)? {
-            let addr_ids: BTreeSet<_> = value.inputs.iter().chain(&value.outputs).collect();
-            for &addr_id in addr_ids {
+            let addr_ids: BTreeSet<_> = value
+                .inputs
+                .iter()
+                .chain(&value.outputs)
+                .map(|entry| entry.addr_id)
+                .collect();
+            for addr_id in addr_ids {
                 threads.remove(
                     &mut wtxn,
                     &ThreadsKey {

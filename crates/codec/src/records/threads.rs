@@ -1,7 +1,7 @@
-//! Thread database key definition.
+//! Thread database key and value definitions.
 //!
 //! One row per address per transaction it appears in, on either side. The
-//! value is empty.
+//! value is the address's balance after that transaction.
 
 use crate::error::CodecError;
 use crate::primitives::{AddrId, Height, TxIndex};
@@ -47,6 +47,34 @@ impl Decode for ThreadsKey {
             addr_id: AddrId::decode(&bytes[..4])?,
             height: Height::decode(&bytes[4..8])?,
             tx_index: TxIndex::decode(&bytes[8..])?,
+        })
+    }
+}
+
+/// The balance of an address after a transaction, in satoshis.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ThreadsValue {
+    /// Balance after the transaction, in satoshis.
+    pub balance: u64,
+}
+
+impl Encode for ThreadsValue {
+    type Bytes = [u8; 8];
+
+    fn encode(&self) -> Self::Bytes {
+        self.balance.to_be_bytes()
+    }
+}
+
+impl Decode for ThreadsValue {
+    fn decode(bytes: &[u8]) -> Result<Self, CodecError> {
+        let bytes: [u8; 8] = bytes.try_into().map_err(|_| CodecError::InvalidLength {
+            expected: 8,
+            actual: bytes.len(),
+        })?;
+
+        Ok(Self {
+            balance: u64::from_be_bytes(bytes),
         })
     }
 }

@@ -8,7 +8,7 @@
 use heed::{EnvFlags, EnvOpenOptions};
 use std::path::Path;
 
-pub const LAYOUT_VERSION: u32 = 3;
+pub const LAYOUT_VERSION: u32 = 4;
 const METADATA_DB: &str = "metadata";
 const LAYOUT_VERSION_KEY: &[u8] = b"layout_version";
 
@@ -36,7 +36,9 @@ impl std::fmt::Display for IndexError {
             Self::LayoutVersionMismatch { expected, actual } => {
                 write!(
                     f,
-                    "database layout version mismatch: expected {expected}, found {actual}; rebuild required"
+                    "this database has layout version {actual}, but this satoscope needs \
+                     layout {expected}; it was left unchanged. There is no migration: sync \
+                     again from block 0, with new index and UTXO map directories"
                 )
             }
             Self::Lmdb(error) => write!(f, "LMDB error: {error}"),

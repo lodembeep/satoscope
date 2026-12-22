@@ -26,6 +26,14 @@ pub fn op_return() -> ScriptBuf {
 }
 
 pub fn tx(inputs: &[OutPoint], outputs: Vec<ScriptBuf>) -> Transaction {
+    tx_paying(
+        inputs,
+        outputs.into_iter().map(|script| (script, 1)).collect(),
+    )
+}
+
+/// A transaction whose outputs pay the given satoshis.
+pub fn tx_paying(inputs: &[OutPoint], outputs: Vec<(ScriptBuf, u64)>) -> Transaction {
     Transaction {
         version: TxVersion::TWO,
         lock_time: LockTime::ZERO,
@@ -40,8 +48,8 @@ pub fn tx(inputs: &[OutPoint], outputs: Vec<ScriptBuf>) -> Transaction {
             .collect(),
         output: outputs
             .into_iter()
-            .map(|script_pubkey| TxOut {
-                value: Amount::from_sat(1),
+            .map(|(script_pubkey, sats)| TxOut {
+                value: Amount::from_sat(sats),
                 script_pubkey,
             })
             .collect(),
@@ -78,4 +86,35 @@ pub fn block(txdata: Vec<Transaction>) -> Block {
 
 pub fn outpoint(tx: &Transaction, vout: u32) -> OutPoint {
     OutPoint::new(tx.compute_txid(), vout)
+}
+
+/// The sum of the unspent coins, and the sum of the last balance of every
+/// address. They must always be equal.
+pub fn coins_and_balances(main: &heed::Env, utxo: &heed::Env) -> (u64, u64) {
+    let rtxn = utxo.read_txn().unwrap();
+    let coins = index::utxo::UtxoDb::open(utxo)
+        .unwrap()
+        .coins(&rtxn)
+        .unwrap()
+        .map(|coin| coin.unwrap().1.amount)
+        .sum();
+
+    let rtxn = main.read_txn().unwrap();
+    let mut last = std::collections::BTreeMap::new();
+    for row in index::threads::ThreadsDb::open(main)
+        .unwrap()
+        .entries(&rtxn)
+        .unwrap()
+    {
+        let (key, value) = row.unwrap();
+        last.insert(key.addr_id, value.balance);
+    }
+
+    (coins, last.values().sum())
+}
+
+/// Panics unless the unspent coins add up to all the balances.
+pub fn assert_coins_equal_balances(main: &heed::Env, utxo: &heed::Env) {
+    let (coins, balances) = coins_and_balances(main, utxo);
+    assert_eq!(coins, balances, "unspent coins against balances");
 }

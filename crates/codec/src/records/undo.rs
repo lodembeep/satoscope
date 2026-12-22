@@ -1,10 +1,9 @@
 //! Undo record of a block: what rolling it back needs and the index lacks.
 //!
-//! Kept next to the index for the last few blocks only. It holds no amounts.
+//! Kept next to the index for the last few blocks only.
 
 use crate::error::CodecError;
-use crate::primitives::AddrId;
-use crate::records::utxo::UtxoKey;
+use crate::records::utxo::{UtxoKey, UtxoValue};
 use crate::traits::{Decode, Encode};
 
 /// What a block changed, beyond its index rows.
@@ -17,8 +16,8 @@ pub struct UndoValue {
     /// The coins the block created.
     pub created: Vec<UtxoKey>,
 
-    /// The coins the block spent, with their addresses.
-    pub spent: Vec<(UtxoKey, AddrId)>,
+    /// The coins the block spent, with their addresses and values.
+    pub spent: Vec<(UtxoKey, UtxoValue)>,
 
     /// The `addr_dict` keys of the addresses first seen in the block, in
     /// `addr_id` order.
@@ -30,7 +29,7 @@ impl Encode for UndoValue {
 
     fn encode(&self) -> Self::Bytes {
         let mut bytes = Vec::with_capacity(
-            12 + 36 * self.created.len() + 40 * self.spent.len() + 32 * self.new_addresses.len(),
+            12 + 36 * self.created.len() + 48 * self.spent.len() + 32 * self.new_addresses.len(),
         );
 
         bytes.extend(self.bits.to_be_bytes());
@@ -39,9 +38,9 @@ impl Encode for UndoValue {
             bytes.extend(key.encode());
         }
         bytes.extend(count(self.spent.len()));
-        for (key, addr_id) in &self.spent {
+        for (key, coin) in &self.spent {
             bytes.extend(key.encode());
-            bytes.extend(addr_id.encode());
+            bytes.extend(coin.encode());
         }
         for script_hash in &self.new_addresses {
             bytes.extend(script_hash);
@@ -63,7 +62,7 @@ impl Decode for UndoValue {
             .map(|_| {
                 Ok((
                     UtxoKey::decode(&reader.take::<36>()?)?,
-                    AddrId::decode(&reader.take::<4>()?)?,
+                    UtxoValue::decode(&reader.take::<12>()?)?,
                 ))
             })
             .collect::<Result<_, CodecError>>()?;
@@ -110,6 +109,7 @@ impl Reader<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::primitives::AddrId;
 
     #[test]
     fn round_trip() {
@@ -120,7 +120,13 @@ mod tests {
         let undo = UndoValue {
             bits: 0x1d00_ffff,
             created: vec![key(1), key(2)],
-            spent: vec![(key(3), AddrId(7))],
+            spent: vec![(
+                key(3),
+                UtxoValue {
+                    addr_id: AddrId(7),
+                    amount: 5_000_000_000,
+                },
+            )],
             new_addresses: vec![[9; 32], [8; 32]],
         };
 

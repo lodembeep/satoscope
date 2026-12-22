@@ -6,13 +6,15 @@ pub mod blocks;
 /// Address dictionary database records.
 pub mod addr_dict;
 
-/// Link database records: the addresses on each side of a transaction.
+/// Link database records: the addresses on each side of a transaction,
+/// with their amounts.
 pub mod links;
 
-/// Thread database records: the transactions an address appears in.
+/// Thread database records: the transactions an address appears in, and
+/// its balance after each.
 pub mod threads;
 
-/// UTXO map records: outpoint to `addr_id`.
+/// UTXO map records: outpoint to `addr_id` and amount.
 pub mod utxo;
 
 /// Undo records: what rolling a block back needs.

@@ -2,9 +2,9 @@ use codec::primitives::{AddrId, Height, TxIndex};
 use codec::records::{
     addr_dict::{AddrDictKey, AddrDictValue},
     blocks::{BlockKey, BlockValue},
-    links::{LinksKey, LinksValue},
-    threads::ThreadsKey,
-    utxo::UtxoKey,
+    links::{LinksEntry, LinksKey, LinksValue},
+    threads::{ThreadsKey, ThreadsValue},
+    utxo::{UtxoKey, UtxoValue},
 };
 use codec::traits::{Decode, Encode};
 use proptest::prelude::*;
@@ -52,14 +52,19 @@ fn links_roundtrip() {
         tx_index: TxIndex(5),
     };
 
+    let entry = |addr_id, amount| LinksEntry {
+        addr_id: AddrId(addr_id),
+        amount,
+    };
+
     let value = LinksValue {
-        inputs: vec![AddrId(42), AddrId(7)],
-        outputs: vec![AddrId(1), AddrId(42), AddrId(3)],
+        inputs: vec![entry(42, 1), entry(7, u64::MAX)],
+        outputs: vec![entry(1, 0), entry(42, 5_000_000_000), entry(3, 2)],
     };
 
     let coinbase = LinksValue {
         inputs: vec![],
-        outputs: vec![AddrId(1)],
+        outputs: vec![entry(1, 5_000_000_000)],
     };
 
     let empty = LinksValue {
@@ -70,7 +75,7 @@ fn links_roundtrip() {
     assert_eq!(LinksKey::decode(&key.encode()).unwrap(), key);
     assert_eq!(key.encode().len(), 8);
 
-    for (value, size) in [(value, 4 + 2 * 4 + 3 * 4), (coinbase, 4 + 4), (empty, 4)] {
+    for (value, size) in [(value, 4 + 2 * 12 + 3 * 12), (coinbase, 4 + 12), (empty, 4)] {
         assert_eq!(LinksValue::decode(&value.encode()).unwrap(), value);
         assert_eq!(value.encode().len(), size);
     }
@@ -86,6 +91,54 @@ fn threads_roundtrip() {
 
     assert_eq!(ThreadsKey::decode(&key.encode()).unwrap(), key);
     assert_eq!(key.encode().len(), 12);
+
+    for balance in [0, 1, 2_100_000_000_000_000, u64::MAX] {
+        let value = ThreadsValue { balance };
+
+        assert_eq!(ThreadsValue::decode(&value.encode()).unwrap(), value);
+        assert_eq!(value.encode(), balance.to_be_bytes());
+    }
+    assert!(ThreadsValue::decode(&[0; 7]).is_err());
+    assert!(ThreadsValue::decode(&[0; 9]).is_err());
+}
+
+#[test]
+fn utxo_value_roundtrip() {
+    let value = UtxoValue {
+        addr_id: AddrId(0x0102_0304),
+        amount: 0x0506_0708_090a_0b0c,
+    };
+
+    assert_eq!(UtxoValue::decode(&value.encode()).unwrap(), value);
+    assert_eq!(value.encode(), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+    assert!(UtxoValue::decode(&[0; 11]).is_err());
+    assert!(UtxoValue::decode(&[0; 13]).is_err());
+}
+
+#[test]
+fn links_entries_are_the_id_then_the_amount() {
+    let value = LinksValue {
+        inputs: vec![LinksEntry {
+            addr_id: AddrId(1),
+            amount: 2,
+        }],
+        outputs: vec![LinksEntry {
+            addr_id: AddrId(3),
+            amount: 4,
+        }],
+    };
+
+    assert_eq!(
+        value.encode(),
+        [
+            [0, 0, 0, 1].as_slice(),
+            &[0, 0, 0, 1],
+            &[0, 0, 0, 0, 0, 0, 0, 2],
+            &[0, 0, 0, 3],
+            &[0, 0, 0, 0, 0, 0, 0, 4]
+        ]
+        .concat()
+    );
 }
 
 #[test]
@@ -109,6 +162,9 @@ fn malformed_links_are_rejected() {
     assert!(LinksValue::decode(&[0xff; 4]).is_err());
     // Partial output.
     assert!(LinksValue::decode(&[0; 4 + 3]).is_err());
+    assert!(LinksValue::decode(&[0; 4 + 11]).is_err());
+    // A v3 row: one input of 4 bytes.
+    assert!(LinksValue::decode(&[0, 0, 0, 1, 0, 0, 0, 9]).is_err());
 }
 
 #[test]
@@ -184,5 +240,20 @@ proptest! {
         };
 
         prop_assert_eq!(key(a).encode().cmp(&key(b).encode()), a.cmp(&b));
+    }
+
+    #[test]
+    fn links_values_roundtrip(
+        inputs in proptest::collection::vec(any::<(u32, u64)>(), 0..8),
+        outputs in proptest::collection::vec(any::<(u32, u64)>(), 0..8),
+    ) {
+        let entries = |side: Vec<(u32, u64)>| {
+            side.into_iter()
+                .map(|(addr_id, amount)| LinksEntry { addr_id: AddrId(addr_id), amount })
+                .collect()
+        };
+        let value = LinksValue { inputs: entries(inputs), outputs: entries(outputs) };
+
+        prop_assert_eq!(LinksValue::decode(&value.encode()).unwrap(), value);
     }
 }

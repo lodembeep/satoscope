@@ -10,7 +10,7 @@ use bitcoin::hashes::Hash;
 use bitcoin::p2p::Magic;
 use bitcoin::{Block, BlockHash};
 use common::node::{Behavior, FakeNode, linked_chain as chain};
-use common::{block, coinbase};
+use common::{assert_coins_equal_balances, block, coinbase, coins_and_balances};
 use heed::types::Bytes;
 use heed::{CommitOrAbort, Env};
 use index::blocks::BlocksDb;
@@ -234,6 +234,7 @@ async fn a_reorg_rolls_back_and_indexes_the_new_branch() {
         .unwrap()
         .unwrap();
     assert_eq!(rows(&running.main, &running.utxo), rows(&main, &utxo));
+    assert_coins_equal_balances(&running.main, &running.utxo);
 
     running.shutdown.send(()).unwrap();
     running.task.await.unwrap().unwrap();
@@ -269,6 +270,7 @@ async fn a_reorg_while_stopped_is_rolled_back_on_restart() {
     let mut running = running.restart(&moved, blocks[0].block_hash()).await;
     running.wait_for(10).await;
     assert_eq!(running.hashes(), hashes(&other));
+    assert_coins_equal_balances(&running.main, &running.utxo);
 
     running.shutdown.send(()).unwrap();
     running.task.await.unwrap().unwrap();
@@ -464,6 +466,27 @@ async fn a_regtest_reorg_is_rolled_back() {
         .unwrap();
     assert_eq!(rows(&running.main, &running.utxo), rows(&main, &utxo));
 
+    // Bitcoin's coin set leaves out the genesis coin, which can never be
+    // spent. The fixture has no `OP_RETURN` with an amount and no script
+    // over 10,000 bytes, which it would also leave out.
+    let (coins, balances) = coins_and_balances(&running.main, &running.utxo);
+    assert_eq!(coins, balances);
+    let info = rpc("gettxoutsetinfo", "");
+    let total = info
+        .split(r#""total_amount":"#)
+        .nth(1)
+        .and_then(|rest| rest.split([',', '}']).next())
+        .expect("a total_amount");
+    assert_eq!(balances, sats(total) + 5_000_000_000, "{info}");
+
     running.shutdown.send(()).unwrap();
     running.task.await.unwrap().unwrap();
+}
+
+/// Satoshis in a decimal amount of bitcoin, as RPC writes them.
+fn sats(btc: &str) -> u64 {
+    let (whole, fraction) = btc.split_once('.').unwrap_or((btc, ""));
+    let fraction = format!("{fraction:0<8}");
+
+    whole.parse::<u64>().unwrap() * 100_000_000 + fraction[..8].parse::<u64>().unwrap()
 }

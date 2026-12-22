@@ -1,6 +1,7 @@
 //! Link database key and value definitions.
 //!
-//! One row per transaction lists the addresses on each of its sides.
+//! One row per transaction lists the addresses on each of its sides, each
+//! with the satoshis it sent or received there.
 
 use crate::error::CodecError;
 use crate::primitives::{AddrId, Height, TxIndex};
@@ -8,6 +9,7 @@ use crate::traits::{Decode, Encode};
 
 const COUNT_SIZE: usize = 4;
 const ADDR_ID_SIZE: usize = 4;
+const ENTRY_SIZE: usize = ADDR_ID_SIZE + 8;
 
 /// Identifies a transaction by its position in the chain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -19,16 +21,28 @@ pub struct LinksKey {
     pub tx_index: TxIndex,
 }
 
-/// Lists the addresses on both sides of a transaction.
+/// An address on one side of a transaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LinksEntry {
+    /// The address.
+    pub addr_id: AddrId,
+
+    /// Sum of the values of its coins on this side, in satoshis.
+    pub amount: u64,
+}
+
+/// Lists the addresses on both sides of a transaction, with their amounts.
 ///
 /// Each side lists an address once, in order of first appearance.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LinksValue {
-    /// Addresses of the spent coins. Empty for a coinbase transaction.
-    pub inputs: Vec<AddrId>,
+    /// Addresses of the spent coins. Empty for a coinbase transaction,
+    /// except one that repeats an earlier coinbase: its input is the coin
+    /// it makes unspendable.
+    pub inputs: Vec<LinksEntry>,
 
     /// Addresses of the outputs, `OP_RETURN` excluded.
-    pub outputs: Vec<AddrId>,
+    pub outputs: Vec<LinksEntry>,
 }
 
 impl Encode for LinksKey {
@@ -66,14 +80,14 @@ impl Encode for LinksValue {
     fn encode(&self) -> Self::Bytes {
         let input_count = u32::try_from(self.inputs.len()).expect("input count fits in u32");
 
-        let mut bytes = Vec::with_capacity(
-            COUNT_SIZE + (self.inputs.len() + self.outputs.len()) * ADDR_ID_SIZE,
-        );
+        let mut bytes =
+            Vec::with_capacity(COUNT_SIZE + (self.inputs.len() + self.outputs.len()) * ENTRY_SIZE);
 
         bytes.extend_from_slice(&input_count.to_be_bytes());
 
-        for addr_id in self.inputs.iter().chain(&self.outputs) {
-            bytes.extend_from_slice(&addr_id.encode());
+        for entry in self.inputs.iter().chain(&self.outputs) {
+            bytes.extend_from_slice(&entry.addr_id.encode());
+            bytes.extend_from_slice(&entry.amount.to_be_bytes());
         }
 
         bytes
@@ -93,30 +107,37 @@ impl Decode for LinksValue {
 
         let inputs_size = usize::try_from(u32::from_be_bytes(*count))
             .unwrap_or(usize::MAX)
-            .saturating_mul(ADDR_ID_SIZE);
+            .saturating_mul(ENTRY_SIZE);
 
         let (inputs, outputs) = rest
             .split_at_checked(inputs_size)
             .ok_or_else(|| invalid_length(inputs_size.saturating_add(COUNT_SIZE)))?;
 
         // The output count is implied by the length, so only whole entries are valid.
-        if !outputs.len().is_multiple_of(ADDR_ID_SIZE) {
-            let whole = outputs.len().next_multiple_of(ADDR_ID_SIZE);
+        if !outputs.len().is_multiple_of(ENTRY_SIZE) {
+            let whole = outputs.len().next_multiple_of(ENTRY_SIZE);
 
             return Err(invalid_length(COUNT_SIZE + inputs_size + whole));
         }
 
-        let addr_ids = |side: &[u8]| {
-            side.as_chunks::<ADDR_ID_SIZE>()
+        let entries = |side: &[u8]| {
+            side.as_chunks::<ENTRY_SIZE>()
                 .0
                 .iter()
-                .map(|chunk| AddrId::decode(chunk))
-                .collect::<Result<_, _>>()
+                .map(|chunk| {
+                    let (addr_id, amount) = chunk.split_at(ADDR_ID_SIZE);
+
+                    Ok(LinksEntry {
+                        addr_id: AddrId::decode(addr_id)?,
+                        amount: u64::from_be_bytes(amount.try_into().expect("8 bytes")),
+                    })
+                })
+                .collect::<Result<_, CodecError>>()
         };
 
         Ok(Self {
-            inputs: addr_ids(inputs)?,
-            outputs: addr_ids(outputs)?,
+            inputs: entries(inputs)?,
+            outputs: entries(outputs)?,
         })
     }
 }

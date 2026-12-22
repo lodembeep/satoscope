@@ -11,7 +11,9 @@ use std::time::Duration;
 
 use bitcoin::{Block, BlockHash};
 use codec::primitives::Height;
-use common::{block, coinbase, op_return, outpoint, script, tx};
+use common::{
+    assert_coins_equal_balances, block, coinbase, op_return, outpoint, script, tx, tx_paying,
+};
 use heed::types::Bytes;
 use heed::{CommitOrAbort, Env};
 use index::blocks::BlocksDb;
@@ -55,12 +57,13 @@ fn fork(prefix: &[Block], len: u32, salt: u32) -> Vec<Block> {
         let mut txs = vec![coinbase(height + salt)];
 
         if let Some(previous) = blocks.last() {
-            let pay = tx(
+            // The amounts differ, so that a balance off by one coin shows.
+            let pay = tx_paying(
                 &[outpoint(&previous.txdata[0], 1)],
                 vec![
-                    script(&height.to_be_bytes()),
-                    op_return(),
-                    script(&[u8::try_from(height % 7).unwrap()]),
+                    (script(&height.to_be_bytes()), u64::from(height) * 3 + 1),
+                    (op_return(), 5),
+                    (script(&[u8::try_from(height % 7).unwrap()]), 1_000),
                 ],
             );
 
@@ -122,11 +125,25 @@ fn sync_until(
     syncer
         .run(&mut source, batch_txs, stop, |height, _| {
             commits.push(height.0);
+            // While blocks are only replayed into the UTXO map after a
+            // crash, the index is ahead of it.
+            if index_tip(&main) == height.0 {
+                assert_coins_equal_balances(&main, &utxo);
+            }
             on_commit(height);
         })
         .unwrap();
 
     commits
+}
+
+fn index_tip(main: &Env) -> u32 {
+    let rtxn = main.read_txn().unwrap();
+    BlocksDb::open(main)
+        .unwrap()
+        .last(&rtxn)
+        .unwrap()
+        .map_or(0, |(key, _)| key.height.0)
 }
 
 type Rows = Vec<(Vec<u8>, Vec<u8>)>;
@@ -428,6 +445,14 @@ fn rows_but_undo(dir: &Path) -> Vec<(&'static str, Rows)> {
 fn roll_back(dir: &Path, to: u32) {
     let (main, utxo) = open(dir);
     rollback::roll_back(&main, &utxo, Height(to)).unwrap();
+    // A UTXO map behind the index after a crash stays behind.
+    let utxo_height = {
+        let rtxn = utxo.read_txn().unwrap();
+        UtxoDb::open(&utxo).unwrap().height(&rtxn).unwrap()
+    };
+    if utxo_height == Some(Height(index_tip(&main))) {
+        assert_coins_equal_balances(&main, &utxo);
+    }
 }
 
 #[test]

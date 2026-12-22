@@ -1,4 +1,5 @@
-//! The UTXO map: outpoint maps to the `addr_id` of its address.
+//! The UTXO map: outpoint maps to the `addr_id` of its address and its
+//! value.
 //!
 //! This lives in its own LMDB environment, separate from the main index
 //! env. It is working state used to resolve an input to the address of the
@@ -8,8 +9,8 @@
 use std::path::Path;
 
 use codec::error::CodecError;
-use codec::primitives::{AddrId, Height};
-use codec::records::utxo::UtxoKey;
+use codec::primitives::Height;
+use codec::records::utxo::{UtxoKey, UtxoValue};
 use codec::traits::{Decode, Encode};
 use heed::types::Bytes;
 use heed::{CommitOrAbort, Database, Env, EnvFlags, EnvOpenOptions, RoTxn, RwTxn};
@@ -177,7 +178,7 @@ impl<'env> UtxoDb<'env> {
         .map_err(IndexError::Lmdb)
     }
 
-    /// Records the address of an unspent coin.
+    /// Records the address and value of an unspent coin.
     ///
     /// # Errors
     ///
@@ -186,21 +187,21 @@ impl<'env> UtxoDb<'env> {
         &self,
         wtxn: &mut RwTxn<'env>,
         key: &UtxoKey,
-        value: &AddrId,
+        value: &UtxoValue,
     ) -> Result<(), IndexError> {
         self.coins
             .put(wtxn, &key.encode(), &value.encode())
             .map_err(IndexError::Lmdb)
     }
 
-    /// Reads the address of an unspent coin, or `None` if the coin is
-    /// unknown.
+    /// Reads the address and value of an unspent coin, or `None` if the
+    /// coin is unknown.
     ///
     /// # Errors
     ///
     /// Returns an error if the LMDB read fails or the stored bytes cannot
     /// be decoded.
-    pub fn get(&self, rtxn: &RoTxn<'env>, key: &UtxoKey) -> Result<Option<AddrId>, IndexError> {
+    pub fn get(&self, rtxn: &RoTxn<'env>, key: &UtxoKey) -> Result<Option<UtxoValue>, IndexError> {
         let Some(bytes) = self
             .coins
             .get(rtxn, &key.encode())
@@ -209,7 +210,32 @@ impl<'env> UtxoDb<'env> {
             return Ok(None);
         };
 
-        AddrId::decode(bytes).map(Some).map_err(IndexError::Codec)
+        UtxoValue::decode(bytes)
+            .map(Some)
+            .map_err(IndexError::Codec)
+    }
+
+    /// Every unspent coin, in key order.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the LMDB read fails. Each item is an error if
+    /// its bytes cannot be read or decoded.
+    pub fn coins<'txn>(
+        &self,
+        rtxn: &'txn RoTxn<'env>,
+    ) -> Result<impl Iterator<Item = Result<(UtxoKey, UtxoValue), IndexError>> + 'txn, IndexError>
+    {
+        let iter = self.coins.iter(rtxn).map_err(IndexError::Lmdb)?;
+
+        Ok(iter.map(|entry| {
+            let (key, value) = entry.map_err(IndexError::Lmdb)?;
+
+            Ok((
+                UtxoKey::decode(key).map_err(IndexError::Codec)?,
+                UtxoValue::decode(value).map_err(IndexError::Codec)?,
+            ))
+        }))
     }
 
     /// Removes an outpoint once its output has been spent.
