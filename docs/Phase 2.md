@@ -460,10 +460,18 @@ again resumes. `crates/index/examples/dump_blocks.rs` and `dump_links.rs`
 print the `blocks` and `links` rows. The commands, and how to run a test
 sync on mainnet, are in `README.md`.
 
-**Commit size.** `index_chain` commits every 200,000 transactions
+**Commit size.** `index_chain` commits every 50,000 transactions
 (`BATCH_TXS` in `crates/ingest/examples/index_chain.rs`), or when it stops.
-A fresh sync that is killed before its first commit, roughly the first
-90,000 to 100,000 blocks, starts over from block 0.
+It was 200,000 before. The 50,000 is a trial, chosen for shorter saves and
+not for speed: indexing stops during a save, so a smaller batch means
+shorter pauses, and a crash loses at most one batch of work instead of a
+bigger one. Smaller batches also mean more writing in total, since fewer
+changes share a database page and fewer coins are created and spent within
+one batch, so the total speed may be lower. Nothing has been measured yet.
+A fresh sync that is killed before its first commit starts over from block
+0. The first 100,000 blocks hold about 216,000 transactions, so the first
+commit comes roughly 20,000 to 25,000 blocks in (an estimate, since later
+blocks have more transactions).
 
 **Arguments of `index_chain`,** in order, each optional: peer address
 (`seeds`) or one address for debugging, window (`16`), main db directory
@@ -630,7 +638,8 @@ On mainnet, the kill test (#18) ran a sync to last height 100000, killed
 several times and restarted each time. It matched an uninterrupted run
 exactly: 100,001 `blocks` rows and 216,577 `links` rows. For that test the
 commit size was lowered to 1,000 transactions, so that a kill could land
-after a commit, and it is 200,000 again.
+after a commit, and it was back to 200,000 afterwards (now 50,000, see
+"Commit size" in section 7).
 
 `crates/ingest/tests/header_sync.rs` also checks that a chain that leaves
 ours is reported as a fork.
