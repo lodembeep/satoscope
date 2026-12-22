@@ -5,9 +5,14 @@
 //! between the two commits, the UTXO map is behind, and the missing blocks
 //! are replayed into it alone.
 //!
-//! Three stages run at once, joined by bounded queues: one thread reads
-//! blocks, one hashes them on every core, and the caller's thread is the
+//! Four stages run at once, joined by bounded queues: one thread reads
+//! blocks, one hashes them on every core, one looks up their addresses and
+//! coins ahead of the writer on every core, and the caller's thread is the
 //! only one that writes, strictly in height order.
+//!
+//! The lookups ahead only bring the pages the writer will need into
+//! memory, so that it waits less for the disk. Their results are thrown
+//! away: the writer looks everything up again, in its own transaction.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -15,9 +20,12 @@ use std::thread;
 use bitcoin::hashes::Hash;
 use bitcoin::{Block, BlockHash};
 use codec::primitives::Height;
+use codec::records::addr_dict::AddrDictKey;
+use codec::records::utxo::UtxoKey;
 use crossbeam_channel::{Receiver, Sender, bounded};
 use heed::Env;
 use index::IndexError;
+use index::addr_dict::AddrDictDb;
 use index::blocks::BlocksDb;
 use index::utxo::UtxoDb;
 use index::utxo_cache::UtxoCache;
@@ -30,6 +38,16 @@ use crate::rollback::{self, RollbackError};
 
 /// Most blocks waiting in each queue. Full blocks take several MB each.
 const QUEUE_BLOCKS: usize = 64;
+
+/// Most blocks whose lookups are done before the writer takes them.
+const LOOKUP_LEAD: usize = 24;
+
+/// Most blocks looked up together.
+const LOOKUP_BATCH: usize = 8;
+
+/// Keys looked up in each read transaction. Kept short, since pages that a
+/// reader still sees cannot be reused, which makes the files grow.
+const LOOKUP_KEYS: usize = 256;
 
 /// Error produced while opening or checking the databases.
 #[derive(Debug, thiserror::Error)]
@@ -75,6 +93,7 @@ pub struct Syncer<'env, 'utxo> {
     env: &'env Env,
     utxo_env: &'utxo Env,
     utxo: UtxoDb<'utxo>,
+    addr_dict: AddrDictDb<'env>,
     indexer: Indexer<'env, 'utxo>,
 
     /// Height and hash of the last block in the index.
@@ -97,6 +116,7 @@ impl<'env, 'utxo> Syncer<'env, 'utxo> {
         rollback::finish(env, utxo_env)?;
         let blocks = BlocksDb::open(env)?;
         let utxo = UtxoDb::open(utxo_env)?;
+        let addr_dict = AddrDictDb::open(env)?;
         let indexer = Indexer::open(env, UtxoCache::new(utxo))?;
 
         let tip = {
@@ -118,6 +138,7 @@ impl<'env, 'utxo> Syncer<'env, 'utxo> {
             env,
             utxo_env,
             utxo,
+            addr_dict,
             indexer,
             tip,
             next_height: utxo_height.map_or(0, |height| height + 1),
@@ -170,12 +191,20 @@ impl<'env, 'utxo> Syncer<'env, 'utxo> {
         thread::scope(|scope| {
             let (block_tx, block_rx) = bounded(QUEUE_BLOCKS);
             let (prepared_tx, prepared_rx) = bounded(QUEUE_BLOCKS);
+            let (looked_up_tx, looked_up_rx) = bounded(LOOKUP_LEAD);
+            let lookups = Lookups {
+                env: self.env,
+                utxo_env: self.utxo_env,
+                addr_dict: self.addr_dict,
+                utxo: self.utxo,
+            };
 
             scope.spawn(move || read_blocks(source, &block_tx));
             scope.spawn(move || prepare_blocks(&block_rx, &prepared_tx));
+            scope.spawn(move || lookups.run(&prepared_rx, &looked_up_tx));
 
-            // Returning drops the receiver, which ends the other two stages.
-            self.write_blocks(prepared_rx, batch_txs, stop, on_commit)
+            // Returning drops the receiver, which ends the other stages.
+            self.write_blocks(looked_up_rx, batch_txs, stop, on_commit)
         })
     }
 
@@ -267,6 +296,68 @@ fn prepare_blocks<E: Send>(
         for block in batch {
             if prepared.send(block).is_err() {
                 return;
+            }
+        }
+    }
+}
+
+/// What the lookups ahead of the writer read.
+struct Lookups<'env, 'utxo> {
+    env: &'env Env,
+    utxo_env: &'utxo Env,
+    addr_dict: AddrDictDb<'env>,
+    utxo: UtxoDb<'utxo>,
+}
+
+impl Lookups<'_, '_> {
+    /// Looks up the scripts and the spent coins of each block on every
+    /// core, then passes the blocks on in the same order.
+    fn run<E: Send>(
+        &self,
+        blocks: &Receiver<Result<PreparedBlock, E>>,
+        looked_up: &Sender<Result<PreparedBlock, E>>,
+    ) {
+        while let Ok(first) = blocks.recv() {
+            let batch: Vec<_> = std::iter::once(first)
+                .chain(blocks.try_iter().take(LOOKUP_BATCH - 1))
+                .collect();
+
+            let txs = batch.iter().flatten().flat_map(|block| &block.txs);
+            let scripts: Vec<AddrDictKey> = txs
+                .clone()
+                .flat_map(|tx| &tx.outputs)
+                .map(|output| AddrDictKey {
+                    script_hash: output.script_hash,
+                })
+                .collect();
+            let coins: Vec<UtxoKey> = txs
+                .flat_map(|tx| &tx.inputs)
+                .map(|outpoint| UtxoKey {
+                    txid: outpoint.txid.to_byte_array(),
+                    vout: outpoint.vout,
+                })
+                .collect();
+
+            // A failed lookup only means the writer reads from the disk.
+            scripts.par_chunks(LOOKUP_KEYS).for_each(|keys| {
+                if let Ok(rtxn) = self.env.read_txn() {
+                    for key in keys {
+                        let _ = self.addr_dict.get(&rtxn, key);
+                    }
+                }
+            });
+            coins.par_chunks(LOOKUP_KEYS).for_each(|keys| {
+                if let Ok(rtxn) = self.utxo_env.read_txn() {
+                    for key in keys {
+                        let _ = self.utxo.get(&rtxn, key);
+                    }
+                }
+            });
+
+            for block in batch {
+                if looked_up.send(block).is_err() {
+                    return;
+                }
             }
         }
     }

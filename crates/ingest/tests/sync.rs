@@ -16,8 +16,10 @@ use heed::types::Bytes;
 use heed::{CommitOrAbort, Env};
 use index::blocks::BlocksDb;
 use index::utxo::UtxoDb;
+use index::utxo_cache::UtxoCache;
 use ingest::block_source::BlockSource;
-use ingest::indexer::IndexerError;
+use ingest::indexer::{Indexer, IndexerError};
+use ingest::prepare::PreparedBlock;
 use ingest::rollback;
 use ingest::sync::{ResumeError, SyncError, Syncer};
 
@@ -176,6 +178,33 @@ fn batch_size_and_restarts_do_not_change_the_rows() {
     assert!(sync(dir.path(), &blocks[..25], 10).len() > 2);
     assert!(sync(dir.path(), &blocks[..25], 10).is_empty(), "up to date");
     sync(dir.path(), &blocks, 1);
+
+    assert_eq!(rows(dir.path()), clean_rows(&blocks));
+}
+
+#[test]
+fn the_lookups_ahead_of_the_writer_change_no_row() {
+    let blocks = chain(40);
+    let dir = tempfile::tempdir().unwrap();
+
+    // The indexer alone, without the syncer's lookups ahead of it.
+    {
+        let (main, utxo_env) = open(dir.path());
+        let utxo = UtxoDb::open(&utxo_env).unwrap();
+        let mut indexer = Indexer::open(&main, UtxoCache::new(utxo)).unwrap();
+        let mut wtxn = main.write_txn().unwrap();
+        let mut utxo_wtxn = utxo_env.write_txn().unwrap();
+        for (height, block) in (0..).zip(&blocks) {
+            let block = PreparedBlock::new(block);
+            indexer
+                .index_block(&block, Height(height), &mut wtxn, &utxo_wtxn)
+                .unwrap();
+        }
+        indexer.flush(&mut wtxn, &mut utxo_wtxn).unwrap();
+        utxo.set_height(&mut utxo_wtxn, Height(39)).unwrap();
+        wtxn.commit().unwrap();
+        utxo_wtxn.commit().unwrap();
+    }
 
     assert_eq!(rows(dir.path()), clean_rows(&blocks));
 }
