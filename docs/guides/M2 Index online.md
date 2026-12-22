@@ -4,7 +4,7 @@
 
 Goal of the milestone: read every block from the network and fill the index tables, in a way that survives a crash and a reorg.
 
-Order: #6 to #10 get blocks in. #11, #12 and #58 turn them into rows. #13 and #14 make it safe and fast. #17 and #18 prove it on mainnet. Reorgs (#15, #19) wait until after the first full sync.
+Order: #6 to #10 get blocks in. #11, #12 and #58 turn them into rows. #13 and #14 make it safe and fast. #17 and #18 prove it on mainnet, up to height 100,000 (a full sync is not the goal). Reorgs (#15, #19) are planned now, no longer after a full sync.
 
 ---
 
@@ -287,7 +287,7 @@ if !batch.is_empty() {
 
 ## #15 Reorg undo records and rollback
 
-Not needed for the first full sync. Do it after #17.
+Planned now. Not built yet. Until it is, do not follow the tip on mainnet.
 
 **Why.** Sometimes the last block or two get replaced. The index must take them back cleanly.
 
@@ -347,15 +347,15 @@ Not needed for the first full sync. Do it after #17.
 
 1. Put the index on an SSD. The peers are the public ones from the DNS seeds.
 2. First run to height 10,000 (the last height argument of `index_chain`, see `README.md`). Extrapolate nothing from it except that it works.
-3. Then the full run. Log per 10,000 blocks: time, blocks/s, cache hit rate, index size.
-4. Check: the last `blocks` height equals the peers' tip, and 20 random txs match an explorer (positions, addresses on each side).
+3. Then the run to height 100,000, which is enough: a full sync is not the goal (decided on 2026-12-22). Log per 10,000 blocks: time, blocks/s, cache hit rate, index size.
+4. Check: the last `blocks` height is 100,000, and 20 random txs match an explorer (positions, addresses on each side).
 
 **Traps**
 
 - Early blocks are nearly empty, so early speed means nothing.
 - Never leave a read txn open during the sync. LMDB can't reuse old pages while one is open and the file balloons.
 
-**Done when** it reaches the tip with the checks green. Post the numbers in the issue.
+**Done when** it reaches height 100,000 with the checks green. Post the numbers in the issue.
 
 ---
 

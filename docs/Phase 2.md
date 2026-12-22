@@ -5,7 +5,7 @@
 Phase 2 turns fetched blocks into the index described in
 `docs/database-schema.md` (schema v3): `blocks`, `addr_dict`, `links` and
 `threads`. It covers issues #11, #12, #13, #14, #16 and #58, and the dev
-tools for the first mainnet sync (#17).
+tools for the mainnet sync (#17).
 
 Two rules apply everywhere:
 
@@ -86,7 +86,7 @@ an error, since no crash can cause it.
 `Syncer::missing` returns the hashes still to fetch. It refuses to resume
 if the last indexed block is not on the peer's chain, with the error
 `indexed block N is not on the peer's chain` (`ResumeError::TipNotOnChain`).
-Rolling back is issue #15, after the first full sync.
+Rolling back is planned in issue #15 and is not built yet.
 
 A stop flag is checked between blocks. Once set, the blocks done so far
 are committed and the sync returns. A source that is waiting for a peer
@@ -124,16 +124,17 @@ rows in `blocks`. A later run with a higher limit, or none, resumes.
   any time moves on to the next peer (see "Several peers").
 - **Reorg:** if the peer's headers do not continue from the last known
   block, following stops with an error and the index is left as it was.
-  Rolling back is issue #15.
+  Rolling back is planned in issue #15 and is not built yet.
 
 ### Reorgs at the tip
 
-Until #15 exists, a reorg of even one block at the tip stops the follower
-for good. The error is `NotOnChain`, it is not a connection error, so it
+Rollback is planned in #15 but not built. Until it is, a reorg of even one
+block at the tip stops the follower for good. The error is `NotOnChain`, it is not a connection error, so it
 is not retried, `follow` returns it, and `index_chain` exits. Nothing
 restarts it, and nothing is rolled back: the index keeps the blocks it has,
-including the ones that left the peer's chain. That is acceptable for the
-first full sync (#17), but it matters before following the tip on mainnet.
+including the ones that left the peer's chain. A run limited to height
+100,000 never meets one, since blocks that old cannot be replaced, but it
+matters before following the tip on mainnet.
 
 ### Peers and verification
 
@@ -394,12 +395,14 @@ explorer's hash that starts with them.
 The two paths printed at the end, `Main env at` and `UTXO env at`, go to
 stdout. That is why a log needs `2>&1 | tee run.log`.
 
-**Test plan for the first mainnet sync (#17).** The syncs are run by hand,
-with `seeds`. First a run limited to height 10000, then `dump_blocks | wc
--l` must print 10001. Running it again with the same directories resumes.
-Peers that are slow, pruned or gone are replaced by the run itself, so a
-different address is not needed. Only after that does the full sync run,
-with no last height.
+**Test plan for the mainnet sync (#17).** The syncs are run by hand, with
+`seeds`. The target is height 100000 (decided on 2026-12-22: 100,000 blocks
+are enough, a full sync is not the goal). First a run limited to height
+10000, then `dump_blocks | wc -l` must print 10001. Running it again with
+the same directories resumes. Peers that are slow, pruned or gone are
+replaced by the run itself, so a different address is not needed. Only
+after that does the run to height 100000 start, and `dump_blocks | wc -l`
+must then print 100001.
 
 ## 8. Testing
 

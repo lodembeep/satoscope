@@ -43,12 +43,14 @@ document in the same change.
 - The index is on schema v3 (#58), and syncing resumes after a crash (#13).
 - Parsing is parallel (#14) and the tip is followed (#16). The first 10,000
   mainnet blocks were indexed and checked against the real chain. Next is the
-  full mainnet sync (#17).
-- Reorg rollback (#15) and its test (#19) come after the first full sync (#17).
-  Until then, a reorg at the tip stops the follower for good (it does not
-  restart), so do not follow the tip on mainnet before #15.
-- Build order: full sync first, fast and solid, with minimal data. Range and
-  fast scan modes and other toggles come after.
+  sync to height 100,000 (#17). Decided on 2026-12-22: 100,000 blocks are
+  enough, so a full mainnet sync is no longer the goal.
+- Reorg rollback (#15) and its test (#19) are planned now, no longer after a
+  full sync. Rollback is not built yet: a reorg at the tip stops the follower
+  for good (it does not restart), so do not follow the tip on mainnet before
+  #15.
+- Build order: sync to height 100,000 first, fast and solid, with minimal
+  data. Range and fast scan modes and other toggles come after.
 
 ## Working here
 
