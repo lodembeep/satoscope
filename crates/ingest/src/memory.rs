@@ -8,6 +8,8 @@
 
 use std::fmt;
 
+use codec::records::edges::MAX_EDGE_PAIRS;
+
 use crate::script_cache::ScriptCache;
 
 /// Memory the sync's own buffers take, in GB: blocks downloaded ahead,
@@ -42,6 +44,22 @@ pub enum MemoryError {
 pub struct Memory {
     /// Scripts in each of the address cache's two generations.
     pub(crate) generation: usize,
+
+    /// The most links one slice of a day's edges holds while it is counted.
+    pub(crate) edge_slice_pairs: usize,
+
+    /// The most links a transaction gets `day_edges` rows for.
+    pub(crate) edge_bound: usize,
+}
+
+/// The share of the memory target that one slice of a day's edges takes.
+const EDGE_SLICE_SHARE: u64 = 50;
+
+/// Bytes a link takes while a slice of edges is counted, in a `BTreeMap`.
+const EDGE_PAIR_BYTES: u64 = 64;
+
+fn edge_slice_pairs(target: u64) -> usize {
+    usize::try_from(target / EDGE_SLICE_SHARE / EDGE_PAIR_BYTES).unwrap_or(usize::MAX)
 }
 
 impl Default for Memory {
@@ -49,6 +67,8 @@ impl Default for Memory {
     fn default() -> Self {
         Self {
             generation: ScriptCache::generation_for(13 * GB / 10),
+            edge_slice_pairs: edge_slice_pairs(MIN_GB * GB),
+            edge_bound: MAX_EDGE_PAIRS,
         }
     }
 }
@@ -76,6 +96,8 @@ impl Memory {
 
         Ok(Self {
             generation: ScriptCache::generation_for((gb - BUFFERS_GB) * GB / 3),
+            edge_slice_pairs: edge_slice_pairs(gb * GB),
+            edge_bound: MAX_EDGE_PAIRS,
         })
     }
 
@@ -83,6 +105,31 @@ impl Memory {
     #[must_use]
     pub fn address_cache_bytes(&self) -> u64 {
         ScriptCache::bytes(self.generation)
+    }
+}
+
+impl Memory {
+    /// The same, with slices of edges of at most `pairs` links. For tests,
+    /// which need many slices on small days.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_edge_slice_pairs(self, pairs: usize) -> Self {
+        Self {
+            edge_slice_pairs: pairs,
+            ..self
+        }
+    }
+
+    /// The same, with transactions of more than `bound` links kept as big
+    /// ones. For tests: the fixtures have no transaction near
+    /// [`MAX_EDGE_PAIRS`], and the edges must read the same for any bound.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_edge_bound(self, bound: usize) -> Self {
+        Self {
+            edge_bound: bound,
+            ..self
+        }
     }
 }
 

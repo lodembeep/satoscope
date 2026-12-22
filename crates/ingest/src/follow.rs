@@ -235,8 +235,8 @@ pub async fn follow(
     let mut peer = config.peers[0];
     let several = config.peers.len() > 1;
     // Refused before anything is written, a pending rollback included.
-    if index::flags::missing(&env).map_err(ResumeError::Db)? {
-        return Err(ResumeError::NoMinerTags.into());
+    if index::rollups::outdated(&env).map_err(ResumeError::Db)? {
+        return Err(ResumeError::Outdated.into());
     }
     let hashes = indexed_chain(&env, &utxo_env, config.genesis)?;
     let mut follower = Follower {

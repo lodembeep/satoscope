@@ -13,43 +13,8 @@ use heed::types::Bytes;
 use heed::{CommitOrAbort, Database, Env, RoTxn, RwTxn};
 
 use crate::IndexError;
-use crate::rollups::{MARK_KEY, METADATA_DB};
 
 pub const DB_NAME: &str = "addr_flags";
-
-/// Whether the index has day rollups but no miner tags, so it was made
-/// before the tags existed. Only reads: it changes nothing.
-///
-/// # Errors
-///
-/// Returns an error if an LMDB read fails.
-pub fn missing(env: &Env) -> Result<bool, IndexError> {
-    let rtxn = env.read_txn().map_err(IndexError::Lmdb)?;
-
-    // Nothing is opened for later: the answer comes back as the abort.
-    let answer = env
-        .open_databases_and_commit(rtxn, |opener, rtxn| {
-            let Some(metadata) = opener.open_database::<Bytes, Bytes>(rtxn, Some(METADATA_DB))?
-            else {
-                return Ok(CommitOrAbort::<(), _>::Abort(false));
-            };
-            if metadata.get(rtxn, MARK_KEY)?.is_none() {
-                return Ok(CommitOrAbort::Abort(false));
-            }
-            let missing = match opener.open_database::<Bytes, Bytes>(rtxn, Some(DB_NAME))? {
-                Some(flags) => flags.is_empty(rtxn)?,
-                None => true,
-            };
-
-            Ok::<_, heed::Error>(CommitOrAbort::Abort(missing))
-        })
-        .map_err(IndexError::Lmdb)?;
-
-    Ok(match answer {
-        CommitOrAbort::Abort(missing) => missing,
-        CommitOrAbort::Commit(()) => false,
-    })
-}
 
 /// Typed handle to the address flags.
 #[derive(Debug, Clone, Copy)]

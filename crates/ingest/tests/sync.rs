@@ -128,12 +128,23 @@ fn sync_until(
     blocks: &[Block],
     batch_txs: usize,
     stop: &AtomicBool,
+    on_commit: impl FnMut(Height),
+) -> Vec<u32> {
+    sync_with(dir, blocks, batch_txs, stop, Memory::default(), on_commit)
+}
+
+fn sync_with(
+    dir: &Path,
+    blocks: &[Block],
+    batch_txs: usize,
+    stop: &AtomicBool,
+    memory: Memory,
     mut on_commit: impl FnMut(Height),
 ) -> Vec<u32> {
     let (main, utxo) = open(dir);
     let hashes: Vec<BlockHash> = blocks.iter().map(Block::block_hash).collect();
 
-    let syncer = Syncer::open(&main, &utxo, Memory::default()).unwrap();
+    let syncer = Syncer::open(&main, &utxo, memory).unwrap();
     let start = blocks.len() - syncer.missing(&hashes).unwrap().len();
     let mut source = SliceSource(blocks[start..].iter());
 
@@ -184,6 +195,10 @@ fn table(env: &Env, name: &str) -> Rows {
         .unwrap()
 }
 
+/// The tables the rollup sweep writes, which can be empty on short chains
+/// and depend on the highest tip reached.
+const DERIVED: [&str; 4] = ["day_rollups", "addr_flags", "day_edges", "big_edge_txs"];
+
 /// Every row of every table of both environments.
 fn rows(dir: &Path) -> Vec<(&'static str, Rows)> {
     let rows = all_rows(dir);
@@ -191,7 +206,7 @@ fn rows(dir: &Path) -> Vec<(&'static str, Rows)> {
     // Short chains have no day that is old enough for the rollups yet.
     assert!(
         rows.iter()
-            .all(|(name, rows)| !rows.is_empty() || ["day_rollups", "addr_flags"].contains(name))
+            .all(|(name, rows)| !rows.is_empty() || DERIVED.contains(name))
     );
     rows
 }
@@ -208,6 +223,8 @@ fn all_rows(dir: &Path) -> Vec<(&'static str, Rows)> {
         "undo",
         "day_rollups",
         "addr_flags",
+        "day_edges",
+        "big_edge_txs",
         "metadata",
     ]
     .map(|name| (name, table(&main, name)))
@@ -477,7 +494,7 @@ fn databases_that_do_not_fit_are_rejected() {
 fn rows_but_undo(dir: &Path) -> Vec<(&'static str, Rows)> {
     rows(dir)
         .into_iter()
-        .filter(|(name, _)| !["undo", "day_rollups", "addr_flags"].contains(name))
+        .filter(|(name, _)| *name != "undo" && !DERIVED.contains(name))
         .map(|(name, rows)| {
             let rows = rows
                 .into_iter()
@@ -496,7 +513,8 @@ fn rollups(main: &Env) -> (DayRows, Rows, Rows) {
         .into_iter()
         .filter(|(key, _)| key == b"rollups_through")
         .collect();
-    (rollup_rows(main), mark, table(main, "addr_flags"))
+    let derived = ["addr_flags", "day_edges", "big_edge_txs"].map(|name| table(main, name));
+    (rollup_rows(main), mark, derived.concat())
 }
 
 fn roll_back(dir: &Path, to: u32) {
@@ -693,11 +711,13 @@ fn an_index_without_day_rollups_gets_them_when_opened() {
 
     {
         let (main, _utxo) = open(dir.path());
-        let (rollups, metadata, flags) = derived_tables(&main);
+        let (metadata, derived) = derived_tables(&main);
         let mut wtxn = main.write_txn().unwrap();
-        rollups.clear(&mut wtxn).unwrap();
-        flags.clear(&mut wtxn).unwrap();
+        for table in derived {
+            table.clear(&mut wtxn).unwrap();
+        }
         assert!(metadata.delete(&mut wtxn, b"rollups_through").unwrap());
+        assert!(metadata.delete(&mut wtxn, b"derived_version").unwrap());
         wtxn.commit().unwrap();
         assert_eq!(rollup_rows(&main), []);
     }
@@ -708,28 +728,32 @@ fn an_index_without_day_rollups_gets_them_when_opened() {
 
 type Table<'env> = heed::Database<'env, Bytes, Bytes>;
 
-/// `day_rollups`, `metadata` and `addr_flags`, to change them by hand.
-fn derived_tables(main: &Env) -> (Table<'_>, Table<'_>, Table<'_>) {
+/// `metadata` and the [`DERIVED`] tables, to change them by hand.
+fn derived_tables(main: &Env) -> (Table<'_>, [Table<'_>; 4]) {
     main.create_databases_and_commit(main.write_txn().unwrap(), |opener, wtxn| {
-        let rollups = opener.create_database::<Bytes, Bytes>(wtxn, Some("day_rollups"))?;
         let metadata = opener.create_database::<Bytes, Bytes>(wtxn, Some("metadata"))?;
-        let flags = opener.create_database::<Bytes, Bytes>(wtxn, Some("addr_flags"))?;
-        Ok::<_, heed::Error>(CommitOrAbort::<_, ()>::Commit((rollups, metadata, flags)))
+        let mut derived = Vec::new();
+        for name in DERIVED {
+            derived.push(opener.create_database::<Bytes, Bytes>(wtxn, Some(name))?);
+        }
+        let derived: [Table<'_>; 4] = derived.try_into().unwrap();
+        Ok::<_, heed::Error>(CommitOrAbort::<_, ()>::Commit((metadata, derived)))
     })
     .unwrap()
     .unwrap_commit()
 }
 
 #[test]
-fn an_index_with_day_rollups_but_no_miner_tags_is_refused_and_left_as_it_is() {
+fn an_index_with_day_rollups_from_another_version_is_refused_and_left_as_it_is() {
     let blocks = chain(300);
     let dir = tempfile::tempdir().unwrap();
     sync(dir.path(), &blocks, usize::MAX);
     {
+        // As the miner tags left it: a mark and no version.
         let (main, _utxo) = open(dir.path());
-        let (_, _, flags) = derived_tables(&main);
+        let (metadata, _) = derived_tables(&main);
         let mut wtxn = main.write_txn().unwrap();
-        flags.clear(&mut wtxn).unwrap();
+        assert!(metadata.delete(&mut wtxn, b"derived_version").unwrap());
         wtxn.commit().unwrap();
     }
     let before = all_rows(dir.path());
@@ -737,7 +761,7 @@ fn an_index_with_day_rollups_but_no_miner_tags_is_refused_and_left_as_it_is() {
     let (main, utxo) = open(dir.path());
     assert!(matches!(
         Syncer::open(&main, &utxo, Memory::default()),
-        Err(ResumeError::NoMinerTags)
+        Err(ResumeError::Outdated)
     ));
     drop((main, utxo));
     assert_eq!(all_rows(dir.path()), before);
@@ -939,4 +963,191 @@ fn a_bucket_ending_in_days_with_no_block_is_complete_once_a_block_follows() {
     );
     drop(rtxn);
     assert_levels_add_up(&main);
+}
+
+/// What the edges read, day by day, with the rollups and the tags.
+fn edges_read(main: &Env) -> (DayRows, DayRows, Rows) {
+    use codec::records::rollups::{Day, Level};
+
+    let days = rollup_rows(main);
+    let edges = index::edges::EdgesDb::open(main).unwrap();
+    let rtxn = main.read_txn().unwrap();
+    let mut read = Vec::new();
+    let distinct: std::collections::BTreeSet<u32> = days.iter().map(|row| row.0).collect();
+    for day in distinct {
+        let bucket = edges.bucket(&rtxn, Level::Day, Day(day)).unwrap();
+        read.extend(
+            bucket
+                .rows
+                .into_iter()
+                .map(|((from, to), count)| (day, from.0, to.0, count)),
+        );
+    }
+    drop(rtxn);
+    (read, days, table(main, "addr_flags"))
+}
+
+#[test]
+fn the_edges_read_the_same_for_any_bound_and_any_slice() {
+    let blocks = chain(300);
+    let stop = AtomicBool::new(false);
+    let read = |memory: Memory| {
+        let dir = tempfile::tempdir().unwrap();
+        sync_with(dir.path(), &blocks, 50, &stop, memory, |_| {});
+        let (main, _utxo) = open(dir.path());
+        (edges_read(&main), table(&main, "big_edge_txs"))
+    };
+
+    let (plain, no_big) = read(Memory::default());
+    assert_ne!(plain.0, [], "the chain has links");
+    assert_eq!(no_big, []);
+    for bound in [0, 1, 2] {
+        for slice in [1, 2, usize::MAX] {
+            let memory = Memory::default()
+                .with_edge_bound(bound)
+                .with_edge_slice_pairs(slice);
+            let (edges, big) = read(memory);
+            assert_eq!(edges, plain, "bound {bound}, slice {slice}");
+            if bound == 0 {
+                assert_ne!(big, [], "every spend is big");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_sweep_stopped_between_two_slices_is_redone() {
+    let blocks = chain(300);
+    let dir = tempfile::tempdir().unwrap();
+    let stop = AtomicBool::new(false);
+    let memory = Memory::default()
+        .with_edge_slice_pairs(1)
+        .with_edge_bound(1);
+    sync_with(dir.path(), &blocks, 50, &stop, memory, |_| {});
+    let (main, utxo) = open(dir.path());
+    let before = edges_read(&main);
+    let tables = || DERIVED.map(|name| table(&main, name));
+    let full = tables();
+
+    // As if the sweep stopped after the first slices of the days after an
+    // earlier mark: their rollups and the mark are not written, but some
+    // of their edges and big transactions are.
+    let rollups = index::rollups::RollupsDb::open(&main).unwrap();
+    let rtxn = main.read_txn().unwrap();
+    let mark = rollups.mark(&rtxn).unwrap().unwrap();
+    drop(rtxn);
+    let back = rollup_rows(&main)
+        .iter()
+        .map(|row| row.0)
+        .filter(|&day| day < mark.day.0)
+        .max()
+        .unwrap();
+    let back_height = {
+        let blocks_db = BlocksDb::open(&main).unwrap();
+        let rtxn = main.read_txn().unwrap();
+        let mut previous = None;
+        let mut last = 0;
+        for row in blocks_db.entries(&rtxn).unwrap() {
+            let (key, value) = row.unwrap();
+            let day = codec::records::rollups::Day::of_block(previous, value.header_time);
+            previous = Some(day);
+            if day.0 == back {
+                last = key.height.0;
+            }
+        }
+        last
+    };
+    {
+        let (metadata, [day_rollups, _, day_edges, _]) = derived_tables(&main);
+        let mut wtxn = main.write_txn().unwrap();
+        let later = (back + 1).to_be_bytes();
+        day_rollups
+            .delete_range(
+                &mut wtxn,
+                &(
+                    std::ops::Bound::Included(&later[..]),
+                    std::ops::Bound::Unbounded,
+                ),
+            )
+            .unwrap();
+        // Half of the edge rows of those days are gone, the rest stay.
+        let keys: Vec<Vec<u8>> = day_edges
+            .range(
+                &wtxn,
+                &(
+                    std::ops::Bound::Included(&later[..]),
+                    std::ops::Bound::Unbounded,
+                ),
+            )
+            .unwrap()
+            .map(|row| row.unwrap().0.to_vec())
+            .collect();
+        assert!(keys.len() > 1);
+        for key in keys.iter().skip(keys.len() / 2) {
+            day_edges.delete(&mut wtxn, key).unwrap();
+        }
+        let mut mark = [0; 8];
+        mark[..4].copy_from_slice(&back.to_be_bytes());
+        mark[4..].copy_from_slice(&back_height.to_be_bytes());
+        metadata.put(&mut wtxn, b"rollups_through", &mark).unwrap();
+        wtxn.commit().unwrap();
+    }
+    assert_ne!(tables(), full);
+    drop((main, utxo));
+
+    // Opening the index sweeps again, and the next saves check it.
+    sync_with(dir.path(), &blocks, 50, &stop, memory, |_| {});
+    let (main, _utxo) = open(dir.path());
+    assert_eq!(edges_read(&main), before);
+    assert_rollups_are_complete(&main);
+    assert_eq!(DERIVED.map(|name| table(&main, name)), full);
+}
+
+#[test]
+fn edges_of_weeks_months_and_years_are_the_sum_of_their_days() {
+    use codec::records::rollups::{Day, Level};
+    use std::collections::BTreeMap;
+
+    let blocks = chain(300);
+    let dir = tempfile::tempdir().unwrap();
+    sync(dir.path(), &blocks, 50);
+    let (main, _utxo) = open(dir.path());
+    let (days, _, _) = edges_read(&main);
+    let edges = index::edges::EdgesDb::open(&main).unwrap();
+    let rtxn = main.read_txn().unwrap();
+    let (Some(first), Some(last)) = (days.first(), days.last()) else {
+        panic!("the chain has links");
+    };
+
+    for level in [Level::Week, Level::Month, Level::Year] {
+        let mut seen = 0;
+        let mut day = Day(first.0);
+        while day.0 <= last.0 {
+            let bucket = edges.bucket(&rtxn, level, day).unwrap();
+            let mut expected: BTreeMap<(u32, u32), u32> = BTreeMap::new();
+            for row in days
+                .iter()
+                .filter(|row| bucket.start.0 <= row.0 && row.0 < bucket.next.0)
+            {
+                *expected.entry((row.1, row.2)).or_default() += row.3;
+                seen += 1;
+            }
+            let rows: Vec<_> = bucket
+                .rows
+                .iter()
+                .map(|&((from, to), count)| ((from.0, to.0), count))
+                .collect();
+            assert_eq!(
+                rows,
+                expected.into_iter().collect::<Vec<_>>(),
+                "{level:?} {day:?}"
+            );
+            day = bucket.next;
+        }
+        assert_eq!(
+            seen,
+            days.len(),
+            "every day row is in one bucket of {level:?}"
+        );
+    }
 }
