@@ -72,6 +72,14 @@ impl<const K: usize, const V: usize> FixedTable<K, V> for Memory<K, V> {
         self.flushes.to_be_bytes().to_vec()
     }
 
+    fn minimum_bytes(&self, _rows: u64) -> u64 {
+        0
+    }
+
+    fn set_ram_bytes(&mut self, _ram_bytes: u64) -> Result<(), sorted::Error> {
+        Ok(())
+    }
+
     fn committed(&mut self, stored: &[u8]) -> Result<(), sorted::Error> {
         self.committed = stored.to_vec();
         Ok(())

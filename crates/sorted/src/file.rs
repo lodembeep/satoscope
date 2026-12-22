@@ -16,7 +16,7 @@ use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{PoisonError, RwLock};
 
 use codec::checksum::crc32c;
 
@@ -193,7 +193,7 @@ impl<T: Table> Writer<T> {
     }
 }
 
-/// An open file, with its index in memory, and its filter once it is loaded.
+/// An open file, with its index in memory, and its filter while it is loaded.
 pub(crate) struct Reader<T: Table> {
     pub(crate) meta: FileMeta,
     path: PathBuf,
@@ -204,7 +204,7 @@ pub(crate) struct Reader<T: Table> {
     index_offset: u64,
     rows: u64,
     pub(crate) last: T::Key,
-    filter: OnceLock<Vec<u8>>,
+    filter: RwLock<Option<Vec<u8>>>,
 }
 
 impl<T: Table> Reader<T> {
@@ -282,7 +282,7 @@ impl<T: Table> Reader<T> {
             index_offset,
             rows,
             last,
-            filter: OnceLock::new(),
+            filter: RwLock::new(None),
         })
     }
 
@@ -304,8 +304,24 @@ impl<T: Table> Reader<T> {
         (self.index_offset - self.filter_offset).saturating_sub(CHECKSUM as u64)
     }
 
+    pub(crate) fn rows(&self) -> u64 {
+        self.rows
+    }
+
     pub(crate) fn filter_loaded(&self) -> bool {
-        self.filter.get().is_some()
+        self.filter
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some()
+    }
+
+    fn set_filter(&self, filter: Option<Vec<u8>>) {
+        *self.filter.write().unwrap_or_else(PoisonError::into_inner) = filter;
+    }
+
+    /// Frees the filter, for every holder of the file.
+    pub(crate) fn drop_filter(&self) {
+        self.set_filter(None);
     }
 
     fn read_filter(&self) -> Result<Vec<u8>, Error> {
@@ -332,18 +348,24 @@ impl<T: Table> Reader<T> {
     pub(crate) fn load_filter(&self) -> Result<(), Error> {
         if self.filter_bytes() > 0 && !self.filter_loaded() {
             let filter = self.read_filter()?;
-            // Another holder of the file may have been first.
-            let _ = self.filter.set(filter);
+            self.set_filter(Some(filter));
         }
         Ok(())
     }
 
     /// Whether `key` may be in the file. Without a loaded filter it may.
+    ///
+    /// This never waits. While the filter is being loaded or dropped, the
+    /// answer is that the key may be there.
     pub(crate) fn may_hold(&self, key: &T::Key) -> bool {
-        self.filter.get().is_none_or(|filter| {
-            let mut bytes = Vec::with_capacity(T::KEY_LEN);
-            T::put_key(key, &mut bytes);
-            filter::may_hold(filter, filter::hash(&bytes))
+        let mut bytes = Vec::with_capacity(T::KEY_LEN);
+        T::put_key(key, &mut bytes);
+        let hash = filter::hash(&bytes);
+
+        self.filter.try_read().map_or(true, |filter| {
+            filter
+                .as_ref()
+                .is_none_or(|filter| filter::may_hold(filter, hash))
         })
     }
 

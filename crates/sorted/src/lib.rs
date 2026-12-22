@@ -23,6 +23,7 @@ mod error;
 mod file;
 mod filter;
 mod fixed;
+mod memory;
 mod read;
 mod section;
 mod table;
@@ -40,6 +41,7 @@ pub use read::{Scan, Snapshot};
 pub use table::{AddrDict, Fixed, History, HistoryBlock, Table};
 
 use file::{Reader, Writer};
+use memory::Ledger;
 use read::{Run, Slices};
 use section::Section;
 
@@ -54,8 +56,10 @@ pub struct Options {
     pub shift: u32,
     /// Whether files get a filter that says which keys they cannot have.
     pub filter: bool,
-    /// Memory the table may use. Its indexes are always loaded, and filters
-    /// as far as this allows. Less memory is slower, with the same results.
+    /// The table's share of memory. Its block indexes have to fit, and what
+    /// a flush or a merge collects while it writes. Filters take what is
+    /// left. A smaller share is slower, with the same results.
+    /// [`Store::set_ram_bytes`] changes it while the table is open.
     pub ram_bytes: u64,
     /// A block ends once it takes this many bytes.
     pub block_bytes: usize,
@@ -90,8 +94,8 @@ impl Options {
 /// Memory a table of some size asks for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Needs {
-    /// What it takes however little it is given: the indexes, and the
-    /// filter keys of the file being written.
+    /// What it takes however little it is given: the indexes, and what a
+    /// write of all the rows collects.
     pub minimum: u64,
     /// With every filter loaded as well.
     pub wanted: u64,
@@ -105,6 +109,7 @@ pub struct Store<T: Table> {
     current: Snapshot<T>,
     /// Replaced files, not yet deleted.
     dropped: Vec<u64>,
+    ledger: Ledger<T>,
 }
 
 impl<T: Table> Deref for Store<T> {
@@ -170,8 +175,10 @@ impl<T: Table> Store<T> {
                 slices: Arc::new(slices),
             },
             dropped: Vec::new(),
+            ledger: Ledger::new(),
         };
-        fit_filters(&store.current, options.ram_bytes)?;
+        store.check_share(options.ram_bytes, memory::index_bytes(&store.current))?;
+        memory::fit(&store.current, options.ram_bytes)?;
         Ok(store)
     }
 
@@ -213,7 +220,14 @@ impl<T: Table> Store<T> {
         &mut self,
         rows: impl IntoIterator<Item = (T::Key, T::Value)>,
     ) -> Result<(), Error> {
-        let mut rows = rows.into_iter().peekable();
+        let rows = rows.into_iter();
+        // What an iterator does not say is counted as one full file.
+        let count = rows
+            .size_hint()
+            .1
+            .map_or(self.options.file_bytes / T::ROW_BYTES, |count| count as u64);
+        let room = self.reserve(memory::writing::<T>(&self.options, count))?;
+        let mut rows = rows.peekable();
         let mut slices = (*self.current.slices).clone();
         let mut id = self.next_id;
         let mut previous = None;
@@ -243,6 +257,7 @@ impl<T: Table> Store<T> {
                 .push(Run { level: 0, files });
         }
 
+        drop(room);
         self.replace(slices, id)
     }
 
@@ -257,6 +272,7 @@ impl<T: Table> Store<T> {
         let Some((slice, first)) = due(&self.current.slices) else {
             return Ok(false);
         };
+        let room = self.reserve(memory::writing::<T>(&self.options, self.merge_rows()))?;
         let mut slices = (*self.current.slices).clone();
         let mut id = self.next_id;
         let runs = slices.entry(slice).or_default();
@@ -277,6 +293,7 @@ impl<T: Table> Store<T> {
             slices.remove(&slice);
         }
 
+        drop(room);
         self.replace(slices, id)?;
         self.dropped.extend(replaced);
         Ok(true)
@@ -291,17 +308,106 @@ impl<T: Table> Store<T> {
             shift: self.current.shift,
             slices: Arc::new(slices),
         };
+        let kept: HashSet<u64> = next.readers().map(|file| file.meta.id).collect();
+        let replaced: Vec<Arc<Reader<T>>> = self
+            .current
+            .readers()
+            .filter(|file| !kept.contains(&file.meta.id))
+            .cloned()
+            .collect();
+
+        // Until the change is taken on, the old files and the new are both
+        // in memory.
+        let beside = self.ledger.pinned()
+            + self.ledger.reserved()
+            + replaced.iter().map(|file| file.index_bytes()).sum::<u64>();
+        self.check_share(self.options.ram_bytes, beside + memory::index_bytes(&next))?;
+        for file in &replaced {
+            file.drop_filter();
+        }
         // Before the change is taken on, so that a failure changes nothing.
-        fit_filters(&next, self.options.ram_bytes)?;
+        memory::fit(&next, self.options.ram_bytes - beside)?;
+
+        for file in &replaced {
+            self.ledger.retire(file);
+        }
         self.current = next;
         self.next_id = next_id;
         Ok(())
     }
 
-    /// Memory the indexes and loaded filters take now.
+    /// Changes the table's share, dropping or loading filters to match.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Share`] if what has to be in memory does not fit
+    /// `ram_bytes`, and keeps the old share. Returns an error if a filter
+    /// cannot be read.
+    pub fn set_ram_bytes(&mut self, ram_bytes: u64) -> Result<(), Error> {
+        let beside = self.ledger.pinned() + self.ledger.reserved();
+        self.check_share(ram_bytes, beside + memory::index_bytes(&self.current))?;
+        self.options.ram_bytes = ram_bytes;
+        memory::fit(&self.current, ram_bytes - beside)
+    }
+
+    /// The smallest share in which a flush of `rows` rows runs, and the
+    /// merge that is due, if any.
+    #[must_use]
+    pub fn minimum_bytes(&self, rows: u64) -> u64 {
+        let rows = rows.max(self.merge_rows());
+        self.ledger.pinned()
+            + self.ledger.reserved()
+            + memory::index_bytes(&self.current)
+            + memory::writing::<T>(&self.options, rows)
+    }
+
+    /// Memory the table takes now: indexes and loaded filters, the indexes
+    /// that only older snapshots hold, and what running writes set aside.
     #[must_use]
     pub fn held_bytes(&self) -> u64 {
-        held_bytes(&self.current)
+        memory::loaded_bytes(&self.current) + self.ledger.pinned() + self.ledger.reserved()
+    }
+
+    /// The part of [`Store::held_bytes`] that stays only because an older
+    /// snapshot holds files that were replaced.
+    #[must_use]
+    pub fn pinned_bytes(&self) -> u64 {
+        self.ledger.pinned()
+    }
+
+    /// Rows that the next merge step rewrites, 0 if none is due.
+    fn merge_rows(&self) -> u64 {
+        due(&self.current.slices)
+            .and_then(|(slice, first)| self.current.slices.get(&slice)?.get(first..first + FAN_IN))
+            .map_or(0, |runs| {
+                runs.iter()
+                    .flat_map(|run| &run.files)
+                    .map(|file| file.rows())
+                    .sum()
+            })
+    }
+
+    /// Sets `bytes` aside for a write until the token is dropped, and drops
+    /// filters to make room.
+    fn reserve(&mut self, bytes: u64) -> Result<Arc<u64>, Error> {
+        let beside = self.ledger.pinned() + self.ledger.reserved() + bytes;
+        self.check_share(
+            self.options.ram_bytes,
+            beside + memory::index_bytes(&self.current),
+        )?;
+        memory::fit(&self.current, self.options.ram_bytes - beside)?;
+        Ok(self.ledger.set_aside(bytes))
+    }
+
+    fn check_share(&self, share: u64, needed: u64) -> Result<(), Error> {
+        if needed > share {
+            return Err(Error::Share {
+                path: self.dir.clone(),
+                share,
+                needed,
+            });
+        }
+        Ok(())
     }
 
     /// The memory a table of `rows` rows asks for.
@@ -309,18 +415,15 @@ impl<T: Table> Store<T> {
     pub fn needs(options: &Options, rows: u64) -> Needs {
         let blocks = rows * T::ROW_BYTES / options.block_bytes as u64 + 1;
         let index = blocks * size_of::<(T::Key, u64)>() as u64;
-        let (writing, filters) = if options.filter {
-            let in_a_file = rows.min(options.file_bytes / T::ROW_BYTES);
-            (
-                in_a_file * size_of::<u64>() as u64,
-                rows * filter::BITS_PER_KEY / 8,
-            )
+        let filters = if options.filter {
+            rows * filter::BITS_PER_KEY / 8
         } else {
-            (0, 0)
+            0
         };
+        let minimum = index + memory::writing::<T>(options, rows);
         Needs {
-            minimum: index + writing,
-            wanted: index + writing + filters,
+            minimum,
+            wanted: minimum + filters,
         }
     }
 
@@ -395,40 +498,6 @@ impl<T: Table> Store<T> {
     pub fn verify(&self) -> Result<(), Error> {
         self.current.readers().try_for_each(|file| file.verify())
     }
-}
-
-/// Memory the indexes and loaded filters take.
-fn held_bytes<T: Table>(table: &Snapshot<T>) -> u64 {
-    table
-        .readers()
-        .map(|file| {
-            let filter = if file.filter_loaded() {
-                file.filter_bytes()
-            } else {
-                0
-            };
-            file.index_bytes() + filter
-        })
-        .sum()
-}
-
-/// Loads filters as far as the memory allows, smallest first: each one
-/// spares about as many reads, so the small ones spare more per byte.
-fn fit_filters<T: Table>(table: &Snapshot<T>, ram_bytes: u64) -> Result<(), Error> {
-    let mut held = held_bytes(table);
-    let mut waiting: Vec<&Arc<Reader<T>>> = table
-        .readers()
-        .filter(|file| !file.filter_loaded())
-        .collect();
-    waiting.sort_by_key(|file| file.filter_bytes());
-    for file in waiting {
-        held = held.saturating_add(file.filter_bytes());
-        if held > ram_bytes {
-            break;
-        }
-        file.load_filter()?;
-    }
-    Ok(())
 }
 
 /// Writes rows as the files of one run, taking numbers from `id`.

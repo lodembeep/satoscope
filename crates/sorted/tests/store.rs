@@ -13,6 +13,7 @@ use sorted::{Error, FAN_IN, Fixed, FixedTable, History, Options, Store, Table};
 fn small() -> Options {
     Options {
         shift: 4,
+        ram_bytes: u64::MAX,
         block_bytes: 64,
         file_bytes: 2048,
         ..Options::ids()
@@ -139,7 +140,7 @@ proptest! {
             (prop::collection::btree_map(0_u32..80, any::<bool>(), 0..40), 0_usize..3),
             1..30,
         ),
-        ram_bytes in prop_oneof![Just(0_u64), Just(3000), Just(u64::MAX)],
+        ram_bytes in prop_oneof![Just(24_000_u64), Just(32_000), Just(u64::MAX)],
     ) {
         let dir = tempfile::tempdir().unwrap();
         let mut store = Store::<Coins>::open(dir.path(), &[], hashed(ram_bytes)).unwrap();
@@ -171,7 +172,7 @@ proptest! {
             store.verify().unwrap();
             for file in fs::read_dir(dir.path()).unwrap() {
                 let bytes = file.unwrap().metadata().unwrap().len();
-                prop_assert!(bytes <= hashed(0).file_bytes);
+                prop_assert!(bytes <= hashed(u64::MAX).file_bytes);
             }
         }
     }
@@ -236,7 +237,7 @@ fn merges_keep_runs_few_files_small_and_spare_space_to_a_slice() -> Result<()> {
 #[test]
 fn deletes_are_dropped_once_nothing_older_is_left() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let mut store = Store::<Coins>::open(dir.path(), &[], hashed(0))?;
+    let mut store = Store::<Coins>::open(dir.path(), &[], hashed(u64::MAX))?;
     let keys = || (0..50).map(coin).collect::<std::collections::BTreeSet<_>>();
     store.flush(keys().into_iter().map(|key| (key, Some([1; 12]))))?;
     for _ in 1..FAN_IN {
@@ -326,7 +327,7 @@ fn bad_rows_are_refused_and_change_nothing() -> Result<()> {
 
     // The same through the trait: all or nothing, and empty is fine.
     let coins = tempfile::tempdir()?;
-    let mut store = Store::<Coins>::open(coins.path(), &[], hashed(0))?;
+    let mut store = Store::<Coins>::open(coins.path(), &[], hashed(u64::MAX))?;
     FixedTable::flush(&mut store, [(coin(1), Some([1; 12]))])?;
     let before = store.section();
     FixedTable::flush(&mut store, [])?;
@@ -370,27 +371,151 @@ fn a_section_that_does_not_fit_is_refused() -> Result<()> {
 fn filters_are_loaded_as_far_as_the_memory_allows() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let mut store = Store::<Coins>::open(dir.path(), &[], hashed(u64::MAX))?;
-    store.flush(
-        (0..300)
-            .map(coin)
-            .collect::<std::collections::BTreeSet<_>>()
-            .into_iter()
-            .map(|key| (key, Some([1; 12]))),
-    )?;
+    store.flush(sorted_coins(0..300, Some([1; 12])))?;
     let section = store.section();
     let everything = store.held_bytes();
     drop(store);
 
-    let held = |ram| -> Result<u64> {
-        Ok(Store::<Coins>::open(dir.path(), &section, hashed(ram))?.held_bytes())
+    let open = |ram| Store::<Coins>::open(dir.path(), &section, hashed(ram));
+    // The indexes have to fit, and the error says by how much they do not.
+    let Err(Error::Share { share, needed, .. }) = open(0) else {
+        panic!("indexes in no memory");
     };
-    let indexes = held(0)?;
-    assert!(indexes < everything);
-    let some = held(everything - 1)?;
-    assert!(indexes < some && some < everything);
+    assert_eq!(share, 0);
+    assert!(needed < everything);
+    assert!(matches!(open(needed - 1), Err(Error::Share { .. })));
+    assert_eq!(open(needed)?.held_bytes(), needed);
+    let some = open(everything - 1)?.held_bytes();
+    assert!(needed < some && some < everything);
+
+    // The same while the table is open. A refused share changes nothing.
+    let mut store = open(u64::MAX)?;
+    assert_eq!(store.held_bytes(), everything);
+    store.set_ram_bytes(needed)?;
+    assert_eq!(store.held_bytes(), needed);
+    assert!(matches!(
+        store.set_ram_bytes(needed - 1),
+        Err(Error::Share { .. })
+    ));
+    assert_eq!(store.get(&coin(7))?, Some([1; 12]));
+    assert_eq!(store.get(&coin(700))?, None);
+    store.set_ram_bytes(u64::MAX)?;
+    assert_eq!(store.held_bytes(), everything);
 
     let needs = Store::<Coins>::needs(&hashed(0), 300);
     assert!(needs.minimum < needs.wanted);
+    Ok(())
+}
+
+fn sorted_coins(
+    numbers: std::ops::Range<u32>,
+    value: Option<[u8; 12]>,
+) -> BTreeMap<[u8; 36], Option<[u8; 12]>> {
+    numbers.map(|number| (coin(number), value)).collect()
+}
+
+/// Flushes and merges until the indexes alone no longer fit a small share.
+#[test]
+fn a_long_run_stays_inside_a_small_share() -> Result<()> {
+    const SHARE: u64 = 12_000;
+    let options = Options {
+        block_bytes: 512,
+        file_bytes: 4096,
+        ..hashed(SHARE)
+    };
+    let dir = tempfile::tempdir()?;
+    let mut store = Store::<Coins>::open(dir.path(), &[], options)?;
+    let unlimited = Options {
+        ram_bytes: u64::MAX,
+        ..options
+    };
+    let mut model = BTreeMap::new();
+    let mut without_filters = 0;
+    let mut merges = 0;
+
+    let (rows, needed) = 'run: {
+        for save in 0..2000_u32 {
+            // New coins, and some of the old ones spent.
+            let mut rows = sorted_coins(save * 8..save * 8 + 10, Some([3; 12]));
+            rows.extend(sorted_coins(save * 3..save * 3 + 2, None));
+            match store.flush(rows.clone()) {
+                Ok(()) => {}
+                Err(Error::Share { needed, .. }) => break 'run (rows, needed),
+                Err(error) => return Err(error.into()),
+            }
+            for (key, value) in rows {
+                match value {
+                    Some(value) => model.insert(key, value),
+                    None => model.remove(&key),
+                };
+            }
+            assert!(store.held_bytes() <= SHARE);
+            commit(&mut store)?;
+            loop {
+                match store.merge_step() {
+                    Ok(true) => merges += 1,
+                    Ok(false) | Err(Error::Share { .. }) => break,
+                    Err(error) => return Err(error.into()),
+                }
+                assert!(store.held_bytes() <= SHARE);
+                commit(&mut store)?;
+            }
+
+            if save % 16 == 0 {
+                for number in 0..save * 8 + 20 {
+                    assert_eq!(store.get(&coin(number))?, model.get(&coin(number)).copied());
+                }
+                let all = Store::<Coins>::open(dir.path(), &store.section(), unlimited)?;
+                without_filters += u32::from(store.held_bytes() < all.held_bytes());
+            }
+        }
+        panic!("the share never ran out");
+    };
+    assert!(merges > 20, "{merges} merges");
+    assert!(without_filters > 0, "every filter always fit");
+
+    // Nothing changed, and the share that the error names is enough.
+    let stored = store.section();
+    assert!(needed > SHARE);
+    assert!(matches!(
+        store.flush(rows.clone()),
+        Err(Error::Share { .. })
+    ));
+    assert_eq!(store.section(), stored);
+    store.set_ram_bytes(needed)?;
+    store.flush(rows)?;
+    assert!(store.held_bytes() <= needed);
+    store.verify()?;
+    Ok(())
+}
+
+#[test]
+fn what_a_snapshot_holds_counts_until_it_is_gone() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut store = Store::<Coins>::open(dir.path(), &[], hashed(u64::MAX))?;
+    for _ in 0..FAN_IN {
+        store.flush(sorted_coins(0..100, Some([1; 12])))?;
+    }
+    let before = store.held_bytes();
+    let snapshot = store.snapshot();
+    while store.merge_step()? {}
+    commit(&mut store)?;
+
+    // The replaced files keep their indexes, not their filters.
+    let pinned = store.pinned_bytes();
+    assert!(pinned > 0 && pinned < before);
+    assert!(store.held_bytes() > pinned);
+    let held = store.held_bytes();
+    assert!(store.minimum_bytes(0) > pinned);
+    assert!(matches!(
+        store.set_ram_bytes(pinned),
+        Err(Error::Share { .. })
+    ));
+    assert_eq!(snapshot.get(&coin(5))?, Some([1; 12]));
+
+    drop(snapshot);
+    assert_eq!(store.pinned_bytes(), 0);
+    assert_eq!(store.held_bytes(), held - pinned);
     Ok(())
 }
 

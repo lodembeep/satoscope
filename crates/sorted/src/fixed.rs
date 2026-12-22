@@ -50,6 +50,18 @@ pub trait FixedTable<const K: usize, const V: usize>: FixedReader<K, V> {
     /// What to store in the engine's list.
     fn section(&self) -> Vec<u8>;
 
+    /// The smallest share of memory in which a flush of `rows` rows runs,
+    /// and the merge that is due, if any.
+    fn minimum_bytes(&self, rows: u64) -> u64;
+
+    /// Changes the table's share of memory.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if what has to be in memory does not fit, or a
+    /// filter cannot be read.
+    fn set_ram_bytes(&mut self, ram_bytes: u64) -> Result<(), Error>;
+
     /// Deletes what `stored`, the section now durable, no longer names.
     ///
     /// # Errors
@@ -100,6 +112,14 @@ impl<const K: usize, const V: usize> FixedTable<K, V> for Store<Fixed<K, V>> {
 
     fn section(&self) -> Vec<u8> {
         Store::section(self)
+    }
+
+    fn minimum_bytes(&self, rows: u64) -> u64 {
+        Store::minimum_bytes(self, rows)
+    }
+
+    fn set_ram_bytes(&mut self, ram_bytes: u64) -> Result<(), Error> {
+        Store::set_ram_bytes(self, ram_bytes)
     }
 
     fn committed(&mut self, stored: &[u8]) -> Result<(), Error> {

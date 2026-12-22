@@ -69,11 +69,7 @@ impl Buffer {
     /// Reserves the largest buffer that fits in `bytes`, or `None` if not
     /// even the smallest one does.
     pub(crate) fn new(bytes: u64) -> Option<Self> {
-        let fit = usize::try_from(bytes / SLOT_BYTES).unwrap_or(usize::MAX);
-        if fit < MIN_SLOTS {
-            return None;
-        }
-        let slots = 1 << fit.ilog2();
+        let slots = slots_in(bytes)?;
 
         Some(Self {
             coins: HashMap::with_capacity(capacity(slots)),
@@ -137,6 +133,18 @@ impl Buffer {
 
         Ok(())
     }
+}
+
+/// Slots of the largest buffer that fits in `bytes`.
+fn slots_in(bytes: u64) -> Option<usize> {
+    let fit = usize::try_from(bytes / SLOT_BYTES).unwrap_or(usize::MAX);
+
+    (fit >= MIN_SLOTS).then(|| 1 << fit.ilog2())
+}
+
+/// Bytes that the buffer made from `bytes` takes.
+pub(crate) fn taken_from(bytes: u64) -> Option<u64> {
+    slots_in(bytes).map(|slots| slots as u64 * SLOT_BYTES)
 }
 
 /// Entries a hash map of `slots` slots holds before it grows.

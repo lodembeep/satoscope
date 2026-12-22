@@ -23,6 +23,22 @@ pub enum Error {
         what: &'static str,
     },
 
+    /// What has to be in memory does not fit the table's share. The table
+    /// is unchanged.
+    #[error(
+        "{}: {needed} bytes of memory are needed and the table's share is {share}, {} too few",
+        path.display(),
+        .needed.saturating_sub(*.share)
+    )]
+    Share {
+        /// The table's directory.
+        path: PathBuf,
+        /// The share it has.
+        share: u64,
+        /// The share that would do.
+        needed: u64,
+    },
+
     /// The rows given to a flush are not in strictly increasing key order.
     #[error("rows must come in strictly increasing key order")]
     Unsorted,

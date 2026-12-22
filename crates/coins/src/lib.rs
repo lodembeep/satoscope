@@ -186,6 +186,8 @@ pub struct CoinStore<C, B> {
     next: Height,
     /// Height of the first block the saved tables do not hold.
     replay_from: Height,
+    /// Memory the two saved tables share, if this store opened them.
+    table_bytes: Option<u64>,
 }
 
 impl<C: FixedTable<36, 12>, B: FixedTable<4, 8>> CoinStore<C, B> {
@@ -208,6 +210,7 @@ impl<C: FixedTable<36, 12>, B: FixedTable<4, 8>> CoinStore<C, B> {
             buffer,
             next: replay_from,
             replay_from,
+            table_bytes: None,
         })
     }
 
@@ -343,6 +346,10 @@ impl<C: FixedTable<36, 12>, B: FixedTable<4, 8>> CoinStore<C, B> {
     /// everything then, and flushing again is safe. One table may be written
     /// and the other not, so commit nothing until a flush succeeds.
     pub fn flush(&mut self) -> Result<(), Error> {
+        self.share_memory(
+            self.buffer.coins.len() as u64,
+            self.buffer.balances.len() as u64,
+        )?;
         self.buffer.flush(&mut self.coins, &mut self.balances)?;
         self.replay_from = self.next;
 
@@ -356,7 +363,29 @@ impl<C: FixedTable<36, 12>, B: FixedTable<4, 8>> CoinStore<C, B> {
     ///
     /// Returns an error if a table cannot be read or written.
     pub fn merge_step(&mut self) -> Result<bool, Error> {
+        self.share_memory(0, 0)?;
+
         Ok(self.coins.merge_step()? || self.balances.merge_step()?)
+    }
+
+    /// Gives the balances what they need for `balance_rows` more rows and
+    /// their next merge, and the coins the rest, whose filters make room.
+    fn share_memory(&mut self, coin_rows: u64, balance_rows: u64) -> Result<(), Error> {
+        let Some(bytes) = self.table_bytes else {
+            return Ok(());
+        };
+        let balances = self.balances.minimum_bytes(balance_rows);
+        let needed = balances.saturating_add(self.coins.minimum_bytes(coin_rows));
+        if needed > bytes {
+            return Err(Error::BudgetTooSmall {
+                budget: bytes + self.buffer.room(),
+                needed: needed + self.buffer.room(),
+            });
+        }
+        self.coins.set_ram_bytes(bytes - balances)?;
+        self.balances.set_ram_bytes(balances)?;
+
+        Ok(())
     }
 
     /// What the list has to hold for the saved tables as they are.
