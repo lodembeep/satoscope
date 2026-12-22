@@ -4,9 +4,6 @@
 //! checks: not the block preparation of `ingest`, not an index and not the
 //! engine.
 
-// Not every test file uses every part.
-#![allow(dead_code)]
-
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use bitcoin::absolute::LockTime;
@@ -24,6 +21,10 @@ use codec::records::links::{LinksEntry, LinksValue};
 /// The deepest reorg.
 const DEPTH: usize = 100;
 
+/// The most links one transaction has counted under its day. One with more
+/// is listed on its own.
+const MAX_EDGE_PAIRS: usize = 10_000;
+
 /// How many addresses come back again and again.
 const REGULARS: u64 = 40;
 
@@ -35,6 +36,9 @@ pub enum Step {
     /// The last blocks go, this many. The new branch follows, and it ends
     /// up longer than the one it replaces.
     Reorg(usize),
+    /// A reorg that removes this many blocks is asked for. It is too deep:
+    /// it must be refused, and change nothing.
+    Refused(usize),
 }
 
 /// How often each hard case came up, so that a test can tell it did.
@@ -48,6 +52,7 @@ pub struct Seen {
     pub zero_values: usize,
     pub mined_again: usize,
     pub reorgs_in_a_row: usize,
+    pub refused_reorgs: usize,
 }
 
 /// `SplitMix64`: enough for tests, and the same on every machine.
@@ -329,7 +334,8 @@ impl Generator {
 }
 
 /// A chain that grows past 300 blocks with reorgs of 1 and of 100 blocks,
-/// others in between, and two in a row.
+/// others in between, two in a row, and one of 101 blocks to be refused.
+#[must_use]
 pub fn generate(seed: u64) -> (Vec<Step>, Seen) {
     let mut generator = Generator {
         rng: Rng(seed),
@@ -351,7 +357,13 @@ pub fn generate(seed: u64) -> (Vec<Step>, Seen) {
     ];
     while !depths.is_empty() {
         let next = generator.rng.index(depths.len());
-        generator.reorg(depths.swap_remove(next));
+        let depth = depths.swap_remove(next);
+        generator.reorg(depth);
+        // Right after the deepest one, one block more is too many.
+        if depth == DEPTH {
+            generator.steps.push(Step::Refused(DEPTH + 1));
+            generator.seen.refused_reorgs += 1;
+        }
         // Sometimes the next one comes at once.
         if depths.len() % 2 == 1 {
             generator.seen.reorgs_in_a_row += 1;
@@ -416,6 +428,17 @@ pub struct ExpectedBlock {
     pub day: u32,
 }
 
+/// The links between addresses, counted by day.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Edges {
+    /// (day, from, to) to the number of transactions with `from` among its
+    /// inputs and `to` among its outputs.
+    pub counts: BTreeMap<(u32, u32, u32), u32>,
+    /// (day, height, `tx_index`) of each transaction with more than 10,000
+    /// links, which `counts` leaves out.
+    pub big: BTreeSet<(u32, u32, u32)>,
+}
+
 /// What an index of a chain should answer.
 #[derive(Debug, Default)]
 pub struct Expected {
@@ -453,6 +476,12 @@ fn amount_of(side: &[LinksEntry], addr_id: u32) -> u64 {
 }
 
 impl Expected {
+    /// The answers for `chain`, which starts at the first block.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a transaction spends a coin the chain does not have.
+    #[must_use]
     pub fn of(chain: &[Block]) -> Self {
         let mut expected = Self::default();
         let mut ids: HashMap<[u8; 32], u32> = HashMap::new();
@@ -536,6 +565,11 @@ impl Expected {
     /// The last block that a save must have counted into the day rollups:
     /// the last of a day whose next day starts more than 100 blocks below
     /// the tip.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the chain has more blocks than a height can number.
+    #[must_use]
     pub fn closed(&self) -> Option<u32> {
         let tip = self.blocks.len().checked_sub(1)?;
 
@@ -547,6 +581,7 @@ impl Expected {
 
     /// The day rollups up to the block `last`: (day, `addr_id`) to the
     /// number of transactions with the address as input and as output.
+    #[must_use]
     pub fn rollups(&self, last: u32) -> BTreeMap<(u32, u32), (u32, u32)> {
         let mut counts: BTreeMap<(u32, u32), (u32, u32)> = BTreeMap::new();
         for block in self.blocks.iter().take(last as usize + 1) {
@@ -566,7 +601,39 @@ impl Expected {
         counts
     }
 
+    /// The links between addresses up to the block `last`. Each input
+    /// address of a transaction links to each output address but itself. A
+    /// coinbase makes none.
+    #[must_use]
+    pub fn edges(&self, last: u32) -> Edges {
+        let mut edges = Edges::default();
+        for (height, block) in (0..).zip(self.blocks.iter().take(last as usize + 1)) {
+            for (tx_index, row) in (0..).zip(&block.links).skip(1) {
+                let pairs: Vec<(u32, u32)> = row
+                    .inputs
+                    .iter()
+                    .flat_map(|from| {
+                        row.outputs
+                            .iter()
+                            .filter(|to| to.addr_id != from.addr_id)
+                            .map(|to| (from.addr_id.0, to.addr_id.0))
+                    })
+                    .collect();
+                if pairs.len() > MAX_EDGE_PAIRS {
+                    edges.big.insert((block.day, height, tx_index));
+                    continue;
+                }
+                for (from, to) in pairs {
+                    *edges.counts.entry((block.day, from, to)).or_default() += 1;
+                }
+            }
+        }
+
+        edges
+    }
+
     /// The addresses a coinbase paid, up to the block `last`.
+    #[must_use]
     pub fn miners(&self, last: u32) -> BTreeSet<u32> {
         self.blocks
             .iter()
@@ -574,5 +641,75 @@ impl Expected {
             .flat_map(|block| &block.links[0].outputs)
             .map(|entry| entry.addr_id.0)
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pay(to: u64) -> TxOut {
+        TxOut {
+            value: Amount::from_sat(1),
+            script_pubkey: ScriptBuf::from_bytes([b"a".as_slice(), &to.to_be_bytes()].concat()),
+        }
+    }
+
+    /// One coinbase paying address 0 twice, and the block that spends both
+    /// coins to `outputs`.
+    fn spending(outputs: Vec<TxOut>) -> Expected {
+        let coinbase = |number: u8, output| {
+            transaction(
+                vec![input(OutPoint::null(), ScriptBuf::from_bytes(vec![number]))],
+                output,
+            )
+        };
+        let first = block(
+            BlockHash::all_zeros(),
+            86_400,
+            vec![coinbase(1, vec![pay(0), pay(0)])],
+        );
+        let paid = first.txdata[0].compute_txid();
+        let spend = transaction(
+            (0..2)
+                .map(|vout| input(OutPoint::new(paid, vout), ScriptBuf::new()))
+                .collect(),
+            outputs,
+        );
+        let second = block(
+            first.block_hash(),
+            86_401,
+            vec![coinbase(2, vec![pay(0)]), spend],
+        );
+
+        Expected::of(&[first, second])
+    }
+
+    #[test]
+    fn a_link_is_counted_once_a_transaction_and_never_to_itself() {
+        let expected = spending(vec![pay(0), pay(1), pay(1), pay(2)]);
+
+        let edges = expected.edges(1);
+
+        assert_eq!(
+            edges.counts,
+            BTreeMap::from([((1, 0, 1), 1), ((1, 0, 2), 1)])
+        );
+        assert!(edges.big.is_empty());
+        assert_eq!(expected.edges(0), Edges::default());
+    }
+
+    #[test]
+    fn a_transaction_with_more_than_the_limit_of_links_is_listed_instead() {
+        let most = MAX_EDGE_PAIRS as u64;
+
+        // Address 0 to itself is no link, so this is the limit exactly.
+        let edges = spending((0..=most).map(pay).collect()).edges(1);
+        assert_eq!(edges.counts.len(), MAX_EDGE_PAIRS);
+        assert!(edges.big.is_empty());
+
+        let edges = spending((0..=most + 1).map(pay).collect()).edges(1);
+        assert!(edges.counts.is_empty());
+        assert_eq!(edges.big, BTreeSet::from([(1, 1, 1)]));
     }
 }

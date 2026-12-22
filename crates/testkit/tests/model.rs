@@ -1,14 +1,11 @@
 //! The expected answers of the test chains against the LMDB index, which is
 //! what proves them before the engine is compared with them.
 
-mod chain;
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
 use std::sync::atomic::AtomicBool;
 
 use bitcoin::{Block, BlockHash};
-use chain::{Expected, Seen, Step, generate};
 use codec::primitives::Height;
 use codec::records::addr_dict::AddrDictKey;
 use heed::Env;
@@ -21,8 +18,9 @@ use index::threads::ThreadsDb;
 use index::utxo::UtxoDb;
 use ingest::block_source::BlockSource;
 use ingest::memory::Memory;
-use ingest::rollback;
+use ingest::rollback::{self, RollbackError};
 use ingest::sync::Syncer;
+use testkit::chain::{Expected, Seen, Step, generate};
 
 struct Source<'a>(std::slice::Iter<'a, Block>);
 
@@ -176,6 +174,16 @@ fn run(seed: u64) -> Seen {
                 rollback::roll_back(&main, &utxo, last).unwrap();
                 check(&main, &utxo, &Expected::of(&chain));
             }
+            Step::Refused(depth) => {
+                sync(&main, &utxo, &chain, batch_txs);
+                let last = Height(u32::try_from(chain.len() - 1 - depth).unwrap());
+                let refused = rollback::roll_back(&main, &utxo, last);
+                assert!(
+                    matches!(refused, Err(RollbackError::TooDeep { .. })),
+                    "{depth} blocks: {refused:?}"
+                );
+                check(&main, &utxo, &Expected::of(&chain));
+            }
         }
     }
     sync(&main, &utxo, &chain, batch_txs);
@@ -197,6 +205,7 @@ fn the_expected_answers_are_those_of_the_lmdb_index() {
         total.zero_values += seen.zero_values;
         total.mined_again += seen.mined_again;
         total.reorgs_in_a_row += seen.reorgs_in_a_row;
+        total.refused_reorgs += seen.refused_reorgs;
     }
 
     // A chain that lacks one of the hard cases would prove nothing about it.
@@ -208,4 +217,5 @@ fn the_expected_answers_are_those_of_the_lmdb_index() {
     assert!(total.zero_values > 100, "{total:?}");
     assert!(total.mined_again > 10, "{total:?}");
     assert!(total.reorgs_in_a_row > 5, "{total:?}");
+    assert_eq!(total.refused_reorgs, 6, "{total:?}");
 }

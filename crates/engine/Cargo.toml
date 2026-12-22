@@ -14,8 +14,6 @@ thiserror = "2.0.21"
 
 [dev-dependencies]
 tempfile = "3"
-# For the test chains and the check of their expected answers.
+# The test chains and their expected answers.
 bitcoin = "0.32.103"
-heed = "0.23.1"
-index = { version = "0.0.0", path = "../index" }
-ingest = { version = "0.0.0", path = "../ingest" }
+testkit = { version = "0.0.0", path = "../testkit" }

@@ -334,12 +334,10 @@ version = "0.0.0"
 dependencies = [
  "bitcoin",
  "codec",
- "heed",
- "index",
- "ingest",
  "logs",
  "sorted",
  "tempfile",
+ "testkit",
  "thiserror",
 ]
 
@@ -1149,6 +1147,18 @@ dependencies = [
  "once_cell",
  "rustix",
  "windows-sys",
+]
+
+[[package]]
+name = "testkit"
+version = "0.0.0"
+dependencies = [
+ "bitcoin",
+ "codec",
+ "heed",
+ "index",
+ "ingest",
+ "tempfile",
 ]
 
 [[package]]
