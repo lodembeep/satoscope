@@ -147,7 +147,12 @@ cargo run -p index --example dump_links -- ./satoscope-db
 
 `dump_blocks` prints each block hash in the order block explorers use, so
 it can be pasted into one. The database stores the raw digest, which is the
-same bytes reversed, and that is not changed.
+same bytes reversed, and that is not changed. `dump_links` prints each
+address of a transaction with its amount in satoshis.
+
+A database from before schema v4 (layout 3) is refused with a message and
+left unchanged. There is no migration: sync again from block 0, with new
+index and UTXO map directories.
 
 ## Other tools
 

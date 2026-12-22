@@ -1,12 +1,13 @@
 # Satoscope Database Schema
 
 Version: 4
-Status: Approved by the person on 2026-12-22, being built on branch `m3`.
-Details may change until the build is reviewed. Frozen once it is built.
+Status: Approved by the person on 2026-12-22. Built on branch `m3`, where the
+code writes it, and under review. Details may change until the review is
+done. Frozen once it is merged.
 
-Schema v3 is what the code writes today, and what `docs/Phase *.md`
-describe. v4 adds amounts and balances. A v3 index or UTXO map is not
-migrated: it is refused (see "Layout version").
+v4 adds amounts and balances to v3. A v3 index or UTXO map is not migrated:
+it is refused (see "Layout version"). `docs/Phase 2.md` describes the v4
+code.
 
 ## What is stored
 
@@ -262,7 +263,7 @@ txids beyond what the coin map keys need.
   lifting the rule that nothing of the kind is stored. `links` entries gain
   an amount, `threads` rows gain the balance after the transaction, and the
   coin map gains the coin's value. A v3 index is refused, not migrated.
-  Approved and being built on branch `m3`.
+  Approved, built on branch `m3` and under review.
 
 ## Scope
 

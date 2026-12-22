@@ -3,7 +3,7 @@
 ## 1. Purpose
 
 Phase 2 turns fetched blocks into the index described in
-`docs/database-schema.md` (schema v3): `blocks`, `addr_dict`, `links` and
+`docs/database-schema.md` (schema v4): `blocks`, `addr_dict`, `links` and
 `threads`, and the `undo` records kept next to them. It covers issues #11,
 #12, #13, #14, #15, #16 and #58, and the dev tools for the mainnet sync
 (#17).
@@ -12,19 +12,29 @@ Two rules apply everywhere:
 
 - `OP_RETURN` outputs are not addresses. They get no `addr_id` and appear
   in no table.
-- No amounts or balances are stored yet, in the index or in the UTXO map:
-  this is schema v3, which the code writes today. Schema v4 stores them
-  (approved on 2026-12-22, being built), see `docs/database-schema.md`.
+- Amounts and balances are stored (schema v4, approved by the person on
+  2026-12-22): the amount of each address per transaction in `links`, its
+  balance after the transaction in `threads`, and the value of each coin in
+  the UTXO map and in the undo records. Fees and the amounts of `OP_RETURN`
+  outputs are not stored. Schema v4 is built on branch `m3` and is being
+  reviewed, so details may still change.
 
 ## 2. The UTXO map
 
 An input names the coin it spends (txid, vout), not its address. The UTXO
-map bridges that gap: `outpoint -> addr_id`, written when an output is
-created and removed when it is spent.
+map bridges that gap: `outpoint -> addr_id and value` (12 bytes), written
+when an output is created and removed when it is spent. The value is what
+the input then brings to its address.
 
 It is sync state, not part of the index, so `index::utxo` gives it its own
-LMDB environment. It carries the same layout version as the index, and a
-map with another version, or with coins but no version, is rejected.
+LMDB environment. It carries the same layout version as the index (4), and
+a map with another version, or with coins but no version, is rejected.
+So is an index with another version. A layout 3 index or map is refused,
+not migrated, with the message `this database has layout version 3, but
+this satoscope needs layout 4; it was left unchanged. There is no
+migration: sync again from block 0, with new index and UTXO map
+directories`, and not a byte of it changes. `UtxoDb::coins` lists every
+unspent coin, which the tests use.
 
 Both environments (the index and the UTXO map) are opened with LMDB's
 `NO_READ_AHEAD` flag (`open_env` in `crates/index/src/lib.rs` and
@@ -72,7 +82,7 @@ section 6.
 
 The work is split in two. `ingest::prepare::PreparedBlock::new` does
 everything that only needs the CPU: it hashes the block, its txids and its
-scripts, and drops `OP_RETURN` outputs. `ingest::indexer::Indexer` then
+scripts, takes the value of each output, and drops `OP_RETURN` outputs. `ingest::indexer::Indexer` then
 does everything that needs the databases.
 
 The indexer takes prepared blocks in chain order, genesis first. For each
@@ -80,16 +90,48 @@ block it appends the `blocks` row, with the next free id as its
 `first addr_id`. Then, for each transaction, inputs first:
 
 - **Inputs** (coinbase excluded): take the coin out of the UTXO map to get
-  its address. A coin that is not in the map is an error, never skipped.
-- **Outputs**: intern the script and add the coin to the UTXO map.
-- Append the `links` row, listing each address once per side.
-- Queue one `threads` row per address, even if it is on both sides.
+  its address and value. A coin that is not in the map is an error, never
+  skipped. The values of the coins of one address are summed.
+- **Outputs**: intern the script and add the coin, with its value, to the
+  UTXO map. The values of the outputs of one address are summed.
+- Append the `links` row, listing each address once per side, each with its
+  summed amount.
+- Queue one `threads` row per address, even if it is on both sides, with the
+  address's balance after the transaction: its balance before, plus what it
+  received, minus what it sent. The addition comes first, so that spending
+  what the same transaction pays back never looks negative. Both are
+  checked. A balance that would go below zero stops the run with
+  `IndexerError::NegativeBalance`, and an amount or balance that does not fit
+  in a u64 with `IndexerError::AmountOverflow`. Each names the block and the
+  `addr_id`.
 
 Going one transaction at a time lets a transaction spend the outputs of an
 earlier one in the same block.
 
-`Indexer::flush` sorts the queued `threads` rows, reads the pages they go to
-on every core, writes the rows, and flushes the UTXO cache. The rows go to
+The balance before is found in memory first: the indexer keeps the balance
+of each address after its last queued row until the next flush, since those
+rows are not on disk yet. Otherwise it is the value of the address's last
+`threads` row (`ThreadsDb::balance`), read in the writer's own transaction.
+An address whose id was handed out since the last flush has no row, so its
+balance is 0 and nothing is read. There is no separate balance table.
+
+**A repeated coinbase.** A coinbase can repeat the txid of an earlier one
+whose coins are still unspent, which happened twice in Bitcoin's history.
+It is told by its coin already being in the UTXO map, not by its height. The
+coin has the same address and value, so the map and the undo record stay as
+they are. The earlier coin can never be spent now, so it counts as spent by
+this transaction: it is the transaction's input in `links`, with its
+address and amount, and it is taken from the balance. The balance after the
+block comes out unchanged.
+
+**The genesis coin.** The genesis block is indexed like any other, so its
+coin is in the UTXO map and counts in its address's balance, though it can
+never be spent. Bitcoin Core's own coin set leaves it out. That is the one
+known difference between ours and Bitcoin's.
+
+`Indexer::flush` sorts the queued `threads` rows (key and balance), reads the
+pages they go to on every core, writes the rows, forgets the balances kept in
+memory, and flushes the UTXO cache. The rows go to
 random places, so the reads bring those pages into memory first and the
 writer then waits less for the disk. They are read in short read
 transactions of 256 keys (`READ_KEYS` in `indexer.rs`), because pages that a
@@ -142,7 +184,9 @@ from the peer is an error.
 2. One thread prepares them on every core with rayon, which keeps their
    order.
 3. One thread looks up, ahead of the writer, the scripts in `addr_dict`
-   and the spent coins in the UTXO map, for up to 24 blocks ahead
+   and the spent coins in the UTXO map, then the last `threads` row of each
+   address it found (the row that holds the balance the writer starts
+   from), for up to 24 blocks ahead
    (`LOOKUP_LEAD`). It takes up to 8 blocks together (`LOOKUP_BATCH`) and
    reads on every core, in short read transactions of 256 keys
    (`LOOKUP_KEYS`), since pages that a reader still sees cannot be
@@ -213,8 +257,9 @@ from the peer that leave the chain we know, so that is how it is noticed.
 - **Undo records.** Each of the last 100 blocks (`UNDO_BLOCKS` in
   `crates/index/src/undo.rs`) has a record in the `undo` database of the main
   env, committed with the block's index rows: the `bits` of its header, the
-  coins it created, the coins it spent with their `addr_id`, and the
-  `addr_dict` keys of the addresses first seen in it. It holds no amounts.
+  coins it created, the coins it spent with their `addr_id` and value (so
+  that a rollback gives the coin back whole), and the `addr_dict` keys of the
+  addresses first seen in it. A repeated coinbase adds nothing to it.
   When a block is indexed, the record of the block 100 below is deleted in
   the same commit. A block indexed before undo records existed has none.
   The record format is `codec::records::undo`.
@@ -228,6 +273,10 @@ from the peer that leave the chain we know, so that is how it is noticed.
 
   A crash after step 1 leaves the mark, and `rollback::finish` does steps 2
   and 3 when the databases are opened again.
+
+  Balances need nothing more: an address's balance is its last `threads`
+  row, so once the rows of the removed blocks are gone, every balance is the
+  one it had at the new tip.
 - **Ids are given back.** The address ids of the removed blocks are handed
   out again by the next blocks, so ids keep following chain order and the
   next id is again the number of `addr_dict` rows (see
@@ -475,7 +524,8 @@ kind is approved.
 `crates/ingest/examples/index_chain.rs` indexes a chain from public peers
 (`seeds`), then follows the tip. A single address is for debugging only. Ctrl+C commits and exits, and running it
 again resumes. `crates/index/examples/dump_blocks.rs` and `dump_links.rs`
-print the `blocks` and `links` rows. The commands, and how to run a test
+print the `blocks` and `links` rows. `dump_links` prints each address with
+its amount, as `<addr_id>: <n> sat`. The commands, and how to run a test
 sync on mainnet, are in `README.md`.
 
 **Commit size.** `index_chain` commits every 200,000 transactions by
@@ -643,10 +693,27 @@ must then print 100001.
 
 `crates/ingest/tests/indexer.rs` compares every table, row by row, against
 small hand-built blocks, since the fixture chain only holds coinbase
-transactions: a normal spend, a spend inside the same block, an address
+transactions, and checks the amounts and balances in them: a normal spend, a spend inside the same block, an address
 paid twice, an address on both sides, `OP_RETURN` outputs, a coin spent
 after it was flushed, a restart, and unknown or already spent coins. The
 fixture chain is indexed as well.
+
+For schema v4 it also covers: balances worked out by hand on a small chain,
+in one batch, one block per batch and with a new indexer for each block (as
+after a restart), a coin of 0, a repeated coinbase in several batchings
+(and a rollback across it, which keeps the earlier coin), and a balance that
+would go below zero, which is an error. The unspent coins must add up to the
+balances (the last row of each address) at every save and rollback, in
+`indexer.rs`, `sync.rs` and `follow.rs`. A test in
+`crates/index/tests/layout_version.rs` checks that a layout 3 index and a
+layout 3 UTXO map are refused with the message above and not changed by a
+byte. Round trips of the new records are in `crates/codec/tests/records.rs`.
+
+**Not run yet:** `a_regtest_reorg_is_rolled_back` in
+`crates/ingest/tests/follow.rs` also compares the unspent coins with
+`gettxoutsetinfo` on the regtest fixture (the genesis coin added, since
+Bitcoin's set leaves it out). It is written but has not run yet: it needs the
+fixture and is ignored by default.
 
 `crates/ingest/tests/sync.rs` compares every row of both environments with
 an uninterrupted run, after: different batch sizes, clean stops, a crash
