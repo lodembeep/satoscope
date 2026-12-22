@@ -24,6 +24,11 @@ It is sync state, not part of the index, so `index::utxo` gives it its own
 LMDB environment. It carries the same layout version as the index, and a
 map with another version, or with coins but no version, is rejected.
 
+Both environments (the index and the UTXO map) are opened with LMDB's
+`NO_READ_AHEAD` flag (`open_env` in `crates/index/src/lib.rs` and
+`utxo.rs`). Reads are random keys, so the kernel's read-ahead would only
+load pages that nobody asked for.
+
 `index::utxo_cache::UtxoCache` sits in front of it. New coins stay in
 memory until the next flush, so a coin spent before that never touches
 the disk. Spending a coin that is on disk leaves a marker in memory, and
@@ -35,8 +40,25 @@ and misses (spent coins read from disk).
 `ingest::indexer::Interner` turns a `scriptPubKey` into its `addr_id`:
 hash it with SHA256, look the hash up in `addr_dict`, and if it is new,
 store it with the next id. A cache of recently used scripts saves repeated
-lookups. It keeps the last 15 to 29 million scripts, about 1.2 GB, and
-drops the ones unused for longest.
+lookups. It keeps two generations of scripts and drops the older one when
+the newer is full, so the ones unused for longest go first. Both are
+reserved up front. Without a memory target (section 7) the cache holds the
+last 15 to 29 million scripts, about 1.2 GB. With one, it is sized from the
+target:
+
+- The target is in GB, for satoscope as a whole. It is not a hard limit.
+- The sync's own buffers count as 6 GB (`BUFFERS_GB` in
+  `crates/ingest/src/memory.rs`): blocks downloaded ahead, the queues
+  between the stages, and the coins and rows of a batch.
+- A third of the rest goes to the address cache. The rest is left to the
+  system, which caches the database files in it, and may give it more or
+  less. A hash map has a power of two of slots, so the cache takes the
+  largest size that fits: at 42 GB it takes about 9.9 GB.
+- A target under 10 GB (`MIN_GB`) is refused, since the cache would be
+  smaller than without a target. So is one over the machine's memory,
+  read from `/proc/meminfo`. The messages are `<n> GB of memory is too
+  little: the sync needs at least 10 GB` and `<n> GB of memory is more than
+  this machine's <m> GB`.
 
 Ids start at 0 (the genesis address) and have no gaps, so the next id is
 the number of `addr_dict` rows. No counter is stored. Nothing removes an
@@ -103,12 +125,23 @@ would delay that, so Ctrl+C also cuts the connection, and
 the error this causes is ignored. Without Ctrl+C, 30 seconds of silence
 from the peer is an error.
 
-`Syncer::run` has three stages, joined by bounded queues of 64 blocks:
+`Syncer::run` has four stages, joined by bounded queues (64 blocks, and
+24 for the third):
 
 1. One thread reads blocks from the source.
 2. One thread prepares them on every core with rayon, which keeps their
    order.
-3. The calling thread is the only writer, and applies them in height order.
+3. One thread looks up, ahead of the writer, the scripts in `addr_dict`
+   and the spent coins in the UTXO map, for up to 24 blocks ahead
+   (`LOOKUP_LEAD`). It takes up to 8 blocks together (`LOOKUP_BATCH`) and
+   reads on every core, in short read transactions of 256 keys
+   (`LOOKUP_KEYS`), since pages that a reader still sees cannot be
+   reused, which makes the files grow. The results are thrown away: the
+   writer looks everything up again, in its own transaction. The point is
+   only that the pages are in memory by then, so that the writer waits
+   less for the disk. A failed lookup only means that the writer reads
+   from the disk. No row changes.
+4. The calling thread is the only writer, and applies them in height order.
 
 If a stage fails, it drops its end of the queue and the others stop.
 
@@ -429,8 +462,14 @@ A fresh sync that is killed before its first commit, roughly the first
 **Arguments of `index_chain`,** in order, each optional: peer address
 (`seeds`) or one address for debugging, window (`16`), main db directory
 (`./satoscope-db`), UTXO db directory (`./satoscope-utxo-db`), network
-(`bitcoin`) and last height (none). A later argument needs the ones before
-it. The last height maps to `Config::last_height` (section 6). With no
+(`bitcoin`), last height (none) and memory in GB (none). A later argument
+needs the ones before it. The last height maps to `Config::last_height`
+(section 6). The memory maps to `Config::memory` and sizes the address cache
+(section 3). It prints one line at the start: `Memory: <n> GB in all, as a
+target, not a hard limit. address cache <x> GB, the rest is left to the
+system's file cache.`, or `Memory: no target given, address cache <x> GB.`
+without it. A target that does not fit is refused with the messages of
+section 3. With no
 argument at all it starts a full mainnet sync in the current folder, and
 follows the tip. The regtest fixture needs its address and `regtest` spelled
 out.
@@ -552,7 +591,12 @@ block stops every stage and keeps the earlier commits. For rollback, it
 checks that undoing then redoing blocks gives the same rows, that a rolled
 back branch is replaced by the new one, that a rollback deeper than the undo
 records changes nothing, and that a crash during a rollback is finished when
-the databases are opened.
+the databases are opened. A test also checks that the lookups ahead of the
+writer change no row, by comparing with the indexer run alone.
+
+Unit tests in `crates/ingest/src/memory.rs` check that the default is the
+old cache, that a third of what the buffers leave goes to the addresses,
+and that targets that do not fit are refused.
 
 On mainnet, the kill test (#18) ran a sync to last height 100000, killed
 several times and restarted each time. It matched an uninterrupted run

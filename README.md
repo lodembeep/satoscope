@@ -44,6 +44,18 @@ and `dump_blocks | wc -l` then prints 100001:
 cargo run --release -p ingest --example index_chain -- seeds 128 ./satoscope-db ./satoscope-utxo-db bitcoin 100000
 ```
 
+To give the sync more memory, add it in GB as the seventh argument. It is a
+target for the whole sync, not a hard limit: it sizes the address cache,
+and what the sync does not use is left to the system to cache the database
+files. This one uses 42 GB:
+
+```
+cargo run --release -p ingest --example index_chain -- seeds 128 ./satoscope-db ./satoscope-utxo-db bitcoin 100000 42
+```
+
+Without it, the address cache takes about 1.2 GB. A target under 10 GB, or
+over the machine's memory, is refused with a message.
+
 Without a last height, the same command indexes to the tip and then keeps
 indexing new blocks as they come. That is possible, but not the goal, and
 a reorg at the tip is rolled back (see below).
@@ -92,6 +104,7 @@ In this order, all optional:
 | 4 | UTXO db directory | `./satoscope-utxo-db` |
 | 5 | network (`bitcoin` for mainnet) | `bitcoin` |
 | 6 | last height to index | none, follow the tip |
+| 7 | memory target in GB, sizes the address cache | none, about 1.2 GB of cache |
 
 To pass one, pass the ones before it: with `seeds`, the window is not used,
 but it still has to be there for the later arguments to take their place.

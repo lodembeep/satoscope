@@ -86,6 +86,17 @@ document in the same change.
   - `dump_blocks` printing block hashes in explorer order, the reverse of
     the stored bytes (`crates/index/examples/dump_blocks.rs`).
 
+  From the faster sync, approved on 2026-12-22 (the person said "use 42gb
+  of ram, let's go improve sync" and asked for the RAM to be easy to
+  configure):
+  - a stage that looks up addresses and coins ahead of the writer
+    (`crates/ingest/src/sync.rs`),
+  - the memory target in GB, the seventh argument of `index_chain`, which
+    sizes the address cache (`crates/ingest/src/memory.rs`,
+    `script_cache.rs` and `crates/ingest/examples/index_chain.rs`),
+  - LMDB `NO_READ_AHEAD` on both environments (`crates/index/src/lib.rs`
+    and `utxo.rs`).
+
   From the restart speed-up, approved on 2026-12-22:
   - asking peers only for the headers after the last indexed block when
     `follow` starts, instead of from the genesis
