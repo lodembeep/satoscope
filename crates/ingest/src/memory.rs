@@ -112,7 +112,6 @@ impl Memory {
         })
     }
 
-    /// Bytes the address cache takes once full.
     /// The whole target, in bytes, or [`MIN_GB`] without one. A job that
     /// runs once the caches are freed, such as the clusters, may use it.
     #[must_use]
@@ -120,6 +119,7 @@ impl Memory {
         self.target
     }
 
+    /// Bytes the address cache takes once full.
     #[must_use]
     pub fn address_cache_bytes(&self) -> u64 {
         ScriptCache::bytes(self.generation)
