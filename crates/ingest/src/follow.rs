@@ -506,7 +506,10 @@ impl<F: FnMut(Event<'_>) + Send> Follower<F> {
                 }
             });
 
-            let result = syncer.run(
+            // Set even if `run` panics, since the scope waits for the
+            // reporter before passing the panic on.
+            let _done = SetOnDrop(&done);
+            syncer.run(
                 &mut source,
                 self.config.batch_txs,
                 &self.stop.flag,
@@ -518,9 +521,7 @@ impl<F: FnMut(Event<'_>) + Send> Follower<F> {
                         took: writing.now().last_save,
                     });
                 },
-            );
-            done.store(true, Ordering::Relaxed);
-            result
+            )
         })?;
 
         if !self.stop.is_set() {
@@ -589,6 +590,15 @@ where
         }
 
         Ok(Some(block))
+    }
+}
+
+/// Sets its flag when dropped.
+struct SetOnDrop<'a>(&'a AtomicBool);
+
+impl Drop for SetOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
     }
 }
 
