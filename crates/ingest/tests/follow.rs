@@ -3,6 +3,7 @@
 mod common;
 
 use std::net::{SocketAddr, TcpListener};
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use bitcoin::hashes::Hash;
@@ -231,6 +232,41 @@ async fn a_reorg_rolls_back_and_indexes_the_new_branch() {
         .unwrap()
         .unwrap();
     assert_eq!(rows(&running.main, &running.utxo), rows(&main, &utxo));
+
+    running.shutdown.send(()).unwrap();
+    running.task.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_asks_only_for_the_headers_after_the_index() {
+    let blocks = chain(60);
+    let node = FakeNode::start(&blocks[..50]);
+    let mut running = Running::start(&node, blocks[0].block_hash());
+    running.wait_for(49).await;
+
+    let longer = FakeNode::start(&blocks);
+    let mut running = running.restart(&longer, blocks[0].block_hash()).await;
+    running.wait_for(59).await;
+    assert_eq!(longer.headers_sent.load(Ordering::Relaxed), 10);
+    assert_eq!(running.hashes(), hashes(&blocks));
+
+    running.shutdown.send(()).unwrap();
+    running.task.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reorg_while_stopped_is_rolled_back_on_restart() {
+    let blocks = chain(10);
+    let node = FakeNode::start(&blocks);
+    let mut running = Running::start(&node, blocks[0].block_hash());
+    running.wait_for(9).await;
+
+    // Blocks 8 and 9 left the chain while it was stopped.
+    let other = branch(&blocks, 7, 3);
+    let moved = FakeNode::start(&other);
+    let mut running = running.restart(&moved, blocks[0].block_hash()).await;
+    running.wait_for(10).await;
+    assert_eq!(running.hashes(), hashes(&other));
 
     running.shutdown.send(()).unwrap();
     running.task.await.unwrap().unwrap();

@@ -63,6 +63,8 @@ pub struct FakeNode {
     pub requests: Arc<AtomicUsize>,
     /// Number of those that start at genesis.
     pub genesis_requests: Arc<AtomicUsize>,
+    /// Number of headers sent.
+    pub headers_sent: Arc<AtomicUsize>,
     pub blocks: Arc<Mutex<Vec<Block>>>,
     connections: Arc<Mutex<Vec<TcpStream>>>,
 }
@@ -75,6 +77,7 @@ impl FakeNode {
             behavior: Behavior::Honest,
             requests: Arc::default(),
             genesis_requests: Arc::default(),
+            headers_sent: Arc::default(),
             blocks: Arc::default(),
             connections: Arc::default(),
         }
@@ -145,6 +148,8 @@ impl FakeNode {
                         .iter()
                         .map(|block| block.header)
                         .collect();
+                    self.headers_sent
+                        .fetch_add(headers.len(), Ordering::Relaxed);
                     send(&mut stream, NetworkMessage::Headers(headers));
                 }
                 NetworkMessage::GetData(items) => {

@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use bitcoin::consensus::encode::{deserialize_partial, serialize};
+use bitcoin::hashes::Hash;
 use bitcoin::p2p::Magic;
 use bitcoin::p2p::message::{NetworkMessage, RawNetworkMessage};
 use bitcoin::p2p::message_blockdata::Inventory;
@@ -23,6 +24,8 @@ use bitcoin::pow::Work;
 use bitcoin::{Block, BlockHash};
 use codec::primitives::Height;
 use heed::Env;
+use index::IndexError;
+use index::blocks::BlocksDb;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Notify;
 use tokio::task::{JoinSet, spawn_blocking};
@@ -218,11 +221,12 @@ pub async fn follow(
     let mut peers = peers.iter().copied().cycle();
     let mut peer = config.peers[0];
     let several = config.peers.len() > 1;
+    let hashes = indexed_chain(&env, &utxo_env, config.genesis)?;
     let mut follower = Follower {
         env,
         utxo_env,
-        hashes: vec![config.genesis],
-        bits: vec![0],
+        bits: vec![0; hashes.len()],
+        hashes,
         config,
         stop: Arc::clone(&stop),
         on_event,
@@ -288,6 +292,30 @@ pub async fn follow(
     }
 }
 
+/// The indexed block hashes, from genesis up, so that headers are asked
+/// for from the last indexed block on. Just `genesis` if nothing is
+/// indexed.
+///
+/// A rollback that a crash interrupted is finished first, or its blocks
+/// would be taken for the known chain.
+fn indexed_chain(
+    env: &Env,
+    utxo_env: &Env,
+    genesis: BlockHash,
+) -> Result<Vec<BlockHash>, RollbackError> {
+    rollback::finish(env, utxo_env)?;
+    let blocks = BlocksDb::open(env)?;
+    let rtxn = env.read_txn().map_err(IndexError::Lmdb)?;
+    let mut hashes = blocks
+        .entries(&rtxn)?
+        .map(|entry| entry.map(|(_, row)| BlockHash::from_byte_array(row.hash)))
+        .collect::<Result<Vec<_>, _>>()?;
+    if hashes.is_empty() {
+        hashes.push(genesis);
+    }
+    Ok(hashes)
+}
+
 fn no_work() -> Work {
     Work::from_be_bytes([0; 32])
 }
@@ -302,7 +330,8 @@ struct Follower<F> {
     hashes: Vec<BlockHash>,
 
     /// The `bits` of each header in `hashes`, to weigh it against another
-    /// chain. The genesis block's is not needed.
+    /// chain. Only those above a fork are needed, and they come from the
+    /// peer's headers, so the ones of indexed blocks are left at 0.
     bits: Vec<u32>,
 
     stop: Arc<Stop>,
