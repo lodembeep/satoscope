@@ -46,6 +46,19 @@ impl<'env> ThreadsDb<'env> {
             .map_err(IndexError::Lmdb)
     }
 
+    /// Reads the pages where `key` is or would go, and nothing else, so
+    /// that a later write finds them in memory.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the LMDB read fails.
+    pub fn touch(&self, rtxn: &RoTxn<'env>, key: &ThreadsKey) -> Result<(), IndexError> {
+        self.0
+            .get_greater_than_or_equal_to(rtxn, &key.encode())
+            .map(|_| ())
+            .map_err(IndexError::Lmdb)
+    }
+
     /// Removes a row.
     ///
     /// # Errors
@@ -75,5 +88,51 @@ impl<'env> ThreadsDb<'env> {
 
             ThreadsKey::decode(key_bytes).map_err(IndexError::Codec)
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use codec::primitives::{AddrId, Height, TxIndex};
+
+    use super::*;
+
+    fn key(addr_id: u32) -> ThreadsKey {
+        ThreadsKey {
+            addr_id: AddrId(addr_id),
+            height: Height(addr_id),
+            tx_index: TxIndex(0),
+        }
+    }
+
+    #[test]
+    fn touching_changes_no_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = crate::open_env(dir.path()).unwrap();
+        let threads = ThreadsDb::open(&env).unwrap();
+
+        let mut wtxn = env.write_txn().unwrap();
+        for id in [2, 4, 6] {
+            threads.put(&mut wtxn, &key(id)).unwrap();
+        }
+        wtxn.commit().unwrap();
+
+        let rows = |env: &Env| {
+            let rtxn = env.read_txn().unwrap();
+            threads
+                .entries(&rtxn)
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+        };
+        let before = rows(&env);
+
+        let rtxn = env.read_txn().unwrap();
+        for id in 0..10 {
+            threads.touch(&rtxn, &key(id)).unwrap();
+        }
+        drop(rtxn);
+
+        assert_eq!(rows(&env), before);
     }
 }

@@ -25,9 +25,15 @@ use index::threads::ThreadsDb;
 use index::undo::{UNDO_BLOCKS, UndoDb};
 use index::utxo_cache::UtxoCache;
 
+use rayon::prelude::*;
+
 use crate::memory::Memory;
 use crate::prepare::{PreparedBlock, PreparedTx};
 use crate::script_cache::ScriptCache;
+
+/// Keys read ahead in each read transaction. Kept short, since pages that
+/// a reader still sees cannot be reused, which makes the file grow.
+const READ_KEYS: usize = 256;
 
 /// Error produced while indexing a block.
 #[derive(Debug, thiserror::Error)]
@@ -152,6 +158,7 @@ impl<'env> Interner<'env> {
 /// After an error, drop the indexer and both transactions: its memory no
 /// longer matches what is on disk.
 pub struct Indexer<'env, 'utxo> {
+    env: &'env Env,
     interner: Interner<'env>,
     blocks: BlocksDb<'env>,
     links: LinksDb<'env>,
@@ -178,6 +185,7 @@ impl<'env, 'utxo> Indexer<'env, 'utxo> {
         memory: Memory,
     ) -> Result<Self, IndexError> {
         Ok(Self {
+            env,
             interner: Interner::open(env, memory)?,
             blocks: BlocksDb::open(env)?,
             links: LinksDb::open(env)?,
@@ -320,8 +328,23 @@ impl<'env, 'utxo> Indexer<'env, 'utxo> {
     }
 
     /// The `threads` half of [`Indexer::flush`].
+    ///
+    /// The rows go to random places, so the pages they need are first
+    /// read on every core, in short read transactions. Nothing has written
+    /// to `threads` since the last commit, so those are the pages the
+    /// writes then change.
     pub(crate) fn flush_threads(&mut self, wtxn: &mut RwTxn<'env>) -> Result<(), IndexerError> {
         self.pending_threads.sort_unstable();
+
+        // A failed read only means the write reads from the disk.
+        let (env, threads) = (self.env, self.threads);
+        self.pending_threads.par_chunks(READ_KEYS).for_each(|keys| {
+            if let Ok(rtxn) = env.read_txn() {
+                for key in keys {
+                    let _ = threads.touch(&rtxn, key);
+                }
+            }
+        });
 
         for key in self.pending_threads.drain(..) {
             self.threads.put(wtxn, &key)?;
