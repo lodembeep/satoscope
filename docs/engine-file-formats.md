@@ -1,9 +1,10 @@
 # The storage engine: file formats and rules (issue #59)
 
-Status: describes the code on the local branch `engine` at commit `bef70d2`
-(crates `sorted`, `logs`, `coins` and the part of `engine` that is
-committed). Nothing here is on `m3` or `main`, and the person has not
-merged the engine. Where this document and the code differ, the code wins,
+Status: describes the code on the local branch `engine` up to commit
+`5321b7e` (crates `sorted`, `logs`, `coins` and the part of `engine` that is
+committed). The formats were read at `bef70d2` and the changes up to
+`5321b7e` were read after that. Nothing here is on `m3` or `main`, and the
+person has not merged the engine. Where this document and the code differ, the code wins,
 and the document is wrong. The joining layer (`crates/engine`) is still
 changing: see section 9.
 
@@ -14,7 +15,8 @@ bytes and compares them would settle that, and does not exist yet.
 All numbers in files are big-endian, except where a section says
 "variable-length integer". Every checksum is CRC32C (Castagnoli, the
 function `codec::checksum::crc32c`, whose check value for `123456789` is
-`e3069283`). A sum is stored as 4 bytes, big-endian.
+`e3069283`; since commit `69fad9b` it takes 8 bytes a step, with the same
+results). A sum is stored as 4 bytes, big-endian.
 
 ## 1. What is in the folder
 
@@ -36,10 +38,9 @@ The folder holds the logs, which say what is valid, and the tables:
   tables/balances/      sorted files of the balances (Fixed<4,8>)
 ```
 
-`tables/coins/` and `tables/balances/` belong to the `coins` crate. They are
-wired into the engine in the working tree of the branch and not committed
-yet (section 9), so only `history` and `addresses` are in the committed
-engine.
+`tables/coins/` and `tables/balances/` belong to the `coins` crate. The
+four table folders are under `tables/`, and the engine passes that folder to
+each part.
 
 Names of segment files: `addrs/` and `coins/` hold files named
 `<offset / unit>` as 20 decimal digits plus `.log`. The unit is 32 for
@@ -81,10 +82,11 @@ offset  bytes  what
 end-4   4      CRC32C of everything before it
 ```
 
-A section, one per part of the engine:
+A section, one per part of the engine (1 is the history, 2 the addresses,
+3 the coins and balances):
 
 ```text
-1   part number (history is 1 and addresses is 2)
+1   part number (1 history, 2 addresses, 3 coins and balances)
 4   replay_from: the first block the part has not stored in its files
 1   0 if keep_id is none, 1 if it has one
 4   keep_id (0 when none): the first addr_id the part has not stored itself
@@ -401,18 +403,21 @@ it. A reader opens each table with `sorted::Snapshot::open` and the section.
 
 ## 5. A save, a reorg and opening, step by step
 
-### 5.1 A save (`Engine::save`)
+### 5.1 A save (`Engine::save`, or `start_save` and `wait`)
 
-1. **The tables write what is out of reach.** All blocks except the newest
-   101 (`UNDO_BLOCKS + 1`) go to the files: the rows of `History` below
-   height `blocks - 101`, and the addresses whose id is below that of the
-   first address of that block. Each new file is written, synced and renamed,
-   then the folder is synced, and merges that are due are made the same way.
-   The replaced files stay until step 5. *A crash here:* the list is the old
-   one, it names none of the new files, and the state is the last save. The
-   new files are deleted when the folder is opened again.
-2. **`start_commit`.** It freezes how far each log goes. Nothing is
-   written. Blocks can go on being appended, and the next save takes them.
+1. **`start_commit` (on the main thread).** It freezes how far each log
+   goes, and the engine freezes the rows and coins it will save. Nothing is
+   written. Blocks go on being appended, and the next save takes them.
+2. **The parts write what is out of reach, on the save's own thread.** All
+   blocks except the newest 101 (`UNDO_BLOCKS + 1`) go to the files: the
+   rows of `History` below height `blocks - 101`, the addresses whose id is
+   below that of the first address of that block, and the coin and balance
+   changes of the same blocks. Each new file is written, synced and renamed,
+   then the folder is synced. The replaced files stay until step 5. *A crash
+   here:* the list is the old one, it names none of the new files, and the
+   state is the last save. The new files are deleted when the folder is
+   opened again. Merges that are due run on another thread and are put in
+   between saves, and leave the same kind of files.
 3. **`Commit::run`: the logs are made durable.** The sections are checked
    (section 7). `links.log`, `days.log` and `blocks.log` are synced, then the
    segments of `addrs/` and `coins/` that were written, and their folder if a
@@ -422,13 +427,14 @@ it. A reader opens each table with `sorted::Snapshot::open` and the section.
 4. **The list is renamed.** `list.tmp` is written and synced, renamed over
    `list`, and the folder synced. **This is the commit point**: before the
    rename the state is the last save, after it the state is this save.
-5. **`finish_commit`.** Snapshots taken from now on see the save. The
-   segment files of `addrs/` and `coins/` that end before the new
+5. **The tables delete what was replaced,** still on the save's thread: the
+   sorted files that the committed section no longer names. *A crash
+   before:* they are deleted when opened.
+6. **`finish_commit`, when the engine takes the save back** (the next
+   append that finds it done, or `wait`). Snapshots taken from now on see the
+   save. The segment files of `addrs/` and `coins/` that end before the new
    `addrs_start` and `coins_start` are deleted. *A crash before:* the old
    segments stay, and are deleted when opened.
-6. **The tables delete what was replaced:** the sorted files that the
-   committed section no longer names. *A crash before:* they are deleted when
-   opened.
 
 Nothing in a save blocks appending, and nothing waits for a reader.
 
@@ -439,8 +445,9 @@ Nothing in a save blocks appending, and nothing waits for a reader.
    at or below the last block that a written day counts (`BelowDays`).
 2. Each part's section must fit the logs as they will be after the cut: it
    replays from at most the new number of blocks and holds ids up to at
-   most the new number of addresses, or it is refused (`PartRefusesCut`), and
-   so is a section that asks for coins or addresses that are deleted.
+   most the new number of addresses, or it is refused (`PartRefusesCut`). So is
+   a section that asks for coins or addresses that are deleted, and so is a
+   cut whose sections leave out a part the last list had.
 3. Everything appended is synced.
 4. **The list is renamed**, with the cut counter one higher and the marks of
    the cut. **This is the commit point.** Readers see the new count before a
@@ -448,8 +455,9 @@ Nothing in a save blocks appending, and nothing waits for a reader.
 5. The logs are cut: `blocks.log`, `links.log` and `days.log` are shortened,
    and the segments of `addrs/` and `coins/` that start at or after the new
    end are deleted and the last one is shortened. These changes are not
-   synced here: the next save syncs them. *A crash anywhere after the rename:* the list is the new one
-   and the logs are longer, and opening cuts them again. A test covers it.
+   synced here: the next save syncs them. *A crash anywhere after the
+   rename:* the list is the new one and the logs are longer, and opening cuts
+   them again. A test covers it.
 6. Files of the address and coin logs that are no longer needed are deleted.
 
 A reorg removes blocks after the new last block, and what is appended next
@@ -547,11 +555,12 @@ another program is served is not designed yet (section 9).
    the whole list of sections with the ones given, and take the smallest
    `replay_from` and `keep_id` of those given. A part left out would lose its
    section from the list and would no longer hold back the deletion of the
-   coin and address logs, and nothing checks that all parts are there. So
-   every save and every reorg must give a section for every part, also for a
-   part whose files did not change. Two sections for one part are refused.
-   This follows from the code of `next_list`, and no review said it in these
-   words.
+   coin and address logs. So every save and every reorg must give a section
+   for every part, also for a part whose files did not change. Since commit
+   `67dd450` this is checked: a section that the last list had and the new
+   ones leave out is refused (`Section` for a save, `PartRefusesCut` for a
+   cut), and so are two sections for one part. A part that the last list did
+   not have can be added in any save.
 6. **What a section may ask.** It may replay from at most the number of blocks
    (after a cut: of the cut), hold ids up to at most the number of
    addresses, and ask only for coins and addresses that are not deleted
@@ -588,24 +597,26 @@ another program is served is not designed yet (section 9).
 
 ## 9. Still changing: the joining layer (`crates/engine`)
 
-Short, because it moves:
+Short, because it moves (read at `5321b7e`):
 
-- The committed engine opens the folder, appends blocks, saves, and answers
-  `addr_id`, `balance`, `history`, `block` and `links`, over the logs and the
-  history and address tables. The rows of the newest blocks are in memory
-  and are made again from the logs when it opens. It has parts 1 (history)
-  and 2 (addresses).
-- In the working tree of the branch and not committed: the coins as part 3, a
-  save and a merge on threads of their own, a check of the open file limit,
-  and the use of the RAM split (`ram.rs`).
+- The committed engine opens the folder, appends blocks, saves and answers
+  `addr_id`, `balance`, `coin`, `history`, `block` and `links`, over the
+  logs and the history, address, coin and balance tables. It has parts 1
+  (history), 2 (addresses) and 3 (coins and balances). The rows of the newest
+  blocks are in memory, and are made again from the logs when it opens, from
+  the smallest `replay_from` of the three parts.
+- A save runs on a thread of its own, and so does a merge, while blocks go on
+  being appended. The blocks wait only when a buffer is full and the save
+  before it is not done. The folder is refused at opening if the process may
+  not open 2048 files.
+- The RAM limit is split among the parts (`ram.rs`), and the readers' part of
+  it is the cap on the old files that readers' views hold, a third for each of
+  history, addresses and coins.
 - Not built: writing the days (`Logs::append_day` has no caller), reorgs
   (`Logs::cut_to` has no caller, and the memory layers would have to drop the
-  blocks above the cut), the readers' side, and the second writer's refusal
-  seen from the engine's API.
+  blocks above the cut), and the readers' side.
 - Open design points, from the issue: how a reader in another program gets the
-  newest 101 blocks, what its cap on old views is, the version policy, and
-  `Shares.readers`, which no table gets yet (from the review of the RAM
-  split, as the coordinator passed it on).
+  newest 101 blocks, and the version policy.
 
 ## 10. Where the code and its comments disagree
 
