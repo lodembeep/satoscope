@@ -149,9 +149,9 @@ failed read only means that the write reads from the disk.
 transactions it was an input of and an output of (counts only, no amounts).
 The layout, the mark (`rollups_through` in `metadata`) and the rules are in
 `docs/database-schema.md`, section "day_rollups". They are built on `m3`
-and reviewed. Nothing is kept in memory for them. `Indexer::sweep_rollups` runs
-right after the `threads` rows are flushed, before each commit, in the
-writer's own transaction:
+and reviewed. Nothing is kept in memory for them. `Indexer::sweep` runs
+after each save, once both commits are done, in transactions of its own (one
+slice of a day's edges per commit, see "Edges (#25)" below):
 
 - It reads the `blocks` rows after the mark, up to the block `UNDO_BLOCKS`
   (100) below the tip of the index, and gives each its day: the UTC day of
@@ -185,13 +185,40 @@ every output address of the transaction at `tx_index` 0 of its blocks with
 `crates/codec/src/records/flags.rs`). The tags share the rollups' mark, delay
 and commit, so no rollback reaches them and a crash leaves nothing to repair.
 An index without rollups gets both when `Syncer::open` runs the sweep. An
-index with rollups but no tags is refused by `Syncer::open` with
-`ResumeError::NoMinerTags` (`this index was made before the miner tags: sync
-it again from block 0 into new directories`), before it changes anything.
-`follow` makes the same check before it finishes a pending rollback and
-before it connects to any peer (`crates/ingest/src/follow.rs`). The
+index with another derived version is refused (see "Edges (#25)" below). The
 layout and the rules are in `docs/database-schema.md`, section "addr_flags".
 Built, and reviewed.
+
+**Edges (#25).** The same sweep also counts the links between addresses of
+each day, in `day_edges` and `big_edge_txs`
+(`crates/index/src/edges.rs`, `crates/codec/src/records/edges.rs`). The
+layout and the rules (what a self link is, `MAX_EDGE_PAIRS` = 10,000, the
+big transactions) are in `docs/database-schema.md`, section "day_edges and
+big_edge_txs". Built, and reviewed. What changes in how the sweep runs:
+
+- **After the save, in its own commits.** It no longer runs inside the save.
+  Once both commits are done, `Syncer::run` calls `Indexer::sweep`. Its time
+  still counts in the `threads` part of the save line. A crash between the
+  save and the sweep leaves the index at the save with the old mark, and the
+  next sweep catches up: it is always safe, since a day is written only when
+  its last block is more than `UNDO_BLOCKS` below the committed tip.
+- **One slice per commit.** A day's edges go a slice of input addresses at a
+  time, each slice up to a fiftieth of the entered memory target at 64 B a
+  link (`EDGE_SLICE_SHARE` and `EDGE_PAIR_BYTES` in `memory.rs`). The last
+  slice commits with the day's rollups, tags and the mark. The sweep first
+  deletes edge rows of days after the mark, which only a stopped sweep
+  leaves. One input address is never cut, so a very busy wallet can make a
+  slice larger than its share. Each slice reads the whole day again.
+- **The derived version.** `Syncer::open` and `follow` refuse an index whose
+  rollup mark has another derived version, or none, with
+  `ResumeError::Outdated` (`the day rollups, miner tags and edges of this
+  index are from another version: sync it again from block 0 into new
+  directories`), before they change anything. It replaces the earlier
+  `NoMinerTags`. `follow` checks it before it finishes a pending rollback
+  and before it connects to any peer (`crates/ingest/src/follow.rs`).
+- **Errors.** `IndexerError::EdgeOverflow` (a count of a link over 2^32 in
+  a day), and `IndexError::EdgeOverflow` and `IndexError::MissingLinks` when
+  reading.
 
 ## 5. Checkpoints and resume
 

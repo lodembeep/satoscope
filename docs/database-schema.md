@@ -297,9 +297,9 @@ Status: built on branch `m3` and reviewed. Counts only, no amounts. The version 
 derived, and it is rebuilt when an index that lacks it is opened.
 
 One row per address per day on which it appears in a transaction, in a
-database of its own in the main environment. With `addr_flags` (below) the
-environment holds eight named databases (`MAX_DBS` is 8 in
-`crates/index/src/lib.rs`).
+database of its own in the main environment. With `addr_flags`, `day_edges` and
+`big_edge_txs` (below) the environment holds ten named databases (`MAX_DBS`
+is 10 in `crates/index/src/lib.rs`).
 
 | Field | Size |
 |---|---:|
@@ -331,9 +331,10 @@ Key size: 8 bytes. Value size: 8 bytes.
   newest block. A run that stops at a chosen last height leaves the same
   gap below that height. The newest stretch is for the map to read from
   `links` directly.
-- **When.** Before each commit, the writer counts the days that qualify,
-  from `blocks` and `links`, in its own transaction, and moves the mark.
-  Nothing is held in memory between saves.
+- **When.** After each save, the sweep counts the days that qualify, from
+  `blocks` and `links`, in transactions of its own, and moves the mark.
+  Nothing is held in memory between saves. Since #25 it no longer runs
+  inside the save's transaction (see "day_edges and big_edge_txs").
 - **Rollback.** A rollback to the block of the mark, or below it, is refused
   with an error, and nothing changes. The block after the mark ended its day,
   and removing it would let a new block fall into a day that is already
@@ -344,8 +345,11 @@ Key size: 8 bytes. Value size: 8 bytes.
   So two indexes of the same chain can differ in `day_rollups` and in the
   mark in `metadata`, depending on how high each tip has been, until the
   chain grows past the days one of them is missing.
-- **Crash.** Rows and mark commit with the index rows, so after a crash the
-  index is either before or after a save, whole.
+- **Crash.** A day's rows and the mark commit together, in the last
+  transaction of the sweep for that day. A crash leaves the index at a save,
+  with the mark behind, and the next sweep catches up: a late sweep is
+  always safe, because a day is written only when its last block is more
+  than `UNDO_BLOCKS` below the committed tip.
 - **An older index.** An index made before the rollups has no mark. When it
   is opened, the days that qualify are written, about 1,000,000
   transactions per commit (it stops after the day that reaches that number),
@@ -413,11 +417,75 @@ environment, keyed by `addr_id`.
   bit exists, a write must read the old byte first and add its bit to it.
 - **Derived.** The tags can be rebuilt from `blocks` and `links`. An index
   that has no daily counts yet gets both, the counts and the tags, when it
-  is opened. An index that has daily counts but no tags was made before the
-  tags existed: it is refused, with the message `this index was made before
-  the miner tags: sync it again from block 0 into new directories`, before
-  anything is changed. `follow` checks this first of all, before it finishes
-  a pending rollback and before it connects to any peer.
+  is opened. An index whose derived tables are from another version, which
+  includes one made before the tags existed, is refused before anything is
+  changed (see "The derived version" in the next section). `follow` checks
+  this first of all, before it finishes a pending rollback and before it
+  connects to any peer.
+
+## day_edges and big_edge_txs (issue #25)
+
+Status: built on branch `m3` and reviewed. Counts only, no amounts. The
+layout version stays 4.
+
+The links between addresses, per day. In every transaction each input
+address links to each output address, once. Two databases of their own in
+the main environment (`MAX_DBS` is 10), written by the same sweep as the
+daily counts, with the same delay and the same mark.
+
+| Table | Key | Value |
+|---|---|---|
+| `day_edges` | day (u32 BE), from (addr_id of an input), to (addr_id of an output): 12 B | the number of the day's transactions that made the link (u32 BE): 4 B |
+| `big_edge_txs` | day (u32 BE), height (u32 BE), tx_index (u32 BE): 12 B | empty |
+
+A row of `day_edges` is 16 B raw, and about 26 B in the database with its
+own overhead (an estimate, not a measurement).
+
+- **What counts as a link.** `from` is an address among the transaction's
+  inputs and `to` an address among its outputs. An address to itself
+  (`from` equal to `to`) is not a link: that is a self link, and only that
+  is skipped. Change that goes to another address than the inputs is a link
+  like any other. The transaction at `tx_index` 0 makes none. This reading
+  of "self link" is how it is built, and the person has not confirmed it yet.
+- **Big transactions.** A transaction with more than `MAX_EDGE_PAIRS`
+  (10,000) links has no `day_edges` rows. It gets a `big_edge_txs` row, and
+  its links are worked out from its `links` row when they are read, one at a
+  time, never held as a list. The 10,000 is how it is built, and the person
+  has not confirmed it yet either.
+- **Reading.** `EdgesDb::bucket` is the one reader. For a day, week, month
+  or year it adds the `day_edges` rows and the links of the big
+  transactions, up to the mark's day, and says whether the bucket is
+  complete (as for the daily counts). A sum over 2^32 is an error, and so
+  is a `big_edge_txs` row whose `links` row is missing.
+- **Slices.** A day's links are counted a slice at a time, so a busy day
+  never has to fit in RAM. A slice holds the links whose input address is
+  from a given address on. It ends before the first input address that
+  would take it over its size, so each input address is in one slice,
+  whole. The size is a fiftieth of the entered memory target, at 64 B a
+  link (an estimate: 200 MB, about 3.1 million links, at the smallest
+  target of 10 GB). One input address alone is never cut, so a wallet that
+  pays millions of different outputs in a day can make a slice larger than
+  its share. Only the first slice, from address 0, keeps the big
+  transactions.
+- **The sweep.** It runs after each save, in transactions of its own, one
+  slice per commit. The last slice of a day commits with the day's rollups,
+  tags, the mark and the derived version. Rows of days after the mark are
+  what a stopped sweep left. They are never read, because `bucket` stops at
+  the mark's day, and the next sweep deletes them first. A reader never sees
+  half a day.
+- **Rollback.** A rollback leaves the edges, like the daily counts, and a
+  rollback to the mark's block or below it is refused.
+- **The derived version.** `derived_version` in `metadata`, `DERIVED_VERSION`
+  = 1 in `crates/index/src/lib.rs`, covers the tables that the sweep writes:
+  `day_rollups`, `addr_flags`, `day_edges` and `big_edge_txs`. It is written
+  with the mark. An index whose mark has another version, or none, was made
+  by an older program: it is refused with `ResumeError::Outdated` (`the day
+  rollups, miner tags and edges of this index are from another version: sync
+  it again from block 0 into new directories`), by `Syncer::open` and by
+  `follow` before they change anything. This includes every index made on
+  `m3` before #25. An index with no mark gets the sweep when it is opened.
+  The next derived table that the sweep writes must raise `DERIVED_VERSION`.
+  The layout version of the main tables stays 4.
 
 ## Changes since the freeze
 
@@ -450,6 +518,13 @@ environment, keyed by `addr_id`.
   It adds a database, and no change to the other tables, so the version
   stays 4. An index with daily counts but no tags is refused. See
   "addr_flags".
+- 2026-12-22: `day_edges` and `big_edge_txs` (#25), the links between
+  addresses per day, and a derived version in `metadata` for the tables the
+  sweep writes. Built on branch `m3` and reviewed. It adds two databases and
+  a key, and no change to the other tables, so the layout version stays 4.
+  The sweep now runs after each save, in transactions of its own, and an
+  index with another derived version is refused. See "day_edges and
+  big_edge_txs".
 
 ## Scope
 

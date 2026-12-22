@@ -55,7 +55,8 @@ document in the same change.
   `m3` as well, and reviewed. Weeks, months and years (#24, summed on
   request, nothing stored) are built there too, and reviewed. The miner
   tags (#26, a flags byte per address) are built there as well, and
-  reviewed.
+  reviewed. So are the links between addresses per day (#25, `day_edges`
+  and `big_edge_txs`).
 - Parsing is parallel (#14) and the tip is followed (#16). The first 10,000
   mainnet blocks were indexed and checked against the real chain. Next is the
   sync to height 100,000 (#17). Decided on 2026-12-22: 100,000 blocks are
@@ -160,9 +161,11 @@ document in the same change.
   - the `addr_flags` database and its `MINER` bit, written with the day
     rollups by the same sweep (`crates/index/src/flags.rs`,
     `crates/codec/src/records/flags.rs`, `crates/ingest/src/indexer.rs`),
-  - an index with day rollups but no tags is refused with
-    `ResumeError::NoMinerTags` (`crates/ingest/src/sync.rs`), and `follow`
-    makes the same check first of all (`crates/ingest/src/follow.rs`).
+  - an index whose rollups, tags and edges are from another version of the
+    program is refused with `ResumeError::Outdated`
+    (`crates/ingest/src/sync.rs`), and `follow` makes the same check first
+    of all (`crates/ingest/src/follow.rs`). This replaced the first check,
+    which was `ResumeError::NoMinerTags`.
 
   From the restart speed-up, approved on 2026-12-22:
   - asking peers only for the headers after the last indexed block when
