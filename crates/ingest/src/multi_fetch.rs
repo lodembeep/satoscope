@@ -12,11 +12,14 @@
 //! others. If the helper is faster, the slow peer is replaced.
 //!
 //! Peers should each send at least [`MIN_SPEED`], which is judged once
-//! they have sent enough large blocks to tell. A peer at the speed makes
-//! room for one more. A peer under it is replaced, unless the total speed
-//! of all peers did not grow since the last one was added: the local
-//! connection is then full, so it leaves without a replacement, and fewer
-//! peers get more of the connection each. The download starts with
+//! they have sent enough data in large chunks to tell. A peer under it is
+//! replaced. The bytes received from all peers together tell whether the
+//! local connection has room: while it does, peers are added a quarter
+//! more at a time, slow ones or not, and each time they are given
+//! [`SETTLE_TIME`] to show up in the total. If the total did not grow by
+//! at least half of [`MIN_SPEED`] since then, the connection is full, and
+//! a slow peer leaves without a replacement, so that fewer peers get more
+//! of it each. A peer at the speed always makes room for one more. The download starts with
 //! [`START_WORKERS`] peers and keeps between [`MIN_WORKERS`] and
 //! [`WORKERS`].
 
@@ -57,16 +60,19 @@ const MIN_WORKERS: usize = 4;
 /// Speed under which a peer is replaced, in bytes per second.
 pub const MIN_SPEED: f64 = 500_000.0;
 
-/// Only blocks at least this big count toward a peer's speed. Smaller ones
+/// Only chunks at least this big count toward a peer's speed. Smaller ones
 /// take mostly the round trip.
-const MEASURED_BLOCK: usize = 1_000_000;
+const MEASURED_CHUNK: usize = 500_000;
 
 /// Bytes of measured blocks after which a peer's speed is judged.
 const JUDGE_AFTER: usize = 8_000_000;
 
-/// Growth of the total speed under which the connection counts as full:
-/// 5 %.
-const FULL_MARGIN: f64 = 0.05;
+/// Time over which the bytes received from all peers are counted.
+const RATE_WINDOW: Duration = Duration::from_secs(10);
+
+/// Time a new peer is given to show up in those bytes: to connect, send
+/// its first chunks, and fill a [`RATE_WINDOW`].
+const SETTLE_TIME: Duration = Duration::from_secs(20);
 
 /// A chunk is never considered slow before this time.
 const MIN_SLOW_AFTER: Duration = Duration::from_secs(3);
@@ -141,11 +147,12 @@ struct State {
     /// Peers replaced since the last [`Handle::take_replaced`].
     replaced: Vec<Replaced>,
 
-    /// Speed of each worker's peer, in bytes per second, once judged.
-    speeds: HashMap<usize, f64>,
+    /// When each chunk of the last [`RATE_WINDOW`] arrived, and its bytes,
+    /// from all peers.
+    received: VecDeque<(Instant, usize)>,
 
-    /// Total of `speeds` when a peer was last added.
-    total_when_added: Option<f64>,
+    /// When a peer was last added, and the rate of `received` then.
+    added: Option<(Instant, f64)>,
 
     closed: bool,
 }
@@ -356,7 +363,6 @@ impl Shared {
             state.active -= 1;
             self.changed.notify_all();
             let was_connected = state.connections.remove(&worker).is_some();
-            state.speeds.remove(&worker);
             if let Some(reason) = reason
                 && was_connected
                 && !state.closed
@@ -417,11 +423,12 @@ impl Shared {
                     state.done.insert(index, blocks);
                     state.add_time(took);
 
-                    if size >= MEASURED_BLOCK {
+                    state.add_received(Instant::now(), size);
+                    if size >= MEASURED_CHUNK {
                         (bytes, time) = (bytes + size, time + took);
                     }
                     if bytes >= JUDGE_AFTER {
-                        let verdict = state.judge(worker, bytes, time);
+                        let verdict = state.judge(bytes, time, Instant::now());
                         self.changed.notify_all();
                         if let Some(reason) = verdict {
                             return Ok(Outcome::Slow(reason));
@@ -562,25 +569,64 @@ impl State {
         (self.average.unwrap_or_default() * 2).max(MIN_SLOW_AFTER)
     }
 
-    /// Records the speed of `worker`'s peer, changes the number of workers
-    /// to match, and returns why the peer should go, if it should. See the
-    /// module documentation.
-    fn judge(&mut self, worker: usize, bytes: usize, time: Duration) -> Option<String> {
+    /// Counts `bytes` received from any peer at `now`.
+    fn add_received(&mut self, now: Instant, bytes: usize) {
+        self.received.push_back((now, bytes));
+        while self
+            .received
+            .front()
+            .is_some_and(|&(at, _)| now.duration_since(at) > RATE_WINDOW)
+        {
+            self.received.pop_front();
+        }
+    }
+
+    /// Bytes per second received from all peers over the last
+    /// [`RATE_WINDOW`].
+    fn rate(&self, now: Instant) -> f64 {
+        let bytes: usize = self
+            .received
+            .iter()
+            .filter(|&&(at, _)| now.duration_since(at) <= RATE_WINDOW)
+            .map(|&(_, bytes)| bytes)
+            .sum();
+        #[expect(clippy::cast_precision_loss, reason = "a speed needs no precision")]
+        let bytes = bytes as f64;
+        bytes / RATE_WINDOW.as_secs_f64()
+    }
+
+    /// Takes the speed of a peer, `bytes` in `time`, changes the number of
+    /// workers to match, and returns why the peer should go, if it should.
+    /// See the module documentation.
+    fn judge(&mut self, bytes: usize, time: Duration, now: Instant) -> Option<String> {
         #[expect(clippy::cast_precision_loss, reason = "a speed needs no precision")]
         let speed = bytes as f64 / time.as_secs_f64().max(f64::MIN_POSITIVE);
-        self.speeds.insert(worker, speed);
 
-        let total: f64 = self.speeds.values().sum();
-        let full = self
-            .total_when_added
-            .is_some_and(|before| total <= before * (1.0 + FULL_MARGIN));
+        // The peers last added should have raised the total by at least half
+        // the minimum, if the connection has room.
+        let rate = self.rate(now);
+        let settled = self
+            .added
+            .is_none_or(|(at, _)| now.duration_since(at) >= SETTLE_TIME);
+        let full = settled
+            && self
+                .added
+                .is_some_and(|(_, before)| rate < before + MIN_SPEED / 2.0);
+
+        let more = if speed >= MIN_SPEED {
+            1
+        } else if settled && !full {
+            (self.workers / 4).max(1)
+        } else {
+            0
+        };
+        if more > 0 && self.workers < self.threads {
+            self.workers = (self.workers + more).min(self.threads);
+            self.added = Some((now, rate));
+        }
 
         let (speed_mb, min_mb) = (speed / 1e6, MIN_SPEED / 1e6);
         if speed >= MIN_SPEED {
-            if self.workers < self.threads {
-                self.workers += 1;
-                self.total_when_added = Some(total);
-            }
             None
         } else if full && self.workers > MIN_WORKERS {
             self.workers -= 1;
@@ -617,46 +663,97 @@ mod tests {
         }
     }
 
+    /// `rate` bytes per second received over the window that ends at `now`,
+    /// in one chunk per second.
+    fn receive(state: &mut State, now: Instant, rate: usize) {
+        for second in (0..10).rev() {
+            state.add_received(now.checked_sub(Duration::from_secs(second)).unwrap(), rate);
+        }
+    }
+
+    const SECOND: Duration = Duration::from_secs(1);
+
     #[test]
     fn a_peer_at_the_speed_makes_room_for_one_more() {
         let mut state = state(16);
-        assert_eq!(state.judge(0, 2_000_000, Duration::from_secs(1)), None);
+        assert_eq!(state.judge(1_000_000, SECOND, Instant::now()), None);
         assert_eq!(state.workers, 17);
     }
 
     #[test]
-    fn slow_peers_on_a_free_connection_are_replaced() {
-        // 16 peers at 0.4 MB/s: half of a 12.5 MB/s connection.
+    fn slow_peers_on_a_free_connection_are_replaced_and_added_up_to_the_cap() {
+        // Peers at 0.2 MB/s each, on a 12.5 MB/s connection that has room
+        // for all 50: the total follows the number of peers, with a delay.
         let mut state = state(16);
-        for worker in 0..16 {
-            let reason = state.judge(worker, 400_000, Duration::from_secs(1));
-            assert!(reason.is_some(), "replaced");
+        let mut now = Instant::now();
+        let mut peers_before = 16;
+        for _ in 0..60 {
+            now += SECOND * 5;
+            receive(&mut state, now, peers_before * 200_000);
+            peers_before = state.workers;
+            let reason = state.judge(8_000_000, SECOND * 40, now).unwrap();
+            assert!(!reason.contains("fewer"), "{reason}");
         }
-        assert_eq!(state.workers, 16, "as many peers as before");
+        assert_eq!(state.workers, 50, "the cap");
+    }
+
+    #[test]
+    fn a_mixed_pool_on_a_free_connection_grows() {
+        // 12 MB/s connection, 8 MB/s used. A fast peer makes room for one
+        // more, which brings 1 MB/s.
+        let mut state = state(16);
+        let start = Instant::now();
+        receive(&mut state, start, 8_000_000);
+        assert_eq!(state.judge(8_000_000, SECOND * 4, start), None);
+        assert_eq!(state.workers, 17);
+
+        // A slow one, before the new one shows up in the total: replaced,
+        // and no more are added yet.
+        let soon = start + SECOND * 5;
+        receive(&mut state, soon, 8_000_000);
+        let reason = state.judge(8_000_000, SECOND * 40, soon).unwrap();
+        assert!(!reason.contains("fewer"), "{reason}");
+        assert_eq!(state.workers, 17);
+
+        // After, with the total grown: replaced, and a quarter more added.
+        let later = start + SECOND * 30;
+        receive(&mut state, later, 9_000_000);
+        let reason = state.judge(8_000_000, SECOND * 40, later).unwrap();
+        assert!(!reason.contains("fewer"), "{reason}");
+        assert_eq!(state.workers, 21);
     }
 
     #[test]
     fn a_full_connection_means_fewer_peers() {
-        // 10 peers at 0.6 MB/s, so an 11th is added.
-        let mut state = state(10);
-        for worker in 1..10 {
-            state.speeds.insert(worker, 600_000.0);
-        }
-        assert_eq!(state.judge(0, 600_000, Duration::from_secs(1)), None);
-        assert_eq!(state.workers, 11);
+        // 12 MB/s, all of it. A peer at the speed makes room for one more.
+        let mut state = state(16);
+        let start = Instant::now();
+        receive(&mut state, start, 12_000_000);
+        assert_eq!(state.judge(8_000_000, SECOND * 8, start), None);
+        assert_eq!(state.workers, 17);
 
-        // The total stays at 6 MB/s, shared by 11.
-        for worker in 0..10 {
-            state.speeds.insert(worker, 6_000_000.0 / 11.0);
-        }
-        let reason = state.judge(10, 450_000, Duration::from_secs(1)).unwrap();
+        // The total did not grow: a slow peer leaves for good.
+        let later = start + SECOND * 30;
+        receive(&mut state, later, 12_100_000);
+        let reason = state.judge(8_000_000, SECOND * 20, later).unwrap();
         assert!(reason.contains("one peer fewer"), "{reason}");
-        assert_eq!(state.workers, 10);
+        assert_eq!(state.workers, 16);
 
         // Never under the minimum.
         state.workers = MIN_WORKERS;
-        assert!(state.judge(2, 450_000, Duration::from_secs(1)).is_some());
+        let reason = state.judge(8_000_000, SECOND * 20, later).unwrap();
+        assert!(!reason.contains("fewer"), "{reason}");
         assert_eq!(state.workers, MIN_WORKERS, "replaced instead");
+    }
+
+    #[test]
+    fn the_rate_counts_only_the_last_seconds() {
+        let mut state = State::default();
+        let start = Instant::now();
+        state.add_received(start, 50_000_000);
+        state.add_received(start + SECOND * 5, 10_000_000);
+        let rate = state.rate(start + SECOND * 12);
+        assert!((rate - 1_000_000.0).abs() < 1.0, "{rate}");
     }
 
     #[test]
