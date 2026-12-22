@@ -1,0 +1,578 @@
+//! Random chains from a seed, with reorgs, and the answers they should give.
+//!
+//! [`Expected`] is worked out from the blocks alone, with none of the code it
+//! checks: not the block preparation of `ingest`, not an index and not the
+//! engine.
+
+// Not every test file uses every part.
+#![allow(dead_code)]
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+use bitcoin::absolute::LockTime;
+use bitcoin::block::{Header, Version};
+use bitcoin::hashes::{Hash, sha256};
+use bitcoin::pow::CompactTarget;
+use bitcoin::transaction::Version as TxVersion;
+use bitcoin::{
+    Amount, Block, BlockHash, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxMerkleNode,
+    TxOut, Witness,
+};
+use codec::primitives::AddrId;
+use codec::records::links::{LinksEntry, LinksValue};
+
+/// The deepest reorg.
+const DEPTH: usize = 100;
+
+/// How many addresses come back again and again.
+const REGULARS: u64 = 40;
+
+/// What happens to a chain.
+#[derive(Debug, Clone)]
+pub enum Step {
+    /// A block on top.
+    Block(Block),
+    /// The last blocks go, this many. The new branch follows, and it ends
+    /// up longer than the one it replaces.
+    Reorg(usize),
+}
+
+/// How often each hard case came up, so that a test can tell it did.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Seen {
+    pub repeated_coinbases: usize,
+    pub spends_in_the_same_block: usize,
+    pub change_to_an_input_address: usize,
+    pub an_address_paid_twice: usize,
+    pub op_returns: usize,
+    pub zero_values: usize,
+    pub mined_again: usize,
+    pub reorgs_in_a_row: usize,
+}
+
+/// `SplitMix64`: enough for tests, and the same on every machine.
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    fn below(&mut self, limit: u64) -> u64 {
+        self.next() % limit
+    }
+
+    fn index(&mut self, len: usize) -> usize {
+        usize::try_from(self.below(len as u64)).unwrap()
+    }
+
+    fn chance(&mut self, percent: u64) -> bool {
+        self.below(100) < percent
+    }
+}
+
+/// The unspent coins: the script and value of each.
+type Coins = BTreeMap<OutPoint, (ScriptBuf, u64)>;
+
+fn apply(coins: &mut Coins, block: &Block) {
+    for (position, tx) in block.txdata.iter().enumerate() {
+        if position != 0 {
+            for input in &tx.input {
+                coins.remove(&input.previous_output).unwrap();
+            }
+        }
+        let txid = tx.compute_txid();
+        for (vout, output) in (0..).zip(&tx.output) {
+            if !output.script_pubkey.is_op_return() {
+                coins.insert(
+                    OutPoint::new(txid, vout),
+                    (output.script_pubkey.clone(), output.value.to_sat()),
+                );
+            }
+        }
+    }
+}
+
+struct Generator {
+    rng: Rng,
+    chain: Vec<Block>,
+    coins: Coins,
+    /// Numbers the coinbases and the new addresses, never twice.
+    fresh: u64,
+    /// Transactions of blocks a reorg removed, to mine again.
+    removed: Vec<Transaction>,
+    steps: Vec<Step>,
+    seen: Seen,
+}
+
+impl Generator {
+    fn script(&mut self) -> ScriptBuf {
+        let number = if self.rng.chance(60) {
+            self.rng.below(REGULARS)
+        } else {
+            self.fresh += 1;
+            REGULARS + self.fresh
+        };
+
+        ScriptBuf::from_bytes([b"a".as_slice(), &number.to_be_bytes()].concat())
+    }
+
+    /// Outputs to random addresses. `spent` are the scripts of the inputs.
+    fn outputs(&mut self, spent: &[ScriptBuf], budget: u64) -> Vec<TxOut> {
+        let mut outputs: Vec<TxOut> = Vec::new();
+        for _ in 0..=self.rng.below(3) {
+            let script_pubkey = if self.rng.chance(10) {
+                self.seen.op_returns += 1;
+                ScriptBuf::new_op_return(b"satoscope")
+            } else if !spent.is_empty() && self.rng.chance(20) {
+                self.seen.change_to_an_input_address += 1;
+                spent[self.rng.index(spent.len())].clone()
+            } else if !outputs.is_empty() && self.rng.chance(15) {
+                let other = self.rng.index(outputs.len());
+                let script = outputs[other].script_pubkey.clone();
+                self.seen.an_address_paid_twice += usize::from(!script.is_op_return());
+                script
+            } else {
+                self.script()
+            };
+            let value = if self.rng.chance(8) {
+                self.seen.zero_values += 1;
+                0
+            } else {
+                self.rng.below(budget / 4 + 2)
+            };
+            outputs.push(TxOut {
+                value: Amount::from_sat(value),
+                script_pubkey,
+            });
+        }
+
+        outputs
+    }
+
+    /// An earlier coinbase whose coins are all unspent, to mine once more,
+    /// as happened twice in Bitcoin.
+    fn coinbase_to_repeat(&mut self) -> Option<Transaction> {
+        let candidates: Vec<&Transaction> = self
+            .chain
+            .iter()
+            .map(|block| &block.txdata[0])
+            .filter(|tx| {
+                let txid = tx.compute_txid();
+                let mut outputs = (0..)
+                    .zip(&tx.output)
+                    .filter(|(_, output)| !output.script_pubkey.is_op_return())
+                    .peekable();
+                outputs.peek().is_some()
+                    && outputs.all(|(vout, _)| self.coins.contains_key(&OutPoint::new(txid, vout)))
+            })
+            .collect();
+        if candidates.is_empty() {
+            return None;
+        }
+
+        Some(candidates[self.rng.index(candidates.len())].clone())
+    }
+
+    fn coinbase(&mut self) -> Transaction {
+        if self.rng.chance(4)
+            && let Some(earlier) = self.coinbase_to_repeat()
+        {
+            self.seen.repeated_coinbases += 1;
+            return earlier;
+        }
+
+        self.fresh += 1;
+        let number = self.fresh;
+        let output = self.outputs(&[], 5_000_000_000);
+
+        transaction(
+            vec![input(
+                OutPoint::null(),
+                ScriptBuf::from_bytes(number.to_be_bytes().to_vec()),
+            )],
+            output,
+        )
+    }
+
+    fn block(&mut self) {
+        let coinbase = self.coinbase();
+        let coinbase_txid = coinbase.compute_txid();
+        // A block may not spend its own coinbase, repeated or not.
+        let mut coins = self.coins.clone();
+        let mut created = BTreeSet::new();
+        let mut add = |coins: &mut Coins, tx: &Transaction| {
+            let txid = tx.compute_txid();
+            for (vout, output) in (0..).zip(&tx.output) {
+                if !output.script_pubkey.is_op_return() {
+                    let outpoint = OutPoint::new(txid, vout);
+                    created.insert(outpoint);
+                    coins.insert(
+                        outpoint,
+                        (output.script_pubkey.clone(), output.value.to_sat()),
+                    );
+                }
+            }
+        };
+        coins.retain(|outpoint, _| outpoint.txid != coinbase_txid);
+        let mut txs = vec![coinbase];
+        let mut recent: Vec<OutPoint> = Vec::new();
+
+        // Some of what a reorg removed comes back.
+        let mut waiting = Vec::new();
+        for tx in std::mem::take(&mut self.removed) {
+            let ready = tx.input.iter().all(|input| {
+                input.previous_output.txid != coinbase_txid
+                    && coins.contains_key(&input.previous_output)
+            });
+            if ready && self.rng.chance(40) {
+                for input in &tx.input {
+                    coins.remove(&input.previous_output);
+                }
+                add(&mut coins, &tx);
+                txs.push(tx);
+                self.seen.mined_again += 1;
+            } else {
+                waiting.push(tx);
+            }
+        }
+        self.removed = waiting;
+
+        for _ in 0..self.rng.below(6) {
+            let mut inputs = Vec::new();
+            let mut scripts = Vec::new();
+            let mut budget = 0;
+            for _ in 0..=self.rng.below(2) {
+                if coins.is_empty() {
+                    break;
+                }
+                recent.retain(|outpoint| coins.contains_key(outpoint));
+                let outpoint = if !recent.is_empty() && self.rng.chance(30) {
+                    recent[self.rng.index(recent.len())]
+                } else {
+                    *coins.keys().nth(self.rng.index(coins.len())).unwrap()
+                };
+                let (script, value) = coins.remove(&outpoint).unwrap();
+                inputs.push(input(outpoint, ScriptBuf::new()));
+                scripts.push(script);
+                budget += value;
+            }
+            if inputs.is_empty() {
+                break;
+            }
+            let outputs = self.outputs(&scripts, budget);
+            let tx = transaction(inputs, outputs);
+            let txid = tx.compute_txid();
+            recent.extend(
+                (0..)
+                    .zip(&tx.output)
+                    .filter(|(_, output)| !output.script_pubkey.is_op_return())
+                    .map(|(vout, _)| OutPoint::new(txid, vout)),
+            );
+            add(&mut coins, &tx);
+            txs.push(tx);
+        }
+
+        let in_block: BTreeSet<_> = txs.iter().skip(1).map(Transaction::compute_txid).collect();
+        self.seen.spends_in_the_same_block += txs
+            .iter()
+            .skip(1)
+            .flat_map(|tx| &tx.input)
+            .filter(|input| in_block.contains(&input.previous_output.txid))
+            .count();
+
+        let (prev, time) = self
+            .chain
+            .last()
+            .map_or((BlockHash::all_zeros(), 1_231_006_505), |block| {
+                (block.block_hash(), block.header.time)
+            });
+        // About four blocks a day. Some go back in time, and some skip days.
+        let time = if self.rng.chance(15) {
+            time - 30_000
+        } else if self.rng.chance(2) {
+            time + 4 * 86_400
+        } else {
+            time + 1_000 + u32::try_from(self.rng.below(40_000)).unwrap()
+        };
+        let block = block(prev, time, txs);
+        apply(&mut self.coins, &block);
+        self.chain.push(block.clone());
+        self.steps.push(Step::Block(block));
+    }
+
+    fn blocks(&mut self, count: usize) {
+        for _ in 0..count {
+            self.block();
+        }
+    }
+
+    /// Removes `depth` blocks and builds a branch that is longer.
+    fn reorg(&mut self, depth: usize) {
+        let kept = self.chain.len() - depth;
+        for block in self.chain.drain(kept..) {
+            self.removed.extend(block.txdata.into_iter().skip(1));
+        }
+        self.coins = Coins::new();
+        for block in &self.chain {
+            apply(&mut self.coins, block);
+        }
+        self.steps.push(Step::Reorg(depth));
+
+        let extra = 1 + self.rng.index(4);
+        self.blocks(depth + extra);
+    }
+}
+
+/// A chain that grows past 300 blocks with reorgs of 1 and of 100 blocks,
+/// others in between, and two in a row.
+pub fn generate(seed: u64) -> (Vec<Step>, Seen) {
+    let mut generator = Generator {
+        rng: Rng(seed),
+        chain: Vec::new(),
+        coins: Coins::new(),
+        fresh: 0,
+        removed: Vec::new(),
+        steps: Vec::new(),
+        seen: Seen::default(),
+    };
+    let start = 110 + generator.rng.index(30);
+    generator.blocks(start);
+
+    let mut depths = vec![
+        1,
+        DEPTH,
+        2 + generator.rng.index(98),
+        2 + generator.rng.index(10),
+    ];
+    while !depths.is_empty() {
+        let next = generator.rng.index(depths.len());
+        generator.reorg(depths.swap_remove(next));
+        // Sometimes the next one comes at once.
+        if depths.len() % 2 == 1 {
+            generator.seen.reorgs_in_a_row += 1;
+        } else {
+            let grow = 1 + generator.rng.index(60);
+            generator.blocks(grow);
+        }
+    }
+    let grow = 320_usize.saturating_sub(generator.chain.len());
+    generator.blocks(grow);
+
+    (generator.steps, generator.seen)
+}
+
+fn input(previous_output: OutPoint, script_sig: ScriptBuf) -> TxIn {
+    TxIn {
+        previous_output,
+        script_sig,
+        sequence: Sequence::MAX,
+        witness: Witness::new(),
+    }
+}
+
+fn transaction(input: Vec<TxIn>, output: Vec<TxOut>) -> Transaction {
+    Transaction {
+        version: TxVersion::TWO,
+        lock_time: LockTime::ZERO,
+        input,
+        output,
+    }
+}
+
+/// The merkle root is not a real one, but it gives blocks with different
+/// transactions different hashes.
+fn block(prev_blockhash: BlockHash, time: u32, txdata: Vec<Transaction>) -> Block {
+    let txids: Vec<u8> = txdata
+        .iter()
+        .flat_map(|tx| tx.compute_txid().to_byte_array())
+        .collect();
+
+    Block {
+        header: Header {
+            version: Version::ONE,
+            prev_blockhash,
+            merkle_root: TxMerkleNode::hash(&txids),
+            time,
+            bits: CompactTarget::from_consensus(0x207f_ffff),
+            nonce: 0,
+        },
+        txdata,
+    }
+}
+
+/// What a block should leave behind.
+#[derive(Debug, Clone)]
+pub struct ExpectedBlock {
+    pub hash: [u8; 32],
+    pub header_time: u32,
+    pub first_addr_id: u32,
+    pub links: Vec<LinksValue>,
+    /// The day it counts for: its own, or a later one of a block before it.
+    pub day: u32,
+}
+
+/// What an index of a chain should answer.
+#[derive(Debug, Default)]
+pub struct Expected {
+    pub blocks: Vec<ExpectedBlock>,
+    /// The script hash of each address, at its `addr_id`.
+    pub addresses: Vec<[u8; 32]>,
+    /// (`addr_id`, height, `tx_index`) to the balance after it.
+    pub history: BTreeMap<(u32, u32, u32), u64>,
+    /// The last balance of each address that has a history.
+    pub balances: BTreeMap<u32, u64>,
+    /// (txid, vout) to (`addr_id`, value).
+    pub coins: BTreeMap<([u8; 32], u32), (u32, u64)>,
+}
+
+/// Each address once, in order of first appearance, with its coins summed.
+fn summed(coins: &[(u32, u64)]) -> Vec<LinksEntry> {
+    let mut entries: Vec<LinksEntry> = Vec::new();
+    for &(addr_id, amount) in coins {
+        match entries.iter_mut().find(|entry| entry.addr_id.0 == addr_id) {
+            Some(entry) => entry.amount += amount,
+            None => entries.push(LinksEntry {
+                addr_id: AddrId(addr_id),
+                amount,
+            }),
+        }
+    }
+
+    entries
+}
+
+fn amount_of(side: &[LinksEntry], addr_id: u32) -> u64 {
+    side.iter()
+        .find(|entry| entry.addr_id.0 == addr_id)
+        .map_or(0, |entry| entry.amount)
+}
+
+impl Expected {
+    pub fn of(chain: &[Block]) -> Self {
+        let mut expected = Self::default();
+        let mut ids: HashMap<[u8; 32], u32> = HashMap::new();
+        let mut day = 0;
+
+        for (height, block) in (0..).zip(chain) {
+            let first_addr_id = u32::try_from(expected.addresses.len()).unwrap();
+            let mut links = Vec::new();
+
+            for (tx_index, tx) in (0..).zip(&block.txdata) {
+                let txid = tx.compute_txid().to_byte_array();
+                let mut spent = Vec::new();
+                if tx_index != 0 {
+                    for input in &tx.input {
+                        let outpoint = input.previous_output;
+                        let key = (outpoint.txid.to_byte_array(), outpoint.vout);
+                        spent.push(expected.coins.remove(&key).unwrap());
+                    }
+                }
+
+                let mut made = Vec::new();
+                let mut lost = Vec::new();
+                for (vout, output) in (0..).zip(&tx.output) {
+                    let script = output.script_pubkey.as_bytes();
+                    // OP_RETURN is opcode 0x6a.
+                    if script.first() == Some(&0x6a) {
+                        continue;
+                    }
+                    let hash = sha256::Hash::hash(script).to_byte_array();
+                    let next = u32::try_from(expected.addresses.len()).unwrap();
+                    let addr_id = *ids.entry(hash).or_insert(next);
+                    if addr_id == next {
+                        expected.addresses.push(hash);
+                    }
+                    let coin = (addr_id, output.value.to_sat());
+                    made.push(coin);
+                    // A repeated coinbase makes the earlier coin of the
+                    // same name unspendable: it counts as spent here.
+                    if let Some(earlier) = expected.coins.insert((txid, vout), coin) {
+                        assert_eq!(tx_index, 0, "only a coinbase repeats");
+                        lost.push(earlier);
+                    }
+                }
+                if !lost.is_empty() {
+                    spent = lost;
+                }
+
+                let row = LinksValue {
+                    inputs: summed(&spent),
+                    outputs: summed(&made),
+                };
+                let touched: BTreeSet<u32> = spent
+                    .iter()
+                    .chain(&made)
+                    .map(|&(addr_id, _)| addr_id)
+                    .collect();
+                for addr_id in touched {
+                    let balance = expected.balances.entry(addr_id).or_default();
+                    *balance = *balance + amount_of(&row.outputs, addr_id)
+                        - amount_of(&row.inputs, addr_id);
+                    expected
+                        .history
+                        .insert((addr_id, height, tx_index), *balance);
+                }
+                links.push(row);
+            }
+
+            day = day.max(block.header.time / 86_400);
+            expected.blocks.push(ExpectedBlock {
+                hash: block.block_hash().to_byte_array(),
+                header_time: block.header.time,
+                first_addr_id,
+                links,
+                day,
+            });
+        }
+
+        expected
+    }
+
+    /// The last block that a save must have counted into the day rollups:
+    /// the last of a day whose next day starts more than 100 blocks below
+    /// the tip.
+    pub fn closed(&self) -> Option<u32> {
+        let tip = self.blocks.len().checked_sub(1)?;
+
+        (1..=tip.checked_sub(DEPTH)?)
+            .rev()
+            .find(|&next| self.blocks[next].day > self.blocks[next - 1].day)
+            .map(|next| u32::try_from(next - 1).unwrap())
+    }
+
+    /// The day rollups up to the block `last`: (day, `addr_id`) to the
+    /// number of transactions with the address as input and as output.
+    pub fn rollups(&self, last: u32) -> BTreeMap<(u32, u32), (u32, u32)> {
+        let mut counts: BTreeMap<(u32, u32), (u32, u32)> = BTreeMap::new();
+        for block in self.blocks.iter().take(last as usize + 1) {
+            for (tx_index, row) in block.links.iter().enumerate() {
+                // A coinbase has no input of its own.
+                if tx_index != 0 {
+                    for entry in &row.inputs {
+                        counts.entry((block.day, entry.addr_id.0)).or_default().0 += 1;
+                    }
+                }
+                for entry in &row.outputs {
+                    counts.entry((block.day, entry.addr_id.0)).or_default().1 += 1;
+                }
+            }
+        }
+
+        counts
+    }
+
+    /// The addresses a coinbase paid, up to the block `last`.
+    pub fn miners(&self, last: u32) -> BTreeSet<u32> {
+        self.blocks
+            .iter()
+            .take(last as usize + 1)
+            .flat_map(|block| &block.links[0].outputs)
+            .map(|entry| entry.addr_id.0)
+            .collect()
+    }
+}
