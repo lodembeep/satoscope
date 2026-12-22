@@ -25,6 +25,141 @@ impl Day {
     }
 }
 
+/// A size of time bucket. A bucket is named by its first day, so every
+/// level keys its buckets like the days, `(day, id)`.
+///
+/// Weeks start on Monday. Months and years follow the Gregorian calendar,
+/// in UTC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Level {
+    /// One day.
+    Day,
+    /// Monday to Sunday.
+    Week,
+    /// A calendar month.
+    Month,
+    /// A calendar year.
+    Year,
+}
+
+impl Level {
+    /// The first day of the bucket that holds `day`. A week that began
+    /// before 1970-01-01 starts on day 0.
+    #[must_use]
+    pub fn start(self, day: Day) -> Day {
+        let day = i64::from(day.0);
+        let start = match self {
+            Level::Day => day,
+            // Day 0, 1970-01-01, was a Thursday.
+            Level::Week => day - (day + 3).rem_euclid(7),
+            Level::Month => {
+                let (year, month, _) = civil_from_days(day);
+                days_from_civil(year, month, 1)
+            }
+            Level::Year => days_from_civil(civil_from_days(day).0, 1, 1),
+        };
+
+        Day(clamp(start))
+    }
+
+    /// The first day of the bucket after the one that holds `day`.
+    #[must_use]
+    pub fn next(self, day: Day) -> Day {
+        let day = i64::from(day.0);
+        let next = match self {
+            Level::Day => day + 1,
+            Level::Week => day - (day + 3).rem_euclid(7) + 7,
+            Level::Month => {
+                let (year, month, _) = civil_from_days(day);
+                if month == 12 {
+                    days_from_civil(year + 1, 1, 1)
+                } else {
+                    days_from_civil(year, month + 1, 1)
+                }
+            }
+            Level::Year => days_from_civil(civil_from_days(day).0 + 1, 1, 1),
+        };
+
+        Day(clamp(next))
+    }
+}
+
+fn clamp(day: i64) -> u32 {
+    u32::try_from(day.max(0)).unwrap_or(u32::MAX)
+}
+
+/// Days from 1970-01-01 to a Gregorian date, from Howard Hinnant's
+/// `days_from_civil`.
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = year.div_euclid(400);
+    let year_of_era = year - era * 400;
+    let month_from_march = (month + 9) % 12;
+    let day_of_year = (153 * month_from_march + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+
+    era * 146_097 + day_of_era - 719_468
+}
+
+/// The Gregorian date of a day counted from 1970-01-01, as (year, month,
+/// day), from Howard Hinnant's `civil_from_days`.
+fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let days = days + 719_468;
+    let era = days.div_euclid(146_097);
+    let day_of_era = days - era * 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_from_march = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_from_march + 2) / 5 + 1;
+    let month = if month_from_march < 10 {
+        month_from_march + 3
+    } else {
+        month_from_march - 9
+    };
+    let year = year_of_era + era * 400 + i64::from(month <= 2);
+
+    (year, month, day)
+}
+
+/// Whether the bucket of `level` that holds `day` has all its days in the
+/// rollups. `mark` is how far they go, and `horizon` the day of the block
+/// after the mark, which ended its day: no day before it can get a row.
+#[must_use]
+pub fn bucket_is_complete(
+    level: Level,
+    day: Day,
+    mark: Option<RollupMark>,
+    horizon: Option<Day>,
+) -> bool {
+    let Some(mark) = mark else {
+        return false;
+    };
+    let last = Day(level.next(day).0 - 1);
+
+    last <= mark.day || horizon.is_some_and(|horizon| last < horizon)
+}
+
+/// Adds up rows of the same id, and returns them sorted by id.
+///
+/// # Errors
+///
+/// Returns the id whose count does not fit in a u32.
+pub fn sum_by_id<Id: Ord + Copy>(
+    rows: impl IntoIterator<Item = (Id, DayRollupValue)>,
+) -> Result<Vec<(Id, DayRollupValue)>, Id> {
+    let mut sums: std::collections::BTreeMap<Id, DayRollupValue> =
+        std::collections::BTreeMap::new();
+
+    for (id, value) in rows {
+        let sum = sums.entry(id).or_default();
+        sum.as_input = sum.as_input.checked_add(value.as_input).ok_or(id)?;
+        sum.as_output = sum.as_output.checked_add(value.as_output).ok_or(id)?;
+    }
+
+    Ok(sums.into_iter().collect())
+}
+
 /// An address on a day.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct DayRollupKey {
@@ -137,6 +272,128 @@ impl Decode for RollupMark {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn date(year: i64, month: i64, day: i64) -> Day {
+        Day(u32::try_from(days_from_civil(year, month, day)).unwrap())
+    }
+
+    #[test]
+    fn the_calendar_matches_known_dates() {
+        assert_eq!(date(1970, 1, 1), Day(0));
+        assert_eq!(date(2009, 1, 3), Day(14_247));
+        assert_eq!(date(2000, 3, 1).0, 11_017);
+        // The start of each year from 2009 to 2030.
+        let mut day = 14_245;
+        for year in 2009..=2030 {
+            assert_eq!(date(year, 1, 1), Day(day), "{year}");
+            let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+            day += if leap { 366 } else { 365 };
+        }
+        // Every month length, 2012 and 2100 in February.
+        for (year, lengths) in [
+            (2011, [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]),
+            (2012, [31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]),
+            (2100, [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]),
+        ] {
+            for (month, length) in (1..).zip(lengths) {
+                let first = date(year, month, 1);
+                assert_eq!(
+                    Level::Month.next(first).0 - first.0,
+                    length,
+                    "{year}-{month}"
+                );
+                assert_eq!(civil_from_days(i64::from(first.0)), (year, month, 1));
+            }
+        }
+        assert_eq!(
+            civil_from_days(i64::from(date(2012, 2, 29).0)),
+            (2012, 2, 29)
+        );
+    }
+
+    #[test]
+    fn buckets_start_on_monday_the_first_of_the_month_and_of_the_year() {
+        let genesis = date(2009, 1, 3);
+
+        assert_eq!(Level::Day.start(genesis), genesis);
+        assert_eq!(Level::Week.start(genesis), date(2008, 12, 29));
+        assert_eq!(Level::Week.next(genesis), date(2009, 1, 5));
+        assert_eq!(Level::Month.start(genesis), date(2009, 1, 1));
+        assert_eq!(Level::Month.next(date(2009, 12, 31)), date(2010, 1, 1));
+        assert_eq!(Level::Year.start(date(2012, 12, 31)), date(2012, 1, 1));
+        assert_eq!(Level::Year.next(date(2012, 2, 29)), date(2013, 1, 1));
+        // 1970 began on a Thursday: its first week is clamped to day 0.
+        assert_eq!(Level::Week.start(Day(1)), Day(0));
+        assert_eq!(Level::Week.next(Day(1)), Day(4));
+    }
+
+    #[test]
+    fn every_day_is_in_the_bucket_it_names() {
+        for level in [Level::Day, Level::Week, Level::Month, Level::Year] {
+            for day in (0..30_000).step_by(7).chain(14_240..14_300) {
+                let day = Day(day);
+                let (start, next) = (level.start(day), level.next(day));
+                assert!(start <= day && day < next, "{level:?} {day:?}");
+                assert_eq!(level.start(Day(next.0 - 1)), start);
+                assert_eq!(level.next(start), next);
+            }
+        }
+    }
+
+    #[test]
+    fn a_bucket_is_complete_up_to_the_mark_and_across_the_days_after_it_with_no_block() {
+        let mark = Some(RollupMark {
+            day: Day(100),
+            height: Height(9),
+        });
+
+        assert!(!bucket_is_complete(Level::Day, Day(50), None, None));
+        assert!(bucket_is_complete(Level::Day, Day(100), mark, None));
+        assert!(!bucket_is_complete(Level::Day, Day(101), mark, None));
+        // The block after the mark is on day 104: days 101 to 103 have none.
+        assert!(bucket_is_complete(
+            Level::Day,
+            Day(103),
+            mark,
+            Some(Day(104))
+        ));
+        assert!(!bucket_is_complete(
+            Level::Day,
+            Day(104),
+            mark,
+            Some(Day(104))
+        ));
+        // Day 100 is a Saturday, so its week ends on day 101.
+        assert!(bucket_is_complete(
+            Level::Week,
+            Day(100),
+            mark,
+            Some(Day(104))
+        ));
+        assert!(!bucket_is_complete(
+            Level::Week,
+            Day(100),
+            mark,
+            Some(Day(101))
+        ));
+    }
+
+    #[test]
+    fn sums_are_by_id_in_id_order_and_checked() {
+        let value = |as_input, as_output| DayRollupValue {
+            as_input,
+            as_output,
+        };
+
+        assert_eq!(
+            sum_by_id([(3, value(1, 2)), (1, value(0, 1)), (3, value(4, 0))]),
+            Ok(vec![(1, value(0, 1)), (3, value(5, 2))])
+        );
+        assert_eq!(
+            sum_by_id([(7, value(u32::MAX, 0)), (7, value(1, 0))]),
+            Err(7)
+        );
+    }
 
     #[test]
     fn a_day_starts_at_midnight_utc() {
