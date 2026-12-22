@@ -679,8 +679,9 @@ tests in `crates/ingest/src/multi_fetch.rs` run the real judging code
 against a model of a connection shared by the peers (chunks of 1 MB, noise
 in the speeds, late connections, half to 70% of the addresses dead, an
 indexer that pauses or is slow, a full connection, and one that frees up),
-each with five random seeds. They check that with room the count climbs to
+each with five random seeds, and with periodic saves of the indexer. They check that with room the count climbs to
 50 and stays, that a full connection keeps fewer peers without collapsing
-to the minimum, that a connection that frees up gets more peers, and that
-fast peers on a full connection keep at least the minimum. Other tests
+to the minimum, that a connection that frees up gets more peers, that
+fast peers on a full connection keep at least the minimum, and that peers
+are not replaced while a slow indexer saves. Other tests
 check that a chunk holds about a megabyte and the slow chunk rule.
