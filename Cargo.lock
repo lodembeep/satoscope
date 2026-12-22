@@ -338,6 +338,7 @@ dependencies = [
  "index",
  "ingest",
  "logs",
+ "sorted",
  "tempfile",
  "thiserror",
 ]
