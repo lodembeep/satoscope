@@ -19,3 +19,6 @@ pub mod utxo;
 
 /// Undo records: what rolling a block back needs.
 pub mod undo;
+
+/// Day rollup records: what each address did on each day.
+pub mod rollups;
