@@ -1,0 +1,428 @@
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::Path;
+
+use anyhow::Result;
+use codec::primitives::{AddrId, Height, TxIndex};
+use codec::records::threads::{ThreadsKey, ThreadsValue};
+use proptest::prelude::*;
+use sorted::{Error, FAN_IN, Fixed, FixedTable, History, Options, Store, Table};
+
+/// Small enough for a few hundred rows to make many blocks and files, in a
+/// few slices of 16 ids.
+fn small() -> Options {
+    Options {
+        shift: 4,
+        block_bytes: 64,
+        file_bytes: 2048,
+        ..Options::ids()
+    }
+}
+
+/// As `small`, with filters and slices picked by the first key byte.
+fn hashed(ram_bytes: u64) -> Options {
+    Options {
+        shift: 30,
+        ram_bytes,
+        block_bytes: 64,
+        file_bytes: 2048,
+        ..Options::hashes()
+    }
+}
+
+type Coins = Fixed<36, 12>;
+type Model = BTreeMap<ThreadsKey, ThreadsValue>;
+
+fn key(addr_id: u32, height: u32) -> ThreadsKey {
+    ThreadsKey {
+        addr_id: AddrId(addr_id),
+        height: Height(height),
+        tx_index: TxIndex(height % 3),
+    }
+}
+
+/// The rows of save number `save`: one for each address picked, at a height
+/// after that of every earlier save.
+fn batch(save: u32, addresses: impl IntoIterator<Item = u32>) -> Model {
+    addresses
+        .into_iter()
+        .map(|addr_id| {
+            let balance = u64::from(addr_id) << (save % 40);
+            (key(addr_id, save), ThreadsValue { balance })
+        })
+        .collect()
+}
+
+fn coin(number: u32) -> [u8; 36] {
+    let mut key = [0; 36];
+    key[..4].copy_from_slice(&number.wrapping_mul(2_654_435_761).to_be_bytes());
+    key[32..].copy_from_slice(&number.to_be_bytes());
+    key
+}
+
+fn commit<T: Table>(store: &mut Store<T>) -> Result<Vec<u8>> {
+    let section = store.section();
+    store.committed(&section)?;
+    Ok(section)
+}
+
+fn check(store: &Store<History>, model: &Model, addresses: u32) -> Result<()> {
+    let all = store.rows()?.collect::<Result<Vec<_>, _>>()?;
+    assert!(all.iter().copied().eq(model.iter().map(|(&k, &v)| (k, v))));
+
+    for addr_id in 0..addresses {
+        let history = store
+            .history(AddrId(addr_id))?
+            .collect::<Result<Vec<_>, _>>()?;
+        let expected: Vec<_> = model
+            .iter()
+            .filter(|(key, _)| key.addr_id.0 == addr_id)
+            .map(|(&k, &v)| (k, v))
+            .collect();
+        assert_eq!(history, expected);
+        assert_eq!(store.last(AddrId(addr_id))?, expected.last().copied());
+    }
+    store.verify()?;
+    Ok(())
+}
+
+fn size(dir: &Path) -> Result<u64> {
+    let mut size = 0;
+    for entry in fs::read_dir(dir)? {
+        size += entry?.metadata()?.len();
+    }
+    Ok(size)
+}
+
+fn files(dir: &Path) -> Result<usize> {
+    Ok(fs::read_dir(dir)?.count())
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(48))]
+
+    /// Saves, merge steps and reopens in any order read as one sorted map.
+    #[test]
+    fn a_history_reads_as_one_map(
+        saves in prop::collection::vec(
+            (prop::collection::btree_set(0_u32..60, 0..50), 0_usize..4, any::<bool>()),
+            1..30,
+        ),
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::<History>::open(dir.path(), &[], small()).unwrap();
+        let mut model = Model::new();
+
+        for (save, (addresses, steps, reopen)) in (0..).zip(saves) {
+            let rows = batch(save, addresses);
+            model.extend(rows.clone());
+            store.flush(rows).unwrap();
+            commit(&mut store).unwrap();
+            for _ in 0..steps {
+                store.merge_step().unwrap();
+                commit(&mut store).unwrap();
+            }
+            if reopen {
+                let section = store.section();
+                drop(store);
+                store = Store::open(dir.path(), &section, small()).unwrap();
+                store.sweep().unwrap();
+            }
+            check(&store, &model, 60).unwrap();
+        }
+    }
+
+    /// Puts, overwrites and deletes, with and without filters in memory.
+    #[test]
+    fn a_fixed_table_reads_as_a_map_and_the_newest_row_wins(
+        saves in prop::collection::vec(
+            (prop::collection::btree_map(0_u32..80, any::<bool>(), 0..40), 0_usize..3),
+            1..30,
+        ),
+        ram_bytes in prop_oneof![Just(0_u64), Just(3000), Just(u64::MAX)],
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::<Coins>::open(dir.path(), &[], hashed(ram_bytes)).unwrap();
+        let mut model = BTreeMap::new();
+
+        for (save, (changes, steps)) in (0_u32..).zip(saves) {
+            let mut rows = BTreeMap::new();
+            for (number, put) in changes {
+                let value = put.then(|| [u8::try_from(save).unwrap(); 12]);
+                rows.insert(coin(number), value);
+                match value {
+                    Some(value) => model.insert(coin(number), value),
+                    None => model.remove(&coin(number)),
+                };
+            }
+            store.flush(rows).unwrap();
+            commit(&mut store).unwrap();
+            for _ in 0..steps {
+                store.merge_step().unwrap();
+                commit(&mut store).unwrap();
+            }
+
+            for number in 0..90 {
+                prop_assert_eq!(store.get(&coin(number)).unwrap(), model.get(&coin(number)).copied());
+            }
+            let mut all = Vec::new();
+            FixedTable::for_each(&store, |key, value| all.push((*key, *value))).unwrap();
+            prop_assert!(all.into_iter().eq(model.iter().map(|(&k, &v)| (k, v))));
+            store.verify().unwrap();
+        }
+    }
+}
+
+#[test]
+fn a_range_ends_where_it_is_asked_to() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut store = Store::<History>::open(dir.path(), &[], small())?;
+    let model = batch(0, 0..60);
+    store.flush(model.clone())?;
+
+    for (from, to) in [(3, 3), (10, 40), (15, 16), (59, 200), (70, 90)] {
+        let found = store
+            .range(key(from, 0), key(to, 0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        let expected = model.range(key(from, 0)..=key(to, 0));
+        assert!(found.into_iter().eq(expected.map(|(&k, &v)| (k, v))));
+    }
+    assert!(store.range(key(40, 0), key(2, 0))?.next().is_none());
+    Ok(())
+}
+
+#[test]
+fn merges_keep_runs_few_files_small_and_spare_space_to_a_slice() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut store = Store::<History>::open(dir.path(), &[], small())?;
+    let mut model = Model::new();
+    let mut largest = 0;
+
+    for save in 0..70 {
+        let rows = batch(save, (0..80).map(|n| n * 3 + save % 3));
+        model.extend(rows.clone());
+        store.flush(rows)?;
+        commit(&mut store)?;
+
+        loop {
+            let before = size(dir.path())?;
+            if !store.merge_step()? {
+                break;
+            }
+            // Before the replaced files are deleted is when most is on disk.
+            // 240 addresses are 15 slices, so one is a small part of it all.
+            let after = size(dir.path())?;
+            if save > 40 {
+                assert!(after - before < before / 8, "{before} to {after}");
+            }
+            commit(&mut store)?;
+        }
+        for file in fs::read_dir(dir.path())? {
+            largest = largest.max(file?.metadata()?.len());
+        }
+        // No slice keeps more than FAN_IN - 1 runs of each of its levels.
+        assert!(files(dir.path())? <= 15 * (FAN_IN - 1) * 4);
+    }
+
+    assert!(largest <= small().file_bytes);
+    assert!(largest > small().file_bytes / 2, "the cap was never near");
+    check(&store, &model, 240)
+}
+
+#[test]
+fn deletes_are_dropped_once_nothing_older_is_left() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut store = Store::<Coins>::open(dir.path(), &[], hashed(0))?;
+    let keys = || (0..50).map(coin).collect::<std::collections::BTreeSet<_>>();
+    store.flush(keys().into_iter().map(|key| (key, Some([1; 12]))))?;
+    for _ in 1..FAN_IN {
+        store.flush(keys().into_iter().map(|key| (key, None)))?;
+    }
+    while store.merge_step()? {}
+    commit(&mut store)?;
+
+    assert_eq!(files(dir.path())?, 0);
+    assert_eq!(store.get(&coin(1))?, None);
+    Ok(())
+}
+
+#[test]
+fn a_snapshot_reads_the_same_after_the_table_has_changed() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut store = Store::<Coins>::open(dir.path(), &[], hashed(u64::MAX))?;
+    for _ in 0..FAN_IN {
+        store.flush([(coin(1), Some([1; 12]))])?;
+    }
+    let snapshot = store.snapshot();
+    store.flush([(coin(1), None)])?;
+    while store.merge_step()? {}
+    commit(&mut store)?;
+
+    assert_eq!(store.get(&coin(1))?, None);
+    // Its files are deleted by now, and still open.
+    let reader = std::thread::spawn(move || snapshot.get(&coin(1)));
+    assert_eq!(reader.join().expect("no panic")?, Some([1; 12]));
+    Ok(())
+}
+
+/// A crash after a flush or a merge, before the new section was stored.
+#[test]
+fn the_stored_section_opens_until_the_new_one_is_committed() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut store = Store::<History>::open(dir.path(), &[], small())?;
+    let mut model = Model::new();
+    for save in 0..4 {
+        let rows = batch(save, 0..100);
+        model.extend(rows.clone());
+        store.flush(rows)?;
+    }
+    let stored = commit(&mut store)?;
+
+    store.flush(batch(4, 0..100))?;
+    assert!(store.merge_step()?);
+    assert!(store.merge_step()?);
+    // Files the stored section names stay, even after committed and sweep.
+    store.committed(&stored)?;
+    store.sweep()?;
+    drop(store);
+    fs::write(dir.path().join("00000000000000ff.sorted.tmp"), b"half")?;
+    fs::write(dir.path().join("other"), b"not ours")?;
+
+    let mut store = Store::<History>::open(dir.path(), &stored, small())?;
+    store.sweep()?;
+    check(&store, &model, 100)?;
+    let kept = files(dir.path())?;
+    assert!(store.merge_step()?);
+    check(&store, &model, 100)?;
+    assert!(files(dir.path())? > kept);
+    assert!(dir.path().join("other").exists());
+    assert!(!dir.path().join("00000000000000ff.sorted.tmp").exists());
+    Ok(())
+}
+
+#[test]
+fn bad_rows_are_refused_and_change_nothing() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut store = Store::<History>::open(dir.path(), &[], small())?;
+    let row = |addr_id| (key(addr_id, 1), ThreadsValue { balance: 1 });
+    let empty = store.section();
+
+    for rows in [vec![row(2), row(1)], vec![row(1), row(1)]] {
+        assert!(matches!(store.flush(rows), Err(Error::Unsorted)));
+    }
+    // Also when the two are in different files, or slices.
+    let mut rows: Vec<_> = (0..500).map(row).collect();
+    rows.push(row(0));
+    assert!(matches!(store.flush(rows), Err(Error::Unsorted)));
+    assert_eq!(store.section(), empty);
+    store.flush([])?;
+    assert_eq!(store.section(), empty);
+    store.sweep()?;
+    assert_eq!(files(dir.path())?, 0);
+
+    // The same through the trait: all or nothing, and empty is fine.
+    let coins = tempfile::tempdir()?;
+    let mut store = Store::<Coins>::open(coins.path(), &[], hashed(0))?;
+    FixedTable::flush(&mut store, [(coin(1), Some([1; 12]))])?;
+    let before = store.section();
+    FixedTable::flush(&mut store, [])?;
+    // The bad row is in a later slice than rows already written.
+    let mut rows: Vec<_> = (2..200).map(|n| (coin(n), Some([2; 12]))).collect();
+    rows.sort_unstable();
+    rows.last_mut().expect("rows").1 = Some([0xFF; 12]);
+    let marker = FixedTable::flush(&mut store, rows);
+    assert!(matches!(marker, Err(Error::Marker)));
+    assert_eq!(store.section(), before);
+    assert_eq!(store.get(&coin(2))?, None);
+    Ok(())
+}
+
+#[test]
+fn a_section_that_does_not_fit_is_refused() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut store = Store::<History>::open(dir.path(), &[], small())?;
+    store.flush(batch(0, 0..40))?;
+    let section = store.section();
+    drop(store);
+
+    let open =
+        |bytes: &[u8], options| Store::<History>::open(dir.path(), bytes, options).map(|_| ());
+    open(&section, small())?;
+    for length in 1..section.len() {
+        assert!(matches!(
+            open(&section[..length], small()),
+            Err(Error::Section(_))
+        ));
+    }
+    let other = Options {
+        shift: 5,
+        ..small()
+    };
+    assert!(matches!(open(&section, other), Err(Error::Section(_))));
+    Ok(())
+}
+
+#[test]
+fn filters_are_loaded_as_far_as_the_memory_allows() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut store = Store::<Coins>::open(dir.path(), &[], hashed(u64::MAX))?;
+    store.flush(
+        (0..300)
+            .map(coin)
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .map(|key| (key, Some([1; 12]))),
+    )?;
+    let section = store.section();
+    let everything = store.held_bytes();
+    drop(store);
+
+    let held = |ram| -> Result<u64> {
+        Ok(Store::<Coins>::open(dir.path(), &section, hashed(ram))?.held_bytes())
+    };
+    let indexes = held(0)?;
+    assert!(indexes < everything);
+    let some = held(everything - 1)?;
+    assert!(indexes < some && some < everything);
+
+    let needs = Store::<Coins>::needs(&hashed(0), 300);
+    assert!(needs.minimum < needs.wanted);
+    Ok(())
+}
+
+/// Each byte of a file changed in turn, and the file cut at each length:
+/// an error, never other rows.
+#[test]
+fn damage_is_never_read_as_data() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut store = Store::<Coins>::open(dir.path(), &[], hashed(u64::MAX))?;
+    store.flush((0..20).map(|n| {
+        let mut key = coin(n);
+        key[0] = 0;
+        key[1] = u8::try_from(n).unwrap_or(0);
+        (key, Some([2; 12]))
+    }))?;
+    let section = store.section();
+    let path = dir.path().join("0000000000000000.sorted");
+    let good = fs::read(&path)?;
+    drop(store);
+
+    let read = || -> Result<(), Error> {
+        let store = Store::<Coins>::open(dir.path(), &section, hashed(u64::MAX))?;
+        store.rows()?.collect::<Result<Vec<_>, _>>()?;
+        store.verify()
+    };
+    read()?;
+
+    for at in 0..good.len() {
+        for flip in [0x01, 0x80] {
+            let mut bad = good.clone();
+            bad[at] ^= flip;
+            fs::write(&path, &bad)?;
+            assert!(matches!(read(), Err(Error::Damaged { .. })), "byte {at}");
+        }
+        fs::write(&path, &good[..at])?;
+        assert!(matches!(read(), Err(Error::Damaged { .. })), "cut at {at}");
+    }
+    Ok(())
+}

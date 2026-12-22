@@ -1,0 +1,16 @@
+[lints]
+workspace = true
+
+[package]
+name = "sorted"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+codec = { version = "0.0.0", path = "../codec" }
+thiserror = "2.0.21"
+
+[dev-dependencies]
+anyhow = "1.0.105"
+proptest = "1"
+tempfile = "3"

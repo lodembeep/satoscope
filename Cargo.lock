@@ -1046,6 +1046,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "sorted"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "codec",
+ "proptest",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
 name = "stable_deref_trait"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

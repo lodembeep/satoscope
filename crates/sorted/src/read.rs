@@ -1,0 +1,365 @@
+//! Reading: a [`Snapshot`] is the files that were valid at one moment, held
+//! open.
+
+use std::collections::{BTreeMap, btree_map};
+use std::sync::Arc;
+
+use codec::primitives::{AddrId, Height, TxIndex};
+use codec::records::threads::{ThreadsKey, ThreadsValue};
+
+use crate::Error;
+use crate::file::Reader;
+use crate::table::{Fixed, History, Table};
+
+/// A row of a table.
+pub(crate) type Row<T> = (<T as Table>::Key, <T as Table>::Value);
+
+/// The files of one run in one slice, in key order.
+pub(crate) struct Run<T: Table> {
+    /// 0 for a flush, one more after each merge.
+    pub(crate) level: u32,
+    pub(crate) files: Vec<Arc<Reader<T>>>,
+}
+
+impl<T: Table> Clone for Run<T> {
+    fn clone(&self) -> Self {
+        Self {
+            level: self.level,
+            files: self.files.clone(),
+        }
+    }
+}
+
+impl<T: Table> Run<T> {
+    /// The file and block where the last row at or before `key` is.
+    fn block_at_or_before(&self, key: &T::Key) -> Option<(&Reader<T>, usize)> {
+        let file = self
+            .files
+            .partition_point(|file| file.first_key() <= *key)
+            .checked_sub(1)?;
+        let file = &self.files[file];
+        Some((file, file.block_of(key)))
+    }
+
+    /// The row with the largest key at or before `key`.
+    fn at_or_before(&self, key: &T::Key) -> Result<Option<Row<T>>, Error> {
+        let Some((file, block)) = self.block_at_or_before(key) else {
+            return Ok(None);
+        };
+        let mut rows = Vec::new();
+        file.read_block(block, &mut rows)?;
+        let after = rows.partition_point(|(found, _)| found <= key);
+        Ok(after.checked_sub(1).map(|number| rows[number]))
+    }
+
+    /// The value of `key`, which may be a delete.
+    fn get(&self, key: &T::Key) -> Result<Option<T::Value>, Error> {
+        let Some((file, block)) = self.block_at_or_before(key) else {
+            return Ok(None);
+        };
+        if *key > file.last || !file.may_hold(key) {
+            return Ok(None);
+        }
+        let mut rows = Vec::new();
+        file.read_block(block, &mut rows)?;
+        Ok(rows
+            .binary_search_by(|(found, _)| found.cmp(key))
+            .ok()
+            .map(|number| rows[number].1))
+    }
+}
+
+/// The runs of each slice, oldest first.
+pub(crate) type Slices<T> = BTreeMap<u32, Vec<Run<T>>>;
+
+/// The rows of a table as they were when the snapshot was taken. It holds
+/// its files open, so later merges take nothing from under it, and it can be
+/// used from other threads.
+pub struct Snapshot<T: Table> {
+    /// A key's slice is its first four bytes shifted right by this.
+    pub(crate) shift: u32,
+    pub(crate) slices: Arc<Slices<T>>,
+}
+
+impl<T: Table> Clone for Snapshot<T> {
+    fn clone(&self) -> Self {
+        Self {
+            shift: self.shift,
+            slices: Arc::clone(&self.slices),
+        }
+    }
+}
+
+impl<T: Table> Snapshot<T> {
+    pub(crate) fn slice_of(&self, key: &T::Key) -> u32 {
+        T::prefix(key).checked_shr(self.shift).unwrap_or(0)
+    }
+
+    fn runs(&self, key: &T::Key) -> &[Run<T>] {
+        self.slices
+            .get(&self.slice_of(key))
+            .map_or(&[], Vec::as_slice)
+    }
+
+    /// The value of the newest row of `key`, which may be a delete.
+    fn newest(&self, key: &T::Key) -> Result<Option<T::Value>, Error> {
+        for run in self.runs(key).iter().rev() {
+            if let Some(value) = run.get(key)? {
+                return Ok(Some(value));
+            }
+        }
+        Ok(None)
+    }
+
+    pub(crate) fn readers(&self) -> impl Iterator<Item = &Arc<Reader<T>>> {
+        self.slices.values().flatten().flat_map(|run| &run.files)
+    }
+
+    /// The rows with keys from `from` to `to`, both included, in key order.
+    /// Deleted keys are left out.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a file cannot be read or is damaged, here or
+    /// while iterating.
+    pub fn range(&self, from: T::Key, to: T::Key) -> Result<Scan<'_, T>, Error> {
+        let (low, high) = (self.slice_of(&from), self.slice_of(&to));
+        let slices = (from <= to).then(|| self.slices.range(low..=high));
+        let mut scan = Scan {
+            slices,
+            cursors: Vec::new(),
+            from: Some(from),
+            to: Some(to),
+            deletes: false,
+        };
+        scan.fill()?;
+        Ok(scan)
+    }
+
+    /// Every row, in key order. Deleted keys are left out.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a file cannot be read or is damaged, here or
+    /// while iterating.
+    pub fn rows(&self) -> Result<Scan<'_, T>, Error> {
+        let mut scan = Scan {
+            slices: Some(self.slices.range(..)),
+            cursors: Vec::new(),
+            from: None,
+            to: None,
+            deletes: false,
+        };
+        scan.fill()?;
+        Ok(scan)
+    }
+}
+
+impl<const K: usize, const V: usize> Snapshot<Fixed<K, V>> {
+    /// The value of `key`, or `None` if it is not there or deleted.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a file cannot be read or is damaged.
+    pub fn get(&self, key: &[u8; K]) -> Result<Option<[u8; V]>, Error> {
+        Ok(self.newest(key)?.flatten())
+    }
+}
+
+impl Snapshot<History> {
+    /// The rows of an address, in chain order.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a file cannot be read or is damaged, here or
+    /// while iterating.
+    pub fn history(&self, addr_id: AddrId) -> Result<Scan<'_, History>, Error> {
+        let first = ThreadsKey {
+            addr_id,
+            height: Height(0),
+            tx_index: TxIndex(0),
+        };
+        self.range(first, last_key_of(addr_id))
+    }
+
+    /// The last row of an address, which holds its balance.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a file cannot be read or is damaged.
+    pub fn last(&self, addr_id: AddrId) -> Result<Option<(ThreadsKey, ThreadsValue)>, Error> {
+        let key = last_key_of(addr_id);
+        let mut best: Option<(ThreadsKey, ThreadsValue)> = None;
+        for run in self.runs(&key) {
+            if let Some(row) = run.at_or_before(&key)?
+                && row.0.addr_id == addr_id
+                && best.is_none_or(|(best, _)| row.0 > best)
+            {
+                best = Some(row);
+            }
+        }
+        Ok(best)
+    }
+}
+
+fn last_key_of(addr_id: AddrId) -> ThreadsKey {
+    ThreadsKey {
+        addr_id,
+        height: Height(u32::MAX),
+        tx_index: TxIndex(u32::MAX),
+    }
+}
+
+/// Walks the rows of one run.
+struct Cursor<'a, T: Table> {
+    files: &'a [Arc<Reader<T>>],
+    from: Option<T::Key>,
+    file: usize,
+    block: usize,
+    rows: Vec<Row<T>>,
+    row: usize,
+}
+
+impl<'a, T: Table> Cursor<'a, T> {
+    fn new(run: &'a Run<T>, from: Option<T::Key>) -> Self {
+        let mut file = 0;
+        let mut block = 0;
+        if let Some(from) = from {
+            file = run.files.partition_point(|file| file.last < from);
+            if let Some(reader) = run.files.get(file) {
+                block = reader.block_of(&from);
+            }
+        }
+
+        Self {
+            files: &run.files,
+            from,
+            file,
+            block,
+            rows: Vec::new(),
+            row: 0,
+        }
+    }
+
+    fn next(&mut self) -> Result<Option<Row<T>>, Error> {
+        loop {
+            while let Some(&row) = self.rows.get(self.row) {
+                self.row += 1;
+                if self.from.is_none_or(|from| row.0 >= from) {
+                    return Ok(Some(row));
+                }
+            }
+
+            let Some(reader) = self.files.get(self.file) else {
+                return Ok(None);
+            };
+            if self.block < reader.blocks() {
+                reader.read_block(self.block, &mut self.rows)?;
+                self.row = 0;
+                self.block += 1;
+            } else {
+                self.file += 1;
+                self.block = 0;
+            }
+        }
+    }
+}
+
+/// Rows in key order, the newest of each key. It stops after an error.
+pub struct Scan<'a, T: Table> {
+    /// The slices still to read. A slice holds all keys of its range, so
+    /// they are read one after the other.
+    slices: Option<btree_map::Range<'a, u32, Vec<Run<T>>>>,
+    /// The runs being read, oldest first, each with its next row.
+    cursors: Vec<(Row<T>, Cursor<'a, T>)>,
+    from: Option<T::Key>,
+    to: Option<T::Key>,
+    /// Whether rows that delete a key are given too.
+    deletes: bool,
+}
+
+impl<'a, T: Table> Scan<'a, T> {
+    /// Over some runs of one slice, deletes included, for a merge.
+    pub(crate) fn merging(runs: &'a [Run<T>], deletes: bool) -> Result<Self, Error> {
+        let mut scan = Self {
+            slices: None,
+            cursors: Vec::new(),
+            from: None,
+            to: None,
+            deletes,
+        };
+        scan.open(runs)?;
+        Ok(scan)
+    }
+
+    fn open(&mut self, runs: &'a [Run<T>]) -> Result<(), Error> {
+        for run in runs {
+            let mut cursor = Cursor::new(run, self.from);
+            if let Some(row) = cursor.next()? {
+                self.cursors.push((row, cursor));
+            }
+        }
+        Ok(())
+    }
+
+    /// Moves on to the next slice with rows, if the last one is read.
+    fn fill(&mut self) -> Result<(), Error> {
+        while self.cursors.is_empty() {
+            let Some((_, runs)) = self.slices.as_mut().and_then(Iterator::next) else {
+                break;
+            };
+            self.open(runs)?;
+        }
+        Ok(())
+    }
+
+    /// The next key's newest row, and every run moved past that key.
+    fn step(&mut self) -> Result<Option<Row<T>>, Error> {
+        self.fill()?;
+        // There are few runs, so the smallest is found by looking at each.
+        let Some(key) = self.cursors.iter().map(|(row, _)| row.0).min() else {
+            return Ok(None);
+        };
+        if self.to.is_some_and(|to| key > to) {
+            return Ok(None);
+        }
+
+        let mut newest = None;
+        let mut number = 0;
+        while number < self.cursors.len() {
+            let (row, cursor) = &mut self.cursors[number];
+            if row.0 == key {
+                newest = Some(*row);
+                let Some(next) = cursor.next()? else {
+                    self.cursors.remove(number);
+                    continue;
+                };
+                *row = next;
+            }
+            number += 1;
+        }
+        Ok(newest)
+    }
+}
+
+impl<T: Table> Iterator for Scan<'_, T> {
+    type Item = Result<(T::Key, T::Value), Error>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            match self.step() {
+                Ok(Some(row)) if !self.deletes && T::is_delete(&row.1) => {}
+                Ok(Some(row)) => return Some(Ok(row)),
+                Ok(None) => break,
+                Err(error) => {
+                    self.cursors.clear();
+                    self.slices = None;
+                    return Some(Err(error));
+                }
+            }
+        }
+        self.cursors.clear();
+        self.slices = None;
+        None
+    }
+}
