@@ -190,10 +190,12 @@ impl Snapshot<History> {
     pub fn last(&self, addr_id: AddrId) -> Result<Option<(ThreadsKey, ThreadsValue)>, Error> {
         let key = last_key_of(addr_id);
         let mut best: Option<(ThreadsKey, ThreadsValue)> = None;
+        // Oldest first: of a key stored twice, the newer row wins, as in
+        // every other read.
         for run in self.runs(&key) {
             if let Some(row) = run.at_or_before(&key)?
                 && row.0.addr_id == addr_id
-                && best.is_none_or(|(best, _)| row.0 > best)
+                && best.is_none_or(|(best, _)| row.0 >= best)
             {
                 best = Some(row);
             }

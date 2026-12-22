@@ -179,6 +179,22 @@ proptest! {
 }
 
 #[test]
+fn of_a_key_stored_twice_every_read_gives_the_newer_row() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut store = Store::<History>::open(dir.path(), &[], small())?;
+    let key = key(1, 5);
+    for balance in [10, 20] {
+        store.flush([(key, ThreadsValue { balance })])?;
+    }
+
+    let newer = (key, ThreadsValue { balance: 20 });
+    assert_eq!(store.last(AddrId(1))?, Some(newer));
+    let history = store.history(AddrId(1))?.collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(history, [newer]);
+    Ok(())
+}
+
+#[test]
 fn a_range_ends_where_it_is_asked_to() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let mut store = Store::<History>::open(dir.path(), &[], small())?;
