@@ -410,6 +410,38 @@ async fn the_first_connection_must_succeed() {
     ));
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn an_index_made_before_the_miner_tags_is_refused_before_anything() {
+    let dirs = [(); 2].map(|()| tempfile::tempdir().unwrap());
+    let main = index::open_env(dirs[0].path()).unwrap();
+    let utxo = index::utxo::open_env(dirs[1].path()).unwrap();
+    let rollups = index::rollups::RollupsDb::open(&main).unwrap();
+    let mut wtxn = main.write_txn().unwrap();
+    rollups
+        .set_mark(
+            &mut wtxn,
+            &codec::records::rollups::RollupMark {
+                day: codec::records::rollups::Day(14_247),
+                height: codec::primitives::Height(0),
+            },
+        )
+        .unwrap();
+    wtxn.commit().unwrap();
+    let before = rows(&main, &utxo);
+
+    // Nobody listens there: the refusal comes before any connection.
+    let unused = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let running = Running::start_in(dirs, main, utxo, vec![unused], BlockHash::all_zeros(), None);
+    assert!(matches!(
+        running.task.await.unwrap(),
+        Err(FollowError::Resume(ingest::sync::ResumeError::NoMinerTags))
+    ));
+    assert_eq!(rows(&running.main, &running.utxo), before);
+}
+
 /// Calls the regtest fixture's RPC and returns the raw JSON `result`.
 fn rpc(method: &str, params: &str) -> String {
     use std::io::{Read, Write};
