@@ -330,10 +330,18 @@ With several, `follow` downloads blocks from many at once. The code is in
   - A peer's speed is judged once it has sent 8 MB in chunks of at least
     0.5 MB (`MEASURED_CHUNK`, smaller ones take mostly the round trip), and
     again after each further 8 MB.
-  - **A slow peer is replaced.** A peer under 0.5 MB/s leaves, and another
-    address takes its place, as long as another address is available. The
-    line says `<x> MB/s, under 0.5 MB/s`. This does not change the number of
-    peers.
+  - **A slow peer is replaced, but only while the reader waits.** A peer
+    under 0.5 MB/s leaves, and another address takes its place, as long as
+    another address is available, but only if the reader (the indexer) had
+    to wait for a block since that peer's measure began, that is since its
+    start or its last judgment. While the indexer sets the pace, the
+    download buffer is full and the peers wait. They then share the
+    connection in bursts whenever the indexer takes blocks, so their speed
+    says nothing about them, and good peers would be replaced. The person
+    approved this rule on 2026-12-22. The line says
+    `<x> MB/s, under 0.5 MB/s`. This does not change the number of peers.
+    The cap of 50, the climb and the helper on the oldest chunk are not
+    affected.
   - **The number of peers** is steered by the bytes received from all peers
     together over the last 10 seconds (`RATE_WINDOW`). Each judgment of any
     peer is also a chance to change the number, once the last change has
@@ -549,9 +557,18 @@ stage.
   Nothing is shown until the writer has a first block. Without a terminal,
   there is no second line: the same text is printed as a plain line, at most
   one every 5 seconds (`LINE_INTERVAL`).
-- `Indexed up to height <h>, saved in <s> s, UTXO cache hit rate <r>% (<hits> hits, <misses> misses)`,
-  after each commit. `<s>` is how long the save took, from the flush to the
-  second commit, with one decimal.
+- `Indexed up to height <h>, saved in <s> s (threads <a>, coins <b>, index
+  commit <c>, coin commit <d>), UTXO cache hit rate <r>% (<hits> hits,
+  <misses> misses)`, after each commit. `<s>` is how long the save took,
+  with one decimal. It is the sum of four parts, in seconds, timed apart to
+  show which one makes a save slow:
+  - `threads`: writing the `threads` rows (sorted first);
+  - `coins`: writing the coin changes of the UTXO map and its height;
+  - `index commit`: committing the index;
+  - `coin commit`: committing the UTXO map.
+
+  Pages that the write transactions write to disk while blocks are being
+  indexed, before the save starts, are not in these four times.
 - `Reorg: rolled back <n> block(s), now at height <h>`, when the peer's
   chain has more work and the blocks that left it are rolled back
   (section 6). Approved by the person on 2026-12-22 and on the closed list
@@ -584,7 +601,7 @@ Blocks: 1520 of 10000, 410/s 0.9 MB/s, 16/16 peers, 00:00:20 left
 Peer 203.0.113.7:8333 replaced: too slow
 Indexing block 1,800/10,000 (18.00%): 1,240/2,105 txs
 Saving the blocks up to 1,800/10,000 (18.00%)...
-Indexed up to height 1800, saved in 4.2 s, UTXO cache hit rate 61% (1200 hits, 760 misses)
+Indexed up to height 1800, saved in 4.2 s (threads 0.4, coins 0.6, index commit 2.9, coin commit 0.3), UTXO cache hit rate 61% (1200 hits, 760 misses)
 Up to date at height 10000
 ```
 

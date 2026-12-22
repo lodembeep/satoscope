@@ -104,7 +104,8 @@ document in the same change.
     log: `Indexing block <h>/<target> (<p>%): <done>/<txs> txs`, or `Saving
     the blocks up to <h>/<target> (<p>%)...` (`crates/ingest/src/follow.rs`,
     `sync.rs` and `crates/ingest/examples/index_chain.rs`),
-  - the time of each save on the commit line.
+  - the time of each save on the commit line, split into its four parts
+    (`threads`, coins, index commit, coin commit).
 
   From the save size, after the person asked on 2026-12-22 to try more than
   200,000 transactions per save (making it an argument was the
@@ -120,7 +121,9 @@ document in the same change.
   From the peer count rule, approved on 2026-12-22:
   - at most 50 peers, each expected to send at least 0.5 MB/s (first set at
     1 MB/s, lowered by the person the same day), with the peer count
-    steered by their speed (`crates/ingest/src/multi_fetch.rs`).
+    steered by their speed (`crates/ingest/src/multi_fetch.rs`). A slow peer
+    is replaced only while the reader has to wait for blocks (approved by
+    the person on 2026-12-22).
 
   From #15, approved on 2026-12-22:
   - the `Reorg: rolled back N block(s), now at height H` line that
