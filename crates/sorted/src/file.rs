@@ -13,7 +13,7 @@
 //! magic number.
 
 use std::fs::{self, File};
-use std::io::{BufWriter, Write};
+use std::io::{self, BufWriter, Write};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::{PoisonError, RwLock};
@@ -183,6 +183,10 @@ impl<T: Table> Writer<T> {
             .into_inner()
             .map_err(|error| Error::io(&self.temporary)(error.into_error()))?;
         file.sync_all().map_err(Error::io(&self.temporary))?;
+        // A rename would replace a file of the same name without a word.
+        if self.path.try_exists().map_err(Error::io(&self.path))? {
+            return Err(Error::io(&self.path)(io::ErrorKind::AlreadyExists.into()));
+        }
         fs::rename(&self.temporary, &self.path).map_err(Error::io(&self.path))?;
 
         Ok(FileMeta {

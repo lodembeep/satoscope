@@ -555,3 +555,165 @@ fn damage_is_never_read_as_data() -> Result<()> {
     }
     Ok(())
 }
+
+/// Four saves in one slice, so that a merge is due.
+fn four_saves(dir: &Path) -> Result<(Store<History>, Model)> {
+    let mut store = Store::<History>::open(dir, &[], small())?;
+    let mut model = Model::new();
+    for save in 0..u32::try_from(FAN_IN)? {
+        let rows = batch(save, 0..16);
+        model.extend(&rows);
+        store.flush(rows)?;
+    }
+    commit(&mut store)?;
+    Ok((store, model))
+}
+
+#[test]
+fn a_merge_runs_beside_saves_and_commits() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (mut store, mut model) = four_saves(dir.path())?;
+
+    let merge = store.prepare_merge()?.expect("a merge is due");
+    // The slice is taken, so no second merge of it starts.
+    assert!(store.prepare_merge()?.is_none());
+    assert!(!store.merge_step()?);
+
+    // A save and its commit, before the merge has run.
+    let rows = batch(10, 0..16);
+    model.extend(&rows);
+    store.flush(rows)?;
+    commit(&mut store)?;
+
+    let merged = std::thread::spawn(move || merge.run()).join().unwrap()?;
+
+    // And between its run and its install, with a sweep, which leaves the
+    // new files alone.
+    let rows = batch(11, 0..16);
+    model.extend(&rows);
+    store.flush(rows)?;
+    let section = commit(&mut store)?;
+    store.sweep()?;
+    check(&store, &model, 16)?;
+
+    store.install(merged)?;
+    check(&store, &model, 16)?;
+    assert_ne!(store.section(), section);
+    let section = commit(&mut store)?;
+    let kept = files(dir.path())?;
+    store.sweep()?;
+    assert_eq!(files(dir.path())?, kept, "nothing was left over");
+
+    drop(store);
+    check(
+        &Store::<History>::open(dir.path(), &section, small())?,
+        &model,
+        16,
+    )
+}
+
+#[test]
+fn a_crash_between_the_steps_of_a_merge_loses_nothing() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (mut store, mut model) = four_saves(dir.path())?;
+    let merged = store.prepare_merge()?.expect("a merge is due").run()?;
+    let rows = batch(10, 0..16);
+    model.extend(&rows);
+    store.flush(rows)?;
+    let section = commit(&mut store)?;
+    let written = files(dir.path())?;
+
+    // As a crash does: nothing is dropped, so nothing is cleaned up.
+    std::mem::forget(merged);
+    drop(store);
+    let mut store = Store::<History>::open(dir.path(), &section, small())?;
+    check(&store, &model, 16)?;
+    store.sweep()?;
+    assert!(files(dir.path())? < written, "the merge's files are swept");
+
+    // The merge is due again, and its files take no name that was used.
+    assert!(store.merge_step()?);
+    check(&store, &model, 16)?;
+    Ok(())
+}
+
+#[test]
+fn a_merge_for_another_table_is_refused_and_its_files_go() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (mut store, model) = four_saves(dir.path())?;
+    let before = files(dir.path())?;
+    let merged = store.prepare_merge()?.expect("a merge is due").run()?;
+    let section = store.section();
+    drop(store);
+
+    let mut store = Store::<History>::open(dir.path(), &section, small())?;
+    assert!(matches!(store.install(merged), Err(Error::Stale(_))));
+    assert_eq!(store.section(), section);
+    assert_eq!(files(dir.path())?, before);
+    check(&store, &model, 16)
+}
+
+#[test]
+fn a_merge_that_is_given_up_frees_its_slice() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (mut store, model) = four_saves(dir.path())?;
+    let before = files(dir.path())?;
+
+    drop(store.prepare_merge()?.expect("a merge is due"));
+    drop(store.prepare_merge()?.expect("still due").run()?);
+    assert_eq!(files(dir.path())?, before);
+    assert!(store.merge_step()?);
+    check(&store, &model, 16)
+}
+
+#[test]
+fn a_failed_save_or_merge_leaves_no_files() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (mut store, model) = four_saves(dir.path())?;
+    let before = files(dir.path())?;
+
+    // Out of order only after files of the slice are written.
+    let row = |addr_id| (key(addr_id, 20), ThreadsValue { balance: 1 });
+    let mut rows: Vec<_> = (100..600).map(row).collect();
+    rows.push(row(100));
+    assert!(matches!(store.flush(rows), Err(Error::Unsorted)));
+    assert_eq!(files(dir.path())?, before);
+
+    // A merge that reads a damaged block fails after it began to write.
+    let path = fs::read_dir(dir.path())?
+        .map(|entry| Ok(entry?.path()))
+        .collect::<Result<Vec<_>>>()?
+        .into_iter()
+        .max()
+        .unwrap();
+    let mut bytes = fs::read(&path)?;
+    let spot = bytes.len() / 4;
+    bytes[spot] ^= 1;
+    fs::write(&path, bytes)?;
+    assert!(store.merge_step().is_err());
+    assert_eq!(files(dir.path())?, before);
+    drop((store, model));
+    Ok(())
+}
+
+#[test]
+fn a_replaced_file_that_cannot_be_deleted_is_tried_again() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (mut store, _) = four_saves(dir.path())?;
+    assert!(store.merge_step()?);
+    let section = store.section();
+
+    // A directory in the place of one replaced file cannot be removed as a
+    // file.
+    let first = dir.path().join("0000000000000000.sorted");
+    fs::remove_file(&first)?;
+    fs::create_dir(&first)?;
+    assert!(store.committed(&section).is_err());
+    let left = files(dir.path())?;
+
+    fs::remove_dir(&first)?;
+    fs::write(&first, b"")?;
+    store.committed(&section)?;
+    assert_eq!(files(dir.path())?, left - 1);
+    Ok(())
+}

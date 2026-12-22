@@ -7,9 +7,11 @@
 //! The key space of a table is cut into fixed **slices**. A flush makes, in
 //! each slice it has rows for, a **run**: files with key ranges that do not
 //! overlap. [`FAN_IN`] runs of one level in a slice merge into one run of
-//! the next, all in one [`Store::merge_step`]. So a merge needs spare disk
-//! space for one slice, and leaves no state half way. The caller has to make
-//! those steps often enough, or runs pile up and reads slow down.
+//! the next, all in one merge. So a merge needs spare disk space for one
+//! slice, and leaves no state half way. The caller has to make merges often
+//! enough, or runs pile up and reads slow down: [`Store::merge_step`] makes
+//! one at once, and [`Store::prepare_merge`] makes one that runs on another
+//! thread.
 //!
 //! Which files are valid is in the table's [`Store::section`], which the
 //! caller stores. After a flush or a merge step: store the section, then
@@ -24,6 +26,7 @@ mod file;
 mod filter;
 mod fixed;
 mod memory;
+mod merge;
 mod read;
 mod section;
 mod table;
@@ -31,17 +34,21 @@ mod varint;
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
+use std::io::ErrorKind;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 
 pub use error::Error;
 pub use fixed::{FixedReader, FixedTable};
+pub use merge::{Merge, Merged};
 pub use read::{Scan, Snapshot};
 pub use table::{AddrDict, Fixed, History, HistoryBlock, Table};
 
 use file::{Reader, Writer};
 use memory::Ledger;
+use merge::{Busy, Created, numbers, output_files};
 use read::{Run, Slices};
 use section::Section;
 
@@ -105,7 +112,11 @@ pub struct Needs {
 pub struct Store<T: Table> {
     dir: PathBuf,
     options: Options,
+    /// Past the number of every file the table has named.
     next_id: u64,
+    /// The number the next new file gets, shared with the merges under way.
+    allocator: Arc<AtomicU64>,
+    merging: Vec<Weak<Busy>>,
     current: Snapshot<T>,
     /// Replaced files, not yet deleted.
     dropped: Vec<u64>,
@@ -166,10 +177,22 @@ impl<T: Table> Store<T> {
             slices.insert(*slice, opened);
         }
 
+        // Past what a save that did not finish left, so that no new file
+        // takes the name of an old one.
+        let mut allocator = section.next_id;
+        for entry in fs::read_dir(dir).map_err(Error::io(dir))? {
+            let path = entry.map_err(Error::io(dir))?.path();
+            if let Some((id, _)) = file_number(&path) {
+                allocator = allocator.max(id.saturating_add(1));
+            }
+        }
+
         let store = Self {
             dir: dir.to_path_buf(),
             options,
             next_id: section.next_id,
+            allocator: Arc::new(AtomicU64::new(allocator)),
+            merging: Vec::new(),
             current: Snapshot {
                 shift: options.shift,
                 slices: Arc::new(slices),
@@ -229,7 +252,7 @@ impl<T: Table> Store<T> {
         let room = self.reserve(memory::writing::<T>(&self.options, count))?;
         let mut rows = rows.peekable();
         let mut slices = (*self.current.slices).clone();
-        let mut id = self.next_id;
+        let mut created = Created::new(&self.dir);
         let mut previous = None;
 
         while let Some(&(key, _)) = rows.peek() {
@@ -249,7 +272,13 @@ impl<T: Table> Store<T> {
                         Ok((key, value))
                     },
                 );
-            let files = write_files(&self.dir, &mut id, self.options, of_slice)?;
+            let files = write_files(
+                &self.dir,
+                &self.allocator,
+                self.options,
+                of_slice,
+                &mut created,
+            )?;
             // A slice comes up once if the keys are in order.
             slices
                 .entry(slice)
@@ -258,52 +287,112 @@ impl<T: Table> Store<T> {
         }
 
         drop(room);
-        self.replace(slices, id)
+        let next_id = created
+            .ids
+            .iter()
+            .fold(self.next_id, |next_id, &id| next_id.max(id + 1));
+        self.replace(slices, next_id)?;
+        created.keep();
+        Ok(())
     }
 
-    /// Makes one merge, if a slice has [`FAN_IN`] runs of one level. Says
-    /// whether it did.
+    /// Makes one merge, if a slice that has none under way has [`FAN_IN`]
+    /// runs of one level. Says whether it did.
     ///
     /// # Errors
     ///
     /// Returns an error if a file cannot be read or written. The table is
     /// then unchanged.
     pub fn merge_step(&mut self) -> Result<bool, Error> {
-        let Some((slice, first)) = due(&self.current.slices) else {
+        let Some(merge) = self.prepare_merge()? else {
             return Ok(false);
         };
-        let room = self.reserve(memory::writing::<T>(&self.options, self.merge_rows()))?;
-        let mut slices = (*self.current.slices).clone();
-        let mut id = self.next_id;
-        let runs = slices.entry(slice).or_default();
-        let inputs = &runs[first..first + FAN_IN];
+        let merged = merge.run()?;
+        self.install(merged)?;
+        Ok(true)
+    }
 
-        // With nothing older below, a delete has nothing left to hide.
-        let rows = Scan::merging(inputs, first > 0)?;
-        let files = write_files(&self.dir, &mut id, self.options, rows)?;
-        let level = inputs[0].level + 1;
-        let replaced: Vec<u64> = inputs
+    /// Picks the next merge, if one is due in a slice that has none under
+    /// way. Its memory is set aside until it is installed or dropped.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Share`] if the table's share has no room for it, or
+    /// an error if a filter cannot be read.
+    pub fn prepare_merge(&mut self) -> Result<Option<Merge<T>>, Error> {
+        let Some((slice, first)) = self.due() else {
+            return Ok(None);
+        };
+        let room = self.reserve(memory::writing::<T>(&self.options, self.merge_rows()))?;
+        let inputs = self.current.slices[&slice][first..first + FAN_IN].to_vec();
+        let busy = Arc::new(Busy {
+            slice,
+            first_id: self.allocator.load(Ordering::Relaxed),
+        });
+        self.merging.retain(|merge| merge.strong_count() > 0);
+        self.merging.push(Arc::downgrade(&busy));
+
+        Ok(Some(Merge {
+            dir: self.dir.clone(),
+            options: self.options,
+            next_id: Arc::clone(&self.allocator),
+            inputs,
+            // With nothing older below, a delete has nothing left to hide.
+            deletes: first > 0,
+            busy,
+            room,
+        }))
+    }
+
+    /// Swaps the files of a merge in for those it merged. Commit the new
+    /// section as after a flush.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Stale`] if this table did not prepare the merge or
+    /// no longer has its files, or an error if the change cannot be taken
+    /// on. The table is then unchanged, and the merge's files are deleted.
+    pub fn install(&mut self, merged: Merged<T>) -> Result<(), Error> {
+        let Merged {
+            inputs,
+            output,
+            mut created,
+            busy,
+            room,
+        } = merged;
+        let ours = self
+            .merging
             .iter()
-            .flat_map(|run| &run.files)
-            .map(|file| file.meta.id)
-            .collect();
-        let output = (!files.is_empty()).then_some(Run { level, files });
-        runs.splice(first..first + FAN_IN, output);
+            .any(|merge| std::ptr::eq(merge.as_ptr(), Arc::as_ptr(&busy)));
+        // By file number: other changes move the runs.
+        let first = self.current.slices.get(&busy.slice).and_then(|runs| {
+            runs.windows(inputs.len())
+                .position(|window| window.iter().map(numbers).eq(inputs.iter().cloned()))
+        });
+        let (true, Some(first)) = (ours, first) else {
+            return Err(Error::Stale(self.dir.clone()));
+        };
+
+        let next_id = output_files(output.as_ref())
+            .map(|file| file.meta.id + 1)
+            .fold(self.next_id, u64::max);
+        let mut slices = (*self.current.slices).clone();
+        let runs = slices.entry(busy.slice).or_default();
+        runs.splice(first..first + inputs.len(), output);
         if runs.is_empty() {
-            slices.remove(&slice);
+            slices.remove(&busy.slice);
         }
 
         drop(room);
-        self.replace(slices, id)?;
-        self.dropped.extend(replaced);
-        Ok(true)
+        self.replace(slices, next_id)?;
+        created.keep();
+        self.dropped.extend(inputs.into_iter().flatten());
+        Ok(())
     }
 
     /// Takes on new slices, whose files are all written.
     fn replace(&mut self, slices: Slices<T>, next_id: u64) -> Result<(), Error> {
-        File::open(&self.dir)
-            .and_then(|dir| dir.sync_all())
-            .map_err(Error::io(&self.dir))?;
+        sync_dir(&self.dir)?;
         let next = Snapshot {
             shift: self.current.shift,
             slices: Arc::new(slices),
@@ -377,7 +466,7 @@ impl<T: Table> Store<T> {
 
     /// Rows that the next merge step rewrites, 0 if none is due.
     fn merge_rows(&self) -> u64 {
-        due(&self.current.slices)
+        self.due()
             .and_then(|(slice, first)| self.current.slices.get(&slice)?.get(first..first + FAN_IN))
             .map_or(0, |runs| {
                 runs.iter()
@@ -385,6 +474,18 @@ impl<T: Table> Store<T> {
                     .map(|file| file.rows())
                     .sum()
             })
+    }
+
+    /// The merge to make next, leaving out the slices that have one under
+    /// way.
+    fn due(&self) -> Option<(u32, usize)> {
+        let busy: HashSet<u32> = self
+            .merging
+            .iter()
+            .filter_map(Weak::upgrade)
+            .map(|merge| merge.slice)
+            .collect();
+        due(&self.current.slices, &busy)
     }
 
     /// Sets `bytes` aside for a write until the token is dropped, and drops
@@ -440,20 +541,29 @@ impl<T: Table> Store<T> {
             .map(|file| file.id)
             .collect();
         let mut kept = Vec::new();
+        let mut failed = None;
         for id in std::mem::take(&mut self.dropped) {
             if named.contains(&id) {
                 kept.push(id);
                 continue;
             }
             let path = file::path_of(&self.dir, id);
-            fs::remove_file(&path).map_err(Error::io(&path))?;
+            match fs::remove_file(&path) {
+                Err(error) if error.kind() != ErrorKind::NotFound => {
+                    // Tried again after the next commit.
+                    kept.push(id);
+                    failed.get_or_insert(Error::io(&path)(error));
+                }
+                _ => {}
+            }
         }
         self.dropped = kept;
-        Ok(())
+        failed.map_or(Ok(()), Err)
     }
 
     /// Deletes the files that a crash left behind: those that are neither in
-    /// the table nor waiting for [`Store::committed`].
+    /// the table nor waiting for [`Store::committed`]. While a merge is under
+    /// way, only those older than it.
     ///
     /// # Errors
     ///
@@ -467,23 +577,21 @@ impl<T: Table> Store<T> {
             .chain(self.dropped.iter().copied())
             .collect();
 
+        // A merge under way writes files that nothing names yet.
+        let under_way = self
+            .merging
+            .iter()
+            .filter_map(Weak::upgrade)
+            .map(|merge| merge.first_id)
+            .min()
+            .unwrap_or(u64::MAX);
+
         for entry in fs::read_dir(&self.dir).map_err(Error::io(&self.dir))? {
             let path = entry.map_err(Error::io(&self.dir))?.path();
-            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            let Some((id, unfinished)) = file_number(&path) else {
                 continue;
             };
-            let (name, unfinished) = match name.strip_suffix(".tmp") {
-                Some(name) => (name, true),
-                None => (name, false),
-            };
-            let Some(id) = name
-                .strip_suffix(".sorted")
-                .filter(|number| number.len() == 16)
-                .and_then(|number| u64::from_str_radix(number, 16).ok())
-            else {
-                continue;
-            };
-            if unfinished || !named.contains(&id) {
+            if id < under_way && (unfinished || !named.contains(&id)) {
                 fs::remove_file(&path).map_err(Error::io(&path))?;
             }
         }
@@ -500,18 +608,42 @@ impl<T: Table> Store<T> {
     }
 }
 
-/// Writes rows as the files of one run, taking numbers from `id`.
+/// The number in the name of a table's file, and whether it was still being
+/// written.
+fn file_number(path: &Path) -> Option<(u64, bool)> {
+    let name = path.file_name()?.to_str()?;
+    let (name, unfinished) = match name.strip_suffix(".tmp") {
+        Some(name) => (name, true),
+        None => (name, false),
+    };
+    let number = name
+        .strip_suffix(".sorted")
+        .filter(|number| number.len() == 16)?;
+
+    Some((u64::from_str_radix(number, 16).ok()?, unfinished))
+}
+
+fn sync_dir(dir: &Path) -> Result<(), Error> {
+    File::open(dir)
+        .and_then(|dir| dir.sync_all())
+        .map_err(Error::io(dir))
+}
+
+/// Writes rows as the files of one run, taking numbers from `next_id` and
+/// noting them in `created`.
 fn write_files<T: Table>(
     dir: &Path,
-    id: &mut u64,
+    next_id: &AtomicU64,
     options: Options,
     rows: impl Iterator<Item = Result<(T::Key, T::Value), Error>>,
+    created: &mut Created,
 ) -> Result<Vec<Arc<Reader<T>>>, Error> {
     let mut rows = rows.peekable();
     let mut files = Vec::new();
     while rows.peek().is_some() {
-        let mut writer = Writer::<T>::create(dir, *id, options)?;
-        *id += 1;
+        let id = next_id.fetch_add(1, Ordering::Relaxed);
+        created.ids.push(id);
+        let mut writer = Writer::<T>::create(dir, id, options)?;
         for row in rows.by_ref() {
             let (key, value) = row?;
             if writer.push(key, value)? {
@@ -527,9 +659,10 @@ fn write_files<T: Table>(
 /// The slice and first run of the next merge: the oldest [`FAN_IN`] runs of
 /// the lowest level that has that many in a slice. Levels never grow from
 /// older to newer runs, so the runs of a level are next to each other.
-fn due<T: Table>(slices: &BTreeMap<u32, Vec<Run<T>>>) -> Option<(u32, usize)> {
+fn due<T: Table>(slices: &BTreeMap<u32, Vec<Run<T>>>, busy: &HashSet<u32>) -> Option<(u32, usize)> {
     slices
         .iter()
+        .filter(|(slice, _)| !busy.contains(slice))
         .filter_map(|(&slice, runs)| {
             let mut end = runs.len();
             for group in runs.chunk_by(|a, b| a.level == b.level).rev() {

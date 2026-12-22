@@ -47,6 +47,11 @@ pub enum Error {
     #[error("a value of all 0xFF bytes is the delete marker and cannot be stored")]
     Marker,
 
+    /// The merge given to install was not prepared by this table, or its
+    /// files are no longer in it.
+    #[error("{}: the merge no longer fits the table", .0.display())]
+    Stale(PathBuf),
+
     /// The section given to open or commit does not fit.
     #[error("invalid list section: {0}")]
     Section(&'static str),
