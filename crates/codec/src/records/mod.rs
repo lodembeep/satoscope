@@ -28,3 +28,6 @@ pub mod flags;
 
 /// The links between addresses that a transaction makes.
 pub mod edges;
+
+/// Cluster records: addresses spent together.
+pub mod clusters;

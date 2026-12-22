@@ -91,8 +91,9 @@ const MAP_SIZE: usize = 2 * 1024 * 1024 * 1024 * 1024; // 2 TiB
 
 /// Number of named databases the environment holds: the metadata database,
 /// one database per record type, the undo records, the day rollups, the
-/// address flags, the day edges and the big transactions.
-const MAX_DBS: u32 = 10;
+/// address flags, the day edges, the big transactions and the two cluster
+/// tables.
+const MAX_DBS: u32 = 12;
 
 /// Opens an LMDB environment and validates its layout version.
 ///
@@ -170,6 +171,10 @@ pub mod blocks;
 /// The `addr_flags` database: the miner tag of each address a coinbase
 /// pays.
 pub mod flags;
+
+/// The `addr_clusters` and `cluster_members` databases: addresses spent
+/// together.
+pub mod clusters;
 
 /// The `day_edges` and `big_edge_txs` databases: the links between
 /// addresses per day.
