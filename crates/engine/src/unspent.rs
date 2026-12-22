@@ -9,6 +9,7 @@ use codec::records::utxo::{UtxoKey, UtxoValue};
 use coins::{BalancesOnDisk, CoinStore, CoinsOnDisk};
 
 use crate::Error;
+use crate::ram::ROW_BYTES;
 
 /// Its number among the parts of the logs' list.
 pub(crate) const COINS: u8 = 3;
@@ -83,9 +84,17 @@ impl Unspent {
         }
     }
 
-    /// The coins in memory only.
-    pub(crate) fn changes(&self) -> u64 {
-        self.over.len() as u64
+    /// About the memory the newer blocks take: the coins each created and
+    /// spent, and the map over them.
+    pub(crate) fn ram_bytes(&self) -> u64 {
+        let listed: usize = self
+            .newest
+            .iter()
+            .map(|block| block.created.len() + block.spent.len())
+            .sum();
+        let listed = listed * size_of::<(UtxoKey, UtxoValue)>();
+
+        listed as u64 + self.over.len() as u64 * ROW_BYTES
     }
 
     /// Refuses a block whose coins do not fit: the store takes them only

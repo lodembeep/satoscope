@@ -26,9 +26,9 @@ const ADDRESSES: u8 = 2;
 type Row = (ThreadsKey, ThreadsValue);
 
 /// The two tables' writers.
-struct Stores {
-    history: Store<History>,
-    addresses: Store<AddrDict>,
+pub(crate) struct Stores {
+    pub(crate) history: Store<History>,
+    pub(crate) addresses: Store<AddrDict>,
 }
 
 /// The rows a save writes.
@@ -243,6 +243,15 @@ impl Tables {
         );
     }
 
+    /// The history rows and addresses a save up to `end` would write, whose
+    /// addresses end before `keep_id`.
+    pub(crate) fn below(&self, end: u32, keep_id: AddrId) -> (u64, u64) {
+        let rows = self.rows.keys().filter(|key| key.height.0 < end).count();
+        let ids = self.ids.values().filter(|&&id| id < keep_id).count();
+
+        (rows as u64, ids as u64)
+    }
+
     /// Drops the rows of the blocks from `height` on, whose addresses start
     /// at `first`. No save may have the tables, and the files never hold
     /// these.
@@ -267,6 +276,15 @@ impl Tables {
         }
 
         Ok(())
+    }
+
+    /// Whether the tables, with what their merges hold, can live in these
+    /// shares.
+    pub(crate) fn fits(&self, history: u64, addresses: u64) -> bool {
+        self.stores.as_ref().is_none_or(|stores| {
+            stores.history.minimum_bytes(0) <= history
+                && stores.addresses.minimum_bytes(0) <= addresses
+        })
     }
 
     /// Takes the tables and what is below block `end`, whose addresses end
@@ -307,38 +325,17 @@ impl Tables {
         self.frozen = Arc::default();
     }
 
-    /// Picks the next merge of the history, if the tables are here and one
-    /// is due.
-    pub(crate) fn merge_history(&mut self) -> Result<Option<sorted::Merge<History>>, Error> {
-        match &mut self.stores {
-            Some(stores) => Ok(stores.history.prepare_merge()?),
-            None => Ok(None),
+    /// The tables, unless a save has them.
+    pub(crate) fn stores(&mut self) -> Option<&mut Stores> {
+        self.stores.as_mut()
+    }
+
+    /// Reads what merges installed from now on.
+    pub(crate) fn refresh(&mut self) {
+        if let Some(stores) = &mut self.stores {
+            self.history = stores.history.keep();
+            self.addresses = stores.addresses.keep();
         }
-    }
-
-    /// The same for the addresses.
-    pub(crate) fn merge_addresses(&mut self) -> Result<Option<sorted::Merge<AddrDict>>, Error> {
-        match &mut self.stores {
-            Some(stores) => Ok(stores.addresses.prepare_merge()?),
-            None => Ok(None),
-        }
-    }
-
-    pub(crate) fn install_history(&mut self, merged: sorted::Merged<History>) -> Result<(), Error> {
-        let stores = self.stores.as_mut().ok_or(Error::Failed)?;
-        stores.history.install(merged)?;
-        self.history = stores.history.keep();
-        Ok(())
-    }
-
-    pub(crate) fn install_addresses(
-        &mut self,
-        merged: sorted::Merged<AddrDict>,
-    ) -> Result<(), Error> {
-        let stores = self.stores.as_mut().ok_or(Error::Failed)?;
-        stores.addresses.install(merged)?;
-        self.addresses = stores.addresses.keep();
-        Ok(())
     }
 
     /// The most runs a slice of either table has.
@@ -348,31 +345,43 @@ impl Tables {
 }
 
 impl Write {
-    /// Writes the rows to the files and returns the sections to commit.
-    pub(crate) fn run(&mut self) -> Result<[Section; 2], Error> {
-        let Stores { history, addresses } = &mut self.stores;
-        history.flush(self.frozen.rows.iter().map(|(&key, &value)| (key, value)))?;
-        addresses.flush(
+    /// The tables, for the merges that run beside the save.
+    pub(crate) fn stores(&mut self) -> &mut Stores {
+        &mut self.stores
+    }
+
+    /// Writes the history rows to the files.
+    pub(crate) fn flush_history(&mut self) -> Result<(), Error> {
+        let rows = self.frozen.rows.iter().map(|(&key, &value)| (key, value));
+        Ok(self.stores.history.flush(rows)?)
+    }
+
+    /// Writes the addresses to the files.
+    pub(crate) fn flush_addresses(&mut self) -> Result<(), Error> {
+        Ok(self.stores.addresses.flush(
             self.frozen
                 .ids
                 .iter()
                 .map(|(&script_hash, addr_id)| (script_hash, Some(addr_id.0.to_be_bytes()))),
-        )?;
+        )?)
+    }
 
-        Ok([
+    /// The sections to commit, with the files as they are now.
+    pub(crate) fn sections(&self) -> [Section; 2] {
+        [
             Section {
                 part: HISTORY,
                 replay_from: self.history_from,
                 keep_id: None,
-                bytes: history.section(),
+                bytes: self.stores.history.section(),
             },
             Section {
                 part: ADDRESSES,
                 replay_from: self.addresses_from,
                 keep_id: Some(self.keep_id),
-                bytes: addresses.section(),
+                bytes: self.stores.addresses.section(),
             },
-        ])
+        ]
     }
 
     /// Deletes the files that `sections`, now committed, no longer name.

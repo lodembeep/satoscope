@@ -45,19 +45,24 @@ pub(crate) fn prepare<C: FixedTable<36, 12>, B: FixedTable<4, 8>>(
     buffer: &Buffer,
 ) -> Result<Option<Merge<C, B>>, Error> {
     share_memory(coins, balances, table_bytes, buffer, (0, 0))?;
-    let merge = if let Some(merge) = coins.prepare_merge()? {
-        Merge::Coins(merge)
-    } else if let Some(merge) = balances.prepare_merge()? {
-        Merge::Balances(merge)
-    } else {
-        return Ok(None);
-    };
-    // Its memory is set aside now. A save must not fail for want of what it
-    // took, so an error here gives the merge up.
+    // A merge's memory is set aside when it is picked. A save must not fail
+    // for want of what it took, so one that leaves a full buffer's save no
+    // room is given up.
     let full = (buffer.holds(), buffer.holds());
-    share_memory(coins, balances, table_bytes, buffer, full)?;
+    let mut short = None;
+    if let Some(merge) = coins.prepare_merge()? {
+        match share_memory(coins, balances, table_bytes, buffer, full) {
+            Ok(()) => return Ok(Some(Merge::Coins(merge))),
+            Err(error) => short = Some(error),
+        }
+    }
+    // The smaller table's merge may fit where the other's did not.
+    if let Some(merge) = balances.prepare_merge()? {
+        share_memory(coins, balances, table_bytes, buffer, full)?;
+        return Ok(Some(Merge::Balances(merge)));
+    }
 
-    Ok(Some(merge))
+    short.map_or(Ok(None), Err)
 }
 
 pub(crate) fn install<C: FixedTable<36, 12>, B: FixedTable<4, 8>>(

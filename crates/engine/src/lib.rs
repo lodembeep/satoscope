@@ -30,7 +30,7 @@ pub use codec::records::utxo::{UtxoKey, UtxoValue};
 pub use logs::{Block, BlockRecord};
 use logs::{Coins, LogError, Logs};
 
-use background::{Job, Merge, Merged, Saving};
+use background::{Job, Merger, Saving};
 use tables::Tables;
 use unspent::{COINS, Unspent};
 
@@ -270,7 +270,8 @@ pub struct Engine {
     // The threads first: dropping them waits for them, while the folder is
     // still held.
     save: Option<Job<Saving>>,
-    merge: Option<Job<Merged>>,
+    /// The merges that run, or nothing while a save has them.
+    merger: Merger,
     logs: Logs,
     tables: Tables,
     unspent: Unspent,
@@ -284,8 +285,6 @@ pub struct Engine {
     load: Load,
     /// What that was when the last save began.
     last_load: Load,
-    /// The part whose merge is looked for first.
-    turn: usize,
     /// The most runs a slice may have: [`MOST_RUNS`], but in tests.
     most_runs: usize,
     /// The share the coin buffers were made for.
@@ -296,9 +295,13 @@ pub struct Engine {
     disk_needed: u64,
     failed: bool,
     #[cfg(test)]
-    hold_merges: bool,
-    #[cfg(test)]
     free_disk: Option<u64>,
+    /// Makes each save take this much longer.
+    #[cfg(test)]
+    slow_saves: std::time::Duration,
+    /// Times the blocks waited for a merge.
+    #[cfg(test)]
+    merge_waits: u64,
 }
 
 impl Engine {
@@ -314,6 +317,21 @@ impl Engine {
     /// memory or too few files, and an error if it holds damaged or unlisted
     /// logs or tables, or if a file cannot be read or written.
     pub fn open(dir: impl AsRef<Path>, ram_bytes: u64) -> Result<Self, Error> {
+        Self::open_for_chain(dir, ram_bytes, 0)
+    }
+
+    /// [`Engine::open`] for a sync that knows how many block headers the
+    /// chain has, whose hashes it keeps in memory. Without the number, a
+    /// limit that is too small for them is found out only later.
+    ///
+    /// # Errors
+    ///
+    /// As [`Engine::open`].
+    pub fn open_for_chain(
+        dir: impl AsRef<Path>,
+        ram_bytes: u64,
+        headers: u64,
+    ) -> Result<Self, Error> {
         check_open_files()?;
         let dir = dir.as_ref();
         let logs = match Logs::create(dir) {
@@ -328,7 +346,9 @@ impl Engine {
             }
             None => coins::Section::empty(),
         };
-        let shares = ram::split(ram_bytes, &sizes(&dir, &logs, Load::default()))?;
+        let mut first = sizes(&dir, &logs, Load::default());
+        first.chain_blocks = first.chain_blocks.max(headers);
+        let shares = ram::split(ram_bytes, &first)?;
         // Each of the two buffers takes a quarter of the share.
         let store = unspent::Coins::open(&dir, &section, shares.coins, usize::MAX)?;
         let (history_from, addresses_from) = tables.replay_from();
@@ -336,7 +356,7 @@ impl Engine {
 
         let mut engine = Self {
             save: None,
-            merge: None,
+            merger: Merger::default(),
             unspent: Unspent::new(store, section.replay_from.0),
             logs,
             tables,
@@ -346,16 +366,17 @@ impl Engine {
             blocks: from,
             load: Load::default(),
             last_load: Load::default(),
-            turn: 0,
             most_runs: MOST_RUNS,
             coins_floor: shares.coins,
-            headers: 0,
+            headers,
             disk_needed: 0,
             failed: false,
             #[cfg(test)]
-            hold_merges: false,
-            #[cfg(test)]
             free_disk: None,
+            #[cfg(test)]
+            slow_saves: std::time::Duration::ZERO,
+            #[cfg(test)]
+            merge_waits: 0,
         };
         engine.share()?;
         engine.replay()?;
@@ -513,7 +534,8 @@ impl Engine {
 
     /// Removes the blocks above `last`, for a reorg: what follows is
     /// appended as before. It is durable when it returns, with everything
-    /// appended up to `last`. A save that runs is waited for first.
+    /// appended up to `last`. A save that runs is waited for first. With
+    /// the tip as `last` there is nothing to remove, and nothing is written.
     ///
     /// # Errors
     ///
@@ -533,7 +555,11 @@ impl Engine {
                 floor,
             });
         }
-        // None if `last` is the tip, or above it.
+        // A cut that removes nothing would still send every reader away.
+        if first_removed == self.logs.blocks() {
+            return Ok(());
+        }
+        // None if `last` is above the tip.
         let removed = self.logs.block(Height(first_removed))?;
         // The files stay as they are, so each part's section does too.
         let sections = self.logs.sections().to_vec();
@@ -646,10 +672,18 @@ impl Engine {
             Some(record) => record.first_addr_id,
             None => AddrId(self.logs.addresses()),
         };
+        let (history_rows, addresses) = self.tables.below(line, first_kept);
+        self.make_room(history_rows, addresses)?;
         let tables = self.tables.freeze(line, first_kept)?;
         let coins = self.unspent.store.freeze()?;
         let commit = self.logs.start_commit()?;
-        self.save = Some(background::start_save(tables, coins, commit));
+        #[cfg(test)]
+        let coins = {
+            std::thread::sleep(self.slow_saves);
+            coins
+        };
+        let merger = self.merger.take();
+        self.save = Some(background::start_save(tables, coins, merger, commit));
         self.last_load = std::mem::take(&mut self.load);
 
         Ok(())
@@ -664,6 +698,7 @@ impl Engine {
         self.logs.finish_commit(done.committed)?;
         self.tables.finish(done.tables);
         self.unspent.store.finish(done.coins);
+        self.merger = done.merger;
 
         Ok(())
     }
@@ -676,10 +711,21 @@ impl Engine {
         };
         let mut sizes = sizes(&self.dir, &self.logs, load);
         sizes.chain_blocks = sizes.chain_blocks.max(self.headers);
-        sizes.layers = (self.tables.unsaved() + self.unspent.changes()) * ram::ROW_BYTES;
+        sizes.layers = self.tables.unsaved() * ram::ROW_BYTES + self.unspent.ram_bytes();
 
         let shares = ram::split(self.ram_bytes, &sizes)?;
-        let shares = keep_coins(shares, self.coins_floor, self.ram_bytes)?;
+        let mut shares = keep_coins(shares, self.coins_floor, self.ram_bytes)?;
+        // Merges that run hold memory of the shares as they were, and the
+        // coins do not say how much.
+        while !self.merger.is_idle() {
+            match keep_coins(shares, self.shares.coins, self.ram_bytes) {
+                Ok(kept) if self.tables.fits(kept.history, kept.addresses) => {
+                    shares = kept;
+                    break;
+                }
+                _ => self.wait_for_a_merge()?,
+            }
+        }
         // A third of the readers' part each: history, addresses and coins.
         let views = shares.readers / 3;
         self.tables.share(shares.history, shares.addresses, views)?;
@@ -695,50 +741,29 @@ impl Engine {
         Ok(())
     }
 
-    /// Puts a merge that is done in place and picks the next, while no save
-    /// has the tables.
+    /// Puts the merges that are done in place and starts those that are
+    /// due, while no save has the tables. A save looks after them itself.
     fn merge(&mut self) -> Result<(), Error> {
-        #[cfg(test)]
-        if self.hold_merges {
-            return Ok(());
-        }
-        if self.save.is_some() || self.merge.as_ref().is_some_and(|merge| !merge.is_done()) {
-            return Ok(());
-        }
-        self.install()?;
-        self.pick_merge()
-    }
-
-    /// Waits for the merge that runs, if one does, and puts it in place.
-    /// No save may have the tables.
-    fn install(&mut self) -> Result<(), Error> {
-        let Some(merge) = self.merge.take() else {
+        let Some(stores) = self.tables.stores() else {
             return Ok(());
         };
-        match merge.wait()? {
-            Merged::History(merged) => self.tables.install_history(merged)?,
-            Merged::Addresses(merged) => self.tables.install_addresses(merged)?,
-            Merged::Coins(merged) => self.unspent.store.install(merged)?,
+        if self.merger.step(stores, &mut self.unspent.store)? {
+            self.tables.refresh();
         }
 
         Ok(())
     }
 
-    /// Starts the next merge that is due, taking the parts in turn.
-    fn pick_merge(&mut self) -> Result<(), Error> {
-        for number in 0..3 {
-            let part = (self.turn + number) % 3;
-            let merge = match part {
-                0 => self.tables.merge_history()?.map(Merge::History),
-                1 => self.tables.merge_addresses()?.map(Merge::Addresses),
-                _ => self.unspent.store.prepare_merge()?.map(Merge::Coins),
-            };
-            if let Some(merge) = merge {
-                self.merge = Some(background::start_merge(merge));
-                self.turn = part + 1;
-                break;
-            }
+    /// Waits for one merge and puts it in place. No save may have the
+    /// tables.
+    fn wait_for_a_merge(&mut self) -> Result<(), Error> {
+        let stores = self.tables.stores().ok_or(Error::Failed)?;
+        #[cfg(test)]
+        {
+            self.merge_waits += 1;
         }
+        self.merger.wait_one(stores, &mut self.unspent.store)?;
+        self.tables.refresh();
 
         Ok(())
     }
@@ -751,14 +776,30 @@ impl Engine {
             if runs.max(coins.most_runs()).max(balances.most_runs()) <= self.most_runs {
                 return Ok(());
             }
-            if self.merge.is_none() {
-                self.pick_merge()?;
+            if let Some(stores) = self.tables.stores() {
+                self.merger.start(stores, &mut self.unspent.store)?;
             }
-            if self.merge.is_none() {
+            if self.merger.is_idle() {
                 return Ok(());
             }
-            self.install()?;
+            self.wait_for_a_merge()?;
         }
+    }
+
+    /// Waits for merges until the save of the tables has the memory it
+    /// takes beside those that still run.
+    fn make_room(&mut self, history_rows: u64, addresses: u64) -> Result<(), Error> {
+        while !self.merger.is_idle() {
+            let stores = self.tables.stores().ok_or(Error::Failed)?;
+            if stores.history.minimum_bytes(history_rows) <= self.shares.history
+                && stores.addresses.minimum_bytes(addresses) <= self.shares.addresses
+            {
+                break;
+            }
+            self.wait_for_a_merge()?;
+        }
+
+        Ok(())
     }
 
     /// The `addr_id` of a script hash, or `None` if it has none.
@@ -900,7 +941,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut engine = Engine::open(dir.path(), 1 << 30).unwrap();
         // Only waiting for merges gets them done here.
-        engine.hold_merges = true;
+        engine.merger.hold = true;
         engine.most_runs = 3;
         for _ in 0..150 {
             pay(&mut engine).unwrap();
@@ -917,6 +958,85 @@ mod tests {
         }
         assert_eq!(engine.balance(AddrId(0)).unwrap(), 50);
         assert_eq!(engine.history(AddrId(60)).unwrap().len(), 1);
+    }
+
+    /// Appends a block that pays 200 new addresses and spends half the coins
+    /// of the block before.
+    fn busy(engine: &mut Engine) {
+        let number = engine.tip().map_or(0, |tip| tip.0 + 1);
+        let first = engine.next_addr_id().0;
+        let hash = |number: u32, output: u32| {
+            let mut hash = [0; 32];
+            hash[..4].copy_from_slice(&number.wrapping_mul(2_654_435_761).to_be_bytes());
+            hash[4..8].copy_from_slice(&number.to_be_bytes());
+            hash[8..12].copy_from_slice(&output.to_be_bytes());
+            hash
+        };
+        let key = |block: u32, vout| UtxoKey {
+            txid: hash(block, 0),
+            vout,
+        };
+        let coin = |addr_id| UtxoValue {
+            addr_id: AddrId(addr_id),
+            amount: 1,
+        };
+        let entry = |addr_id| codec::records::links::LinksEntry {
+            addr_id: AddrId(addr_id),
+            amount: 1,
+        };
+        let new: Vec<[u8; 32]> = (0..200).map(|output| hash(number, output)).collect();
+        let created: Vec<_> = (0..200)
+            .map(|vout| (key(number, vout), coin(first + vout)))
+            .collect();
+        let spent: Vec<_> = match number.checked_sub(1) {
+            Some(before) => (0..100)
+                .map(|vout| (key(before, vout), coin(first - 200 + vout)))
+                .collect(),
+            None => Vec::new(),
+        };
+        let links = [LinksValue {
+            inputs: spent
+                .iter()
+                .map(|(_, coin)| entry(coin.addr_id.0))
+                .collect(),
+            outputs: (first..first + 200).map(entry).collect(),
+        }];
+
+        engine
+            .append(Block {
+                hash: hash(number, 0),
+                header_time: number,
+                bits: 0,
+                links: &links,
+                new_addresses: &new,
+                created: &created,
+                spent: &spent,
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn merges_keep_up_with_a_save_after_every_block() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut engine = Engine::open(dir.path(), 1 << 30).unwrap();
+        engine.slow_saves = std::time::Duration::from_millis(3);
+
+        for _ in 0..450 {
+            busy(&mut engine);
+            engine.start_save().unwrap();
+        }
+        engine.wait().unwrap();
+
+        let (coins, balances) = engine.unspent.store.snapshots();
+        let runs = [
+            engine.tables.most_runs(),
+            coins.most_runs(),
+            balances.most_runs(),
+        ];
+        eprintln!("waits for a merge: {}, runs: {runs:?}", engine.merge_waits);
+        assert_eq!(engine.merge_waits, 0);
+        assert_eq!(engine.balance(AddrId(0)).unwrap(), 0);
+        assert_eq!(engine.balance(AddrId(100)).unwrap(), 1);
     }
 
     #[test]
