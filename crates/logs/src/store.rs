@@ -368,9 +368,15 @@ impl Logs {
         Ok(())
     }
 
-    /// A whole save on this thread.
-    #[cfg(test)]
-    pub(crate) fn commit(&mut self, sections: &[Section]) -> Result<(), LogError> {
+    /// A whole save on this thread, which waits for the disk. A sync that
+    /// has to keep going takes the three steps itself, from
+    /// [`Logs::start_commit`].
+    ///
+    /// # Errors
+    ///
+    /// Changes nothing and returns [`LogError::Section`] if a section does
+    /// not fit the logs. Otherwise as those three steps.
+    pub fn commit(&mut self, sections: &[Section]) -> Result<(), LogError> {
         check_sections(sections, self.head.marks)
             .map_err(|(part, what)| LogError::Section { part, what })?;
         let done = self.start_commit()?.run(sections)?;
