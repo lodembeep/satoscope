@@ -179,6 +179,18 @@ complete (`bucket_is_complete`). Weeks start on Monday and a bucket is named
 by its first day. The rules, the overflow error and the limit are in
 `docs/database-schema.md`, section "Weeks, months and years". Built, and reviewed.
 
+**Miner tags (#26).** The same sweep that counts a finished day also tags
+every output address of the transaction at `tx_index` 0 of its blocks with
+`AddrFlags::MINER`, in the `addr_flags` database (`crates/index/src/flags.rs`,
+`crates/codec/src/records/flags.rs`). The tags share the rollups' mark, delay
+and commit, so no rollback reaches them and a crash leaves nothing to repair.
+An index without rollups gets both when `Syncer::open` runs the sweep. An
+index with rollups but no tags is refused by `Syncer::open` with
+`ResumeError::NoMinerTags` (`this index was made before the miner tags: sync
+it again from block 0 into new directories`), before it changes anything. The
+layout and the rules are in `docs/database-schema.md`, section "addr_flags".
+Built, and under review.
+
 ## 5. Checkpoints and resume
 
 `ingest::sync::Syncer` commits each time enough transactions are pending.
@@ -798,6 +810,12 @@ address, with every day row in exactly one bucket, and a bucket that ends in
 days with no block is complete once a block follows the gap. Unit tests in
 `crates/codec/src/records/rollups.rs` check the calendar against known dates
 and that every day is in the bucket it names.
+
+For the miner tags (#26), at every save the tagged addresses must be exactly
+the outputs of `tx_index` 0 in `links` up to the mark. A rollback leaves the
+tags, a rebuild on open gives the same ones, and an index with rollups and
+no tags is refused and left byte-identical. The regtest test checks the tags
+too. A unit test in `crates/codec/src/records/flags.rs` checks the byte.
 
 Unit tests in `crates/ingest/src/memory.rs` check that the default is the
 old cache, that a third of what the buffers leave goes to the addresses,

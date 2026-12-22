@@ -23,7 +23,9 @@ outputs, which are not indexed at all.
 
 On top of these, `day_rollups` (see its section) holds counts of
 transactions per address per day. It is derived from `blocks` and `links`
-and can be rebuilt from them.
+and can be rebuilt from them. `addr_flags` (see its section) holds a flags
+byte for the addresses that coinbases pay, written together with the daily
+counts.
 
 ## General rules
 
@@ -295,8 +297,9 @@ Status: built on branch `m3` and reviewed. Counts only, no amounts. The version 
 derived, and it is rebuilt when an index that lacks it is opened.
 
 One row per address per day on which it appears in a transaction, in a
-database of its own in the main environment. The environment now holds
-seven named databases (`MAX_DBS` is 7 in `crates/index/src/lib.rs`).
+database of its own in the main environment. With `addr_flags` (below) the
+environment holds eight named databases (`MAX_DBS` is 8 in
+`crates/index/src/lib.rs`).
 
 | Field | Size |
 |---|---:|
@@ -385,6 +388,37 @@ so there is no new table, no new key, and nothing to rebuild or roll back.
   would take seconds to sum and a year minutes. Storing the levels is not
   designed and not part of #24.
 
+## addr_flags (issue #26)
+
+Status: built on branch `m3` and under review by the Tech Priest, so details
+may still change. The version stays 4.
+
+One byte of flags per tagged address, in a database of its own in the main
+environment, keyed by `addr_id`.
+
+| Field | Size |
+|---|---:|
+| Key: addr_id (u32 BE) | 4 B |
+| Value: flags | 1 B |
+
+- **Only tagged addresses have a row.** An address with no row has no flags.
+- **The one bit** is `MINER` = 1: the address received an output of a
+  coinbase. Every output address of the transaction at `tx_index` 0 of a
+  block is tagged. The genesis address is tagged too.
+- **Written with the daily counts,** by the same sweep, in the same commit,
+  with the same delay and the same mark. So a block's tags are written only
+  once the block is out of reach of a rollback (see "day_rollups"), no
+  rollback touches them, and a crash leaves nothing to repair. A rollback
+  leaves the tags that were written, like the daily counts.
+- **A write replaces the byte.** With one bit that is enough. Once a second
+  bit exists, a write must read the old byte first and add its bit to it.
+- **Derived.** The tags can be rebuilt from `blocks` and `links`. An index
+  that has no daily counts yet gets both, the counts and the tags, when it
+  is opened. An index that has daily counts but no tags was made before the
+  tags existed: it is refused, with the message `this index was made before
+  the miner tags: sync it again from block 0 into new directories`, before
+  anything is changed.
+
 ## Changes since the freeze
 
 - 2026-12-21: the sync state stores the height of its last applied block,
@@ -411,6 +445,11 @@ so there is no new table, no new key, and nothing to rebuild or roll back.
 - 2026-12-22: weeks, months and years (#24), summed from `day_rollups` on
   request and not stored, built on branch `m3` and reviewed. No change
   to the tables, so the version stays 4. See "Weeks, months and years".
+- 2026-12-22: `addr_flags` (#26), a flags byte per address with the miner
+  bit, written with the daily counts, built on branch `m3` and under review.
+  It adds a database, and no change to the other tables, so the version
+  stays 4. An index with daily counts but no tags is refused. See
+  "addr_flags".
 
 ## Scope
 

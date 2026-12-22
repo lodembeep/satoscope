@@ -53,7 +53,9 @@ document in the same change.
   `phase-1` and `main` is v3.
   The day rollups (#23, daily counts per address, no amounts) are built on
   `m3` as well, and reviewed. Weeks, months and years (#24, summed on
-  request, nothing stored) are built there too, and reviewed.
+  request, nothing stored) are built there too, and reviewed. The miner
+  tags (#26, a flags byte per address) are built there as well, and under
+  review.
 - Parsing is parallel (#14) and the tip is followed (#16). The first 10,000
   mainnet blocks were indexed and checked against the real chain. Next is the
   sync to height 100,000 (#17). Decided on 2026-12-22: 100,000 blocks are
@@ -152,6 +154,14 @@ document in the same change.
     stored (`crates/index/src/rollups.rs`, `crates/codec/src/records/rollups.rs`),
   - `IndexError::RollupOverflow` for a sum that does not fit in a u32
     (`crates/index/src/lib.rs`).
+
+  From #26 (miner tags), where the person said on 2026-12-22 to let Mr.
+  Meeseeks start on it:
+  - the `addr_flags` database and its `MINER` bit, written with the day
+    rollups by the same sweep (`crates/index/src/flags.rs`,
+    `crates/codec/src/records/flags.rs`, `crates/ingest/src/indexer.rs`),
+  - an index with day rollups but no tags is refused with
+    `ResumeError::NoMinerTags` (`crates/ingest/src/sync.rs`).
 
   From the restart speed-up, approved on 2026-12-22:
   - asking peers only for the headers after the last indexed block when
