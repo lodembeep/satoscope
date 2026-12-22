@@ -12,7 +12,7 @@ use codec::primitives::{AddrId, Height};
 use codec::records::utxo::UtxoKey;
 use codec::traits::{Decode, Encode};
 use heed::types::Bytes;
-use heed::{CommitOrAbort, Database, Env, EnvOpenOptions, RoTxn, RwTxn};
+use heed::{CommitOrAbort, Database, Env, EnvFlags, EnvOpenOptions, RoTxn, RwTxn};
 
 use crate::{IndexError, LAYOUT_VERSION};
 
@@ -34,6 +34,9 @@ pub fn open_env(path: impl AsRef<Path>) -> Result<Env, IndexError> {
         EnvOpenOptions::new()
             .max_dbs(MAX_DBS)
             .map_size(MAP_SIZE)
+            // Reads are random keys: reading ahead of them only loads pages
+            // that nobody needs.
+            .flags(EnvFlags::NO_READ_AHEAD)
             .open(path)
             .map_err(IndexError::Lmdb)
     }

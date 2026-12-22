@@ -5,7 +5,7 @@
 /// Current on-disk database layout version.
 ///
 /// Increment this whenever an incompatible storage layout change is introduced.
-use heed::EnvOpenOptions;
+use heed::{EnvFlags, EnvOpenOptions};
 use std::path::Path;
 
 pub const LAYOUT_VERSION: u32 = 3;
@@ -70,6 +70,9 @@ pub fn open_env(path: impl AsRef<Path>) -> Result<heed::Env, IndexError> {
         EnvOpenOptions::new()
             .max_dbs(MAX_DBS)
             .map_size(MAP_SIZE)
+            // Reads are random keys: reading ahead of them only loads pages
+            // that nobody needs.
+            .flags(EnvFlags::NO_READ_AHEAD)
             .open(path)
             .map_err(IndexError::Lmdb)?
     };
