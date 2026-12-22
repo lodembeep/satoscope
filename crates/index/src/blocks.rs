@@ -115,6 +115,34 @@ impl<'env> BlocksDb<'env> {
         }))
     }
 
+    /// Every row from `height` up, in height order.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the LMDB read fails. Each item is an error if
+    /// its row cannot be read or decoded.
+    pub fn from<'txn>(
+        &self,
+        rtxn: &'txn RoTxn<'env>,
+        height: Height,
+    ) -> Result<impl Iterator<Item = Result<(BlockKey, BlockValue), IndexError>> + 'txn, IndexError>
+    {
+        let start = BlockKey { height }.encode();
+        let iter = self
+            .0
+            .range(rtxn, &(Bound::Included(&start[..]), Bound::Unbounded))
+            .map_err(IndexError::Lmdb)?;
+
+        Ok(iter.map(|entry| {
+            let (key, value) = entry.map_err(IndexError::Lmdb)?;
+
+            Ok((
+                BlockKey::decode(key).map_err(IndexError::Codec)?,
+                BlockValue::decode(value).map_err(IndexError::Codec)?,
+            ))
+        }))
+    }
+
     /// Removes the rows from `height` up.
     ///
     /// # Errors
