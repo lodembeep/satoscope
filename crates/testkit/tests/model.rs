@@ -5,10 +5,21 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
 use std::sync::atomic::AtomicBool;
 
-use bitcoin::{Block, BlockHash};
+use bitcoin::absolute::LockTime;
+use bitcoin::block::{Header, Version};
+use bitcoin::hashes::Hash;
+use bitcoin::pow::CompactTarget;
+use bitcoin::transaction::Version as TxVersion;
+use bitcoin::{
+    Amount, Block, BlockHash, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxMerkleNode,
+    TxOut, Witness,
+};
 use codec::primitives::Height;
 use codec::records::addr_dict::AddrDictKey;
-use heed::Env;
+use codec::records::edges::{BigEdgeTxKey, EdgeKey, decode_count};
+use codec::traits::Decode;
+use heed::types::Bytes;
+use heed::{CommitOrAbort, Env};
 use index::addr_dict::AddrDictDb;
 use index::blocks::BlocksDb;
 use index::flags::FlagsDb;
@@ -42,6 +53,49 @@ fn sync(main: &Env, utxo: &Env, chain: &[Block], batch_txs: usize) {
     syncer
         .run(&mut source, batch_txs, &AtomicBool::new(false), |_, _| {})
         .unwrap();
+}
+
+/// Every row of a table of the index, by name.
+fn table(env: &Env, name: &str) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let wtxn = env.write_txn().unwrap();
+    let db = env
+        .create_databases_and_commit(wtxn, |opener, wtxn| {
+            opener
+                .create_database::<Bytes, Bytes>(wtxn, Some(name))
+                .map(CommitOrAbort::<_, ()>::Commit)
+        })
+        .unwrap()
+        .unwrap_commit();
+
+    let rtxn = env.read_txn().unwrap();
+    db.iter(&rtxn)
+        .unwrap()
+        .map(|entry| entry.map(|(key, value)| (key.to_vec(), value.to_vec())))
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+/// Panics unless the links counted per day are what `expected` says, up to
+/// the block `mark`.
+fn check_edges(main: &Env, expected: &Expected, mark: Option<u32>) {
+    let counts: BTreeMap<_, _> = table(main, index::edges::DB_NAME)
+        .iter()
+        .map(|(key, value)| {
+            let key = EdgeKey::decode(key).unwrap();
+            let count = decode_count(value).unwrap();
+            ((key.day.0, key.from.0, key.to.0), count)
+        })
+        .collect();
+    let big: BTreeSet<_> = table(main, index::edges::BIG_DB_NAME)
+        .iter()
+        .map(|(key, _)| {
+            let key = BigEdgeTxKey::decode(key).unwrap();
+            (key.day.0, key.tx.height.0, key.tx.tx_index.0)
+        })
+        .collect();
+    let wanted = mark.map_or_else(Default::default, |mark| expected.edges(mark));
+    assert_eq!(counts, wanted.counts, "links per day");
+    assert_eq!(big, wanted.big, "big transactions");
 }
 
 /// Panics unless every row of the index is what `expected` says.
@@ -150,6 +204,8 @@ fn check(main: &Env, utxo: &Env, expected: &Expected) {
         mark.map_or_else(BTreeSet::new, |mark| expected.miners(mark)),
         "miners"
     );
+    drop(rtxn);
+    check_edges(main, expected, mark);
 }
 
 /// Runs one seed through the index and returns what came up.
@@ -218,4 +274,90 @@ fn the_expected_answers_are_those_of_the_lmdb_index() {
     assert!(total.mined_again > 10, "{total:?}");
     assert!(total.reorgs_in_a_row > 5, "{total:?}");
     assert_eq!(total.refused_reorgs, 6, "{total:?}");
+}
+
+/// A block of `txs` on `prev`, `time` seconds after 1970.
+fn block(prev: BlockHash, time: u32, txdata: Vec<Transaction>) -> Block {
+    let txids: Vec<u8> = txdata
+        .iter()
+        .flat_map(|tx| tx.compute_txid().to_byte_array())
+        .collect();
+
+    Block {
+        header: Header {
+            version: Version::ONE,
+            prev_blockhash: prev,
+            merkle_root: TxMerkleNode::hash(&txids),
+            time,
+            bits: CompactTarget::from_consensus(0x207f_ffff),
+            nonce: 0,
+        },
+        txdata,
+    }
+}
+
+/// A transaction that spends `inputs` and pays the addresses `to`.
+fn transaction(inputs: Vec<OutPoint>, to: std::ops::Range<u32>) -> Transaction {
+    Transaction {
+        version: TxVersion::TWO,
+        lock_time: LockTime::ZERO,
+        input: inputs
+            .into_iter()
+            .map(|previous_output| TxIn {
+                previous_output,
+                script_sig: ScriptBuf::new(),
+                sequence: Sequence::MAX,
+                witness: Witness::new(),
+            })
+            .collect(),
+        output: to
+            .map(|address| TxOut {
+                value: Amount::from_sat(1),
+                script_pubkey: ScriptBuf::from_bytes(address.to_be_bytes().to_vec()),
+            })
+            .collect(),
+    }
+}
+
+/// The random chains have no transaction with more links than are counted.
+#[test]
+fn a_big_transaction_is_listed_as_the_lmdb_index_lists_it() {
+    let coinbase = |height: u32, to| {
+        let mut tx = transaction(vec![OutPoint::null()], to);
+        tx.input[0].script_sig = ScriptBuf::from_bytes(height.to_be_bytes().to_vec());
+        tx
+    };
+    let first = block(BlockHash::all_zeros(), 86_400, vec![coinbase(0, 0..101)]);
+    let paid = first.txdata[0].compute_txid();
+    // 101 inputs and 100 outputs of other addresses: 10,100 links. And one
+    // of 2 links beside it.
+    let spent = (0..101).map(|vout| OutPoint { txid: paid, vout }).collect();
+    let big = transaction(spent, 1_000..1_100);
+    let change = OutPoint {
+        txid: big.compute_txid(),
+        vout: 0,
+    };
+    let small = transaction(vec![change], 2_000..2_002);
+    let mut chain = vec![first];
+    chain.push(block(
+        chain[0].block_hash(),
+        86_400,
+        vec![coinbase(1, 0..1), big, small],
+    ));
+    // The next day, far enough on that the first is out of reach.
+    for height in 2..104 {
+        let prev = chain[chain.len() - 1].block_hash();
+        chain.push(block(prev, 2 * 86_400, vec![coinbase(height, 0..1)]));
+    }
+
+    let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+    let main = index::open_env(dirs[0].path()).unwrap();
+    let utxo = index::utxo::open_env(dirs[1].path()).unwrap();
+    sync(&main, &utxo, &chain, 500);
+
+    let expected = Expected::of(&chain);
+    let wanted = expected.edges(1);
+    assert_eq!((wanted.big.len(), wanted.counts.len()), (1, 2));
+    assert_eq!(expected.closed(), Some(1));
+    check(&main, &utxo, &expected);
 }
