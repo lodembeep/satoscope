@@ -50,6 +50,10 @@ pub(crate) struct DayAt {
 /// reorg cuts the logs: from then on every read returns
 /// [`LogError::Reorged`].
 ///
+/// It holds its files open. One the writer deletes stays readable, and its
+/// disk space is not freed, for as long as the snapshot lives: do not keep
+/// one for longer than an answer takes.
+///
 /// The writer's process takes one with [`crate::Logs::snapshot`], any other
 /// with [`Snapshot::open`].
 #[derive(Debug, Clone)]
@@ -118,6 +122,20 @@ impl Snapshot {
         }
 
         Err(LogError::ListChanged)
+    }
+
+    /// Looks whether the logs were cut since this was taken, for an answer
+    /// put together from several reads. Call it last: [`Snapshot::blocks`],
+    /// [`Snapshot::addresses`], [`Snapshot::sections`],
+    /// [`Snapshot::rollup_mark`] and [`Snapshot::is_miner`] answer from
+    /// memory and never say so themselves.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LogError::Reorged`] if they were, and an error if the list
+    /// cannot be read.
+    pub fn check(&self) -> Result<(), LogError> {
+        self.read(|| Ok(()))
     }
 
     /// Number of blocks.
@@ -592,6 +610,14 @@ pub(crate) fn load(
     };
 
     check_lengths(&logs)?;
+    check_window(
+        &logs,
+        logs.coins_start,
+        logs.addrs_start,
+        logs.marks,
+        &logs.sections,
+    )?
+    .map_err(|(part, what)| LogError::Section { part, what })?;
     load_days(&mut logs)?;
     if let Some(last) = logs.marks.blocks.checked_sub(1).map(Height) {
         logs.rows(last)?;
@@ -602,6 +628,35 @@ pub(crate) fn load(
     }
 
     Ok(logs)
+}
+
+/// Whether the coin and address logs, starting where given, still hold what
+/// every section may replay, or which part's section asks for something
+/// deleted, and what.
+pub(crate) fn check_window(
+    logs: &Snapshot,
+    coins_start: u64,
+    addrs_start: u32,
+    marks: Marks,
+    sections: &[Section],
+) -> Result<Result<(), (u8, &'static str)>, LogError> {
+    for section in sections {
+        let replayed = section.replay_from < marks.blocks;
+        if replayed
+            && let Some(record) = logs.record(Height(section.replay_from))?
+            && record.coins_offset < coins_start
+        {
+            return Ok(Err((section.part, "the coins it replays are deleted")));
+        }
+        if section
+            .keep_id
+            .is_some_and(|id| id < marks.addresses && id < addrs_start)
+        {
+            return Ok(Err((section.part, "the addresses it needs are deleted")));
+        }
+    }
+
+    Ok(Ok(()))
 }
 
 fn kept<T>(read: Result<T, LogError>) -> Result<(), LogError> {

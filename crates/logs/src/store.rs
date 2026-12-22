@@ -18,8 +18,8 @@ use crate::frames::{
 };
 use crate::segments::Unsynced;
 use crate::snapshot::{
-    ADDRS, BLOCKS, COINS, DAYS, DayAt, HASH_LEN, LINKS, LIST, SEGMENT_BYTES, Snapshot, decode_list,
-    holds_nothing, list_bytes, load, record_offset,
+    ADDRS, BLOCKS, COINS, DAYS, DayAt, HASH_LEN, LINKS, LIST, SEGMENT_BYTES, Snapshot,
+    check_window, decode_list, holds_nothing, list_bytes, load, record_offset,
 };
 use crate::{LogError, sync_dir};
 
@@ -130,6 +130,14 @@ impl Commit {
             unsynced.sync()?;
         }
         let list = next_list(&frozen, frozen.marks, frozen.cuts, sections)?;
+        check_window(
+            &frozen,
+            list.coins_start,
+            list.addrs_start,
+            list.marks,
+            sections,
+        )?
+        .map_err(|(part, what)| LogError::Section { part, what })?;
         write_list(&self.dir, &list)?;
 
         Ok(Committed { list, frozen })
@@ -233,12 +241,11 @@ impl Logs {
         let marks = head.marks;
         let height = Height(marks.blocks);
         let blocks = height.0.checked_add(1).ok_or(LogError::Full("blocks"))?;
-        // `u32::MAX` is not an `addr_id`: the tables use it to mark a
-        // deleted row.
+        // The count stops at `u32::MAX`, so the last `addr_id` is one less:
+        // the tables use `u32::MAX` to mark a deleted row.
         let addresses = u32::try_from(block.new_addresses.len())
             .ok()
             .and_then(|new| marks.addresses.checked_add(new))
-            .filter(|&addresses| addresses < u32::MAX)
             .ok_or(LogError::Full("addr_ids"))?;
         let links = encode_links(height, block.links).ok_or(LogError::Full("links frame"))?;
         let coins = encode_coins(height, block.created, block.spent)
@@ -403,6 +410,14 @@ impl Logs {
         self.sync()?;
         let cuts = self.head.cuts + 1;
         let cut = next_list(&self.head, marks, cuts, sections)?;
+        check_window(
+            &self.head,
+            cut.coins_start,
+            cut.addrs_start,
+            marks,
+            sections,
+        )?
+        .map_err(|(part, what)| LogError::PartRefusesCut { part, what })?;
         // Readers see the new count in the list before a byte of a log
         // changes.
         write_list(&self.dir, &cut)?;

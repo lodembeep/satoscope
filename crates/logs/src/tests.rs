@@ -13,6 +13,7 @@ use codec::records::rollups::{Day, DayRollupValue, RollupMark};
 use codec::records::utxo::{UtxoKey, UtxoValue};
 use tempfile::TempDir;
 
+use crate::frames::List;
 use crate::{Block, DayRecord, LogError, Logs, Section, Snapshot};
 
 /// Small enough for a few blocks to fill several segments.
@@ -764,8 +765,10 @@ fn a_reader_changes_nothing_and_sees_a_reorg() {
 
     logs.commit(&[]).unwrap();
     read_all(&reader, &chain[..6]).unwrap();
+    reader.check().unwrap();
     logs.cut_to(Height(6), &[]).unwrap();
     assert!(matches!(reader.block(Height(0)), Err(LogError::Reorged)));
+    assert!(matches!(reader.check(), Err(LogError::Reorged)));
     let reader = Snapshot::open_with(dir.path(), SEGMENT).unwrap();
     read_all(&reader, &chain[..7]).unwrap();
 }
@@ -827,6 +830,72 @@ fn what_is_appended_while_a_save_runs_waits_for_the_next_one() {
     for (height, model) in (0..).map(Height).zip(&chain).skip(100) {
         assert_eq!(logs.links_block(height).unwrap().unwrap(), model.links);
         assert_eq!(logs.coins(height).unwrap().unwrap().created, model.created);
+    }
+}
+
+#[test]
+fn a_save_that_failed_stays_fatal_until_the_logs_are_opened_again() {
+    let chain = chain();
+    let (dir, mut logs) = logs_of(&chain[..3]);
+    append(&mut logs, &chain[3..]);
+    let job = logs.start_commit().unwrap();
+    assert!(matches!(
+        job.run(&[section(1, 99, None)]),
+        Err(LogError::Section { .. })
+    ));
+
+    assert!(matches!(logs.start_commit(), Err(LogError::Committing)));
+    assert!(matches!(
+        logs.cut_to(Height(1), &[]),
+        Err(LogError::Committing)
+    ));
+
+    drop(logs);
+    let mut logs = open(dir.path()).unwrap();
+    read_all(&logs, &chain[..3]).unwrap();
+    logs.commit(&[]).unwrap();
+}
+
+#[test]
+fn a_section_asking_for_what_is_deleted_is_refused_and_named() {
+    let chain = long_chain(300);
+    let (dir, mut logs) = logs_of(&chain);
+    let ids = logs.addresses();
+    logs.commit(&[section(4, 300, ids)]).unwrap();
+    let before = files(dir.path());
+
+    for behind in [section(4, 0, ids), section(4, 300, 0)] {
+        let result = logs.cut_to(Height(298), std::slice::from_ref(&behind));
+        assert!(
+            matches!(result, Err(LogError::PartRefusesCut { part: 4, .. })),
+            "{result:?}"
+        );
+        let result = logs.start_commit().unwrap().run(&[behind]);
+        assert!(
+            matches!(result, Err(LogError::Section { part: 4, .. })),
+            "{result:?}"
+        );
+        drop(logs);
+        assert_eq!(files(dir.path()), before);
+        logs = open(dir.path()).unwrap();
+    }
+    drop(logs);
+
+    // A list that says so all the same is refused when opened.
+    let bytes = fs::read(dir.path().join("list")).unwrap();
+    for behind in [section(4, 0, ids), section(4, 300, 0)] {
+        let mut list = List::decode(&bytes).unwrap();
+        list.sections = vec![behind];
+        fs::write(dir.path().join("list"), list.encode().unwrap()).unwrap();
+        for result in [
+            open(dir.path()).map(drop),
+            Snapshot::open_with(dir.path(), SEGMENT).map(drop),
+        ] {
+            assert!(
+                matches!(result, Err(LogError::Section { part: 4, .. })),
+                "{result:?}"
+            );
+        }
     }
 }
 
