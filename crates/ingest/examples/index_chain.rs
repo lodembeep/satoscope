@@ -22,6 +22,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, ensure};
 use bitcoin::Network;
 use indicatif::{FormattedDuration, ProgressBar, ProgressDrawTarget, ProgressStyle};
+use ingest::clusters::Regrouped;
 use ingest::follow::{Config, Event, follow};
 use ingest::memory::{self, Memory};
 use ingest::multi_fetch::Replaced;
@@ -32,6 +33,26 @@ const LINE_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Transactions indexed per commit, by default.
 const BATCH_TXS: usize = 200_000;
+
+/// Groups the clusters once a run has reached its last height, after the
+/// sync has freed its caches. A run stopped before keeps the old ones.
+fn group_clusters(main: &heed::Env, last: usize, target: u64) -> anyhow::Result<()> {
+    let tip = {
+        let blocks = index::blocks::BlocksDb::open(main)?;
+        let rtxn = main.read_txn()?;
+        blocks.last(&rtxn)?.map(|(key, _)| key.height.0)
+    };
+    if tip.is_none_or(|tip| (tip as usize) < last) {
+        return Ok(());
+    }
+    match ingest::clusters::regroup(main, target).context("grouping the clusters")? {
+        Regrouped::TooShort => println!("Clusters: the chain is too short to group"),
+        Regrouped::Unchanged(state) | Regrouped::New(state) => {
+            println!("Clusters: grouped up to block {}", state.through.0);
+        }
+    }
+    Ok(())
+}
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -137,11 +158,17 @@ async fn main() -> anyhow::Result<()> {
     };
 
     let mut display = Display::new();
+    let main = main_env.clone();
+    let target = config.memory.target_bytes();
     follow(config, main_env, utxo_env, ctrl_c, move |event| {
         display.show(&event);
     })
     .await
     .context("following the chain")?;
+
+    if let Some(last) = last_height {
+        group_clusters(&main, last, target)?;
+    }
 
     println!("Main env at {main_dir}");
     println!("UTXO env at {utxo_dir}");

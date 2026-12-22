@@ -3,6 +3,9 @@
 /// Abstraction over where blocks come from, and a fixture-backed impl of it.
 pub mod block_source;
 
+/// Groups addresses spent together: a batch job after a sync.
+pub mod clusters;
+
 /// P2P impl of `BlockSource`: pipelined `getdata` block fetch.
 pub mod fetch;
 

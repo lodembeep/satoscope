@@ -50,6 +50,9 @@ pub struct Memory {
 
     /// The most links a transaction gets `day_edges` rows for.
     pub(crate) edge_bound: usize,
+
+    /// The target, in bytes.
+    target: u64,
 }
 
 /// The share of the memory target that one slice of a day's edges takes:
@@ -75,6 +78,7 @@ impl Default for Memory {
             generation: ScriptCache::generation_for(13 * GB / 10),
             edge_slice_pairs: edge_slice_pairs(MIN_GB * GB),
             edge_bound: MAX_EDGE_PAIRS,
+            target: MIN_GB * GB,
         }
     }
 }
@@ -104,10 +108,18 @@ impl Memory {
             generation: ScriptCache::generation_for((gb - BUFFERS_GB) * GB / 3),
             edge_slice_pairs: edge_slice_pairs(gb * GB),
             edge_bound: MAX_EDGE_PAIRS,
+            target: gb * GB,
         })
     }
 
     /// Bytes the address cache takes once full.
+    /// The whole target, in bytes, or [`MIN_GB`] without one. A job that
+    /// runs once the caches are freed, such as the clusters, may use it.
+    #[must_use]
+    pub fn target_bytes(&self) -> u64 {
+        self.target
+    }
+
     #[must_use]
     pub fn address_cache_bytes(&self) -> u64 {
         ScriptCache::bytes(self.generation)
