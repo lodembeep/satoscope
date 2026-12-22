@@ -110,6 +110,55 @@ fn any_budget_gives_the_coins_of_a_plain_map() {
     }
 }
 
+/// Merges run on their own thread across several saves, and are installed
+/// in the store or in a save that has the tables.
+#[test]
+fn merges_run_beside_saves() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = open(dir.path(), None, ROOMY).unwrap();
+    let mut unspent = BTreeMap::new();
+    let mut merging: Option<std::thread::JoinHandle<_>> = None;
+    let mut installed = [0, 0];
+
+    for height in 0..60 {
+        let [created, spent] = block(height);
+        store.apply(Height(height), &created, &spent).unwrap();
+        unspent.extend(created);
+        for (key, _) in spent {
+            unspent.remove(&key);
+        }
+
+        let mut save = store.freeze().unwrap();
+        save.write().unwrap();
+        // Every other time the finished merge goes into the save.
+        let in_save = height % 2 == 0;
+        if in_save && let Some(thread) = merging.take() {
+            save.install(thread.join().unwrap()).unwrap();
+            installed[0] += 1;
+        }
+        save.committed(&save.section().unwrap()).unwrap();
+        store.finish(save);
+        if !in_save && let Some(thread) = merging.take() {
+            store.install(thread.join().unwrap()).unwrap();
+            let section = store.section().unwrap();
+            store.committed(&section).unwrap();
+            installed[1] += 1;
+        }
+        if merging.is_none()
+            && let Some(merge) = store.prepare_merge().unwrap()
+        {
+            merging = Some(std::thread::spawn(move || merge.run().unwrap()));
+        }
+
+        for n in 0..height * 20 + 20 {
+            assert_eq!(store.get(&key(n)).unwrap(), unspent.get(&key(n)).copied());
+        }
+    }
+    assert!(installed.iter().all(|&count| count > 0), "{installed:?}");
+    drop(merging);
+    store.verify(64).unwrap();
+}
+
 /// Each save is written and merged on another thread. Blocks go on, and
 /// every coin reads right all the while.
 #[test]

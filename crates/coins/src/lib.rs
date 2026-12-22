@@ -19,6 +19,7 @@
 
 mod buffer;
 mod disk;
+mod merge;
 mod save;
 mod verify;
 
@@ -32,6 +33,7 @@ use codec::traits::{Decode, Encode};
 
 use crate::buffer::{Buffer, Change};
 pub use crate::disk::{BalancesOnDisk, CoinsOnDisk};
+pub use crate::merge::{Merge, Merged};
 pub use crate::save::Save;
 pub use sorted::{FixedReader, FixedTable};
 
@@ -477,6 +479,44 @@ impl<C: FixedTable<36, 12>, B: FixedTable<4, 8>> CoinStore<C, B> {
         self.section = Section::of(coins, balances, self.section.replay_from);
 
         Ok(merged)
+    }
+
+    /// Picks a merge to run on another thread, or `None` if there is none
+    /// to start. Its memory is set aside until it is installed or dropped.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Saving`] while a save has the tables (ask
+    /// [`Save::prepare_merge`] then), or [`Error::BudgetTooSmall`] if it
+    /// does not fit beside a save of a full buffer.
+    pub fn prepare_merge(&mut self) -> Result<Option<Merge<C, B>>, Error> {
+        let (coins, balances) = self.tables.as_mut().ok_or(Error::Saving)?;
+        if self.frozen.is_some() {
+            return Ok(None);
+        }
+
+        merge::prepare(coins, balances, self.table_bytes, &self.buffer)
+    }
+
+    /// Puts a merge that has run in place. There is then a new section to
+    /// commit.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Saving`] while a save has the tables, which deletes
+    /// the merge's files, so keep it until [`CoinStore::finish`] or give it
+    /// to [`Save::install`]. Returns an error if it cannot be taken on.
+    pub fn install(&mut self, merged: Merged<C, B>) -> Result<(), Error> {
+        let (coins, balances) = self.tables.as_mut().ok_or(Error::Saving)?;
+        merge::install(coins, balances, self.table_bytes, &self.buffer, merged)?;
+
+        self.saved = (coins.snapshot(), balances.snapshot());
+        // After a failed save the tables wait for it to be done again.
+        if self.frozen.is_none() {
+            self.section = Section::of(coins, balances, self.section.replay_from);
+        }
+
+        Ok(())
     }
 
     /// What the list has to hold for the saved tables. While a save runs,

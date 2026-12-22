@@ -1,7 +1,7 @@
 //! What the parts that keep fixed-width rows code against, so that they can
 //! test without files.
 
-use crate::{Error, Fixed, Snapshot, Store};
+use crate::{Error, Fixed, Merge, Merged, Snapshot, Store};
 
 /// Looks keys up.
 pub trait FixedReader<const K: usize, const V: usize> {
@@ -17,6 +17,10 @@ pub trait FixedReader<const K: usize, const V: usize> {
 pub trait FixedTable<const K: usize, const V: usize>: FixedReader<K, V> {
     /// The table as it was at one moment, for another thread.
     type Snapshot: FixedReader<K, V> + Clone + Send + Sync + 'static;
+    /// A merge that is picked and not yet run.
+    type Merge: Send + 'static;
+    /// A merge that has run and is to be installed.
+    type Merged: Send + 'static;
 
     /// Writes rows with strictly increasing keys. `None` deletes a key, and
     /// an empty batch does nothing. It is all or nothing.
@@ -36,6 +40,27 @@ pub trait FixedTable<const K: usize, const V: usize>: FixedReader<K, V> {
     ///
     /// Returns an error if the merge fails. The table is then unchanged.
     fn merge_step(&mut self) -> Result<bool, Error>;
+
+    /// Picks a merge to run elsewhere, or `None` if there is none to start.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the memory it needs does not fit the share.
+    fn prepare_merge(&mut self) -> Result<Option<Self::Merge>, Error>;
+
+    /// Writes the files of a merge. It needs no access to the table.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a file cannot be read or written.
+    fn run_merge(merge: Self::Merge) -> Result<Self::Merged, Error>;
+
+    /// Puts a merge that has run in place.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if it cannot be. The table is then unchanged.
+    fn install(&mut self, merged: Self::Merged) -> Result<(), Error>;
 
     /// The table as it is now.
     fn snapshot(&self) -> Self::Snapshot;
@@ -84,6 +109,8 @@ impl<const K: usize, const V: usize> FixedReader<K, V> for Store<Fixed<K, V>> {
 
 impl<const K: usize, const V: usize> FixedTable<K, V> for Store<Fixed<K, V>> {
     type Snapshot = Snapshot<Fixed<K, V>>;
+    type Merge = Merge<Fixed<K, V>>;
+    type Merged = Merged<Fixed<K, V>>;
 
     fn flush(
         &mut self,
@@ -94,6 +121,18 @@ impl<const K: usize, const V: usize> FixedTable<K, V> for Store<Fixed<K, V>> {
 
     fn merge_step(&mut self) -> Result<bool, Error> {
         Store::merge_step(self)
+    }
+
+    fn prepare_merge(&mut self) -> Result<Option<Self::Merge>, Error> {
+        Store::prepare_merge(self)
+    }
+
+    fn run_merge(merge: Self::Merge) -> Result<Self::Merged, Error> {
+        merge.run()
+    }
+
+    fn install(&mut self, merged: Self::Merged) -> Result<(), Error> {
+        Store::install(self, merged)
     }
 
     fn snapshot(&self) -> Self::Snapshot {

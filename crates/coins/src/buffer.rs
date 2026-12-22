@@ -101,6 +101,11 @@ impl Buffer {
         (entries as u64 * SLOT_BYTES * 4).div_ceil(3)
     }
 
+    /// Changes the buffer holds.
+    pub(crate) fn holds(&self) -> usize {
+        capacity(self.slots)
+    }
+
     /// Bytes the changes may fill. The maps hold an eighth more entries
     /// before they grow, which is room for the block that crosses this line.
     pub(crate) fn room(&self) -> u64 {

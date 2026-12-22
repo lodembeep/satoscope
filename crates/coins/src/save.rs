@@ -6,7 +6,7 @@ use codec::primitives::Height;
 use sorted::FixedTable;
 
 use crate::buffer::Buffer;
-use crate::{Error, Section, share_memory};
+use crate::{Error, Merge, Merged, Section, merge, share_memory};
 
 /// The changes [`crate::CoinStore::freeze`] set aside, and the tables to
 /// write them to. It can go to another thread. There: [`Save::write`], store
@@ -83,6 +83,37 @@ impl<C: FixedTable<36, 12>, B: FixedTable<4, 8>> Save<C, B> {
         )?;
 
         Ok(self.coins.merge_step()? || self.balances.merge_step()?)
+    }
+
+    /// [`crate::CoinStore::prepare_merge`], while the tables are here.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::BudgetTooSmall`] if the merge does not fit beside a
+    /// save of a full buffer.
+    pub fn prepare_merge(&mut self) -> Result<Option<Merge<C, B>>, Error> {
+        merge::prepare(
+            &mut self.coins,
+            &mut self.balances,
+            self.table_bytes,
+            &self.changes,
+        )
+    }
+
+    /// [`crate::CoinStore::install`], while the tables are here. What
+    /// [`Save::section`] gives afterwards includes it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the merge cannot be taken on.
+    pub fn install(&mut self, merged: Merged<C, B>) -> Result<(), Error> {
+        merge::install(
+            &mut self.coins,
+            &mut self.balances,
+            self.table_bytes,
+            &self.changes,
+            merged,
+        )
     }
 
     /// What the list has to hold once the changes are written.

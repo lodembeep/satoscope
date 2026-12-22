@@ -29,6 +29,8 @@ impl<const K: usize, const V: usize> FixedReader<K, V> for Memory<K, V> {
 
 impl<const K: usize, const V: usize> FixedTable<K, V> for Memory<K, V> {
     type Snapshot = Self;
+    type Merge = ();
+    type Merged = ();
 
     fn flush(
         &mut self,
@@ -55,6 +57,18 @@ impl<const K: usize, const V: usize> FixedTable<K, V> for Memory<K, V> {
 
     fn merge_step(&mut self) -> Result<bool, sorted::Error> {
         Ok(false)
+    }
+
+    fn prepare_merge(&mut self) -> Result<Option<()>, sorted::Error> {
+        Ok(None)
+    }
+
+    fn run_merge((): ()) -> Result<(), sorted::Error> {
+        Ok(())
+    }
+
+    fn install(&mut self, (): ()) -> Result<(), sorted::Error> {
+        Ok(())
     }
 
     fn snapshot(&self) -> Self {
