@@ -1,16 +1,20 @@
 # The storage engine: file formats and rules (issue #59)
 
 Status: describes the code on the local branch `engine` up to commit
-`5321b7e` (crates `sorted`, `logs`, `coins` and the part of `engine` that is
+`6120ff9` (crates `sorted`, `logs`, `coins` and the part of `engine` that is
 committed). The formats were read at `bef70d2` and the changes up to
-`5321b7e` were read after that. Nothing here is on `m3` or `main`, and the
+`6120ff9` were read after that. Work that is not committed was not read. Nothing here is on `m3` or `main`, and the
 person has not merged the engine. Where this document and the code differ, the code wins,
 and the document is wrong. The joining layer (`crates/engine`) is still
 changing: see section 9.
 
 The examples are worked out from the code by hand (a script that follows
-the encoders), not produced by running the engine. A test that writes these
-bytes and compares them would settle that, and does not exist yet.
+the encoders), not produced by running the engine. The Tech Priest's review
+reports that the examples up to `5321b7e` were written by the real code and
+matched byte for byte, and that the sums were recomputed by a separate
+script (the Scribe did not run that). The two frames of section 2.6 that
+came after (kinds 3 and 4) were worked out with the same script, and were
+not run through the engine.
 
 All numbers in files are big-endian, except where a section says
 "variable-length integer". Every checksum is CRC32C (Castagnoli, the
@@ -29,7 +33,7 @@ The folder holds the logs, which say what is valid, and the tables:
   lock                  held by the one writer
   blocks.log            68 bytes per block, at height * 68
   links.log             one frame per block, back to back
-  days.log              frames of the finished days, back to back
+  days.log              frames of the finished days, back to back (a day has several)
   addrs/<n>.log         script hashes, 32 bytes per address, in segments
   coins/<n>.log         one frame per block of coins created and spent, in segments
   tables/history/       sorted files of `threads` (kind History)
@@ -208,35 +212,80 @@ hash any more (`NotKept`).
 
 ### 2.6 days.log
 
-One day is a run of frames, back to back: today a frame of counts and a
-frame of miners.
+One day is a run of frames, back to back, all with the same `day`. The
+writer at `6120ff9` writes them in this order: any number of frames of links
+(kind 3, and kind 4 once if the day has any), then one frame of counts
+(kind 1), then one frame of miners (kind 2), which ends the day.
 
 ```text
 header  day u32, last_height u32, kind u8, last u8, body length u32, CRC32C of those 14 bytes
 body    the rows, then CRC32C of day (4 bytes), kind (1 byte) and the rows
 ```
 
-`kind` 1 is the counts: 12 bytes a row, `addr_id u32`, `as_input u32`,
-`as_output u32`. `kind` 2 is the miners: 4 bytes each, an `addr_id`. `last`
-is 1 on the frame that ends the day: today the miners frame. The rows and
-the miners are sorted by `addr_id`, each once. The `last_height` is the last
-block of the day. More kinds can be added after these (the links between
-addresses of #25 are meant to be one), and a program that does not know a
-kind refuses the frame as damaged.
+The header is 14 bytes and its checksum 4, so 18 bytes in all
+(`DAY_HEADER_LEN`), and a body of `n` bytes takes `n + 4`.
 
-Example, day 20000, last block 700, address 1 an output once and a miner:
+| `kind` | Name | Rows |
+|---|---|---|
+| 1 | counts | 12 bytes a row: `addr_id u32`, `as_input u32`, `as_output u32` |
+| 2 | miners | 4 bytes a row: an `addr_id` |
+| 3 | `Edges` | 12 bytes a row: `from u32`, `to u32`, `count u32` |
+| 4 | `Big` | 8 bytes a row: `height u32`, `tx_index u32` |
+
+`last` is 1 on the frame that ends the day: the miners frame. A frame of
+another day before the `last` one is damage ("a day without its last
+frame"). The `last_height` is the last block of the day, the same in every
+frame of it. The rows of counts and the miners are sorted by `addr_id`, each
+once.
+
+- **Links (kinds 3 and 4, issue #25).** The links between addresses of a day
+  come in any number of frames, so that none has to be held whole: the
+  writer fills a slice of input addresses at a time, each within its share
+  of the RAM limit (`Shares::day_slice`, at least `MAX_EDGE_PAIRS` times 96
+  bytes, the 96 an estimate from the code). Each `Edges` row is a link from
+  an input address to an output address of a transaction, counted once per
+  transaction (an address to itself is no link), with the number of the day's
+  transactions that made it (a count, no amounts). The rows are sorted
+  by (`from`, `to`), and each frame goes on where the one before stopped, so
+  across the frames of a day `from` only grows, and one input address is
+  never split between two frames. A transaction with more than
+  `MAX_EDGE_PAIRS` (10,000) links has no `Edges` rows: it is a row of `Big`,
+  and its links are worked out from its row in `links.log` when asked. `Big`
+  has no frame if the day has no such transaction, and when it has, it
+  follows the first `Edges` frame, in chain order.
+- **Reading.** `Snapshot::day(day)` and `days(range)` give the counts and the
+  miners, and skip the frames of links. `Snapshot::day_links(day)` gives the
+  frames of links a part at a time, and each part is an error if it cannot
+  be read.
+- **Unknown kinds.** A program that does not know a kind refuses the frame
+  as damaged. A frame of counts or miners is refused where links are read.
+
+Example, day 20000, last block 700. Address 1 is an output once and a
+miner. The links are one from address 1 to address 2 made by 3 transactions,
+one from 2 to 5 made by 1 transaction, and transaction 4 of block 650 is a big one:
 
 ```text
-00 00 4e 20 | 00 00 02 bc | 01 | 00 | 00 00 00 0c | 0f 03 13 54
-00 00 00 01  00 00 00 00  00 00 00 01 | b9 45 d9 a8
-00 00 4e 20 | 00 00 02 bc | 02 | 01 | 00 00 00 04 | 89 77 ef ed
-00 00 00 01 | fd 24 44 1d
+edges  00 00 4e 20 | 00 00 02 bc | 03 | 00 | 00 00 00 18 | 03 4b e3 e7
+       00 00 00 01  00 00 00 02  00 00 00 03
+       00 00 00 02  00 00 00 05  00 00 00 01 | 49 94 41 dc
+big    00 00 4e 20 | 00 00 02 bc | 04 | 00 | 00 00 00 08 | 95 5c d8 25
+       00 00 02 8a  00 00 00 04 | 19 62 c6 5b
+counts 00 00 4e 20 | 00 00 02 bc | 01 | 00 | 00 00 00 0c | 0f 03 13 54
+       00 00 00 01  00 00 00 00  00 00 00 01 | b9 45 d9 a8
+miners 00 00 4e 20 | 00 00 02 bc | 02 | 01 | 00 00 00 04 | 89 77 ef ed
+       00 00 00 01 | fd 24 44 1d
 ```
+
+The frames are 46, 30, 34 and 26 bytes, 136 in all. (In a real day the
+`Big` frame would come after the first `Edges` frame; here there is only one
+of each.)
 
 A day is only written once it is out of reach of a reorg: its last block
 plus 101 must be below the number of blocks. The day and the last block
 must be higher than those of the day before. The writer finds the days by
-reading the whole log when it opens, and the last one whole.
+reading the whole log when it opens, and the last one whole. A day is there
+once `days_len` in the list is past it: until then what was written is cut
+off like any unfinished write.
 
 ## 3. The sorted files
 
@@ -438,6 +487,26 @@ it. A reader opens each table with `sorted::Snapshot::open` and the section.
 
 Nothing in a save blocks appending, and nothing waits for a reader.
 
+**Free disk space (`Engine::append`, and the merges).** Before each block the
+engine reads the free space of the folder's disk (`statvfs`, the space
+available to the process). If it is below `disk_needed`, the block is not
+taken: what was appended before it is saved, and `append` gives `DiskLow`
+with the free and the needed bytes. It works again once there is room.
+`disk_needed` is twice what the buffers and the rows in memory will write in
+the next save, plus a margin of 256 MiB (`DISK_MARGIN`). It is recomputed
+whenever the RAM is shared (when a save begins, and when the headers
+are counted). A merge starts only if what it reads fits in the free space
+beyond `disk_needed` and beyond what the merges already running may still
+take (each may take as much as the size of its input files). One that does
+not fit is left for later, and fewer merges run at once. The blocks stop
+only when a slice of a table has more than 32 runs (`MOST_RUNS`) and no merge
+fits: then what is appended is saved and `DiskLow` says the needed bytes,
+`disk_needed` plus the merge. A merge that waited for the tables and found
+no memory for its files is dropped and made again; any other error of it is
+given by the next freeze or merge, not lost. These are rules of the engine
+layer: the logs and the sorted files only fail, with the error of the disk, if a
+write does, and a failed write leaves the folder as last saved (section 7).
+
 ### 5.2 A reorg (`Logs::cut_to`)
 
 1. It refuses while a save is under way (`Committing`), if the new last block
@@ -467,8 +536,20 @@ and the folder is opened again, as after a failed save.
 
 The sorted files are not touched by a reorg. They hold blocks up to 101
 below the tip of the save that wrote them, and a reorg goes back at most 100
-blocks from the tip, so no row in them can belong to a removed block. The
-engine does not call `cut_to` yet.
+blocks from the tip, so no row in them can belong to a removed block.
+
+`Engine::cut_to(last)` (commit `0fb0142`) is the reorg of the joined engine.
+It waits for a save that runs, then refuses with `Settled` if the first
+block it would remove is below the first block that the files of a part
+have or the next save will have (the largest of the first block the coins' store does not hold and the
+`replay_from` of the history and the addresses). With the tip as `last`
+it removes nothing and writes nothing (`fb5c49a`). Otherwise it calls
+`Logs::cut_to` with the sections as they are, and then drops the removed
+blocks' rows from the memory layers of the tables and the coins and
+lowers its block count. It is durable when it returns. An error of
+`Logs::cut_to` that changes nothing (`NoBlock`, `TooDeep`, `BelowDays`,
+`PartRefusesCut`) leaves the engine usable; any other leaves it refusing
+writes until the folder is opened again.
 
 ### 5.3 Opening the folder (the writer)
 
@@ -517,7 +598,11 @@ the writer wait. It sees what was last committed.
 6. **Cost to the writer's disk.** A snapshot holds its files open. A file the
    writer deleted keeps its disk space until every snapshot that opened it is
    dropped. Do not keep one longer than an answer takes.
-7. **`Damaged` and `TooShort`** are damage, not data: every read is checked
+7. **Days.** `Snapshot::day`, `days`, `day_links` and `is_miner` read what
+   `days.log` and the list say are written (section 2.6): they stop at the
+   last day written, and the newest blocks' days are not there yet. Weeks,
+   months and years are sums of days made by the reader (`engine::days`).
+8. **`Damaged` and `TooShort`** are damage, not data: every read is checked
    against a checksum, and the checksums are seeded with the height or the
    day, so bytes read from the wrong place do not pass either.
 
@@ -579,6 +664,11 @@ another program is served is not designed yet (section 9).
 10. **Versions.** The sorted file is version 1, the section version 1, the
     list format 1. A program that finds another refuses it. There is no
     migration, and no policy for one yet.
+11. **Free disk space.** The engine takes no block when the free disk space
+    is under what the next save and its margin need, and starts no merge that
+    does not fit beyond that (section 5.1). Nothing is written then, so
+    there is no damage to repair: the folder is as it was, and appending
+    works again once there is room.
 
 ## 8. Limits and numbers
 
@@ -594,36 +684,53 @@ another program is served is not designed yet (section 9).
 | Deepest reorg (`UNDO_BLOCKS`) | 100 |
 | Newest blocks kept out of the files | 101 |
 | Tries of a reader that opens while the list changes | 16 |
+| Links of one transaction counted in `Edges` (`MAX_EDGE_PAIRS`) | 10,000, more is a `Big` row |
+| A day's frame header, with its checksum | 18 bytes |
+| Rows of days: counts, miners, `Edges`, `Big` | 12, 4, 12, 8 bytes |
+| Free disk space kept beyond the next save (`DISK_MARGIN`) | 256 MiB |
+| Most runs of a slice before the blocks wait for merges (`MOST_RUNS`) | 32 |
+| Files the process must be able to open | 2048 |
 
 ## 9. Still changing: the joining layer (`crates/engine`)
 
-Short, because it moves (read at `5321b7e`):
+Short, because it moves (read at `6120ff9`):
 
-- The committed engine opens the folder, appends blocks, saves and answers
-  `addr_id`, `balance`, `coin`, `history`, `block` and `links`, over the
-  logs and the history, address, coin and balance tables. It has parts 1
-  (history), 2 (addresses) and 3 (coins and balances). The rows of the newest
-  blocks are in memory, and are made again from the logs when it opens, from
-  the smallest `replay_from` of the three parts.
-- A save runs on a thread of its own, and so does a merge, while blocks go on
-  being appended. The blocks wait only when a buffer is full and the save
-  before it is not done. The folder is refused at opening if the process may
-  not open 2048 files.
+- The committed engine opens the folder, appends blocks, saves, cuts back
+  for a reorg and answers `addr_id`, `balance`, `coin`, `history`, `block` and
+  `links`, over the logs and the history, address, coin and balance tables.
+  It has parts 1 (history), 2 (addresses) and 3 (coins and balances). The
+  rows of the newest blocks are in memory, and are made again from the logs
+  when it opens, from the smallest `replay_from` of the three parts.
+- A save runs on a thread of its own, and so does each merge, while blocks go
+  on being appended. Every merge that is due and fits starts, and a save looks
+  after them between its parts. The blocks wait only when a buffer is full and
+  the save before it is not done, or when a slice has more than 32 runs. The
+  folder is refused at opening if the process may not open 2048 files.
 - The RAM limit is split among the parts (`ram.rs`), and the readers' part of
   it is the cap on the old files that readers' views hold, a third for each of
-  history, addresses and coins.
-- Not built: writing the days (`Logs::append_day` has no caller), reorgs
-  (`Logs::cut_to` has no caller, and the memory layers would have to drop the
-  blocks above the cut), and the readers' side.
+  history, addresses and coins. The split counts the hash of every header of
+  the chain (the sync keeps three copies with several peers) and the bits of
+  each, and a slice of a day's links (`day_slice`).
+- Reorgs are built: `Engine::cut_to` (section 5.2). What `Logs::cut_to`
+  refuses is refused here too.
+- Days are built as the module `engine::days`: `Days` counts a block once no
+  reorg can reach it, writes a day with `Logs::append_day_with_links` when a
+  block of a later day is counted, and reads again from the logs what it
+  lost after a reorg or a restart (nothing of its own is on disk but
+  `days.log`). `bucket` and `edges` answer a day, week, month or year.
+  How the engine drives it is changing, so it is left out here; the frames it
+  writes are in section 2.6.
+- Not built: the readers' side of the engine.
 - Open design points, from the issue: how a reader in another program gets the
   newest 101 blocks, and the version policy.
 
 ## 10. Where the code and its comments disagree
 
 - The comment at the top of `crates/logs/src/lib.rs` says `days.log` holds
-  "one frame per finished day". The code writes two frames for a day (counts
-  and miners) and the frame comment says a day is "one or more frames".
-  This document follows the code.
+  "one frame per finished day". The code writes at least two frames for a
+  day (counts and miners, and frames of links before them) and the frame
+  comment says a day is "one or more frames". This document follows the
+  code.
 - No other difference was found in the committed code. The reviews of these
   parts reached me only as the coordinator's summaries, not in full, so this
   list only covers what the code and its own comments say.
