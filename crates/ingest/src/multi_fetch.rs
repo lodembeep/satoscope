@@ -13,7 +13,9 @@
 //!
 //! Peers should each send at least [`MIN_SPEED`], which is judged once
 //! they have sent enough data in large chunks to tell. A peer under it is
-//! replaced. Whether the local connection has room for more peers is told
+//! replaced, but only if the reader had to wait for a block since that
+//! peer's measure began: while the indexer sets the pace, the peers share
+//! the connection in bursts, and their speed says nothing about them. Whether the local connection has room for more peers is told
 //! by the bytes received from all of them over the last [`RATE_WINDOW`]:
 //! a quarter more are added, slow ones or not, and after [`SETTLE_TIME`]
 //! the total should have grown by half of what they bring, and by more
@@ -167,6 +169,9 @@ struct State {
 
     /// Whether a worker had to wait for the reader since the last change.
     starved: bool,
+
+    /// When the reader last had to wait for a block.
+    reader_waited: Option<Instant>,
 
     /// The last change in the number of workers.
     change: Option<Change>,
@@ -338,7 +343,9 @@ impl Shared {
                 return Ok(Some(chunk));
             }
 
-            let left = deadline.saturating_duration_since(Instant::now());
+            let now = Instant::now();
+            state.reader_waited = Some(now);
+            let left = deadline.saturating_duration_since(now);
             if state.closed || left.is_zero() {
                 return Err(FetchError::NoPeer);
             }
@@ -430,8 +437,8 @@ impl Shared {
             state.connections.insert(worker, connection);
         }
 
-        // Bytes of measured blocks, and the time they took.
-        let (mut bytes, mut time) = (0, Duration::ZERO);
+        // Bytes of measured blocks, the time they took, and since when.
+        let (mut bytes, mut time, mut since) = (0, Duration::ZERO, Instant::now());
 
         while let Some((index, is_helper)) = self.take_chunk() {
             let start = Instant::now();
@@ -458,12 +465,12 @@ impl Shared {
                     }
                     if bytes >= JUDGE_AFTER {
                         let connected = state.connections.len();
-                        let verdict = state.judge(bytes, time, Instant::now(), connected);
+                        let verdict = state.judge(bytes, time, since, Instant::now(), connected);
                         self.changed.notify_all();
                         if let Some(reason) = verdict {
                             return Ok(Outcome::Slow(reason));
                         }
-                        (bytes, time) = (0, Duration::ZERO);
+                        (bytes, time, since) = (0, Duration::ZERO, Instant::now());
                     }
                 }
                 // The other worker was faster.
@@ -635,6 +642,7 @@ impl State {
         &mut self,
         bytes: usize,
         time: Duration,
+        since: Instant,
         now: Instant,
         connected: usize,
     ) -> Option<String> {
@@ -700,7 +708,9 @@ impl State {
             }
         }
 
-        (speed < MIN_SPEED && !self.peers.is_empty())
+        // While the reader has blocks, the peers are not what holds it up.
+        let waited = self.reader_waited.is_some_and(|at| at >= since);
+        (waited && speed < MIN_SPEED && !self.peers.is_empty())
             .then(|| format!("{speed_mb:.2} MB/s, under {min_mb:.1} MB/s"))
     }
 
@@ -734,6 +744,9 @@ mod tests {
         pause: Option<(f64, f64)>,
         /// Seed of the noise.
         seed: u64,
+        /// Every so many seconds, the indexer saves for this many, and
+        /// takes nothing meanwhile.
+        saves: Option<(f64, f64)>,
         /// From this second on, the connection has this many bytes per
         /// second instead: another download on it ended.
         freed: Option<(f64, f64)>,
@@ -746,8 +759,9 @@ mod tests {
         connecting: f64,
         /// Bytes of the current chunk received, and seconds it has taken.
         chunk: (f64, f64),
-        /// Bytes and time of measured chunks since it was last judged.
-        measured: (usize, Duration),
+        /// Bytes and time of measured chunks since it was last judged,
+        /// and when that began.
+        measured: (usize, Duration, Instant),
     }
 
     /// Small random numbers, the same on every run.
@@ -771,11 +785,17 @@ mod tests {
     impl Model {
         /// Runs for `seconds`, and returns the number of workers wanted
         /// every second.
+        fn run(&self, seconds: u32) -> Vec<usize> {
+            self.run_counting(seconds).0
+        }
+
+        /// The number of workers each second, and how many peers were
+        /// replaced for their speed.
         #[expect(
             clippy::too_many_lines,
             reason = "one step of the model reads best whole"
         )]
-        fn run(&self, seconds: u32) -> Vec<usize> {
+        fn run_counting(&self, seconds: u32) -> (Vec<usize>, usize) {
             let mut random = Random(self.seed);
             let mut state = State {
                 peers: (0..self.pool.len())
@@ -796,6 +816,7 @@ mod tests {
             let mut slots: Vec<Slot> = Vec::new();
             let mut buffer = 0.0_f64;
             let mut wanted = Vec::new();
+            let mut replaced = 0;
 
             for step in 0..seconds * 10 {
                 let time = f64::from(step) * STEP;
@@ -810,19 +831,25 @@ mod tests {
                         address: take_address(),
                         connecting: 1.0,
                         chunk: (0.0, 0.0),
-                        measured: (0, Duration::ZERO),
+                        measured: (0, Duration::ZERO, now),
                     });
                 }
 
                 // The indexer frees room in the buffer of 250 MB.
                 let paused = self
                     .pause
-                    .is_some_and(|(from, to)| (from..to).contains(&time));
+                    .is_some_and(|(from, to)| (from..to).contains(&time))
+                    || self
+                        .saves
+                        .is_some_and(|(every, takes)| time % every >= every - takes);
                 let taken = match self.indexer {
                     _ if paused => 0.0,
                     Some(rate) => rate * STEP,
                     None => f64::INFINITY,
                 };
+                if !paused && buffer < taken {
+                    state.reader_waited = Some(now);
+                }
                 buffer = (buffer - taken).max(0.0);
                 let room = buffer < 250e6;
                 state.starved |= !room;
@@ -870,10 +897,10 @@ mod tests {
                         slot.measured.0 += CHUNK;
                         slot.measured.1 += took;
                         if slot.measured.0 >= JUDGE_AFTER {
-                            let (bytes, time) = slot.measured;
-                            slot.measured = (0, Duration::ZERO);
+                            let (bytes, time, since) = slot.measured;
+                            slot.measured = (0, Duration::ZERO, now);
                             let connected = connected_slots;
-                            if let Some(reason) = state.judge(bytes, time, now, connected) {
+                            if let Some(reason) = state.judge(bytes, time, since, now, connected) {
                                 let _ = reason;
                                 verdicts.push(index);
                             }
@@ -883,6 +910,7 @@ mod tests {
 
                 // A peer that goes is replaced by the next address, unless
                 // there are more peers than workers.
+                replaced += verdicts.len();
                 verdicts.sort_unstable();
                 for &index in verdicts.iter().rev() {
                     if slots.len() > state.workers {
@@ -892,12 +920,12 @@ mod tests {
                             address: take_address(),
                             connecting: 1.0,
                             chunk: (0.0, 0.0),
-                            measured: (0, Duration::ZERO),
+                            measured: (0, Duration::ZERO, now),
                         };
                     }
                 }
             }
-            wanted
+            (wanted, replaced)
         }
     }
 
@@ -919,6 +947,7 @@ mod tests {
             pause: None,
             seed: 7,
             freed: None,
+            saves: None,
         }
     }
 
@@ -1003,6 +1032,29 @@ mod tests {
                 wanted[1500..].iter().all(|&count| count >= 40),
                 "{wanted:?}"
             );
+        }
+    }
+
+    #[test]
+    fn peers_are_not_replaced_while_a_slow_indexer_saves() {
+        // 5 MB/s taken, with a save of 50 s every 2 minutes, on a link of
+        // 12.5 MB/s: the peers mostly wait, and share the link when they
+        // fill the buffer again.
+        let model = Model {
+            link: 12.5e6,
+            indexer: Some(5e6),
+            saves: Some((120.0, 50.0)),
+            ..free_link()
+        };
+        for seed in 1..=5 {
+            let (wanted, replaced) = Model {
+                seed,
+                pool: model.pool.clone(),
+                ..model
+            }
+            .run_counting(1800);
+            assert!(replaced <= 10, "{replaced} replaced, {wanted:?}");
+            assert!(wanted[600..].iter().all(|&count| count >= 40), "{wanted:?}");
         }
     }
 
