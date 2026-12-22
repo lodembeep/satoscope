@@ -22,3 +22,6 @@ pub mod undo;
 
 /// Day rollup records: what each address did on each day.
 pub mod rollups;
+
+/// Address flags records: the miner tag.
+pub mod flags;
