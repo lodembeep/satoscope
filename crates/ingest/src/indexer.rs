@@ -315,12 +315,23 @@ impl<'env, 'utxo> Indexer<'env, 'utxo> {
         wtxn: &mut RwTxn<'env>,
         utxo_wtxn: &mut RwTxn<'utxo>,
     ) -> Result<(), IndexerError> {
+        self.flush_threads(wtxn)?;
+        self.flush_utxo(utxo_wtxn)
+    }
+
+    /// The `threads` half of [`Indexer::flush`].
+    pub(crate) fn flush_threads(&mut self, wtxn: &mut RwTxn<'env>) -> Result<(), IndexerError> {
         self.pending_threads.sort_unstable();
 
         for key in self.pending_threads.drain(..) {
             self.threads.put(wtxn, &key)?;
         }
 
+        Ok(())
+    }
+
+    /// The UTXO half of [`Indexer::flush`].
+    pub(crate) fn flush_utxo(&mut self, utxo_wtxn: &mut RwTxn<'utxo>) -> Result<(), IndexerError> {
         self.utxo.flush(utxo_wtxn)?;
 
         Ok(())

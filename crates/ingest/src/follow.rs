@@ -38,7 +38,7 @@ use crate::header_sync::{HeaderSyncError, sync_headers};
 use crate::memory::Memory;
 use crate::multi_fetch::{Handle, MultiPeerSource, Replaced};
 use crate::rollback::{self, RollbackError, work_of};
-use crate::sync::{ResumeError, SyncError, Syncer, WritingNow};
+use crate::sync::{ResumeError, SaveTimes, SyncError, Syncer, WritingNow};
 
 /// Longest time a peer may take to answer a `getheaders` when there are other
 /// peers. A good one answers with 2,000 headers in well under a second.
@@ -170,8 +170,8 @@ pub enum Event<'a> {
         hits: u64,
         /// Spent coins read from disk during this catch-up.
         misses: u64,
-        /// How long the save took.
-        took: Duration,
+        /// How long each part of the save took.
+        took: SaveTimes,
     },
 
     /// Every block the peer has, up to `last_height`, is indexed.

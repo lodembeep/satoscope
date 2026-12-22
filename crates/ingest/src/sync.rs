@@ -60,7 +60,8 @@ pub struct Writing {
     txs: AtomicU32,
     done: AtomicU32,
     saving: AtomicBool,
-    last_save_ms: AtomicU64,
+    /// [`SaveTimes`], in milliseconds.
+    last_save_ms: [AtomicU64; 4],
 }
 
 /// What the writer was doing at one moment.
@@ -74,8 +75,29 @@ pub struct WritingNow {
     pub done: u32,
     /// Whether a batch is being saved.
     pub saving: bool,
-    /// How long the last save took.
-    pub last_save: Duration,
+    /// How long the parts of the last save took.
+    pub last_save: SaveTimes,
+}
+
+/// How long each part of a save took.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SaveTimes {
+    /// Writing the `threads` rows.
+    pub threads: Duration,
+    /// Writing the coin changes.
+    pub coins: Duration,
+    /// Committing the index.
+    pub index_commit: Duration,
+    /// Committing the UTXO map.
+    pub coin_commit: Duration,
+}
+
+impl SaveTimes {
+    /// The whole save.
+    #[must_use]
+    pub fn total(&self) -> Duration {
+        self.threads + self.coins + self.index_commit + self.coin_commit
+    }
 }
 
 impl Writing {
@@ -87,7 +109,17 @@ impl Writing {
             txs: self.txs.load(Ordering::Relaxed),
             done: self.done.load(Ordering::Relaxed),
             saving: self.saving.load(Ordering::Relaxed),
-            last_save: Duration::from_millis(self.last_save_ms.load(Ordering::Relaxed)),
+            last_save: {
+                let ms = |part: usize| {
+                    Duration::from_millis(self.last_save_ms[part].load(Ordering::Relaxed))
+                };
+                SaveTimes {
+                    threads: ms(0),
+                    coins: ms(1),
+                    index_commit: ms(2),
+                    coin_commit: ms(3),
+                }
+            },
         }
     }
 
@@ -107,9 +139,17 @@ impl Writing {
         self.saving.store(saving, Ordering::Relaxed);
     }
 
-    fn saved(&self, took: Duration) {
-        let ms = u64::try_from(took.as_millis()).unwrap_or(u64::MAX);
-        self.last_save_ms.store(ms, Ordering::Relaxed);
+    fn saved(&self, times: &SaveTimes) {
+        let parts = [
+            times.threads,
+            times.coins,
+            times.index_commit,
+            times.coin_commit,
+        ];
+        for (slot, part) in self.last_save_ms.iter().zip(parts) {
+            let ms = u64::try_from(part.as_millis()).unwrap_or(u64::MAX);
+            slot.store(ms, Ordering::Relaxed);
+        }
         self.saving.store(false, Ordering::Relaxed);
     }
 }
@@ -336,14 +376,24 @@ impl<'env, 'utxo> Syncer<'env, 'utxo> {
             };
 
             self.writing.set_saving(true);
-            let save_start = Instant::now();
-            self.indexer.flush(&mut wtxn, &mut utxo_wtxn)?;
+            let mut times = SaveTimes::default();
+            let mut part_start = Instant::now();
+            let mut lap = |part: &mut Duration| {
+                *part = part_start.elapsed();
+                part_start = Instant::now();
+            };
+            self.indexer.flush_threads(&mut wtxn)?;
+            lap(&mut times.threads);
+            self.indexer.flush_utxo(&mut utxo_wtxn)?;
             self.utxo.set_height(&mut utxo_wtxn, height)?;
+            lap(&mut times.coins);
 
             // The index first: see the module documentation.
             wtxn.commit().map_err(IndexError::Lmdb)?;
+            lap(&mut times.index_commit);
             utxo_wtxn.commit().map_err(IndexError::Lmdb)?;
-            self.writing.saved(save_start.elapsed());
+            lap(&mut times.coin_commit);
+            self.writing.saved(&times);
 
             on_commit(height, self.indexer.utxo());
         }

@@ -234,10 +234,15 @@ impl Display {
                 took,
             } => {
                 let rate = (hits * 100).checked_div(hits + misses).unwrap_or(0);
+                let s = |part: Duration| part.as_secs_f64();
                 self.line(&format!(
-                    "Indexed up to height {}, saved in {:.1} s, UTXO cache hit rate {rate}% ({hits} hits, {misses} misses)",
+                    "Indexed up to height {}, saved in {:.1} s (threads {:.1}, coins {:.1}, index commit {:.1}, coin commit {:.1}), UTXO cache hit rate {rate}% ({hits} hits, {misses} misses)",
                     height.0,
-                    took.as_secs_f64()
+                    s(took.total()),
+                    s(took.threads),
+                    s(took.coins),
+                    s(took.index_commit),
+                    s(took.coin_commit)
                 ));
             }
             Event::UpToDate { height } => {
