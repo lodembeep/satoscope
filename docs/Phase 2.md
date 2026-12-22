@@ -146,7 +146,10 @@ from the peer that leave the chain we know, so that is how it is noticed.
 - **Does the index follow?** Only if the peer's branch has more work. The
   work of each header comes from its `bits`. The work of the indexed blocks
   that left the chain is the sum of the `bits` kept in their undo records
-  (below). With less or equal work, `follow` fails with `LessWork`, which
+  (below), counted down from the last block for as long as records exist.
+  The fork is found at any depth, so a peer that is on our chain but far
+  behind (more than 100 blocks, say) is weighed like any other. With less or
+  equal work, at any depth, `follow` fails with `LessWork`, which
   counts as a connection error: it prints
   `the peer is on a chain with less work than ours, retrying` and the next
   peer is tried, with the index untouched. With more work, the blocks that
@@ -174,11 +177,12 @@ from the peer that leave the chain we know, so that is how it is noticed.
   out again by the next blocks, so ids keep following chain order and the
   next id is again the number of `addr_dict` rows (see
   `docs/database-schema.md`).
-- **Too deep.** A reorg that goes back further than the last 100 blocks, or
-  over a block that has no undo record, fails with
-  `RollbackError::TooDeep`: `could not roll back: block N cannot be rolled
-  back: only the last 100 blocks can` (`FollowError::Rollback`). It is not a
-  connection error, so `follow` returns it and `index_chain` exits.
+- **Too deep.** Only a branch with more work than ours whose fork is further
+  back than the last 100 blocks, or goes over a block with no undo record,
+  fails with `RollbackError::TooDeep`: `could not roll back: block N cannot
+  be rolled back: only the last 100 blocks can` (`FollowError::Rollback`). It
+  is not a connection error, so `follow` returns it and `index_chain` exits
+  with nothing changed. A branch with no more work is skipped at any depth.
 - **`NotOnChain`** now means only that the peer's headers do not link to
   each other, or start from a block we do not know at all. It is still not
   retried and still stops following.
@@ -198,8 +202,14 @@ Decisions of 2026-12-21:
   proof of work is not checked, and a block is not checked against the
   merkle root of its header. A peer could therefore send altered
   transactions under a header that links. This was weighed and declined on
-  purpose, because of the trust above. It is not planned, and nothing
-  should be added for it unasked.
+  purpose, because of the trust above, and on 2026-12-22 the person
+  postponed both checks again, knowing their cost. Nothing should be added
+  for them unasked.
+- **What the gap means for rollback.** The work of a peer's branch is read
+  from the `bits` of its headers, and those are not checked against their
+  hashes. Until proof of work is checked, a peer that lies about the work
+  of its chain could make `follow` replace up to the last 100 indexed
+  blocks with blocks that are not real. This is accepted for now.
 - **Multi-peer download** and **`indicatif` progress bars** (plain lines
   when the output is not a terminal) are approved. Both are on the closed
   list of exceptions in `CLAUDE.md`, and are described below and in
@@ -403,7 +413,8 @@ stage.
   after each commit.
 - `Reorg: rolled back <n> block(s), now at height <h>`, when the peer's
   chain has more work and the blocks that left it are rolled back
-  (section 6). Part of #15, not one of the approved extras in CLAUDE.md.
+  (section 6). Approved by the person on 2026-12-22 and on the closed list
+  in `CLAUDE.md`.
 - `Up to date at height <h>`, when the catch-up is done. With a last
   height, `<h>` is that limit or the tip if lower.
 - `<error>, retrying`, when a connection is lost (section 6). A slow header

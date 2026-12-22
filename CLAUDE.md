@@ -48,7 +48,8 @@ document in the same change.
 - Reorg rollback (#15) is built, and its test (#19) with it, including a
   reorg on the regtest fixture. A peer whose chain has more work makes the
   follower roll back up to 100 blocks (undo records, no amounts) and index the
-  new branch. A deeper reorg stops the follower. Blocks indexed before the
+  new branch. A peer with less work is skipped at any depth. Only a deeper
+  fork with more work stops the follower. Blocks indexed before the
   undo records existed cannot be rolled back.
 - Build order: sync to height 100,000 first, fast and solid, with minimal
   data. Range and fast scan modes and other toggles come after.
@@ -85,6 +86,10 @@ document in the same change.
   - `dump_blocks` printing block hashes in explorer order, the reverse of
     the stored bytes (`crates/index/examples/dump_blocks.rs`).
 
+  From #15, approved on 2026-12-22:
+  - the `Reorg: rolled back N block(s), now at height H` line that
+    `index_chain` prints (`crates/ingest/examples/index_chain.rs`).
+
   This list is closed. Anything else beyond the issue text needs a decision.
 - Ingest talks P2P through `BlockSource`, never RPC. RPC is only for the
   regtest dev scripts.
@@ -92,8 +97,10 @@ document in the same change.
   no `addr` gossip, no other source. The seed operators are mostly Bitcoin
   Core developers, and that trust is accepted.
 - Accepted gap: no merkle root check of blocks and no proof of work check of
-  headers. Declined on purpose on 2026-12-21. Do not add either unasked. See
-  `docs/Phase 2.md`, section 6.
+  headers. Declined on purpose on 2026-12-21, postponed again on 2026-12-22
+  as a known cost. Do not add either unasked. Until proof of work is checked,
+  a peer that lies about its chain's work could make the follower replace up
+  to the last 100 blocks. See `docs/Phase 2.md`, section 6.
 - Before calling work done:
   `cargo fmt --all -- --check`,
   `cargo clippy --workspace --all-targets -- -D warnings`,

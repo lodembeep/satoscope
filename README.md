@@ -69,8 +69,9 @@ with the same two directories. It resumes where the last commit was. A
 reorg at the tip is rolled back: when a peer shows a chain with more work,
 the run undoes the blocks that left the chain and indexes the new ones,
 printing `Reorg: rolled back N block(s), now at height H`. This works for
-the last 100 blocks. A deeper reorg stops the run with an error, as does a
-block that was indexed before undo records existed. A run limited to an old
+the last 100 blocks. A peer with less work is skipped. A deeper reorg with
+more work stops the run with an error, as does one that reaches a block
+indexed before undo records existed. A run limited to an old
 height, such as 100000, never meets a reorg. If the
 directories hold an index of another chain, for instance after resetting
 the regtest fixture, it stops at once with `indexed block N is not on the
