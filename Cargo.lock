@@ -336,6 +336,7 @@ dependencies = [
  "codec",
  "coins",
  "logs",
+ "rustix",
  "sorted",
  "tempfile",
  "testkit",

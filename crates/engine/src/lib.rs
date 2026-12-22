@@ -9,7 +9,8 @@
 //! The files hold the blocks that no reorg can reach: all but the newest
 //! 101. A save runs on a thread of its own, and so does a merge, while
 //! blocks go on being appended. The blocks wait only when a buffer is full
-//! and the save before it is not done.
+//! and the save before it is not done, or when merges are too far behind.
+//! When the disk runs low, what is appended is saved and no more is taken.
 
 mod background;
 mod tables;
@@ -39,6 +40,9 @@ const OPEN_FILES: u64 = 2048;
 /// The most runs a slice of a table may have before the blocks wait for
 /// merges.
 const MOST_RUNS: usize = 32;
+
+/// Free disk space kept beyond what a save and a merge write.
+const DISK_MARGIN: u64 = 256 << 20;
 
 /// Bytes a saved row takes, about: history, coins and balances.
 const HISTORY_ROW: u64 = 20;
@@ -75,6 +79,19 @@ pub enum Error {
         /// The least that works.
         needed: u64,
     },
+
+    /// The disk is too full to go on. What was appended is saved.
+    #[error("{free} bytes are free on the disk, and {needed} are needed to go on")]
+    DiskLow {
+        /// What is free.
+        free: u64,
+        /// What has to be.
+        needed: u64,
+    },
+
+    /// The free space of the disk could not be read.
+    #[error("free disk space: {0}")]
+    Disk(#[from] std::io::Error),
 
     /// A save or a merge thread stopped without a result.
     #[error("a save or merge thread stopped without a result")]
@@ -178,6 +195,47 @@ fn rows_in(dir: &Path, row_bytes: u64) -> u64 {
     bytes / row_bytes
 }
 
+/// The bytes free for this process on the disk of `dir`.
+fn free_bytes(dir: &Path) -> Result<u64, Error> {
+    let disk = rustix::fs::statvfs(dir).map_err(std::io::Error::from)?;
+
+    Ok(disk.f_bavail.saturating_mul(disk.f_frsize))
+}
+
+/// What has to be free to go on: room for the changes in memory twice over,
+/// for the next save, and for a merge of the largest table.
+fn disk_needed(tables: &Path, waiting: u64) -> u64 {
+    let largest = ["history", "addresses", "coins", "balances"]
+        .iter()
+        .map(|table| rows_in(&tables.join(table), 1))
+        .max()
+        .unwrap_or(0);
+
+    waiting
+        .saturating_mul(2)
+        .saturating_add(largest)
+        .saturating_add(DISK_MARGIN)
+}
+
+/// The shares with `coins` no smaller than `floor`, which its buffers were
+/// made for. What it takes comes out of what nothing has reserved: the
+/// system's file cache first, then the address cache.
+fn keep_coins(mut shares: ram::Shares, floor: u64, limit: u64) -> Result<ram::Shares, Error> {
+    let short = floor.saturating_sub(shares.coins);
+    let from_system = short.min(shares.system);
+    let from_cache = (short - from_system).min(shares.address_cache);
+    let missing = short - from_system - from_cache;
+    if missing > 0 {
+        let needed = limit.saturating_add(missing);
+        return Err(ram::TooLittle { limit, needed }.into());
+    }
+    shares.coins += short;
+    shares.system -= from_system;
+    shares.address_cache -= from_cache;
+
+    Ok(shares)
+}
+
 /// What the parts are sized from, beside their files.
 #[derive(Debug, Clone, Copy, Default)]
 struct Load {
@@ -228,7 +286,19 @@ pub struct Engine {
     last_load: Load,
     /// The part whose merge is looked for first.
     turn: usize,
+    /// The most runs a slice may have: [`MOST_RUNS`], but in tests.
+    most_runs: usize,
+    /// The share the coin buffers were made for.
+    coins_floor: u64,
+    /// Block headers on the chain, if the sync said.
+    headers: u64,
+    /// What has to be free on the disk, as of the last save that began.
+    disk_needed: u64,
     failed: bool,
+    #[cfg(test)]
+    hold_merges: bool,
+    #[cfg(test)]
+    free_disk: Option<u64>,
 }
 
 impl Engine {
@@ -277,7 +347,15 @@ impl Engine {
             load: Load::default(),
             last_load: Load::default(),
             turn: 0,
+            most_runs: MOST_RUNS,
+            coins_floor: shares.coins,
+            headers: 0,
+            disk_needed: 0,
             failed: false,
+            #[cfg(test)]
+            hold_merges: false,
+            #[cfg(test)]
+            free_disk: None,
         };
         engine.share()?;
         engine.replay()?;
@@ -358,8 +436,47 @@ impl Engine {
     ///
     /// Returns an error, and takes no more blocks, if the block does not fit
     /// what is there, or a write, a save or a merge fails.
+    ///
+    /// Returns [`Error::DiskLow`] if the disk is too full: the block is not
+    /// taken, what was appended before it is saved, and appending works
+    /// again once there is room.
     pub fn append(&mut self, block: Block<'_>) -> Result<Height, Error> {
+        self.usable()?;
+        let free = self.free_disk_bytes()?;
+        if free < self.disk_needed {
+            // While there is still room for it.
+            self.save()?;
+            return Err(Error::DiskLow {
+                free,
+                needed: self.disk_needed,
+            });
+        }
         self.write(|engine| engine.add(block))
+    }
+
+    /// The bytes free for the folder's disk.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Disk`] if it cannot be read.
+    pub fn free_disk_bytes(&self) -> Result<u64, Error> {
+        #[cfg(test)]
+        if let Some(free) = self.free_disk {
+            return Ok(free);
+        }
+        free_bytes(&self.dir)
+    }
+
+    /// Says how many block headers the chain has, which the sync keeps the
+    /// hashes of, and shares the RAM limit again.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Ram`], and takes no more blocks, if the limit is
+    /// too small for them.
+    pub fn set_chain_headers(&mut self, headers: u64) -> Result<(), Error> {
+        self.headers = headers;
+        self.write(Self::share)
     }
 
     /// Makes everything appended so far durable, all of it or none, before
@@ -558,15 +675,22 @@ impl Engine {
             coins: self.load.coins.max(self.last_load.coins),
         };
         let mut sizes = sizes(&self.dir, &self.logs, load);
+        sizes.chain_blocks = sizes.chain_blocks.max(self.headers);
         sizes.layers = (self.tables.unsaved() + self.unspent.changes()) * ram::ROW_BYTES;
 
         let shares = ram::split(self.ram_bytes, &sizes)?;
+        let shares = keep_coins(shares, self.coins_floor, self.ram_bytes)?;
         // A third of the readers' part each: history, addresses and coins.
         let views = shares.readers / 3;
         self.tables.share(shares.history, shares.addresses, views)?;
         self.unspent.store.set_views_bytes(views);
         self.unspent.store.set_budget(shares.coins)?;
         self.shares = shares;
+        let store = &self.unspent.store;
+        let waiting = store
+            .buffer_bytes()
+            .saturating_add(self.load.rows.saturating_mul(ram::ROW_BYTES));
+        self.disk_needed = disk_needed(&self.dir, waiting);
 
         Ok(())
     }
@@ -574,6 +698,10 @@ impl Engine {
     /// Puts a merge that is done in place and picks the next, while no save
     /// has the tables.
     fn merge(&mut self) -> Result<(), Error> {
+        #[cfg(test)]
+        if self.hold_merges {
+            return Ok(());
+        }
         if self.save.is_some() || self.merge.as_ref().is_some_and(|merge| !merge.is_done()) {
             return Ok(());
         }
@@ -620,7 +748,7 @@ impl Engine {
         loop {
             let (coins, balances) = self.unspent.store.snapshots();
             let runs = self.tables.most_runs();
-            if runs.max(coins.most_runs()).max(balances.most_runs()) <= MOST_RUNS {
+            if runs.max(coins.most_runs()).max(balances.most_runs()) <= self.most_runs {
                 return Ok(());
             }
             if self.merge.is_none() {
@@ -730,6 +858,107 @@ mod tests {
         assert_eq!(after(u32::MAX - 1, 1).unwrap(), u32::MAX);
         assert!(matches!(after(u32::MAX - 1, 2), Err(Error::AddrIdsFull)));
         assert!(matches!(after(u32::MAX, 1), Err(Error::AddrIdsFull)));
+    }
+
+    /// Appends a block whose coinbase pays one new address.
+    fn pay(engine: &mut Engine) -> Result<Height, Error> {
+        let number = engine.tip().map_or(0, |tip| tip.0 + 1);
+        let addr_id = engine.next_addr_id();
+        let mut hash = [0; 32];
+        hash[..4].copy_from_slice(&number.to_be_bytes());
+        let key = UtxoKey {
+            txid: hash,
+            vout: 0,
+        };
+        let entry = codec::records::links::LinksEntry {
+            addr_id,
+            amount: 50,
+        };
+
+        engine.append(Block {
+            hash,
+            header_time: number,
+            bits: 0,
+            links: &[LinksValue {
+                inputs: Vec::new(),
+                outputs: vec![entry],
+            }],
+            new_addresses: &[hash],
+            created: &[(
+                key,
+                UtxoValue {
+                    addr_id,
+                    amount: 50,
+                },
+            )],
+            spent: &[],
+        })
+    }
+
+    #[test]
+    fn the_blocks_wait_for_merges_that_are_too_far_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut engine = Engine::open(dir.path(), 1 << 30).unwrap();
+        // Only waiting for merges gets them done here.
+        engine.hold_merges = true;
+        engine.most_runs = 3;
+        for _ in 0..150 {
+            pay(&mut engine).unwrap();
+        }
+
+        for _ in 0..40 {
+            pay(&mut engine).unwrap();
+            engine.save().unwrap();
+            let (coins, balances) = engine.unspent.store.snapshots();
+            let runs = engine.tables.most_runs();
+            let runs = runs.max(coins.most_runs()).max(balances.most_runs());
+            // Fewer than a merge takes at each level, past the cap.
+            assert!(runs <= 9, "{runs} runs in a slice");
+        }
+        assert_eq!(engine.balance(AddrId(0)).unwrap(), 50);
+        assert_eq!(engine.history(AddrId(60)).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_full_disk_saves_what_there_is_and_takes_no_more() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut engine = Engine::open(dir.path(), 1 << 30).unwrap();
+        for _ in 0..3 {
+            pay(&mut engine).unwrap();
+        }
+
+        engine.free_disk = Some(DISK_MARGIN - 1);
+        assert!(matches!(pay(&mut engine), Err(Error::DiskLow { .. })));
+        assert_eq!(engine.tip(), Some(Height(2)));
+        assert_eq!(engine.balance(AddrId(2)).unwrap(), 50);
+        drop(engine);
+
+        let mut engine = Engine::open(dir.path(), 1 << 30).unwrap();
+        assert_eq!(engine.tip(), Some(Height(2)));
+        engine.free_disk = Some(0);
+        assert!(matches!(pay(&mut engine), Err(Error::DiskLow { .. })));
+        engine.free_disk = None;
+        assert_eq!(pay(&mut engine).unwrap(), Height(3));
+    }
+
+    #[test]
+    fn the_coins_keep_the_share_their_buffers_were_made_for() {
+        let sizes = ram::Sizes::default();
+        let shares = ram::split(1 << 30, &sizes).unwrap();
+
+        let floor = shares.coins + shares.system + 1;
+        let kept = keep_coins(shares, floor, 1 << 30).unwrap();
+        assert_eq!(kept.coins, floor);
+        assert_eq!(kept.system, 0);
+        assert_eq!(kept.address_cache, shares.address_cache - 1);
+        // Nothing is gained when the share is large enough.
+        assert_eq!(keep_coins(shares, 0, 1 << 30).unwrap(), shares);
+
+        let floor = shares.coins + shares.system + shares.address_cache + 1;
+        assert!(matches!(
+            keep_coins(shares, floor, 1 << 30),
+            Err(Error::Ram(_))
+        ));
     }
 
     #[test]

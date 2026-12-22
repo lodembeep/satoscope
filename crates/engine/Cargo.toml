@@ -10,6 +10,7 @@ license.workspace = true
 codec = { version = "0.0.0", path = "../codec" }
 coins = { version = "0.0.0", path = "../coins" }
 logs = { version = "0.0.0", path = "../logs" }
+rustix = { version = "1", features = ["fs"] }
 sorted = { version = "0.0.0", path = "../sorted" }
 thiserror = "2.0.21"
 
