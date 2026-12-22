@@ -38,7 +38,7 @@ use crate::header_sync::{HeaderSyncError, sync_headers};
 use crate::memory::Memory;
 use crate::multi_fetch::{Handle, MultiPeerSource, Replaced};
 use crate::rollback::{self, RollbackError, work_of};
-use crate::sync::{ResumeError, SyncError, Syncer};
+use crate::sync::{ResumeError, SyncError, Syncer, WritingNow};
 
 /// Longest time a peer may take to answer a `getheaders` when there are other
 /// peers. A good one answers with 2,000 headers in well under a second.
@@ -154,6 +154,14 @@ pub enum Event<'a> {
     /// A peer failed or was too slow, and another one takes its place.
     PeerReplaced(&'a Replaced),
 
+    /// What the writer is doing. Sent a few times per second.
+    Indexing {
+        /// The writer's state.
+        now: WritingNow,
+        /// Height of the last block to index.
+        target: usize,
+    },
+
     /// Blocks were committed.
     Committed {
         /// Height of the last one.
@@ -162,6 +170,8 @@ pub enum Event<'a> {
         hits: u64,
         /// Spent coins read from disk during this catch-up.
         misses: u64,
+        /// How long the save took.
+        took: Duration,
     },
 
     /// Every block the peer has, up to `last_height`, is indexed.
@@ -482,18 +492,36 @@ impl<F: FnMut(Event<'_>) + Send> Follower<F> {
             on_event: send,
         };
 
-        syncer.run(
-            &mut source,
-            self.config.batch_txs,
-            &self.stop.flag,
-            |height, utxo| {
-                send(Event::Committed {
-                    height,
-                    hits: utxo.hits(),
-                    misses: utxo.misses(),
-                });
-            },
-        )?;
+        let writing = syncer.writing();
+        let done = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            // Reports the writer even while nothing arrives, during a save.
+            scope.spawn(|| {
+                while !done.load(Ordering::Relaxed) {
+                    send(Event::Indexing {
+                        now: writing.now(),
+                        target: last,
+                    });
+                    std::thread::sleep(PROGRESS_INTERVAL);
+                }
+            });
+
+            let result = syncer.run(
+                &mut source,
+                self.config.batch_txs,
+                &self.stop.flag,
+                |height, utxo| {
+                    send(Event::Committed {
+                        height,
+                        hits: utxo.hits(),
+                        misses: utxo.misses(),
+                        took: writing.now().last_save,
+                    });
+                },
+            );
+            done.store(true, Ordering::Relaxed);
+            result
+        })?;
 
         if !self.stop.is_set() {
             (self.on_event)(Event::UpToDate { height: last });

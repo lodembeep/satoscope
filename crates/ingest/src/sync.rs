@@ -14,8 +14,10 @@
 //! memory, so that it waits less for the disk. Their results are thrown
 //! away: the writer looks everything up again, in its own transaction.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use bitcoin::hashes::Hash;
 use bitcoin::{Block, BlockHash};
@@ -49,6 +51,68 @@ const LOOKUP_BATCH: usize = 8;
 /// Keys looked up in each read transaction. Kept short, since pages that a
 /// reader still sees cannot be reused, which makes the files grow.
 const LOOKUP_KEYS: usize = 256;
+
+/// What the writer is doing, updated as it goes, for others to read at
+/// any time.
+#[derive(Debug, Default)]
+pub struct Writing {
+    height: AtomicU32,
+    txs: AtomicU32,
+    done: AtomicU32,
+    saving: AtomicBool,
+    last_save_ms: AtomicU64,
+}
+
+/// What the writer was doing at one moment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WritingNow {
+    /// Height of the block being indexed, or of the last one if saving.
+    pub height: u32,
+    /// Its number of transactions.
+    pub txs: u32,
+    /// How many of them are indexed.
+    pub done: u32,
+    /// Whether a batch is being saved.
+    pub saving: bool,
+    /// How long the last save took.
+    pub last_save: Duration,
+}
+
+impl Writing {
+    /// What the writer is doing now.
+    #[must_use]
+    pub fn now(&self) -> WritingNow {
+        WritingNow {
+            height: self.height.load(Ordering::Relaxed),
+            txs: self.txs.load(Ordering::Relaxed),
+            done: self.done.load(Ordering::Relaxed),
+            saving: self.saving.load(Ordering::Relaxed),
+            last_save: Duration::from_millis(self.last_save_ms.load(Ordering::Relaxed)),
+        }
+    }
+
+    pub(crate) fn tx_done(&self, done: usize) {
+        self.done
+            .store(u32::try_from(done).unwrap_or(u32::MAX), Ordering::Relaxed);
+    }
+
+    fn start_block(&self, height: u32, txs: usize) {
+        self.height.store(height, Ordering::Relaxed);
+        self.txs
+            .store(u32::try_from(txs).unwrap_or(u32::MAX), Ordering::Relaxed);
+        self.done.store(0, Ordering::Relaxed);
+    }
+
+    fn set_saving(&self, saving: bool) {
+        self.saving.store(saving, Ordering::Relaxed);
+    }
+
+    fn saved(&self, took: Duration) {
+        let ms = u64::try_from(took.as_millis()).unwrap_or(u64::MAX);
+        self.last_save_ms.store(ms, Ordering::Relaxed);
+        self.saving.store(false, Ordering::Relaxed);
+    }
+}
 
 /// Error produced while opening or checking the databases.
 #[derive(Debug, thiserror::Error)]
@@ -96,6 +160,7 @@ pub struct Syncer<'env, 'utxo> {
     utxo: UtxoDb<'utxo>,
     addr_dict: AddrDictDb<'env>,
     indexer: Indexer<'env, 'utxo>,
+    writing: Arc<Writing>,
 
     /// Height and hash of the last block in the index.
     tip: Option<(u32, BlockHash)>,
@@ -142,9 +207,16 @@ impl<'env, 'utxo> Syncer<'env, 'utxo> {
             utxo,
             addr_dict,
             indexer,
+            writing: Arc::default(),
             tip,
             next_height: utxo_height.map_or(0, |height| height + 1),
         })
+    }
+
+    /// What the writer is doing, while [`Syncer::run`] runs.
+    #[must_use]
+    pub fn writing(&self) -> Arc<Writing> {
+        Arc::clone(&self.writing)
     }
 
     /// Returns the part of `chain` that [`Syncer::run`] still needs.
@@ -238,14 +310,21 @@ impl<'env, 'utxo> Syncer<'env, 'utxo> {
                     Err(error) => return Err(SyncError::Source(error)),
                 };
                 let height = Height(self.next_height);
+                self.writing.start_block(height.0, block.txs.len());
 
                 if self.tip.is_some_and(|(tip, _)| height.0 <= tip) {
                     self.indexer
                         .replay_block(&block, height, &wtxn, &utxo_wtxn)?;
                 } else {
-                    self.indexer
-                        .index_block(&block, height, &mut wtxn, &utxo_wtxn)?;
+                    self.indexer.index_block_with(
+                        &block,
+                        height,
+                        &mut wtxn,
+                        &utxo_wtxn,
+                        |done| self.writing.tx_done(done),
+                    )?;
                 }
+                self.writing.tx_done(block.txs.len());
 
                 txs += block.txs.len();
                 last = Some(height);
@@ -256,12 +335,15 @@ impl<'env, 'utxo> Syncer<'env, 'utxo> {
                 return Ok(());
             };
 
+            self.writing.set_saving(true);
+            let save_start = Instant::now();
             self.indexer.flush(&mut wtxn, &mut utxo_wtxn)?;
             self.utxo.set_height(&mut utxo_wtxn, height)?;
 
             // The index first: see the module documentation.
             wtxn.commit().map_err(IndexError::Lmdb)?;
             utxo_wtxn.commit().map_err(IndexError::Lmdb)?;
+            self.writing.saved(save_start.elapsed());
 
             on_commit(height, self.indexer.utxo());
         }

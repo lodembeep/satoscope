@@ -24,6 +24,7 @@ use indicatif::{FormattedDuration, ProgressBar, ProgressDrawTarget, ProgressStyl
 use ingest::follow::{Config, Event, follow};
 use ingest::memory::{self, Memory};
 use ingest::multi_fetch::Replaced;
+use ingest::sync::WritingNow;
 
 /// Time between two progress lines, when there is no progress bar.
 const LINE_INTERVAL: Duration = Duration::from_secs(5);
@@ -144,6 +145,15 @@ struct Display {
     start: Option<(usize, Instant)>,
 
     last_line: Option<Instant>,
+
+    /// What the writer does, shown under the bar.
+    indexing: String,
+
+    /// The bar's own details, shown above what the writer does.
+    details: String,
+
+    /// When the writer was last shown as a plain line.
+    last_indexing_line: Option<Instant>,
 }
 
 impl Display {
@@ -154,6 +164,9 @@ impl Display {
             bar: None,
             start: None,
             last_line: None,
+            indexing: String::new(),
+            details: String::new(),
+            last_indexing_line: None,
         }
     }
 
@@ -198,15 +211,18 @@ impl Display {
             Event::PeerReplaced(Replaced { peer, reason }) => {
                 self.line(&format!("Peer {peer} replaced: {reason}"));
             }
+            Event::Indexing { now, target } => self.indexing(now, *target),
             Event::Committed {
                 height,
                 hits,
                 misses,
+                took,
             } => {
                 let rate = (hits * 100).checked_div(hits + misses).unwrap_or(0);
                 self.line(&format!(
-                    "Indexed up to height {}, UTXO cache hit rate {rate}% ({hits} hits, {misses} misses)",
-                    height.0
+                    "Indexed up to height {}, saved in {:.1} s, UTXO cache hit rate {rate}% ({hits} hits, {misses} misses)",
+                    height.0,
+                    took.as_secs_f64()
                 ));
             }
             Event::UpToDate { height } => {
@@ -237,7 +253,12 @@ impl Display {
 
         if self.has_bars {
             let bar = self.bar.get_or_insert_with(|| new_bar(name, target));
-            bar.set_message(details);
+            if self.indexing.is_empty() || name != "Blocks" {
+                bar.set_message(details.clone());
+            } else {
+                bar.set_message(format!("{details}\n{}", self.indexing));
+            }
+            self.details = details;
             bar.set_position(height as u64);
         } else if height == target
             || self
@@ -246,6 +267,41 @@ impl Display {
         {
             self.last_line = Some(Instant::now());
             eprintln!("{name}: {height} of {target}, {details}");
+        }
+    }
+
+    /// Shows which block the writer is on, under the bar or as a line
+    /// every few seconds.
+    fn indexing(&mut self, now: &WritingNow, target: usize) {
+        if now.height == 0 && now.txs == 0 {
+            return;
+        }
+        #[expect(clippy::cast_precision_loss, reason = "shown rounded")]
+        let percent = f64::from(now.height) * 100.0 / target.max(1) as f64;
+        let block = format!(
+            "{}/{} ({percent:.2}%)",
+            grouped(u64::from(now.height)),
+            grouped(target as u64)
+        );
+        self.indexing = if now.saving {
+            format!("Saving the blocks up to {block}...")
+        } else {
+            format!(
+                "Indexing block {block}: {}/{} txs",
+                grouped(u64::from(now.done)),
+                grouped(u64::from(now.txs))
+            )
+        };
+
+        if let Some(bar) = &self.bar {
+            bar.set_message(format!("{}\n{}", self.details, self.indexing));
+        } else if !self.has_bars
+            && self
+                .last_indexing_line
+                .is_none_or(|last| last.elapsed() >= LINE_INTERVAL)
+        {
+            self.last_indexing_line = Some(Instant::now());
+            eprintln!("{}", self.indexing);
         }
     }
 
@@ -264,6 +320,19 @@ impl Display {
             bar.finish_and_clear();
         }
     }
+}
+
+/// `n` with a comma between each group of three digits.
+fn grouped(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, digit) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    out
 }
 
 fn new_bar(name: &'static str, target: usize) -> ProgressBar {

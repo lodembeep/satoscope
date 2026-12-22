@@ -211,6 +211,19 @@ impl<'env, 'utxo> Indexer<'env, 'utxo> {
         wtxn: &mut RwTxn<'env>,
         utxo_txn: &RoTxn<'utxo>,
     ) -> Result<(), IndexerError> {
+        self.index_block_with(block, height, wtxn, utxo_txn, |_| {})
+    }
+
+    /// [`Indexer::index_block`], calling `on_tx` with the number of
+    /// transactions indexed after each one.
+    pub(crate) fn index_block_with(
+        &mut self,
+        block: &PreparedBlock,
+        height: Height,
+        wtxn: &mut RwTxn<'env>,
+        utxo_txn: &RoTxn<'utxo>,
+        mut on_tx: impl FnMut(usize),
+    ) -> Result<(), IndexerError> {
         let first_addr_id = self.interner.next_addr_id()?;
         self.blocks.append(
             wtxn,
@@ -254,6 +267,7 @@ impl<'env, 'utxo> Indexer<'env, 'utxo> {
                 &LinksKey { height, tx_index },
                 &LinksValue { inputs, outputs },
             )?;
+            on_tx(tx_index.0 as usize + 1);
         }
 
         let (undo, _) = self.undo.take().expect("set above");

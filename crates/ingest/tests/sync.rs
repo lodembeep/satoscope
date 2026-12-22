@@ -211,6 +211,32 @@ fn the_lookups_ahead_of_the_writer_change_no_row() {
 }
 
 #[test]
+fn the_writer_tells_which_block_it_is_on() {
+    let blocks = chain(10);
+    let dir = tempfile::tempdir().unwrap();
+    let (main, utxo) = open(dir.path());
+    let syncer = Syncer::open(&main, &utxo, Memory::default()).unwrap();
+    let writing = syncer.writing();
+    let stop = AtomicBool::new(false);
+
+    let mut seen = Vec::new();
+    syncer
+        .run(&mut SliceSource(blocks.iter()), 1, &stop, |height, _| {
+            let now = writing.now();
+            assert!(!now.saving, "the save is over");
+            seen.push((height.0, now.height, now.done == now.txs));
+        })
+        .unwrap();
+
+    let expected: Vec<_> = (0..10).map(|height| (height, height, true)).collect();
+    assert_eq!(seen, expected);
+    assert_eq!(
+        writing.now().txs,
+        u32::try_from(blocks[9].txdata.len()).unwrap()
+    );
+}
+
+#[test]
 fn stop_commits_the_blocks_done_so_far() {
     let blocks = chain(40);
     let dir = tempfile::tempdir().unwrap();
