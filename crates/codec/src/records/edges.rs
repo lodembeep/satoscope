@@ -221,6 +221,19 @@ impl DayEdges {
     /// Returns the link whose count does not fit in a u32. The slice is
     /// consumed, since that transaction's other links are already in it.
     pub fn add(mut self, key: &LinksKey, value: &LinksValue) -> Result<Self, (AddrId, AddrId)> {
+        // A later slice keeps no big transaction, so one whose input
+        // addresses all fall outside it adds nothing, and its links are not
+        // worked out.
+        if self.start != AddrId(0) {
+            let inputs = value.inputs.iter().map(|entry| entry.addr_id);
+            let (Some(lowest), Some(highest)) = (inputs.clone().min(), inputs.max()) else {
+                return Ok(self);
+            };
+            if highest < self.start || self.end.is_some_and(|end| lowest >= end) {
+                return Ok(self);
+            }
+        }
+
         match tx_edges(key, value, self.bound) {
             TxEdges::Pairs(pairs) => {
                 for pair in pairs {

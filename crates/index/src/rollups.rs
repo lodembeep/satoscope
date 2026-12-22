@@ -30,6 +30,9 @@ const VERSION_KEY: &[u8] = b"derived_version";
 /// `addr_flags`, `day_edges` and `big_edge_txs`. It is written with the
 /// mark, and an index whose mark has another version, or none, was made
 /// by an older program and is refused.
+///
+/// Raise it with any new table the sweep writes, or any change to what
+/// these hold, so indexes made before are refused, not half filled.
 pub const DERIVED_VERSION: u32 = 1;
 
 /// Whether the index has a rollup mark from another version of the

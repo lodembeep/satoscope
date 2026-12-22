@@ -52,7 +52,13 @@ pub struct Memory {
     pub(crate) edge_bound: usize,
 }
 
-/// The share of the memory target that one slice of a day's edges takes.
+/// The share of the memory target that one slice of a day's edges takes:
+/// a fiftieth. The address cache takes a third of what [`BUFFERS_GB`]
+/// leaves, and the rest is left to the system, so the slice sits in that
+/// part and the total stays under the target at every allowed value. Each
+/// slice also rebuilds the day's rollup counts and miner set, one entry per
+/// address active that day, which this share does not count: tens of MB on
+/// a busy day.
 const EDGE_SLICE_SHARE: u64 = 50;
 
 /// Bytes a link takes while a slice of edges is counted, in a `BTreeMap`.
