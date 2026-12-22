@@ -1,0 +1,618 @@
+# The storage engine: file formats and rules (issue #59)
+
+Status: describes the code on the local branch `engine` at commit `bef70d2`
+(crates `sorted`, `logs`, `coins` and the part of `engine` that is
+committed). Nothing here is on `m3` or `main`, and the person has not
+merged the engine. Where this document and the code differ, the code wins,
+and the document is wrong. The joining layer (`crates/engine`) is still
+changing: see section 9.
+
+The examples are worked out from the code by hand (a script that follows
+the encoders), not produced by running the engine. A test that writes these
+bytes and compares them would settle that, and does not exist yet.
+
+All numbers in files are big-endian, except where a section says
+"variable-length integer". Every checksum is CRC32C (Castagnoli, the
+function `codec::checksum::crc32c`, whose check value for `123456789` is
+`e3069283`). A sum is stored as 4 bytes, big-endian.
+
+## 1. What is in the folder
+
+The folder holds the logs, which say what is valid, and the tables:
+
+```text
+<folder>/
+  list                  what is valid. Replaced by a rename: the one commit point
+  list.tmp              the next list, only while it is being written
+  lock                  held by the one writer
+  blocks.log            68 bytes per block, at height * 68
+  links.log             one frame per block, back to back
+  days.log              frames of the finished days, back to back
+  addrs/<n>.log         script hashes, 32 bytes per address, in segments
+  coins/<n>.log         one frame per block of coins created and spent, in segments
+  tables/history/       sorted files of `threads` (kind History)
+  tables/addresses/     sorted files of `addr_dict` (kind Fixed<32,4>)
+  tables/coins/         sorted files of the unspent coins (Fixed<36,12>)
+  tables/balances/      sorted files of the balances (Fixed<4,8>)
+```
+
+`tables/coins/` and `tables/balances/` belong to the `coins` crate. They are
+wired into the engine in the working tree of the branch and not committed
+yet (section 9), so only `history` and `addresses` are in the committed
+engine.
+
+Names of segment files: `addrs/` and `coins/` hold files named
+`<offset / unit>` as 20 decimal digits plus `.log`. The unit is 32 for
+`addrs` (the name is the `addr_id` of the first address in the file) and 1
+for `coins` (the name is the byte offset of its start). A new segment starts
+once the last one has reached 256 MiB (`SEGMENT_BYTES`). A write goes whole
+into one file, so a segment can be a little larger.
+`addrs/00000000000000000000.log` is the first. The offsets in the logs are
+those of the whole log, not of the file.
+
+Names of sorted files: `<file number as 16 hex digits>.sorted`, and the same
+with `.tmp` while it is being written. The numbers only grow and are never
+reused, also not those of files that were deleted.
+
+Each table is a folder of its own, with one `sorted::Store` writing it.
+
+## 2. The logs
+
+### 2.1 The list
+
+The list is the one file whose replacement commits a save or a reorg. It is
+written beside the old one as `list.tmp`, synced, renamed over `list`, and
+the folder is synced.
+
+```text
+offset  bytes  what
+0       8      magic "SATOLIST"
+8       4      format, 1
+12      8      cuts: how many times the logs were cut by a reorg
+20      4      blocks: the number of blocks
+24      8      links_len: bytes of links.log
+32      8      coins_start: where the coin log starts (before it is deleted)
+40      8      coins_len: bytes of the coin log, deleted ones included
+48      4      addrs_start: the first addr_id the address log still holds
+52      4      addresses: the number of addresses, which is the next addr_id
+56      8      days_len: bytes of days.log
+64      4      number of sections
+68      ...    the sections
+end-4   4      CRC32C of everything before it
+```
+
+A section, one per part of the engine:
+
+```text
+1   part number (history is 1 and addresses is 2)
+4   replay_from: the first block the part has not stored in its files
+1   0 if keep_id is none, 1 if it has one
+4   keep_id (0 when none): the first addr_id the part has not stored itself
+4   length of the part's own bytes
+..  the part's own bytes (for a sorted table: its section, see 3.2)
+```
+
+The first 20 bytes (magic, format and the cut counter) are what a reader
+looks at after each read to see whether the logs were cut.
+
+Example: logs of 8 blocks, cut once, with one section for the history table
+(its bytes are the example of 3.2):
+
+```text
+0000  53 41 54 4f 4c 49 53 54  00 00 00 01  00 00 00 00 00 00 00 01
+0014  00 00 00 08                                   8 blocks
+0018  00 00 00 00 00 00 00 3e                       links_len 62
+0020  00 00 00 00 00 00 00 00                       coins_start 0
+0028  00 00 00 00 00 00 00 3c                       coins_len 60
+0030  00 00 00 00  00 00 00 01                      addrs_start 0, 1 address
+0038  00 00 00 00 00 00 00 3c                       days_len 60
+0040  00 00 00 01                                   1 section
+0044  01  00 00 00 03  00  00 00 00 00  00 00 00 35   part 1, replay_from 3, no keep_id, 53 bytes
+0052  (the 53 bytes)
+0087  9e 10 c9 5b                                   checksum
+```
+
+The list of empty logs, made by `Logs::create`, is 72 bytes: the magic, format
+1, and zeros up to the section count, then the checksum `f2 88 2e 8c`.
+
+### 2.2 blocks.log
+
+One record of 68 bytes per block, at offset `height * 68`.
+
+```text
+0   32  block hash, raw
+32  4   header time (unix seconds)
+36  4   bits
+40  4   first_addr_id: the next addr_id when the block starts
+44  8   links_offset: where the block's frame starts in links.log
+52  8   coins_offset: where the block's frame starts in the coin log
+60  4   addr_checksum: CRC32C of height (4 bytes) then the hashes of the
+        addresses first seen in the block
+64  4   CRC32C of height (4 bytes) then bytes 0 to 63
+```
+
+The end of a block's frame is the start of the next block's, or the end of
+the log from the list for the last block. The checksum is seeded with the
+height, so a record read from the wrong place does not pass.
+
+Example, block 7 (hash all `11`, time 1,700,000,000, bits `1d00ffff`, first
+address 5, links at 1200, coins at 3000, address checksum `aabbccdd`):
+
+```text
+11 x32  | 65 53 f1 00 | 1d 00 ff ff | 00 00 00 05 | 00 00 00 00 00 00 04 b0
+        | 00 00 00 00 00 00 0b b8 | aa bb cc dd | d0 1b d0 75
+```
+
+### 2.3 links.log
+
+One frame per block, with one row per transaction (`LinksValue`: the
+addresses on each side with their amounts, no `OP_RETURN` outputs). The rows
+are in chunks of 64, so a read of one transaction reads one chunk.
+
+```text
+frame   = header, chunk, chunk, ...
+header  = rows u32, then for each chunk the offset where it ends (u32, from
+          the start of the frame), then CRC32C of height and all of that
+chunk  = rows, then CRC32C of height, chunk index (u32) and the rows
+row    = length (variable-length integer), then the LinksValue bytes
+```
+
+A `LinksValue` is: number of inputs `u32`, then each input entry, then each
+output entry, where an entry is `addr_id u32` and `amount u64` (12 bytes).
+The number of outputs is what is left. The header is `4 + 4 * chunks + 4`
+bytes. The variable-length integer here is 7 bits a byte, low bits first,
+the high bit set on every byte but the last, and at most 5 bytes.
+
+Example, block 7 with two transactions, a coinbase that pays address 1 with
+50 and a transaction that spends 20 of address 1 and pays address 2 with 15:
+
+```text
+00 00 00 02                     2 rows
+00 00 00 3e                     the only chunk ends at 62
+00 b9 52 89                     header checksum
+10  00 00 00 00  00 00 00 01 00 00 00 00 00 00 00 32          row 0, 16 bytes
+1c  00 00 00 01  00 00 00 01 00 00 00 00 00 00 00 14
+                 00 00 00 02 00 00 00 00 00 00 00 0f          row 1, 28 bytes
+f8 37 6f ed                     chunk checksum
+```
+
+### 2.4 The coin log (coins/)
+
+One frame per block: the coins the block created and the coins it spent, so
+that a reorg can undo it and a part can replay the coins it has not saved.
+
+```text
+created u32, spent u32, then each created coin, then each spent coin, then
+CRC32C of height and all of that
+coin = key 36 bytes (txid 32, vout u32) and value 12 bytes (addr_id u32, amount u64)
+```
+
+Example, block 7 creates one coin (txid all `aa`, vout 0) of 50 for address 1
+and spends none: 60 bytes, `00 00 00 01 | 00 00 00 00 | aa x32 | 00 00 00 00 |
+00 00 00 01 | 00 00 00 00 00 00 00 32 | e4 a6 a6 90`.
+
+The start of the log moves up as the parts no longer need old frames (see
+section 7). A frame before `coins_start` is gone, and reading it gives
+`NotKept`.
+
+### 2.5 The address log (addrs/)
+
+The script hash (32 bytes) of each address, at `addr_id * 32`, so the hash
+of address `n` is at offset `32 n`. The addresses first seen in a block are
+a run of hashes, in id order, starting at the block's `first_addr_id`. They
+are under the `addr_checksum` of the block's record. The start of the log
+moves up like that of the coin log, and an id below `addrs_start` has no
+hash any more (`NotKept`).
+
+### 2.6 days.log
+
+One day is a run of frames, back to back: today a frame of counts and a
+frame of miners.
+
+```text
+header  day u32, last_height u32, kind u8, last u8, body length u32, CRC32C of those 14 bytes
+body    the rows, then CRC32C of day (4 bytes), kind (1 byte) and the rows
+```
+
+`kind` 1 is the counts: 12 bytes a row, `addr_id u32`, `as_input u32`,
+`as_output u32`. `kind` 2 is the miners: 4 bytes each, an `addr_id`. `last`
+is 1 on the frame that ends the day: today the miners frame. The rows and
+the miners are sorted by `addr_id`, each once. The `last_height` is the last
+block of the day. More kinds can be added after these (the links between
+addresses of #25 are meant to be one), and a program that does not know a
+kind refuses the frame as damaged.
+
+Example, day 20000, last block 700, address 1 an output once and a miner:
+
+```text
+00 00 4e 20 | 00 00 02 bc | 01 | 00 | 00 00 00 0c | 0f 03 13 54
+00 00 00 01  00 00 00 00  00 00 00 01 | b9 45 d9 a8
+00 00 4e 20 | 00 00 02 bc | 02 | 01 | 00 00 00 04 | 89 77 ef ed
+00 00 00 01 | fd 24 44 1d
+```
+
+A day is only written once it is out of reach of a reorg: its last block
+plus 101 must be below the number of blocks. The day and the last block
+must be higher than those of the day before. The writer finds the days by
+reading the whole log when it opens, and the last one whole.
+
+## 3. The sorted files
+
+A table is rows of a key and a value, written in sorted files that never
+change. There are two kinds of table: `History` (`threads`) and
+`Fixed<K, V>` (`addr_dict` is `Fixed<32, 4>`, the coins `Fixed<36, 12>`,
+the balances `Fixed<4, 8>`).
+
+### 3.1 A file
+
+```text
+header   16: "SATOSORT", version u32 (1), table kind u32
+blocks   each: the rows, then CRC32C of the rows
+filter   only in tables with one: its bytes, then CRC32C of them
+index    per block: its first key and its offset (u64); then the file's last key
+footer   rows u64, filter offset u64, index offset u64, checksum u32, "SATOSORT"
+```
+
+The checksum in the footer is the CRC32C of the header, the index and the
+three numbers before it, so every byte of a file is under a checksum or is a
+magic number. A file with no filter has the filter offset equal to the index
+offset. The table kind is 1 for `History`, and `K << 16 | V` for `Fixed`
+(`0x00200004` for `addr_dict`, `0x0024000C` for coins, `0x00040008` for
+balances). A block ends once it holds 16 KiB (`block_bytes`), and a file
+once it would pass 256 MiB (`file_bytes`, with 512 bytes kept for what
+follows the last block). A key is `KEY_LEN` bytes in the index: 12 for
+`History`, `K` for `Fixed`.
+
+A file is written under the name with `.tmp`, synced, and renamed once its
+final name is known to be free. It is never changed after that.
+
+Example: a `History` file with three rows, (address 1, height 5, tx 0,
+balance 100), (1, 9, 2, 40), (4, 7, 0, 7). 101 bytes:
+
+```text
+0000  53 41 54 4f 53 4f 52 54 00 00 00 01 00 00 00 01
+0010  01 02 05 00 64 04 02 28 03 01 07 00 07 eb bb e3
+0020  67 00 00 00 01 00 00 00 05 00 00 00 00 00 00 00
+0030  00 00 00 00 10 00 00 00 04 00 00 00 07 00 00 00
+0040  00 00 00 00 00 00 00 00 03 00 00 00 00 00 00 00
+0050  21 00 00 00 00 00 00 00 21 2c 6f 7a c2 53 41 54
+0060  4f 53 4f 52 54
+```
+
+Read as:
+
+```text
+0..15    header: "SATOSORT", version 1, kind 1 (History)
+16..28   the block, 13 bytes
+29..32   its checksum eb bb e3 67
+33..44   index: first key (address 1, height 5, tx 0)
+45..52   index: its offset, 16
+53..64   the file's last key (address 4, height 7, tx 0)
+65..72   footer: 3 rows
+73..80   footer: filter offset, 33 (no filter, so the same as the index offset)
+81..88   footer: index offset, 33
+89..92   footer checksum 2c 6f 7a c2
+93..100  "SATOSORT"
+```
+
+The block of a `History` file is described in 3.4.
+
+### 3.2 The section of a table
+
+What the list keeps for a table (the part's own bytes): which files are
+valid.
+
+```text
+version u8 (1), shift u32, next file number u64, slices u32
+per slice:  slice number u32, runs u32
+per run:    level u32, files u32
+per file:   number u64, bytes u64, checksum u32 (the footer's)
+```
+
+The runs of a slice are oldest first. A table is opened from its section,
+and a file that is in the folder and not in the section is not part of the
+table. A file's length and footer checksum are checked against the section
+when it is opened.
+
+Example, the section of a table with the file above as its only file (53
+bytes, `shift` 25, file number 0):
+
+```text
+01 | 00 00 00 19 | 00 00 00 00 00 00 00 01 | 00 00 00 01
+| 00 00 00 00 | 00 00 00 01 | 00 00 00 00 | 00 00 00 01
+| 00 00 00 00 00 00 00 00 | 00 00 00 00 00 00 00 65 | 2c 6f 7a c2
+```
+
+### 3.3 Slices, runs and merges
+
+The key space is cut into fixed slices: a key's slice is its first four
+bytes (big-endian) shifted right by `shift`. For keys that start with an
+`addr_id` (`History`, balances) the shift is 25, so a slice is 2^25 ids. For
+keys that start with a hash (`addr_dict`, coins) it is 28, so there are 16
+slices, by the first four bits.
+
+A flush makes, in each slice it has rows for, a run: one or more files with
+key ranges that do not overlap, at level 0. A read of a key looks at the
+runs of its slice, newest first, and the first row it finds is the one that
+counts. `FAN_IN` (4) adjacent runs of one level, the oldest first, merge
+into one run of the next level, in one merge. Levels never grow from older
+to newer runs.
+
+The value of a `Fixed` table that is all `0xFF` bytes is the delete marker:
+a deleted key is a row of that value, and it hides older rows of the key. So
+a value of all `0xFF` cannot be stored (the error is `Marker`). A merge keeps
+deletes if an older run is below the runs it merges, and drops them if
+not. `History` rows are never deleted.
+
+### 3.4 The blocks of the two kinds
+
+`Fixed<K, V>`: rows of `K + V` bytes, key then value, back to back.
+
+`History`: the rows of an address are one group. A block is groups, and a
+group is:
+
+```text
+step in addr_id from the group before (0 for the first group of the block),
+number of rows, then per row: step in height from the row before (from 0 for
+the first), tx_index, balance
+```
+
+all as variable-length integers (the same kind as in 2.3, here up to 10
+bytes). An address whose rows pass the end of a block starts a new group in
+the next block. In the example in 3.1 the block is
+`01 02 | 05 00 64 | 04 02 28 | 03 01 | 07 00 07`: address step 1 and 2 rows,
+the rows (height 5, tx 0, balance 100) and (height 9, tx 2, balance 40),
+address step 3 (so address 4) and 1 row, (height 7, tx 0, balance 7). The
+rows of the table are sorted by (`addr_id`, height, `tx_index`), each as
+`u32` big-endian in the index.
+
+### 3.5 The filter
+
+A Bloom filter over the keys of one file, in tables made with `hashes()`
+(`addr_dict` and the coins): a key it says is not there is never in the
+file. 14 bits per key and 8 probes. The filter is cut in blocks of 64 bytes
+and all the bits of a key are in one block. Its length is the number of keys
+times 14 bits, rounded up to whole blocks of 64 bytes, at least one block.
+The hash of a key is built from the key's bytes by the function `hash` in
+`crates/sorted/src/filter.rs`, 8 bytes at a time, and files depend on it, so
+it never changes. A filter is loaded into memory or dropped according to
+the table's share of RAM, and a file with no filter loaded is read as if the
+key may be there.
+
+## 4. The coins and the balances
+
+The `coins` crate holds two sorted tables over the blocks that no reorg can
+remove: the coins (`Fixed<36, 12>`: txid and output number to address and
+amount) and the balances (`Fixed<4, 8>`: `addr_id` to balance). A spent coin
+is a delete of its key. A balance of zero is a delete too, so that an older
+balance cannot come back. The balance of an address is always the sum of its
+unspent coins, and `CoinStore` can check that. Only blocks out of reach of a
+reorg are applied, so nothing is ever undone in these files.
+
+The two tables are saved together and their sections are kept together, as
+one run of bytes: the length of the coins section as `u32`, the coins
+section, then the balances section. The part's `replay_from` is the first
+block they do not hold. If one table was written and the other not, there is
+no section to commit: the save is repeated, which is safe, since the newest
+row of a key wins.
+
+`CoinStore::open` deletes files a crash left, so only the writer may call
+it. A reader opens each table with `sorted::Snapshot::open` and the section.
+
+## 5. A save, a reorg and opening, step by step
+
+### 5.1 A save (`Engine::save`)
+
+1. **The tables write what is out of reach.** All blocks except the newest
+   101 (`UNDO_BLOCKS + 1`) go to the files: the rows of `History` below
+   height `blocks - 101`, and the addresses whose id is below that of the
+   first address of that block. Each new file is written, synced and renamed,
+   then the folder is synced, and merges that are due are made the same way.
+   The replaced files stay until step 5. *A crash here:* the list is the old
+   one, it names none of the new files, and the state is the last save. The
+   new files are deleted when the folder is opened again.
+2. **`start_commit`.** It freezes how far each log goes. Nothing is
+   written. Blocks can go on being appended, and the next save takes them.
+3. **`Commit::run`: the logs are made durable.** The sections are checked
+   (section 7). `links.log`, `days.log` and `blocks.log` are synced, then the
+   segments of `addrs/` and `coins/` that were written, and their folder if a
+   file was created or deleted. *A crash here:* the list is the old one, and
+   the logs are longer than it says. They are cut back to the list when
+   opened.
+4. **The list is renamed.** `list.tmp` is written and synced, renamed over
+   `list`, and the folder synced. **This is the commit point**: before the
+   rename the state is the last save, after it the state is this save.
+5. **`finish_commit`.** Snapshots taken from now on see the save. The
+   segment files of `addrs/` and `coins/` that end before the new
+   `addrs_start` and `coins_start` are deleted. *A crash before:* the old
+   segments stay, and are deleted when opened.
+6. **The tables delete what was replaced:** the sorted files that the
+   committed section no longer names. *A crash before:* they are deleted when
+   opened.
+
+Nothing in a save blocks appending, and nothing waits for a reader.
+
+### 5.2 A reorg (`Logs::cut_to`)
+
+1. It refuses while a save is under way (`Committing`), if the new last block
+   is above the tip (`NoBlock`), more than 100 blocks below it (`TooDeep`), or
+   at or below the last block that a written day counts (`BelowDays`).
+2. Each part's section must fit the logs as they will be after the cut: it
+   replays from at most the new number of blocks and holds ids up to at
+   most the new number of addresses, or it is refused (`PartRefusesCut`), and
+   so is a section that asks for coins or addresses that are deleted.
+3. Everything appended is synced.
+4. **The list is renamed**, with the cut counter one higher and the marks of
+   the cut. **This is the commit point.** Readers see the new count before a
+   byte of a log changes.
+5. The logs are cut: `blocks.log`, `links.log` and `days.log` are shortened,
+   and the segments of `addrs/` and `coins/` that start at or after the new
+   end are deleted and the last one is shortened. These changes are not
+   synced here: the next save syncs them. *A crash anywhere after the rename:* the list is the new one
+   and the logs are longer, and opening cuts them again. A test covers it.
+6. Files of the address and coin logs that are no longer needed are deleted.
+
+A reorg removes blocks after the new last block, and what is appended next
+takes the same offsets in the logs, which is why a reader needs the counter.
+If a step after the rename fails, the writer stays refused (`Committing`)
+and the folder is opened again, as after a failed save.
+
+The sorted files are not touched by a reorg. They hold blocks up to 101
+below the tip of the save that wrote them, and a reorg goes back at most 100
+blocks from the tip, so no row in them can belong to a removed block. The
+engine does not call `cut_to` yet.
+
+### 5.3 Opening the folder (the writer)
+
+1. The lock is taken. A second writer is refused at once (`InUse`).
+2. The list is read and checked, and the length of every log: a log shorter
+   than the list says is `TooShort`, and nothing is changed. A log with no
+   list is `NoList`. The last block's `links` row, its coin frame and its
+   addresses, the last day, and that no section asks for deleted data, are
+   read and checked.
+3. The logs are cut back to the list. The segment files that end before the
+   starts are deleted. `list.tmp` is deleted.
+4. Each table is opened from the section in the list, and the sorted files
+   that no section names are deleted (`Store::sweep`, called by the engine).
+5. The rows of the blocks the tables have not stored, from the smallest
+   `replay_from`, are made again from the logs, into memory.
+
+## 6. A reader in another program
+
+A reader takes no lock, creates, cuts and deletes nothing, and never makes
+the writer wait. It sees what was last committed.
+
+1. **Open the logs read-only** with `logs::Snapshot::open(dir)`. It reads the
+   list and opens the files, and starts again if the writer changed the list
+   meanwhile, up to 16 times, then gives `ListChanged`: try again. A file that
+   is missing or short while the list still says it is there is an error, and
+   if the list changed meanwhile, it is the new list that counts.
+2. **Open each table from its section** in `snapshot.sections()` with
+   `sorted::Snapshot::open(table_dir, section_bytes, options)`, with the
+   table's own `shift` and `filter` in the options (`Options::ids()` or
+   `hashes()`) and `ram_bytes` for what it may keep in memory. A reader must
+   never call `Store::open` or `CoinStore::open`.
+3. **`Reorged`.** Every read from the files of the logs looks at the cut
+   counter in the list after reading, and gives `Reorged` and throws the bytes
+   away if a reorg cut the logs since the snapshot was taken. The answers that
+   come from memory (`blocks()`, `addresses()`, `sections()`, `rollup_mark()`,
+   `is_miner()`) never say so: call `Snapshot::check()` last for an answer put
+   together from several reads. After `Reorged`, take a new snapshot, and the
+   sorted tables with it, since their sections are those of the new list.
+4. **`Gone`.** Opening a table, or reading its files, gives `Gone` if a file the
+   section names is not there: the writer committed a newer section and
+   deleted the file. Read the list again, take the new section and open
+   again. If the section is still the one in the list, the table lost a file.
+5. **`StaleView`.** A reader's view of files that were replaced is kept only
+   while all such views fit the cap the writer set (`set_views_bytes`). Past
+   it, a read of a replaced file gives `StaleView`: take a new snapshot.
+6. **Cost to the writer's disk.** A snapshot holds its files open. A file the
+   writer deleted keeps its disk space until every snapshot that opened it is
+   dropped. Do not keep one longer than an answer takes.
+7. **`Damaged` and `TooShort`** are damage, not data: every read is checked
+   against a checksum, and the checksums are seeded with the height or the
+   day, so bytes read from the wrong place do not pass either.
+
+What a reader sees of the newest blocks: the logs hold every committed
+block, and the tables hold the blocks up to `replay_from`, which is 101
+below the tip of the last save. The newer blocks' history, addresses and
+coins are in the writer's memory only. A reader who needs them has to make
+them again from the logs, as the writer does when it opens. How a reader in
+another program is served is not designed yet (section 9).
+
+## 7. The rules that keep data right
+
+1. **Depth.** `UNDO_BLOCKS` is 100: a reorg removes at most 100 blocks, so
+   the new last block is at most 100 below the tip. The logs always keep the
+   coin frames and the addresses of the newest 100 blocks, since a reorg needs
+   them. The tables get only blocks that are at least 101 below the tip, so
+   they never hold a row of a block that a reorg can remove. A day is
+   written only when its last block plus 101 is below the number of blocks.
+2. **The last address id is `u32::MAX - 1`.** The number of addresses may
+   reach `u32::MAX`, and not more (`Full`). `u32::MAX` is never an id, because
+   the tables mark a deleted row with all `0xFF`, and an `addr_dict` value of
+   `ff ff ff ff` cannot be stored. The engine refuses a block that would pass
+   it (`AddrIdsFull`).
+3. **`replay_from`.** Each part says in its section the first block whose rows
+   are not in its files. The coin log keeps every block from the smallest
+   `replay_from` of all the parts, or from the newest 100 blocks, whichever
+   starts earlier. Segments are deleted whole, only those that end before
+   that point, so a little more than needed stays.
+4. **`keep_id`.** A part that does not hold all the hashes of the addresses in
+   its files says the first id it has not stored. The address log keeps the
+   ids from the smallest `keep_id` of all the parts, or from the first address
+   of the newest 100 blocks, whichever is earlier, in whole segments. A part
+   with no need of the address log gives none.
+5. **Every part's section in every save.** `Commit::run` and `cut_to` replace
+   the whole list of sections with the ones given, and take the smallest
+   `replay_from` and `keep_id` of those given. A part left out would lose its
+   section from the list and would no longer hold back the deletion of the
+   coin and address logs, and nothing checks that all parts are there. So
+   every save and every reorg must give a section for every part, also for a
+   part whose files did not change. Two sections for one part are refused.
+   This follows from the code of `next_list`, and no review said it in these
+   words.
+6. **What a section may ask.** It may replay from at most the number of blocks
+   (after a cut: of the cut), hold ids up to at most the number of
+   addresses, and ask only for coins and addresses that are not deleted
+   (`Section`, `PartRefusesCut`).
+7. **The newest row of a key wins,** also across merges, and a delete hides
+   older rows. A flush needs strictly increasing keys (`Unsorted`). Where a key
+   is stored twice in one table of `History`, `last()` gives the newer row.
+8. **Nothing is deleted before it is not needed.** The tables delete replaced
+   files only after the list that no longer names them is renamed
+   (`Store::committed`). The logs delete only segments the committed list
+   no longer needs. A file is never overwritten: a file number is never reused,
+   and a rename onto a name that exists is an error.
+9. **One writer.** The lock is held by the writer, also while a save runs on
+   another thread. After a write that failed, the writer takes no more writes
+   and answers no reads: open the folder again, and it is as last saved.
+10. **Versions.** The sorted file is version 1, the section version 1, the
+    list format 1. A program that finds another refuses it. There is no
+    migration, and no policy for one yet.
+
+## 8. Limits and numbers
+
+| What | Number |
+|---|---|
+| Block record | 68 bytes |
+| Rows of `links` under one checksum | 64 |
+| Log segment | 256 MiB, then a new file |
+| Sorted block | 16 KiB |
+| Sorted file | at most 256 MiB |
+| Runs of one level that merge (`FAN_IN`) | 4 |
+| Filter | 14 bits a key, 8 probes, blocks of 64 bytes |
+| Deepest reorg (`UNDO_BLOCKS`) | 100 |
+| Newest blocks kept out of the files | 101 |
+| Tries of a reader that opens while the list changes | 16 |
+
+## 9. Still changing: the joining layer (`crates/engine`)
+
+Short, because it moves:
+
+- The committed engine opens the folder, appends blocks, saves, and answers
+  `addr_id`, `balance`, `history`, `block` and `links`, over the logs and the
+  history and address tables. The rows of the newest blocks are in memory
+  and are made again from the logs when it opens. It has parts 1 (history)
+  and 2 (addresses).
+- In the working tree of the branch and not committed: the coins as part 3, a
+  save and a merge on threads of their own, a check of the open file limit,
+  and the use of the RAM split (`ram.rs`).
+- Not built: writing the days (`Logs::append_day` has no caller), reorgs
+  (`Logs::cut_to` has no caller, and the memory layers would have to drop the
+  blocks above the cut), the readers' side, and the second writer's refusal
+  seen from the engine's API.
+- Open design points, from the issue: how a reader in another program gets the
+  newest 101 blocks, what its cap on old views is, the version policy, and
+  `Shares.readers`, which no table gets yet (from the review of the RAM
+  split, as the coordinator passed it on).
+
+## 10. Where the code and its comments disagree
+
+- The comment at the top of `crates/logs/src/lib.rs` says `days.log` holds
+  "one frame per finished day". The code writes two frames for a day (counts
+  and miners) and the frame comment says a day is "one or more frames".
+  This document follows the code.
+- No other difference was found in the committed code. The reviews of these
+  parts reached me only as the coordinator's summaries, not in full, so this
+  list only covers what the code and its own comments say.
