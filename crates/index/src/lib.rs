@@ -91,9 +91,9 @@ const MAP_SIZE: usize = 2 * 1024 * 1024 * 1024 * 1024; // 2 TiB
 
 /// Number of named databases the environment holds: the metadata database,
 /// one database per record type, the undo records, the day rollups, the
-/// address flags, the day edges, the big transactions and the two cluster
-/// tables.
-const MAX_DBS: u32 = 12;
+/// address flags, the day edges, the big transactions and the three
+/// cluster tables.
+const MAX_DBS: u32 = 13;
 
 /// Opens an LMDB environment and validates its layout version.
 ///
