@@ -57,7 +57,8 @@ document in the same change.
   tags (#26, a flags byte per address) are built there as well, and
   reviewed. So are the links between addresses per day (#25, `day_edges`
   and `big_edge_txs`). The clusters (#27, addresses spent together) are
-  built there too, and in review.
+  built there too, and reviewed, with the CoinJoin rule that keeps likely
+  CoinJoins out of the groups (#28).
 - Parsing is parallel (#14) and the tip is followed (#16). The first 10,000
   mainnet blocks were indexed and checked against the real chain. Next is the
   sync to height 100,000 (#17). Decided on 2026-12-22: 100,000 blocks are
@@ -187,19 +188,26 @@ document in the same change.
     (`crates/ingest/src/sync.rs`), and `follow` makes the same check first
     of all (`crates/ingest/src/follow.rs`).
 
-  From #27 (clusters), waiting for the person's yes: the code is built on
-  `m3` and in review, but the person has not confirmed these mechanics
-  yet, so they are not approved. Do not treat them as settled until they
+  From #27 (clusters) and #28 (the CoinJoin rule), waiting for the person's
+  yes: the code is built on `m3` and reviewed, but the person has not
+  confirmed these mechanics yet, so they are not approved. Do not treat them as settled until they
   are:
   - `addr_clusters` and `cluster_members`, with a generation byte in their
     keys, and the `clusters` state in `metadata` (generation, through
     height, filter version) (`crates/index/src/clusters.rs`,
     `crates/codec/src/records/clusters.rs`),
   - the grouping run once at the end of an `index_chain` run that reached
-    its last height, with the line `Clusters: grouped up to block <h>` and a
-    memory check of 13 bytes per address against the entered RAM limit
-    (`crates/ingest/src/clusters.rs`, `crates/ingest/src/memory.rs`,
-    `crates/ingest/examples/index_chain.rs`).
+    its last height, with the line `Clusters: grouped up to block <h>, <n>
+    likely CoinJoins left out` (or `Clusters: already grouped up to block
+    <h>` when nothing changed) and a memory check of 13 bytes per address
+    against the entered RAM limit (`crates/ingest/src/clusters.rs`,
+    `crates/ingest/src/memory.rs`, `crates/ingest/examples/index_chain.rs`),
+  - the likely CoinJoin rule, `MIN_EQUAL_OUTPUTS` = 5 and `FILTER_VERSION` =
+    1: a transaction with at least 5 distinct input addresses and at least 5
+    outputs of the same amount joins no addresses into a group, and is still
+    indexed and counted like any other (`crates/ingest/src/coinjoin.rs`,
+    `crates/ingest/src/clusters.rs`). The number 5 is the guide's default and
+    the person has not decided it (#22).
 
   From the restart speed-up, approved on 2026-12-22:
   - asking peers only for the headers after the last indexed block when

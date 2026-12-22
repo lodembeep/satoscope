@@ -487,9 +487,9 @@ own overhead (an estimate, not a measurement).
   The next derived table that the sweep writes must raise `DERIVED_VERSION`.
   The layout version of the main tables stays 4.
 
-## addr_clusters and cluster_members (issue #27)
+## addr_clusters and cluster_members (issues #27 and #28)
 
-Status: built on branch `m3`, in review. No amounts are stored. The layout
+Status: built on branch `m3` and reviewed. No amounts are stored. The layout
 version stays 4.
 
 Groups of addresses that were spent together: the input addresses of one
@@ -511,13 +511,25 @@ main environment (`MAX_DBS` is 12), and one key in `metadata`.
 - **What joins addresses.** Every input address of a transaction is joined
   to the others of that transaction, except in the transaction at
   `tx_index` 0: a coinbase has no input of its own, and the input that a
-  repeated coinbase lists is the coin it made unspendable, not a spend. No
-  other transaction is kept from joining its inputs yet. The CoinJoin
-  filter is #28.
+  repeated coinbase lists is the coin it made unspendable, not a spend. A
+  likely CoinJoin joins nothing either, since its inputs belong to
+  strangers (#28, the rule of #22): a transaction with at least
+  `MIN_EQUAL_OUTPUTS` (5) distinct input addresses and at least that many
+  outputs of the same amount, whatever the amount
+  (`crates/ingest/src/coinjoin.rs`). It is still indexed and counted like
+  any other transaction: `links`, `threads`, the daily counts and the day
+  edges are unchanged. The number 5 is the guide's default, and the person
+  has not decided #22, so it is not approved.
+  The rule has one known limit: `links` keeps one amount per address and
+  side, so several equal outputs to one address read as one output, and
+  count once. No CoinJoin tool pays one address twice, and where it happens
+  the transaction is missed and not skipped wrongly.
 - **The state.** The key `clusters` in `metadata` holds 9 bytes: the
   current generation (u8), `through` (u32 BE), the last block whose
-  transactions are grouped, and the filter version (u32 BE), 0 for no
-  filter. There is no state until a grouping has finished, and then
+  transactions are grouped, and the filter version (u32 BE): 0 was no
+  filter, 1 is the likely CoinJoin rule with five equal outputs
+  (`FILTER_VERSION`, raised with any change to the rule or its constant).
+  There is no state until a grouping has finished, and then
   `ClustersDb::cluster_of` returns nothing: the cluster of an address is not
   known, as against known to be its own.
 - **Generations.** A grouping writes its rows under a generation byte, 0 for
@@ -528,12 +540,15 @@ main environment (`MAX_DBS` is 12), and one key in `metadata`.
   the state (the last write, which makes the new grouping current), then
   delete the old generation, in commits of at most 1,000,000 rows. A crash
   leaves either the old grouping current or the new one, and rows of the
-  other generation that the next grouping deletes first.
+  other generation that the next grouping deletes first. The rows of two
+  groupings of the same chain are the same but for the generation byte, so a
+  check that two builds agree (#30) compares them without that byte.
 - **Height.** A grouping covers the blocks up to the tip of the index less
   `UNDO_BLOCKS` (100) less one, so no rollback reaches it. If the tip is
   lower than that, there is no block to group. A grouping that already
   covers that height, made with the current filter version, is left as it
-  is.
+  is, and only the rows of the other generation that a stopped grouping left
+  are deleted. A grouping made with another filter version is made again.
 - **Memory.** Grouping needs 13 bytes for each address up to that height
   (the parent of each address in the union-find, the pairs to sort and a bit
   for each group's root, rounded up). It is checked against the entered
@@ -587,7 +602,7 @@ main environment (`MAX_DBS` is 12), and one key in `metadata`.
   big_edge_txs".
 - 2026-12-22: `addr_clusters` and `cluster_members` (#27), the groups of
   addresses spent together, and the `clusters` state in `metadata`. Built on
-  branch `m3`, in review. It adds two databases and a key, and no change to
+  branch `m3` and reviewed. It adds two databases and a key, and no change to
   the other tables, so the layout version stays 4. See "addr_clusters and
   cluster_members".
 

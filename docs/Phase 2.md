@@ -225,22 +225,23 @@ were spent together into `addr_clusters` and `cluster_members`
 (`crates/ingest/src/clusters.rs`, `crates/index/src/clusters.rs`,
 `crates/codec/src/records/clusters.rs`). The layout and the rules are in
 `docs/database-schema.md`, section "addr_clusters and cluster_members". It
-is built on `m3` and in review. It is a batch job, not part of the sync:
+is built on `m3` and reviewed. It is a batch job, not part of the sync:
 
 - **When it runs.** `index_chain` runs it once, at the end of a run that
   reached its last height (the sixth argument), after the sync has freed its
   caches (`crates/ingest/examples/index_chain.rs`). A run stopped before
   that height, such as with Ctrl+C, does not run it and keeps the clusters it
   had. `follow` with no last height never runs it.
-- **What it prints.** `Clusters: grouped up to block <h>`, also when the
-  grouping was already current, or `Clusters: the chain is too short to
-  group` when no block is 101 below the tip. An error ends the run with the
+- **What it prints.** `Clusters: grouped up to block <h>, <n> likely
+  CoinJoins left out` after a new grouping, `Clusters: already grouped up to
+  block <h>` when the grouping was already current, or `Clusters: the chain is
+  too short to group` when no block is 101 below the tip. An error ends the run with the
   message `grouping the clusters` and leaves the old clusters as they were.
 - **How far it goes.** Up to the tip of the index less 101 (`UNDO_BLOCKS`
   and one), so no rollback reaches it. It reads `links` in read transactions
   of 1,000 blocks, so no read holds pages for long, joins the input
-  addresses of each transaction except the one at `tx_index` 0 in a
-  union-find rooted at the smallest id, and writes the rows in commits of at
+  addresses of each transaction except the one at `tx_index` 0 and the likely
+  CoinJoins in a union-find rooted at the smallest id, and writes the rows in commits of at
   most a million. The old generation is deleted only after the new one is
   current.
 - **Memory.** It needs 13 bytes for each address up to that height
@@ -254,10 +255,18 @@ is built on `m3` and in review. It is a batch job, not part of the sync:
   million addresses would need 1.3 GB.
 - **While it runs.** It does not react to Ctrl+C and prints nothing until
   it is done. At 100,000 blocks that hardly matters.
-- **No filter yet.** No transaction is kept from joining its inputs: the
-  CoinJoin filter is #28. The state records the filter version, 0 for none
-  (`FILTER_VERSION`), so a grouping made before the filter exists is made
-  again once it does.
+- **The CoinJoin rule (#28).** A transaction joins no addresses if it is a
+  likely CoinJoin: at least `MIN_EQUAL_OUTPUTS` (5) distinct input addresses
+  and at least that many outputs of the same amount
+  (`crates/ingest/src/coinjoin.rs`, `is_likely_coinjoin`). It is still indexed
+  and counted like any other transaction, and `regroup` counts the ones it
+  leaves out, which is the number on the printed line. The state records the
+  filter version (`FILTER_VERSION`, 1; 0 was none), so a grouping made with
+  another version is made again, and it is raised with any change to the rule
+  or its constant. The number 5 is the guide's default and the person has
+  not decided #22, so it is not approved. Known limit: `links` merges
+  several equal outputs to one address into one, so they count once, and
+  such a transaction is missed and not skipped wrongly.
 
 ## 5. Checkpoints and resume
 
