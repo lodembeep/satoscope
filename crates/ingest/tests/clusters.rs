@@ -107,8 +107,8 @@ fn sync(main: &Env, utxo: &Env, blocks: &[Block], batch_txs: usize) {
 
 type Rows = Vec<(Vec<u8>, Vec<u8>)>;
 
-/// Every row of the main environment's tables.
-fn all_rows(main: &Env) -> Vec<Rows> {
+/// Every row of the main environment's tables, by name.
+fn all_rows(main: &Env) -> Vec<(&'static str, Rows)> {
     let names = [
         "blocks",
         "addr_dict",
@@ -136,13 +136,17 @@ fn all_rows(main: &Env) -> Vec<Rows> {
         })
         .collect();
     let rtxn = main.read_txn().unwrap();
-    dbs.iter()
-        .map(|db| {
-            db.iter(&rtxn)
+    names
+        .into_iter()
+        .zip(&dbs)
+        .map(|(name, db)| {
+            let rows = db
+                .iter(&rtxn)
                 .unwrap()
                 .map(|row| row.map(|(key, value)| (key.to_vec(), value.to_vec())))
                 .collect::<Result<_, _>>()
-                .unwrap()
+                .unwrap();
+            (name, rows)
         })
         .collect()
 }
@@ -259,7 +263,17 @@ fn clusters_are_the_groups_a_graph_search_of_links_finds() {
         assert_eq!(first.filter, FILTER_VERSION);
         assert_eq!(first.through, Height(179 - UNDO_BLOCKS - 1));
         check(&main, first);
+        // Rows a later grouping left when it stopped part way.
+        let clusters = ClustersDb::open(&main).unwrap();
+        let mut wtxn = main.write_txn().unwrap();
+        let key = AddrClusterKey {
+            generation: 1,
+            addr_id: AddrId(3),
+        };
+        clusters.put_addr(&mut wtxn, &key, ClusterId(0)).unwrap();
+        wtxn.commit().unwrap();
         assert_eq!(regroup(&main, LIMIT).unwrap(), Regrouped::Unchanged(first));
+        check(&main, first);
 
         sync(&main, &utxo, &blocks, 50);
         let Regrouped::New(second) = regroup(&main, LIMIT).unwrap() else {
@@ -374,10 +388,13 @@ fn the_same_chain_gives_the_same_bytes() {
         let (main, utxo) = open(dir.path());
         sync(&main, &utxo, &blocks, batch_txs);
         regroup(&main, LIMIT).unwrap();
-        let rows = all_rows(&main);
-        rows[9..11].to_vec()
+        all_rows(&main)
+            .into_iter()
+            .filter(|(name, _)| ["addr_clusters", "cluster_members"].contains(name))
+            .collect::<Vec<_>>()
     };
     let one = tables(7);
-    assert!(!one[0].is_empty() && !one[1].is_empty());
+    assert_eq!(one.len(), 2);
+    assert!(one.iter().all(|(_, rows)| !rows.is_empty()));
     assert_eq!(one, tables(1_000));
 }

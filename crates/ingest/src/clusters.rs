@@ -29,6 +29,7 @@ pub const FILTER_VERSION: u32 = 0;
 /// Memory a grouping takes per address, at most: the union-find's parent
 /// (4 bytes), the member pairs to sort (8 bytes, for an address in a
 /// group of two or more) and a bit for each group's root, rounded up.
+/// LMDB's own changed pages, tens of MB per commit, are not counted.
 pub const BYTES_PER_ADDRESS: u64 = 13;
 
 /// Blocks read per read transaction, so no read holds pages for long.
@@ -153,6 +154,10 @@ pub fn regroup(env: &Env, limit: u64) -> Result<Regrouped, ClusterError> {
             && old.through == through
             && old.filter == FILTER_VERSION
         {
+            drop(rtxn);
+            // What a grouping that stopped part way, or the one before
+            // the last, left.
+            delete(env, &clusters, old.generation ^ 1)?;
             return Ok(Regrouped::Unchanged(old));
         }
         let next = Height(through.0 + 1);

@@ -9,7 +9,15 @@
 //! Each grouping writes its rows under a generation byte. The state names
 //! the current generation, and is written last, so the old grouping stays
 //! readable while a new one is written and after a crash.
-//! [`ClustersDb::cluster_of`] is the one way to read them.
+//! [`ClustersDb::cluster_of`] is the one way to read them. A reader that
+//! reads [`ClustersDb::state`] and rows itself must do both in one read
+//! transaction, or it may mix two groupings.
+//!
+//! The rows of two groupings of the same chain are the same but for the
+//! generation byte: a run that regrouped twice writes generation 1 where
+//! a new index writes 0. A check that two builds agree (#30) compares the
+//! rows without that byte. The byte is a stand-in for what the storage
+//! engine (#59) would rather make a folder per generation.
 
 use std::ops::Bound;
 
