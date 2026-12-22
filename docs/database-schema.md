@@ -2,8 +2,7 @@
 
 Version: 4
 Status: Approved by the person on 2026-12-22. Built on branch `m3`, where the
-code writes it, and under review. Details may change until the review is
-done. Frozen once it is merged.
+code writes it, and reviewed. Frozen once it is merged.
 
 v4 adds amounts and balances to v3. A v3 index or UTXO map is not migrated:
 it is refused (see "Layout version"). `docs/Phase 2.md` describes the v4
@@ -218,7 +217,9 @@ Value size: 12 bytes.
 - The genesis coin is in this map, since the genesis block is indexed like
   any other. Bitcoin Core's own coin set does not have it, because it can
   never be spent. It is the one known difference between this map and
-  Bitcoin's.
+  Bitcoin's, besides one more that is possible: Core leaves out any output
+  script over 10,000 bytes, and this map keeps it. Nobody has scanned real
+  blocks for such a script, so whether any exists is not known.
 
 The same environment also stores the height of the last block applied to it,
 so that a crash between the two environments' commits can be repaired.
@@ -263,7 +264,7 @@ txids beyond what the coin map keys need.
   lifting the rule that nothing of the kind is stored. `links` entries gain
   an amount, `threads` rows gain the balance after the transaction, and the
   coin map gains the coin's value. A v3 index is refused, not migrated.
-  Approved, built on branch `m3` and under review.
+  Approved, built on branch `m3` and reviewed.
 
 ## Scope
 

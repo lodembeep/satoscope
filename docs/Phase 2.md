@@ -16,8 +16,7 @@ Two rules apply everywhere:
   2026-12-22): the amount of each address per transaction in `links`, its
   balance after the transaction in `threads`, and the value of each coin in
   the UTXO map and in the undo records. Fees and the amounts of `OP_RETURN`
-  outputs are not stored. Schema v4 is built on branch `m3` and is being
-  reviewed, so details may still change.
+  outputs are not stored. Schema v4 is built on branch `m3` and reviewed.
 
 ## 2. The UTXO map
 
@@ -122,12 +121,15 @@ coin has the same address and value, so the map and the undo record stay as
 they are. The earlier coin can never be spent now, so it counts as spent by
 this transaction: it is the transaction's input in `links`, with its
 address and amount, and it is taken from the balance. The balance after the
-block comes out unchanged.
+block comes out unchanged. These two are the only coinbases with input
+entries in `links`, so an empty input side is not the test for a coinbase.
 
 **The genesis coin.** The genesis block is indexed like any other, so its
 coin is in the UTXO map and counts in its address's balance, though it can
 never be spent. Bitcoin Core's own coin set leaves it out. That is the one
-known difference between ours and Bitcoin's.
+known difference between ours and Bitcoin's, besides one more that is
+possible: Core also leaves out any output script over 10,000 bytes, and our
+map keeps it. Nobody has scanned real blocks for such a script.
 
 `Indexer::flush` sorts the queued `threads` rows (key and balance), reads the
 pages they go to on every core, writes the rows, forgets the balances kept in

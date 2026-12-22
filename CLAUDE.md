@@ -17,7 +17,7 @@ Settled decisions. Do not reopen them, ask about them, or plan around them.
   each spent coin. There is no separate balance table. Fees and the amounts
   of `OP_RETURN` outputs are not stored. The detail is in
   `docs/database-schema.md`. Schema v4 is approved and built on branch `m3`
-  (under review), and a v3 index is refused, not migrated.
+  (reviewed), and a v3 index is refused, not migrated.
 - **No full node.** Satoscope never requires or suggests running a Bitcoin
   node. It syncs from public peers via the chainparams DNS seeds, and
   `seeds` is the only sync path. A single peer address exists only as a
@@ -34,8 +34,8 @@ Read these before planning. When two disagree, the higher one wins:
 
 1. What the user says now.
 2. This file.
-3. `docs/database-schema.md` (schema v4, approved and built on `m3`, under
-   review; the code on `phase-1` and `main` still writes v3).
+3. `docs/database-schema.md` (schema v4, approved and built on `m3`, reviewed;
+   the code on `phase-1` and `main` still writes v3).
 4. The GitHub issue being worked on.
 5. `docs/Phase *.md` (what is built today).
 6. `docs/guides/*.md` (how-to notes only, never a source of decisions).
@@ -48,7 +48,7 @@ document in the same change.
 - On `main` and `phase-1` the index is on schema v3 (#58), and syncing
   resumes after a crash (#13).
   Schema v4, which stores amounts and balances, was approved on 2026-12-22
-  and is built on `m3`, under review: the docs came first, then the code.
+  and is built on `m3` and reviewed: the docs came first, then the code.
   `docs/Phase 2.md` describes v4. Until `m3` is merged, the code on
   `phase-1` and `main` is v3.
 - Parsing is parallel (#14) and the tip is followed (#16). The first 10,000
@@ -65,6 +65,9 @@ document in the same change.
   data. Range and fast scan modes and other toggles come after.
   Approved on 2026-12-22 and added to this scope: schema v4 (amounts and
   balances), built on `m3` after the docs.
+  Part of the v4 plan the person approved: the lookup stage also reads
+  the last `threads` row of each address it finds, which holds the balance
+  the writer starts from (`crates/ingest/src/sync.rs`).
 
 ## Working here
 
