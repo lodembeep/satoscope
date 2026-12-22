@@ -55,7 +55,7 @@ const START_WORKERS: usize = 16;
 const MIN_WORKERS: usize = 4;
 
 /// Speed under which a peer is replaced, in bytes per second.
-pub const MIN_SPEED: f64 = 1_000_000.0;
+pub const MIN_SPEED: f64 = 500_000.0;
 
 /// Only blocks at least this big count toward a peer's speed. Smaller ones
 /// take mostly the round trip.
@@ -585,10 +585,10 @@ impl State {
         } else if full && self.workers > MIN_WORKERS {
             self.workers -= 1;
             Some(format!(
-                "{speed_mb:.2} MB/s, under {min_mb:.0} MB/s with the connection full: one peer fewer"
+                "{speed_mb:.2} MB/s, under {min_mb:.1} MB/s with the connection full: one peer fewer"
             ))
         } else if !self.peers.is_empty() {
-            Some(format!("{speed_mb:.2} MB/s, under {min_mb:.0} MB/s"))
+            Some(format!("{speed_mb:.2} MB/s, under {min_mb:.1} MB/s"))
         } else {
             None
         }
@@ -637,25 +637,25 @@ mod tests {
 
     #[test]
     fn a_full_connection_means_fewer_peers() {
-        // 10 peers at 1.2 MB/s, so an 11th is added.
+        // 10 peers at 0.6 MB/s, so an 11th is added.
         let mut state = state(10);
         for worker in 1..10 {
-            state.speeds.insert(worker, 1_200_000.0);
+            state.speeds.insert(worker, 600_000.0);
         }
-        assert_eq!(state.judge(0, 1_200_000, Duration::from_secs(1)), None);
+        assert_eq!(state.judge(0, 600_000, Duration::from_secs(1)), None);
         assert_eq!(state.workers, 11);
 
-        // The total stays at 12 MB/s, shared by 11.
+        // The total stays at 6 MB/s, shared by 11.
         for worker in 0..10 {
-            state.speeds.insert(worker, 12_000_000.0 / 11.0);
+            state.speeds.insert(worker, 6_000_000.0 / 11.0);
         }
-        let reason = state.judge(10, 900_000, Duration::from_secs(1)).unwrap();
+        let reason = state.judge(10, 450_000, Duration::from_secs(1)).unwrap();
         assert!(reason.contains("one peer fewer"), "{reason}");
         assert_eq!(state.workers, 10);
 
         // Never under the minimum.
         state.workers = MIN_WORKERS;
-        assert!(state.judge(2, 900_000, Duration::from_secs(1)).is_some());
+        assert!(state.judge(2, 450_000, Duration::from_secs(1)).is_some());
         assert_eq!(state.workers, MIN_WORKERS, "replaced instead");
     }
 
