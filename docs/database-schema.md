@@ -291,8 +291,7 @@ no new sync.
 
 ## day_rollups (issue #23)
 
-Status: built on branch `m3` and under review by the Tech Priest, so details
-may still change. Counts only, no amounts. The version stays 4: the table is
+Status: built on branch `m3` and reviewed. Counts only, no amounts. The version stays 4: the table is
 derived, and it is rebuilt when an index that lacks it is opened.
 
 One row per address per day on which it appears in a transaction, in a
@@ -372,7 +371,7 @@ rough guess about 100 GB on the full chain.
 - 2026-12-22: issue #20 is decided, the base bucket of the rollups is one
   day. See "Rollup buckets". No table changes, so the version stays 4.
 - 2026-12-22: `day_rollups` (#23), a derived table of daily activity counts
-  per address, built on branch `m3` and under review. It adds a database and
+  per address, built on branch `m3` and reviewed. It adds a database and
   a key in `metadata`, and no change to the tables above, so the version
   stays 4. See "day_rollups".
 

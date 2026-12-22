@@ -146,8 +146,8 @@ failed read only means that the write reads from the disk.
 **Day rollups (#23).** `day_rollups` counts, per address and UTC day, the
 transactions it was an input of and an output of (counts only, no amounts).
 The layout, the mark (`rollups_through` in `metadata`) and the rules are in
-`docs/database-schema.md`, section "day_rollups". They are built, and under
-review. Nothing is kept in memory for them. `Indexer::sweep_rollups` runs
+`docs/database-schema.md`, section "day_rollups". They are built on `m3`
+and reviewed. Nothing is kept in memory for them. `Indexer::sweep_rollups` runs
 right after the `threads` rows are flushed, before each commit, in the
 writer's own transaction:
 
