@@ -803,3 +803,100 @@ fn a_repeated_coinbase_is_no_input_in_the_day_rollups() {
     let first_day_blocks = (0..240).filter(|&h| time(h) / 86_400 == first_day).count();
     assert_eq!(miner_outputs as usize, first_day_blocks);
 }
+
+/// Each week, month and year must be the sum of its days, for every
+/// address.
+fn assert_levels_add_up(main: &Env) {
+    use codec::records::rollups::{Day, Level};
+    use std::collections::BTreeMap;
+
+    let days = rollup_rows(main);
+    let rollups = index::rollups::RollupsDb::open(main).unwrap();
+    let rtxn = main.read_txn().unwrap();
+    let (Some(first), Some(last)) = (days.first(), days.last()) else {
+        return;
+    };
+
+    for level in [Level::Day, Level::Week, Level::Month, Level::Year] {
+        let mut seen = 0;
+        let mut day = Day(first.0);
+        while day.0 <= last.0 {
+            let bucket = rollups.bucket(&rtxn, level, day).unwrap();
+            assert_eq!(bucket.start, level.start(day));
+            let mut expected: BTreeMap<u32, (u32, u32)> = BTreeMap::new();
+            for row in days
+                .iter()
+                .filter(|row| bucket.start.0 <= row.0 && row.0 < bucket.next.0)
+            {
+                let sum = expected.entry(row.1).or_default();
+                sum.0 += row.2;
+                sum.1 += row.3;
+                seen += 1;
+            }
+            let rows: Vec<_> = bucket
+                .rows
+                .iter()
+                .map(|(id, value)| (id.0, (value.as_input, value.as_output)))
+                .collect();
+            assert_eq!(
+                rows,
+                expected.into_iter().collect::<Vec<_>>(),
+                "{level:?} {day:?}"
+            );
+            day = bucket.next;
+        }
+        assert_eq!(
+            seen,
+            days.len(),
+            "every day row is in one bucket of {level:?}"
+        );
+    }
+}
+
+#[test]
+fn weeks_months_and_years_are_the_sum_of_their_days() {
+    let blocks = chain(300);
+    let dir = tempfile::tempdir().unwrap();
+    sync(dir.path(), &blocks, 50);
+
+    let (main, _utxo) = open(dir.path());
+    assert_ne!(rollup_rows(&main), []);
+    assert_levels_add_up(&main);
+}
+
+#[test]
+fn a_bucket_ending_in_days_with_no_block_is_complete_once_a_block_follows() {
+    use codec::records::rollups::{Day, Level};
+
+    // At this tip the last day written is the one before the gap, and the
+    // block after it, 150, is on the first day after the gap.
+    let blocks = chain(251);
+    let dir = tempfile::tempdir().unwrap();
+    sync(dir.path(), &blocks, 50);
+
+    let (main, _utxo) = open(dir.path());
+    let rollups = index::rollups::RollupsDb::open(&main).unwrap();
+    let rtxn = main.read_txn().unwrap();
+    let mark = rollups.mark(&rtxn).unwrap().unwrap();
+    assert_eq!(mark.height, Height(149));
+    let after_gap = Day(time(150) / 86_400);
+    assert!(after_gap.0 > mark.day.0 + 1, "a gap after the mark");
+
+    let complete = |level, day| rollups.bucket(&rtxn, level, day).unwrap().complete;
+    assert!(complete(Level::Day, mark.day));
+    assert!(
+        complete(Level::Day, Day(after_gap.0 - 1)),
+        "a day in the gap"
+    );
+    assert!(!complete(Level::Day, after_gap));
+    assert!(!complete(Level::Year, mark.day), "the year goes on");
+    assert_eq!(
+        rollups
+            .bucket(&rtxn, Level::Day, Day(after_gap.0 - 1))
+            .unwrap()
+            .rows,
+        []
+    );
+    drop(rtxn);
+    assert_levels_add_up(&main);
+}
