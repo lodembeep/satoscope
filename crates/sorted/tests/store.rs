@@ -6,7 +6,7 @@ use anyhow::Result;
 use codec::primitives::{AddrId, Height, TxIndex};
 use codec::records::threads::{ThreadsKey, ThreadsValue};
 use proptest::prelude::*;
-use sorted::{Error, FAN_IN, Fixed, FixedTable, History, Options, Store, Table};
+use sorted::{Error, FAN_IN, Fixed, FixedTable, History, Options, Snapshot, Store, Table};
 
 /// Small enough for a few hundred rows to make many blocks and files, in a
 /// few slices of 16 ids.
@@ -715,5 +715,57 @@ fn a_replaced_file_that_cannot_be_deleted_is_tried_again() -> Result<()> {
     fs::write(&first, b"")?;
     store.committed(&section)?;
     assert_eq!(files(dir.path())?, left - 1);
+    Ok(())
+}
+
+#[test]
+fn a_reader_reads_on_while_the_writer_merges_and_deletes() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (mut store, model) = four_saves(dir.path())?;
+    let section = store.section();
+    let reader = Snapshot::<History>::open(dir.path(), &section, small())?;
+
+    assert!(store.merge_step()?);
+    let merged = commit(&mut store)?;
+
+    // Its files are deleted now, and it still has them.
+    let rows = reader.rows()?.collect::<Result<Vec<_>, _>>()?;
+    assert!(rows.into_iter().eq(model.iter().map(|(&k, &v)| (k, v))));
+    // The old section cannot be opened any more, and says why.
+    assert!(matches!(
+        Snapshot::<History>::open(dir.path(), &section, small()),
+        Err(Error::Gone(_))
+    ));
+    Snapshot::<History>::open(dir.path(), &merged, small())?;
+    Ok(())
+}
+
+#[test]
+fn a_reader_creates_and_deletes_nothing() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let absent = dir.path().join("absent");
+    let empty = Snapshot::<History>::open(&absent, &[], small())?;
+    assert_eq!(empty.rows()?.count(), 0);
+    assert!(!absent.exists());
+
+    let table = dir.path().join("table");
+    let (mut store, _) = four_saves(&table)?;
+    let section = store.section();
+    // Left by a save that did not finish.
+    fs::write(table.join("00000000000000ff.sorted.tmp"), b"half")?;
+    store.flush(batch(10, 0..16))?;
+    drop(store);
+    let kept = files(&table)?;
+    Snapshot::<History>::open(&table, &section, small())?;
+    assert_eq!(files(&table)?, kept);
+
+    let tight = Options {
+        ram_bytes: 1,
+        ..small()
+    };
+    assert!(matches!(
+        Snapshot::<History>::open(&table, &section, tight),
+        Err(Error::Share { .. })
+    ));
     Ok(())
 }

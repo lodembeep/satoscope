@@ -218,7 +218,13 @@ impl<T: Table> Reader<T> {
             path: path.clone(),
             what,
         };
-        let file = File::open(&path).map_err(Error::io(&path))?;
+        let file = File::open(&path).map_err(|error| {
+            if error.kind() == io::ErrorKind::NotFound {
+                Error::Gone(path.clone())
+            } else {
+                Error::io(&path)(error)
+            }
+        })?;
         let length = file.metadata().map_err(Error::io(&path))?.len();
         if length != meta.bytes || length < (HEADER + FOOTER) as u64 {
             return Err(damaged("wrong length"));

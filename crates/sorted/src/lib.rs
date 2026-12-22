@@ -19,7 +19,12 @@
 //! replaced files. Until then they stay, so the section stored before still
 //! opens.
 //!
-//! Each table has a directory of its own.
+//! A merge needs its spare space until the section without its inputs is
+//! committed. A reader that opened them holds their space until it lets them
+//! go, so the disk can hold that much more.
+//!
+//! Each table has a directory of its own. One [`Store`] writes it, and
+//! [`Snapshot::open`] reads it from anywhere.
 
 mod error;
 mod file;
@@ -98,6 +103,84 @@ impl Options {
     }
 }
 
+/// Opens the files that `section` names, and gives the number past all of
+/// them. Nothing is created, changed or deleted.
+fn load<T: Table>(
+    dir: &Path,
+    section: &[u8],
+    options: &Options,
+) -> Result<(u64, Snapshot<T>), Error> {
+    let section = if section.is_empty() {
+        Section {
+            shift: options.shift,
+            ..Section::default()
+        }
+    } else {
+        Section::decode(section)?
+    };
+    if section.shift != options.shift {
+        return Err(Error::Section("made with another slice width"));
+    }
+
+    let mut seen = HashSet::new();
+    let mut slices = Slices::new();
+    for (slice, runs) in &section.slices {
+        let mut opened = Vec::new();
+        for (level, files) in runs {
+            let mut readers = Vec::new();
+            for &meta in files {
+                if meta.id >= section.next_id || !seen.insert(meta.id) {
+                    return Err(Error::Section("a file number that does not fit"));
+                }
+                readers.push(Arc::new(Reader::open(dir, meta)?));
+            }
+            if readers.is_empty() {
+                return Err(Error::Section("a run without files"));
+            }
+            opened.push(Run {
+                level: *level,
+                files: readers,
+            });
+        }
+        slices.insert(*slice, opened);
+    }
+
+    let snapshot = Snapshot {
+        shift: options.shift,
+        slices: Arc::new(slices),
+    };
+    Ok((section.next_id, snapshot))
+}
+
+impl<T: Table> Snapshot<T> {
+    /// Opens the table as `section` names it, to read only, beside a
+    /// [`Store`] in this or another process. It creates, changes and deletes
+    /// nothing. The files stay readable here after the writer deletes them,
+    /// and take disk space until this and every snapshot cloned from it are
+    /// dropped. `options.ram_bytes` is what it may keep in memory.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Gone`] if a file the section names is not there: the
+    /// writer has committed a newer section, to be read and opened instead,
+    /// or, if the section is still the one stored, the table has lost a file.
+    /// Returns [`Error::Share`] if the indexes do not fit, or an error if
+    /// the section does not fit or a file cannot be read or is damaged.
+    pub fn open(dir: &Path, section: &[u8], options: Options) -> Result<Self, Error> {
+        let (_, snapshot) = load::<T>(dir, section, &options)?;
+        let needed = memory::index_bytes(&snapshot);
+        if needed > options.ram_bytes {
+            return Err(Error::Share {
+                path: dir.to_path_buf(),
+                share: options.ram_bytes,
+                needed,
+            });
+        }
+        memory::fit(&snapshot, options.ram_bytes)?;
+        Ok(snapshot)
+    }
+}
+
 /// Memory a table of some size asks for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Needs {
@@ -142,44 +225,11 @@ impl<T: Table> Store<T> {
     pub fn open(dir: &Path, section: &[u8], options: Options) -> Result<Self, Error> {
         fs::create_dir_all(dir).map_err(Error::io(dir))?;
 
-        let section = if section.is_empty() {
-            Section {
-                shift: options.shift,
-                ..Section::default()
-            }
-        } else {
-            Section::decode(section)?
-        };
-        if section.shift != options.shift {
-            return Err(Error::Section("made with another slice width"));
-        }
-
-        let mut seen = HashSet::new();
-        let mut slices = Slices::new();
-        for (slice, runs) in &section.slices {
-            let mut opened = Vec::new();
-            for (level, files) in runs {
-                let mut readers = Vec::new();
-                for &meta in files {
-                    if meta.id >= section.next_id || !seen.insert(meta.id) {
-                        return Err(Error::Section("a file number that does not fit"));
-                    }
-                    readers.push(Arc::new(Reader::open(dir, meta)?));
-                }
-                if readers.is_empty() {
-                    return Err(Error::Section("a run without files"));
-                }
-                opened.push(Run {
-                    level: *level,
-                    files: readers,
-                });
-            }
-            slices.insert(*slice, opened);
-        }
+        let (next_id, current) = load::<T>(dir, section, &options)?;
 
         // Past what a save that did not finish left, so that no new file
         // takes the name of an old one.
-        let mut allocator = section.next_id;
+        let mut allocator = next_id;
         for entry in fs::read_dir(dir).map_err(Error::io(dir))? {
             let path = entry.map_err(Error::io(dir))?.path();
             if let Some((id, _)) = file_number(&path) {
@@ -190,13 +240,10 @@ impl<T: Table> Store<T> {
         let store = Self {
             dir: dir.to_path_buf(),
             options,
-            next_id: section.next_id,
+            next_id,
             allocator: Arc::new(AtomicU64::new(allocator)),
             merging: Vec::new(),
-            current: Snapshot {
-                shift: options.shift,
-                slices: Arc::new(slices),
-            },
+            current,
             dropped: Vec::new(),
             ledger: Ledger::new(),
         };

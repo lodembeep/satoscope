@@ -14,6 +14,10 @@ pub enum Error {
         source: std::io::Error,
     },
 
+    /// A file that the section names is not there.
+    #[error("{} is gone", .0.display())]
+    Gone(PathBuf),
+
     /// A file is not what was written.
     #[error("{} is damaged: {what}", path.display())]
     Damaged {
