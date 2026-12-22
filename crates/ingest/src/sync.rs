@@ -172,6 +172,10 @@ pub enum ResumeError {
     #[error("could not finish a rollback: {0}")]
     Rollback(#[from] RollbackError),
 
+    /// The day rollups of the index could not be brought up to date.
+    #[error("could not write the day rollups: {0}")]
+    Rollups(#[from] IndexerError),
+
     /// The last indexed block is not on the given chain.
     #[error("indexed block {height} is not on the peer's chain")]
     TipNotOnChain {
@@ -195,6 +199,10 @@ pub enum SyncError<E: std::error::Error> {
     #[error("database error: {0}")]
     Db(#[from] IndexError),
 }
+
+/// Transactions counted into day rollups per commit when an index catches
+/// up on them.
+const CATCH_UP_TXS: usize = 1_000_000;
 
 /// Indexes blocks into the main index env and the UTXO map.
 pub struct Syncer<'env, 'utxo> {
@@ -230,6 +238,17 @@ impl<'env, 'utxo> Syncer<'env, 'utxo> {
         let addr_dict = AddrDictDb::open(env)?;
         let threads = ThreadsDb::open(env)?;
         let indexer = Indexer::open(env, UtxoCache::new(utxo), memory)?;
+
+        // An index made before the day rollups gets them here, a few days
+        // per commit.
+        loop {
+            let mut wtxn = env.write_txn().map_err(IndexError::Lmdb)?;
+            let more = indexer.sweep_rollups(&mut wtxn, CATCH_UP_TXS)?;
+            wtxn.commit().map_err(IndexError::Lmdb)?;
+            if !more {
+                break;
+            }
+        }
 
         let tip = {
             let rtxn = env.read_txn().map_err(IndexError::Lmdb)?;
@@ -390,6 +409,8 @@ impl<'env, 'utxo> Syncer<'env, 'utxo> {
                 part_start = Instant::now();
             };
             self.indexer.flush_threads(&mut wtxn)?;
+            // The day rollups count in the `threads` part of the save time.
+            self.indexer.sweep_rollups(&mut wtxn, usize::MAX)?;
             lap(&mut times.threads);
             self.indexer.flush_utxo(&mut utxo_wtxn)?;
             self.utxo.set_height(&mut utxo_wtxn, height)?;

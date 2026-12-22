@@ -37,6 +37,7 @@ use index::IndexError;
 use index::addr_dict::AddrDictDb;
 use index::blocks::BlocksDb;
 use index::links::LinksDb;
+use index::rollups::RollupsDb;
 use index::threads::ThreadsDb;
 use index::undo::{UNDO_BLOCKS, UndoDb};
 use index::utxo::UtxoDb;
@@ -54,6 +55,17 @@ pub enum RollbackError {
     TooDeep {
         /// Height of the block.
         height: u32,
+    },
+
+    /// The rollback would remove blocks that the day rollups already
+    /// count. They are written only for blocks more than [`UNDO_BLOCKS`]
+    /// below the tip, so this means the two limits no longer match.
+    #[error("cannot roll back to block {to}: the day rollups count the blocks up to {mark}")]
+    BelowRollups {
+        /// The height the rollback goes to.
+        to: u32,
+        /// The last block the rollups count.
+        mark: u32,
     },
 }
 
@@ -170,6 +182,14 @@ pub fn start(env: &Env, utxo_env: &Env, to: Height) -> Result<(), RollbackError>
             .get(&rtxn, Height(height))?
             .ok_or(RollbackError::TooDeep { height })?;
         records.push((height, record));
+    }
+    if let Some(mark) = RollupsDb::open(env)?.mark(&rtxn)?
+        && to < mark.height
+    {
+        return Err(RollbackError::BelowRollups {
+            to: to.0,
+            mark: mark.height.0,
+        });
     }
 
     let mut wtxn = utxo_env.write_txn().map_err(IndexError::Lmdb)?;

@@ -11,7 +11,7 @@
 //! received, minus what it sent.
 
 use std::collections::hash_map::Entry;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use bitcoin::OutPoint;
 use bitcoin::hashes::Hash;
@@ -19,6 +19,7 @@ use codec::primitives::{AddrId, Height, TxIndex};
 use codec::records::addr_dict::{AddrDictKey, AddrDictValue};
 use codec::records::blocks::{BlockKey, BlockValue};
 use codec::records::links::{LinksEntry, LinksKey, LinksValue};
+use codec::records::rollups::{Day, DayRollupKey, DayRollupValue, RollupMark};
 use codec::records::threads::{ThreadsKey, ThreadsValue};
 use codec::records::undo::UndoValue;
 use codec::records::utxo::{UtxoKey, UtxoValue};
@@ -27,6 +28,7 @@ use index::IndexError;
 use index::addr_dict::AddrDictDb;
 use index::blocks::BlocksDb;
 use index::links::LinksDb;
+use index::rollups::RollupsDb;
 use index::threads::ThreadsDb;
 use index::undo::{UNDO_BLOCKS, UndoDb};
 use index::utxo_cache::UtxoCache;
@@ -82,6 +84,15 @@ pub enum IndexerError {
     AmountOverflow {
         /// Height of the block holding the transaction.
         height: u32,
+        /// The address.
+        addr_id: u32,
+    },
+
+    /// A day rollup count does not fit in a u32.
+    #[error("the day rollup of addr_id {addr_id} on day {day} has more than 2^32 transactions")]
+    RollupOverflow {
+        /// The day, counted from 1970-01-01.
+        day: u32,
         /// The address.
         addr_id: u32,
     },
@@ -189,6 +200,7 @@ pub struct Indexer<'env, 'utxo> {
     blocks: BlocksDb<'env>,
     links: LinksDb<'env>,
     threads: ThreadsDb<'env>,
+    rollups: RollupsDb<'env>,
     undo_db: UndoDb<'env>,
     utxo: UtxoCache<'utxo>,
     pending_threads: Vec<(ThreadsKey, ThreadsValue)>,
@@ -226,6 +238,7 @@ impl<'env, 'utxo> Indexer<'env, 'utxo> {
             blocks: BlocksDb::open(env)?,
             links: LinksDb::open(env)?,
             threads: ThreadsDb::open(env)?,
+            rollups: RollupsDb::open(env)?,
             undo_db: UndoDb::open(env)?,
             utxo,
             pending_threads: Vec::new(),
@@ -425,6 +438,115 @@ impl<'env, 'utxo> Indexer<'env, 'utxo> {
         self.utxo.flush(utxo_wtxn)?;
 
         Ok(())
+    }
+
+    /// Writes the day rollups of the days that are over and out of reach
+    /// of a rollback, from their `blocks` and `links` rows, and moves the
+    /// mark. It stops after the day that reaches `max_txs` transactions,
+    /// and returns whether a day may be left.
+    ///
+    /// A day is over once a block of a later day is indexed. It is out of
+    /// reach once its last block is more than [`UNDO_BLOCKS`] below the tip
+    /// of the index, since no rollback can go further than that.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a database operation fails or a count does not
+    /// fit in a u32.
+    pub fn sweep_rollups(
+        &self,
+        wtxn: &mut RwTxn<'env>,
+        max_txs: usize,
+    ) -> Result<bool, IndexerError> {
+        let Some((tip, _)) = self.blocks.last(wtxn)? else {
+            return Ok(false);
+        };
+        // The block that starts the next day may be up to here.
+        let Some(last_start) = tip.height.0.checked_sub(UNDO_BLOCKS) else {
+            return Ok(false);
+        };
+        let mark = self.rollups.mark(wtxn)?;
+        let (start, mut previous) =
+            mark.map_or((0, None), |mark| (mark.height.0 + 1, Some(mark.day)));
+        if start > last_start {
+            return Ok(false);
+        }
+
+        let mut days = Vec::new();
+        for row in self.blocks.from(wtxn, Height(start))? {
+            let (key, value) = row?;
+            if key.height.0 > last_start {
+                break;
+            }
+            let day = Day::of_block(previous, value.header_time);
+            previous = Some(day);
+            days.push((key.height.0, day));
+        }
+
+        let mut txs = 0;
+        let mut first = 0;
+        for next in 1..days.len() {
+            let (height, day) = days[next];
+            if day == days[first].1 {
+                continue;
+            }
+            txs += self.write_day(wtxn, days[first].1, days[first].0..height)?;
+            self.rollups.set_mark(
+                wtxn,
+                &RollupMark {
+                    day: days[first].1,
+                    height: Height(height - 1),
+                },
+            )?;
+            first = next;
+            if txs >= max_txs {
+                return Ok(true);
+            }
+        }
+
+        Ok(false)
+    }
+
+    /// Counts the transactions of each address in `heights`, the blocks of
+    /// `day`, and appends the rows. Returns the number of transactions.
+    fn write_day(
+        &self,
+        wtxn: &mut RwTxn<'env>,
+        day: Day,
+        heights: std::ops::Range<u32>,
+    ) -> Result<usize, IndexerError> {
+        let mut counts: BTreeMap<AddrId, DayRollupValue> = BTreeMap::new();
+        let mut txs = 0;
+        let overflow = |addr_id: AddrId| IndexerError::RollupOverflow {
+            day: day.0,
+            addr_id: addr_id.0,
+        };
+
+        for height in heights {
+            for (key, value) in self.links.block(wtxn, Height(height))? {
+                txs += 1;
+                // A coinbase has no input of its own. The input of one that
+                // repeats an earlier coinbase is the coin it made
+                // unspendable, not a spend.
+                if key.tx_index.0 != 0 {
+                    for entry in &value.inputs {
+                        let count = &mut counts.entry(entry.addr_id).or_default().as_input;
+                        *count = count.checked_add(1).ok_or(overflow(entry.addr_id))?;
+                    }
+                }
+                for entry in &value.outputs {
+                    let count = &mut counts.entry(entry.addr_id).or_default().as_output;
+                    *count = count.checked_add(1).ok_or(overflow(entry.addr_id))?;
+                }
+            }
+        }
+
+        for (addr_id, value) in counts {
+            self.rollups
+                .append(wtxn, &DayRollupKey { day, addr_id }, &value)?;
+        }
+
+        Ok(txs)
     }
 
     /// The UTXO cache, for its hit and miss counts.
