@@ -194,6 +194,41 @@ fn merges_run_beside_saves() {
     store.verify(64).unwrap();
 }
 
+/// A merge that finishes while a save has the tables goes in when they are
+/// back. An error there, other than a lack of room, is not lost.
+#[test]
+fn a_held_merge_that_cannot_go_in_is_told_at_the_next_save() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("store");
+    let away = root.path().join("away");
+    let mut store = open(&dir, None, ROOMY).unwrap();
+    let mut height = 0;
+    let merge = loop {
+        let [created, spent] = block(height);
+        store.apply(Height(height), &created, &spent).unwrap();
+        store.flush().unwrap();
+        height += 1;
+        if let Some(merge) = store.prepare_merge().unwrap() {
+            break merge;
+        }
+        assert!(height < 100, "no merge to run");
+    };
+    let merged = merge.run().unwrap();
+
+    let mut save = store.freeze().unwrap();
+    save.write().unwrap();
+    store.install(merged).unwrap();
+    save.committed(&save.section().unwrap()).unwrap();
+    // The folders are gone when the merge is put in.
+    std::fs::rename(&dir, &away).unwrap();
+    store.finish(save);
+    std::fs::rename(&away, &dir).unwrap();
+
+    assert!(matches!(store.freeze(), Err(Error::Table(_))));
+    // Told once: the store saves on.
+    store.flush().unwrap();
+}
+
 /// Each save is written and merged on another thread. Blocks go on, and
 /// every coin reads right all the while.
 #[test]

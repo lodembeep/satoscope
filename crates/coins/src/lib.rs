@@ -232,6 +232,8 @@ pub struct CoinStore<C: FixedTable<36, 12>, B: FixedTable<4, 8>> {
     views_bytes: u64,
     /// Merges that were done while a save had the tables.
     waiting: Waiting<C, B>,
+    /// Why one of those could not go in, until it is told.
+    merge_error: Option<Error>,
 }
 
 /// Merges to put in when the tables are back.
@@ -288,6 +290,7 @@ impl<C: FixedTable<36, 12>, B: FixedTable<4, 8>> CoinStore<C, B> {
             table_bytes,
             views_bytes: u64::MAX,
             waiting: Waiting(Vec::new()),
+            merge_error: None,
         }
     }
 
@@ -447,12 +450,14 @@ impl<C: FixedTable<36, 12>, B: FixedTable<4, 8>> CoinStore<C, B> {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Saving`] if the last save has not come back.
+    /// Returns [`Error::Saving`] if the last save has not come back, or the
+    /// error of a merge that [`CoinStore::finish`] could not put in.
     ///
     /// # Panics
     ///
     /// Never: one buffer is spare whenever none is frozen.
     pub fn freeze(&mut self) -> Result<Save<C, B>, Error> {
+        self.merge_failure()?;
         let tables = self.tables.take().ok_or(Error::Saving)?;
         let (buffer, height) = if let Some((buffer, height)) = &self.frozen {
             (Arc::clone(buffer), *height)
@@ -470,6 +475,10 @@ impl<C: FixedTable<36, 12>, B: FixedTable<4, 8>> CoinStore<C, B> {
     /// the frozen buffer goes out at once, so no read finds a change in
     /// neither. If not, the buffer stays, and reads go on seeing it.
     ///
+    /// The merges that waited for the tables go in too. If one fails for
+    /// more than a lack of room, the next [`CoinStore::freeze`] or
+    /// [`CoinStore::prepare_merge`] gives the error.
+    ///
     /// # Panics
     ///
     /// Never for a save from this store, which holds the frozen buffer only
@@ -477,15 +486,21 @@ impl<C: FixedTable<36, 12>, B: FixedTable<4, 8>> CoinStore<C, B> {
     pub fn finish(&mut self, save: Save<C, B>) {
         let (mut coins, mut balances, written) = save.into_tables();
         for merged in std::mem::take(&mut self.waiting.0) {
-            // A merge only spares later reads. One that does not go in is
-            // dropped, which deletes its files, and made again.
-            let _ = merge::install(
+            let installed = merge::install(
                 &mut coins,
                 &mut balances,
                 self.table_bytes,
                 &self.buffer,
                 merged,
             );
+            match installed {
+                // A merge only spares later reads. One there is no room for
+                // is dropped, which deletes its files, and made again.
+                Ok(())
+                | Err(Error::BudgetTooSmall { .. } | Error::Table(sorted::Error::Share { .. })) => {
+                }
+                Err(error) => self.merge_error = Some(error),
+            }
         }
         self.saved = (coins.keep(), balances.keep());
         if written && let Some((frozen, height)) = self.frozen.take() {
@@ -496,6 +511,11 @@ impl<C: FixedTable<36, 12>, B: FixedTable<4, 8>> CoinStore<C, B> {
         }
         self.tables = Some((coins, balances));
         self.cap_views();
+    }
+
+    /// The error a held merge ran into, once.
+    fn merge_failure(&mut self) -> Result<(), Error> {
+        self.merge_error.take().map_or(Ok(()), Err)
     }
 
     /// Saves every change before returning, on this thread.
@@ -550,8 +570,10 @@ impl<C: FixedTable<36, 12>, B: FixedTable<4, 8>> CoinStore<C, B> {
     ///
     /// Returns [`Error::Saving`] while a save has the tables (ask
     /// [`Save::prepare_merge`] then), or [`Error::BudgetTooSmall`] if it
-    /// does not fit beside a save of a full buffer.
+    /// does not fit beside a save of a full buffer, or the error of a merge
+    /// that [`CoinStore::finish`] could not put in.
     pub fn prepare_merge(&mut self) -> Result<Option<Merge<C, B>>, Error> {
+        self.merge_failure()?;
         let (coins, balances) = self.tables.as_mut().ok_or(Error::Saving)?;
         if self.frozen.is_some() {
             return Ok(None);
