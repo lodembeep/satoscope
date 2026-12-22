@@ -23,7 +23,11 @@
 //!
 //! - a queue takes a block while it fits its budget, and always one when it
 //!   is empty,
-//! - a block still on its way counts as [`MAX_BLOCK`].
+//! - a block still on its way counts as [`MAX_BLOCK`],
+//! - a chunk is cut to what [`Queues::ahead`] has room for, down to one
+//!   block: `BLOCKS_AHEAD` of 1 alone still hands out up to 16,
+//! - [`Queues::downloaded`] counts the batch prepare holds while its queue
+//!   refills, so the queue itself gets half of it.
 //!
 //! `ingest` does not do this yet (issue #60).
 //!
@@ -35,8 +39,11 @@
 //! - A save of a table runs beside a merge of all of it.
 //! - The history and address write buffers, not built yet, take
 //!   [`ROW_BYTES`] per change and hold one block of the largest size, twice.
-//! - Not counted: program code, thread stacks, the list of block hashes, the
-//!   sockets' buffers and the few blocks of a file in use.
+//! - Not counted: program code, thread stacks, the sockets' buffers and the
+//!   few blocks of a file in use.
+//! - Not measured: [`DECODED`], [`PREPARED`], and the memory the allocator
+//!   keeps after blocks are freed. Once `ingest` obeys the queues, the peak
+//!   is to be measured at the smallest limit, and what is over reserved.
 
 use coins::{BalancesOnDisk, CoinStore, CoinsOnDisk};
 use sorted::{AddrDict, History, Options, Store};
@@ -56,6 +63,10 @@ pub const MAX_BLOCK: u64 = 4_000_000;
 /// The most outputs and inputs a block can hold: it weighs at most
 /// 4,000,000, and none weighs less than 36.
 const BLOCK_CHANGES: u64 = 4_000_000 / 36;
+
+/// Bytes of a block's hash in the list `ingest` downloads from, which it
+/// holds twice.
+const HASH_BYTES: u64 = 2 * 32;
 
 /// The least the sync's buffers can be: a largest block in each place. Six
 /// decoded (the next download, a helper's copy of it, the chunk being read,
@@ -127,6 +138,8 @@ impl Queues {
 /// How large everything is now.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Sizes {
+    /// Blocks of the chain the sync follows.
+    pub chain_blocks: u64,
     /// Unspent coins.
     pub coins: u64,
     /// Addresses that hold a coin.
@@ -148,7 +161,8 @@ pub struct Sizes {
 /// A share of the limit for each part. Together they are at most the limit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Shares {
-    /// The sync's own buffers: [`SYNC_FLOOR`] and its queues.
+    /// The sync's own memory: [`SYNC_FLOOR`], the list of block hashes and
+    /// the queues.
     pub sync: u64,
     /// What each queue of the sync may hold beyond the floor.
     pub queues: Queues,
@@ -198,8 +212,10 @@ pub fn split(limit: u64, sizes: &Sizes) -> Result<Shares, TooLittle> {
     let addresses = table_minimum::<AddrDict>(&Options::hashes(), sizes.addresses, sizes);
     let buffers = 2 * sizes.rows_per_save.clamp(1, BLOCK_CHANGES) * ROW_BYTES;
 
+    let sync = SYNC_FLOOR.saturating_add(sizes.chain_blocks.saturating_mul(HASH_BYTES));
+
     let needed = [
-        SYNC_FLOOR,
+        sync,
         sizes.layers,
         sizes.logs,
         coins,
@@ -231,7 +247,7 @@ pub fn split(limit: u64, sizes: &Sizes) -> Result<Shares, TooLittle> {
     let [coin_buffers, other_buffers] = weighted(writing, [1, 1]);
 
     Ok(Shares {
-        sync: SYNC_FLOOR + queues.total(),
+        sync: sync + queues.total(),
         queues,
         layers: sizes.layers,
         logs: sizes.logs,
@@ -284,6 +300,7 @@ mod tests {
     /// About what the chain holds at height 100,000.
     fn normal() -> Sizes {
         Sizes {
+            chain_blocks: 100_000,
             coins: 100_000,
             balances: 60_000,
             coin_changes: 500_000,
@@ -298,6 +315,7 @@ mod tests {
     /// A full chain with the largest blocks.
     fn large() -> Sizes {
         Sizes {
+            chain_blocks: 940_000,
             coins: 180_000_000,
             balances: 60_000_000,
             coin_changes: 2_000_000,
@@ -364,7 +382,10 @@ mod tests {
                 // Only rounding is left over.
                 assert!(u128::from(limit) - total(&shares) < 16);
                 assert!(shares.readers <= limit / READERS_PART);
-                assert_eq!(shares.sync, SYNC_FLOOR + shares.queues.total());
+                assert_eq!(
+                    shares.sync,
+                    SYNC_FLOOR + 64 * sizes.chain_blocks + shares.queues.total()
+                );
                 assert!(shares.queues.total() <= CEILING.total());
             }
         }
@@ -402,7 +423,10 @@ mod tests {
         let sizes = normal();
         let needed = needed(&sizes);
         let least = split(needed, &sizes).unwrap();
-        assert_eq!((least.sync, least.queues), (SYNC_FLOOR, Queues::default()));
+        assert_eq!(
+            (least.sync, least.queues),
+            (SYNC_FLOOR + 6_400_000, Queues::default())
+        );
         assert_eq!(SYNC_FLOOR, 112_000_000);
 
         let most = split(needed + 1000 * GB, &sizes).unwrap();
