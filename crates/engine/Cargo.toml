@@ -8,6 +8,7 @@ license.workspace = true
 
 [dependencies]
 codec = { version = "0.0.0", path = "../codec" }
+coins = { version = "0.0.0", path = "../coins" }
 logs = { version = "0.0.0", path = "../logs" }
 sorted = { version = "0.0.0", path = "../sorted" }
 thiserror = "2.0.21"

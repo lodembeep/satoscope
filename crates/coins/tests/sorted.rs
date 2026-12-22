@@ -110,6 +110,31 @@ fn any_budget_gives_the_coins_of_a_plain_map() {
     }
 }
 
+#[test]
+fn the_budget_can_change_while_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = open(dir.path(), None, ROOMY).unwrap();
+    let [created, spent] = block(0);
+    store.apply(Height(0), &created, &spent).unwrap();
+
+    let buffers = 2 * store.buffer_room();
+    let Err(Error::BudgetTooSmall { needed, .. }) = store.set_budget(buffers - 1) else {
+        panic!("less than the buffers");
+    };
+    assert_eq!(needed, buffers);
+
+    // Nothing left for the tables: the save is refused and keeps the coins.
+    store.set_budget(buffers).unwrap();
+    let Err(Error::BudgetTooSmall { needed, .. }) = store.flush() else {
+        panic!("no room to save");
+    };
+    store.set_budget(needed).unwrap();
+    store.flush().unwrap();
+    for &(key, coin) in &created {
+        assert_eq!(store.get(&key).unwrap(), Some(coin));
+    }
+}
+
 /// Merges run on their own thread across several saves, and are installed
 /// in the store or in a save that has the tables.
 #[test]

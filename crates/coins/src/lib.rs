@@ -390,6 +390,24 @@ impl<C: FixedTable<36, 12>, B: FixedTable<4, 8>> CoinStore<C, B> {
         Ok(())
     }
 
+    /// Changes the bytes the store may take, from the next save or merge
+    /// on. The buffers keep the size they were made with.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::BudgetTooSmall`] if the buffers alone take more.
+    pub fn set_budget(&mut self, budget: u64) -> Result<(), Error> {
+        let needed = 2 * self.buffer.room();
+        let bytes = budget
+            .checked_sub(needed)
+            .ok_or(Error::BudgetTooSmall { budget, needed })?;
+        if let Some(table_bytes) = &mut self.table_bytes {
+            *table_bytes = bytes;
+        }
+
+        Ok(())
+    }
+
     /// Sets the changes aside and hands out the tables to write them, which
     /// another thread can do while blocks go on being applied. Give the
     /// [`Save`] back to [`CoinStore::finish`].

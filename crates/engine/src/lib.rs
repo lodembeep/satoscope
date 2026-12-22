@@ -8,6 +8,8 @@
 
 mod tables;
 
+pub mod ram;
+
 use std::path::Path;
 
 use codec::primitives::{AddrId, Height, TxIndex};
