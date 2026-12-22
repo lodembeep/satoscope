@@ -24,6 +24,15 @@ pub enum Merged<C: FixedTable<36, 12>, B: FixedTable<4, 8>> {
 }
 
 impl<C: FixedTable<36, 12>, B: FixedTable<4, 8>> Merge<C, B> {
+    /// The most free disk space it takes.
+    #[must_use]
+    pub fn bytes(&self) -> u64 {
+        match self {
+            Self::Coins(merge) => C::merge_bytes(merge),
+            Self::Balances(merge) => B::merge_bytes(merge),
+        }
+    }
+
     /// Writes the merged files, on any thread.
     ///
     /// # Errors

@@ -10,7 +10,8 @@
 //! 101. A save runs on a thread of its own, and so does a merge, while
 //! blocks go on being appended. The blocks wait only when a buffer is full
 //! and the save before it is not done, or when merges are too far behind.
-//! When the disk runs low, what is appended is saved and no more is taken.
+//! When the disk runs low, fewer merges run at once, and if not even one
+//! fits, what is appended is saved and no more is taken.
 
 mod background;
 mod tables;
@@ -195,25 +196,10 @@ fn rows_in(dir: &Path, row_bytes: u64) -> u64 {
     bytes / row_bytes
 }
 
-/// The bytes free for this process on the disk of `dir`.
-fn free_bytes(dir: &Path) -> Result<u64, Error> {
-    let disk = rustix::fs::statvfs(dir).map_err(std::io::Error::from)?;
-
-    Ok(disk.f_bavail.saturating_mul(disk.f_frsize))
-}
-
 /// What has to be free to go on: room for the changes in memory twice over,
-/// for the next save, and for merges of every table, which can run at once.
-fn disk_needed(tables: &Path, waiting: u64) -> u64 {
-    let merged: u64 = ["history", "addresses", "coins", "balances"]
-        .iter()
-        .map(|table| rows_in(&tables.join(table), 1))
-        .sum();
-
-    waiting
-        .saturating_mul(2)
-        .saturating_add(merged)
-        .saturating_add(DISK_MARGIN)
+/// for the next save. Merges take what is free beyond it.
+fn disk_needed(waiting: u64) -> u64 {
+    waiting.saturating_mul(2).saturating_add(DISK_MARGIN)
 }
 
 /// The shares with `coins` no smaller than `floor`, which its buffers were
@@ -293,8 +279,6 @@ pub struct Engine {
     /// What has to be free on the disk, as of the last save that began.
     disk_needed: u64,
     failed: bool,
-    #[cfg(test)]
-    free_disk: Option<u64>,
     /// Makes each save take this much longer.
     #[cfg(test)]
     slow_saves: std::time::Duration,
@@ -355,7 +339,7 @@ impl Engine {
 
         let mut engine = Self {
             save: None,
-            merger: Merger::default(),
+            merger: Merger::new(dir.clone()),
             unspent: Unspent::new(store, section.replay_from.0),
             logs,
             tables,
@@ -370,8 +354,6 @@ impl Engine {
             headers,
             disk_needed: 0,
             failed: false,
-            #[cfg(test)]
-            free_disk: None,
             #[cfg(test)]
             slow_saves: std::time::Duration::ZERO,
             #[cfg(test)]
@@ -464,14 +446,32 @@ impl Engine {
         self.usable()?;
         let free = self.free_disk_bytes()?;
         if free < self.disk_needed {
-            // While there is still room for it.
-            self.save()?;
-            return Err(Error::DiskLow {
-                free,
-                needed: self.disk_needed,
-            });
+            return self.stop_for_disk(free, self.disk_needed);
+        }
+        if let Some(merge) = self.write(Self::stuck_merge)? {
+            let needed = self.disk_needed.saturating_add(merge);
+            return self.stop_for_disk(free, needed);
         }
         self.write(|engine| engine.add(block))
+    }
+
+    /// Saves what there is, while there is still room for it, and says that
+    /// the disk is too full.
+    fn stop_for_disk(&mut self, free: u64, needed: u64) -> Result<Height, Error> {
+        self.save()?;
+
+        Err(Error::DiskLow { free, needed })
+    }
+
+    /// The disk space of a merge that the sync cannot go on without, if a
+    /// slice has too many runs and no merge at all fits.
+    fn stuck_merge(&mut self) -> Result<Option<u64>, Error> {
+        if self.save.is_some() || !self.too_many_runs() {
+            return Ok(None);
+        }
+        self.merge()?;
+
+        Ok(self.merger.short.filter(|_| self.merger.is_idle()))
     }
 
     /// The bytes free for the folder's disk.
@@ -480,11 +480,7 @@ impl Engine {
     ///
     /// Returns [`Error::Disk`] if it cannot be read.
     pub fn free_disk_bytes(&self) -> Result<u64, Error> {
-        #[cfg(test)]
-        if let Some(free) = self.free_disk {
-            return Ok(free);
-        }
-        free_bytes(&self.dir)
+        self.merger.free_bytes()
     }
 
     /// Says how many block headers the chain has, which the sync keeps the
@@ -735,7 +731,8 @@ impl Engine {
         let waiting = store
             .buffer_bytes()
             .saturating_add(self.load.rows.saturating_mul(ram::ROW_BYTES));
-        self.disk_needed = disk_needed(&self.dir, waiting);
+        self.disk_needed = disk_needed(waiting);
+        self.merger.keep_free = self.disk_needed;
 
         Ok(())
     }
@@ -769,20 +766,24 @@ impl Engine {
 
     /// Waits for merges while a slice has too many runs.
     fn catch_up(&mut self) -> Result<(), Error> {
-        loop {
-            let (coins, balances) = self.unspent.store.snapshots();
-            let runs = self.tables.most_runs();
-            if runs.max(coins.most_runs()).max(balances.most_runs()) <= self.most_runs {
-                return Ok(());
-            }
+        while self.too_many_runs() {
             if let Some(stores) = self.tables.stores() {
                 self.merger.start(stores, &mut self.unspent.store)?;
             }
             if self.merger.is_idle() {
-                return Ok(());
+                break;
             }
             self.wait_for_a_merge()?;
         }
+
+        Ok(())
+    }
+
+    fn too_many_runs(&self) -> bool {
+        let (coins, balances) = self.unspent.store.snapshots();
+        let runs = self.tables.most_runs();
+
+        runs.max(coins.most_runs()).max(balances.most_runs()) > self.most_runs
     }
 
     /// Waits for merges until the save of the tables has the memory it
@@ -1046,7 +1047,7 @@ mod tests {
             pay(&mut engine).unwrap();
         }
 
-        engine.free_disk = Some(DISK_MARGIN - 1);
+        engine.merger.free_disk = Some(DISK_MARGIN - 1);
         assert!(matches!(pay(&mut engine), Err(Error::DiskLow { .. })));
         assert_eq!(engine.tip(), Some(Height(2)));
         assert_eq!(engine.balance(AddrId(2)).unwrap(), 50);
@@ -1054,10 +1055,39 @@ mod tests {
 
         let mut engine = Engine::open(dir.path(), 1 << 30).unwrap();
         assert_eq!(engine.tip(), Some(Height(2)));
-        engine.free_disk = Some(0);
+        engine.merger.free_disk = Some(0);
         assert!(matches!(pay(&mut engine), Err(Error::DiskLow { .. })));
-        engine.free_disk = None;
+        engine.merger.free_disk = None;
         assert_eq!(pay(&mut engine).unwrap(), Height(3));
+    }
+
+    #[test]
+    fn a_disk_with_no_room_for_a_merge_stops_the_blocks_once_one_is_needed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut engine = Engine::open(dir.path(), 1 << 30).unwrap();
+        engine.most_runs = 3;
+        pay(&mut engine).unwrap();
+        engine.save().unwrap();
+        // Room for the saves of so little, and for no merge.
+        let free = engine.disk_needed + 100;
+        engine.merger.free_disk = Some(free);
+
+        let stopped = loop {
+            let saved = pay(&mut engine).and_then(|_| engine.save());
+            if let Err(error) = saved {
+                break error;
+            }
+            assert!(engine.tip() < Some(Height(400)), "it never stopped");
+        };
+        assert!(matches!(stopped, Error::DiskLow { .. }), "{stopped}");
+
+        let tip = engine.tip();
+        engine.merger.free_disk = None;
+        pay(&mut engine).unwrap();
+        assert!(engine.tip() > tip);
+        engine.save().unwrap();
+        engine.catch_up().unwrap();
+        assert!(!engine.too_many_runs());
     }
 
     #[test]

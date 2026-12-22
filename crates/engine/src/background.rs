@@ -1,6 +1,7 @@
 //! What runs beside the blocks: a save on one thread, and merges on others,
 //! as many as are due and fit in memory.
 
+use std::path::PathBuf;
 use std::thread::{self, JoinHandle};
 
 use logs::{Commit, Committed, Section};
@@ -105,6 +106,14 @@ enum Merged {
 }
 
 impl Merge {
+    fn bytes(&self) -> u64 {
+        match self {
+            Self::History(merge) => merge.input_bytes(),
+            Self::Addresses(merge) => merge.input_bytes(),
+            Self::Coins(merge) => merge.bytes(),
+        }
+    }
+
     fn run(self) -> Result<Merged, Error> {
         Ok(match self {
             Self::History(merge) => Merged::History(merge.run()?),
@@ -142,15 +151,54 @@ fn pick(
 
 /// The merges that run. It goes to the thread of a save with the tables, so
 /// that they are looked after there too.
-#[derive(Default)]
 pub(crate) struct Merger {
-    running: Vec<Job<Merged>>,
+    /// Each with the disk space it may take.
+    running: Vec<(Job<Merged>, u64)>,
+    /// The folder the merges write to.
+    dir: PathBuf,
+    /// Free disk space that merges leave alone.
+    pub(crate) keep_free: u64,
+    /// The disk space of a merge that was due and did not fit, if one did
+    /// not the last time they were looked at.
+    pub(crate) short: Option<u64>,
     /// Starts no merge unless asked to.
     #[cfg(test)]
     pub(crate) hold: bool,
+    /// Stands in for the free space of the disk.
+    #[cfg(test)]
+    pub(crate) free_disk: Option<u64>,
 }
 
 impl Merger {
+    pub(crate) fn new(dir: PathBuf) -> Self {
+        Self {
+            running: Vec::new(),
+            dir,
+            keep_free: 0,
+            short: None,
+            #[cfg(test)]
+            hold: false,
+            #[cfg(test)]
+            free_disk: None,
+        }
+    }
+
+    /// The bytes free for the folder's disk.
+    pub(crate) fn free_bytes(&self) -> Result<u64, Error> {
+        #[cfg(test)]
+        if let Some(free) = self.free_disk {
+            return Ok(free);
+        }
+        let disk = rustix::fs::statvfs(&self.dir).map_err(std::io::Error::from)?;
+
+        Ok(disk.f_bavail.saturating_mul(disk.f_frsize))
+    }
+
+    /// The disk space the running merges may still take.
+    fn taken(&self) -> u64 {
+        self.running.iter().map(|&(_, bytes)| bytes).sum()
+    }
+
     pub(crate) fn is_idle(&self) -> bool {
         self.running.is_empty()
     }
@@ -159,8 +207,8 @@ impl Merger {
     pub(crate) fn take(&mut self) -> Self {
         Self {
             running: std::mem::take(&mut self.running),
-            #[cfg(test)]
-            hold: self.hold,
+            dir: self.dir.clone(),
+            ..*self
         }
     }
 
@@ -172,8 +220,8 @@ impl Merger {
         coins: &mut impl CoinMerges,
     ) -> Result<bool, Error> {
         let mut installed = false;
-        while let Some(done) = self.running.iter().position(Job::is_done) {
-            let merged = self.running.swap_remove(done).wait()?;
+        while let Some(done) = self.running.iter().position(|(job, _)| job.is_done()) {
+            let merged = self.running.swap_remove(done).0.wait()?;
             install(merged, tables, coins)?;
             installed = true;
         }
@@ -186,23 +234,37 @@ impl Merger {
         Ok(installed)
     }
 
-    /// Starts every merge that is due and fits in memory, the parts taking
-    /// turns so that none is last to get it.
+    /// Starts every merge that is due and fits in memory and on the disk,
+    /// the parts taking turns so that none is last to get them.
     pub(crate) fn start(
         &mut self,
         tables: &mut Stores,
         coins: &mut impl CoinMerges,
     ) -> Result<(), Error> {
+        // Each running merge may take as much as it reads.
+        let mut spare = self
+            .free_bytes()?
+            .saturating_sub(self.keep_free.saturating_add(self.taken()));
+        self.short = None;
         let mut more = [true; 3];
         while more.contains(&true) {
             for (part, more) in more.iter_mut().enumerate() {
                 if !*more {
                     continue;
                 }
-                match pick(part, tables, coins)? {
-                    Some(merge) => self.running.push(Job::start(move || merge.run())),
-                    None => *more = false,
+                let Some(merge) = pick(part, tables, coins)? else {
+                    *more = false;
+                    continue;
+                };
+                let bytes = merge.bytes();
+                if bytes > spare {
+                    // Given up, and picked again when there is room.
+                    self.short = Some(bytes);
+                    *more = false;
+                    continue;
                 }
+                spare -= bytes;
+                self.running.push((Job::start(move || merge.run()), bytes));
             }
         }
 
@@ -218,7 +280,7 @@ impl Merger {
         if self.running.is_empty() {
             return Ok(());
         }
-        let merged = self.running.remove(0).wait()?;
+        let merged = self.running.remove(0).0.wait()?;
         install(merged, tables, coins)
     }
 }

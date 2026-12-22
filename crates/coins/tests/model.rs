@@ -63,6 +63,10 @@ impl<const K: usize, const V: usize> FixedTable<K, V> for Memory<K, V> {
         Ok(None)
     }
 
+    fn merge_bytes((): &()) -> u64 {
+        0
+    }
+
     fn run_merge((): ()) -> Result<(), sorted::Error> {
         Ok(())
     }

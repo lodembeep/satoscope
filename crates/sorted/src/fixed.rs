@@ -48,6 +48,9 @@ pub trait FixedTable<const K: usize, const V: usize>: FixedReader<K, V> {
     /// Returns an error if the memory it needs does not fit the share.
     fn prepare_merge(&mut self) -> Result<Option<Self::Merge>, Error>;
 
+    /// The most disk space a merge takes: the size of what it reads.
+    fn merge_bytes(merge: &Self::Merge) -> u64;
+
     /// Writes the files of a merge. It needs no access to the table.
     ///
     /// # Errors
@@ -132,6 +135,10 @@ impl<const K: usize, const V: usize> FixedTable<K, V> for Store<Fixed<K, V>> {
 
     fn prepare_merge(&mut self) -> Result<Option<Self::Merge>, Error> {
         Store::prepare_merge(self)
+    }
+
+    fn merge_bytes(merge: &Self::Merge) -> u64 {
+        merge.input_bytes()
     }
 
     fn run_merge(merge: Self::Merge) -> Result<Self::Merged, Error> {

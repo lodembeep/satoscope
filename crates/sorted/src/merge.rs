@@ -79,6 +79,14 @@ pub struct Merged<T: Table> {
 }
 
 impl<T: Table> Merge<T> {
+    /// The size of the files it reads. What it writes is no larger, so
+    /// this is the free disk space it can take.
+    #[must_use]
+    pub fn input_bytes(&self) -> u64 {
+        let files = self.inputs.iter().flat_map(|run| &run.files);
+        files.map(|file| file.file_bytes()).sum()
+    }
+
     /// Writes the merged run. It needs no access to the table.
     ///
     /// # Errors

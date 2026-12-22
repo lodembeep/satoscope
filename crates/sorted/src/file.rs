@@ -369,6 +369,11 @@ impl<T: Table> Reader<T> {
         self.rows
     }
 
+    /// The file's size, or 0 if the system cannot say.
+    pub(crate) fn file_bytes(&self) -> u64 {
+        self.file.metadata().map_or(0, |metadata| metadata.len())
+    }
+
     pub(crate) fn filter_loaded(&self) -> bool {
         self.filter
             .read()
