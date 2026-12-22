@@ -18,6 +18,7 @@ use bitcoin::hashes::Hash;
 use codec::primitives::{AddrId, Height, TxIndex};
 use codec::records::addr_dict::{AddrDictKey, AddrDictValue};
 use codec::records::blocks::{BlockKey, BlockValue};
+use codec::records::flags::AddrFlags;
 use codec::records::links::{LinksEntry, LinksKey, LinksValue};
 use codec::records::rollups::{Day, DayRollupKey, DayRollupValue, RollupMark};
 use codec::records::threads::{ThreadsKey, ThreadsValue};
@@ -27,6 +28,7 @@ use heed::{Env, RoTxn, RwTxn};
 use index::IndexError;
 use index::addr_dict::AddrDictDb;
 use index::blocks::BlocksDb;
+use index::flags::FlagsDb;
 use index::links::LinksDb;
 use index::rollups::RollupsDb;
 use index::threads::ThreadsDb;
@@ -201,6 +203,7 @@ pub struct Indexer<'env, 'utxo> {
     links: LinksDb<'env>,
     threads: ThreadsDb<'env>,
     rollups: RollupsDb<'env>,
+    flags: FlagsDb<'env>,
     undo_db: UndoDb<'env>,
     utxo: UtxoCache<'utxo>,
     pending_threads: Vec<(ThreadsKey, ThreadsValue)>,
@@ -239,6 +242,7 @@ impl<'env, 'utxo> Indexer<'env, 'utxo> {
             links: LinksDb::open(env)?,
             threads: ThreadsDb::open(env)?,
             rollups: RollupsDb::open(env)?,
+            flags: FlagsDb::open(env)?,
             undo_db: UndoDb::open(env)?,
             utxo,
             pending_threads: Vec::new(),
@@ -537,6 +541,10 @@ impl<'env, 'utxo> Indexer<'env, 'utxo> {
                 for entry in &value.outputs {
                     let count = &mut counts.entry(entry.addr_id).or_default().as_output;
                     *count = count.checked_add(1).ok_or(overflow(entry.addr_id))?;
+                    // Every address a coinbase pays is a miner.
+                    if key.tx_index.0 == 0 {
+                        self.flags.put(wtxn, entry.addr_id, AddrFlags::MINER)?;
+                    }
                 }
             }
         }

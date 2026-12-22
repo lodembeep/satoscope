@@ -176,6 +176,13 @@ pub enum ResumeError {
     #[error("could not write the day rollups: {0}")]
     Rollups(#[from] IndexerError),
 
+    /// The index has day rollups but no miner tags: it was made before
+    /// them. It is left as it is.
+    #[error(
+        "this index was made before the miner tags: sync it again from block 0 into new directories"
+    )]
+    NoMinerTags,
+
     /// The last indexed block is not on the given chain.
     #[error("indexed block {height} is not on the peer's chain")]
     TipNotOnChain {
@@ -232,6 +239,9 @@ impl<'env, 'utxo> Syncer<'env, 'utxo> {
     /// Returns an error if a database operation fails, the rollback cannot
     /// be finished, or the UTXO map is ahead of the index.
     pub fn open(env: &'env Env, utxo_env: &'utxo Env, memory: Memory) -> Result<Self, ResumeError> {
+        if index::flags::missing(env)? {
+            return Err(ResumeError::NoMinerTags);
+        }
         rollback::finish(env, utxo_env)?;
         let blocks = BlocksDb::open(env)?;
         let utxo = UtxoDb::open(utxo_env)?;
