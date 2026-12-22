@@ -194,9 +194,8 @@ fn check_rollups(main: &heed::Env, complete: bool) {
     let counted = mark.map(|(_, height)| height);
     if let Some((day, height)) = mark {
         assert_eq!(days[height], day, "the day of the mark");
-        if let Some(&next) = days.get(height + 1) {
-            assert!(next > day, "the mark ends a day");
-        }
+        let next = days.get(height + 1).expect("the block that ended the day");
+        assert!(*next > day, "the mark ends a day");
     }
 
     let mut counts: BTreeMap<(u32, u32), (u32, u32)> = BTreeMap::new();

@@ -58,9 +58,13 @@ pub enum RollbackError {
     },
 
     /// The rollback would remove blocks that the day rollups already
-    /// count. They are written only for blocks more than [`UNDO_BLOCKS`]
-    /// below the tip, so this means the two limits no longer match.
-    #[error("cannot roll back to block {to}: the day rollups count the blocks up to {mark}")]
+    /// count, or the block after them, which ended their last day. They
+    /// are written only for blocks more than [`UNDO_BLOCKS`] below the tip,
+    /// so this means the two limits no longer match.
+    #[error(
+        "cannot roll back to block {to}: the day rollups count the blocks up to {mark}, \
+         and the block after them ended their last day"
+    )]
     BelowRollups {
         /// The height the rollback goes to.
         to: u32,
@@ -184,7 +188,7 @@ pub fn start(env: &Env, utxo_env: &Env, to: Height) -> Result<(), RollbackError>
         records.push((height, record));
     }
     if let Some(mark) = RollupsDb::open(env)?.mark(&rtxn)?
-        && to < mark.height
+        && to <= mark.height
     {
         return Err(RollbackError::BelowRollups {
             to: to.0,

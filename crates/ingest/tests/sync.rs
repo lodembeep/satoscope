@@ -476,13 +476,31 @@ fn databases_that_do_not_fit_are_rejected() {
 fn rows_but_undo(dir: &Path) -> Vec<(&'static str, Rows)> {
     rows(dir)
         .into_iter()
-        .filter(|(name, _)| !["undo", "day_rollups", "metadata"].contains(name))
+        .filter(|(name, _)| !["undo", "day_rollups"].contains(name))
+        .map(|(name, rows)| {
+            let rows = rows
+                .into_iter()
+                .filter(|(key, _)| name != "metadata" || key != b"rollups_through")
+                .collect();
+            (name, rows)
+        })
         .collect()
+}
+
+/// The day rollups and their mark.
+fn rollups(main: &Env) -> (Vec<(u32, u32, u32, u32)>, Rows) {
+    let mark = table(main, "metadata")
+        .into_iter()
+        .filter(|(key, _)| key == b"rollups_through")
+        .collect();
+    (rollup_rows(main), mark)
 }
 
 fn roll_back(dir: &Path, to: u32) {
     let (main, utxo) = open(dir);
+    let before = rollups(&main);
     rollback::roll_back(&main, &utxo, Height(to)).unwrap();
+    assert_eq!(rollups(&main), before, "a rollback leaves the day rollups");
     assert_rollups_match_links(&main);
     // A UTXO map behind the index after a crash stays behind.
     let utxo_height = {
@@ -735,7 +753,6 @@ fn a_rollback_below_the_day_rollups_is_refused() {
             .unwrap()
             .unwrap()
     };
-    let to = mark.height.0 - 1;
     // Within the undo records, if the two limits ever stopped matching.
     let rollups = index::rollups::RollupsDb::open(&main).unwrap();
     let mut wtxn = main.write_txn().unwrap();
@@ -749,12 +766,14 @@ fn a_rollback_below_the_day_rollups_is_refused() {
         )
         .unwrap();
     wtxn.commit().unwrap();
-    assert!(to < 250);
 
-    assert!(matches!(
-        rollback::roll_back(&main, &utxo, Height(240)),
-        Err(rollback::RollbackError::BelowRollups { to: 240, mark: 250 })
-    ));
+    for to in [240, 250] {
+        assert!(matches!(
+            rollback::roll_back(&main, &utxo, Height(to)),
+            Err(rollback::RollbackError::BelowRollups { mark: 250, .. })
+        ));
+    }
+    rollback::roll_back(&main, &utxo, Height(251)).unwrap();
 }
 
 #[test]

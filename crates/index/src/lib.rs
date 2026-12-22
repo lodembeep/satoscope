@@ -138,9 +138,11 @@ pub mod links;
 /// The `threads` database: the transactions an address appears in.
 pub mod threads;
 
-/// The undo records of the last blocks, kept next to the index.
+/// The `day_rollups` database: per day and address, the transactions it
+/// was an input and an output of.
 pub mod rollups;
 
+/// The undo records of the last blocks, kept next to the index.
 pub mod undo;
 
 /// The UTXO map, in its own LMDB environment.
