@@ -65,6 +65,13 @@ pub trait FixedTable<const K: usize, const V: usize>: FixedReader<K, V> {
     /// The table as it is now.
     fn snapshot(&self) -> Self::Snapshot;
 
+    /// A view for the writer itself, which always reads. A clone of it is a
+    /// reader's view.
+    fn keep(&mut self) -> Self::Snapshot;
+
+    /// Sets the most memory that readers' views of replaced files may keep.
+    fn set_views_bytes(&mut self, bytes: u64);
+
     /// Gives every key that is there to `f`, in key order.
     ///
     /// # Errors
@@ -137,6 +144,14 @@ impl<const K: usize, const V: usize> FixedTable<K, V> for Store<Fixed<K, V>> {
 
     fn snapshot(&self) -> Self::Snapshot {
         Store::snapshot(self)
+    }
+
+    fn keep(&mut self) -> Self::Snapshot {
+        Store::keep(self)
+    }
+
+    fn set_views_bytes(&mut self, bytes: u64) {
+        Store::set_views_bytes(self, bytes);
     }
 
     fn for_each(&self, mut f: impl FnMut(&[u8; K], &[u8; V])) -> Result<(), Error> {

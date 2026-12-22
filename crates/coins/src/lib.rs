@@ -228,6 +228,8 @@ pub struct CoinStore<C: FixedTable<36, 12>, B: FixedTable<4, 8>> {
     next: Height,
     /// Memory the two saved tables share, if this store opened them.
     table_bytes: Option<u64>,
+    /// The most that readers' views of replaced files may keep.
+    views_bytes: u64,
 }
 
 impl<C: FixedTable<36, 12>, B: FixedTable<4, 8>> CoinStore<C, B> {
@@ -258,14 +260,14 @@ impl<C: FixedTable<36, 12>, B: FixedTable<4, 8>> CoinStore<C, B> {
     }
 
     fn with(
-        coins: C,
-        balances: B,
+        mut coins: C,
+        mut balances: B,
         replay_from: Height,
         (buffer, spare): (Buffer, Buffer),
         table_bytes: Option<u64>,
     ) -> Self {
         Self {
-            saved: (coins.snapshot(), balances.snapshot()),
+            saved: (coins.keep(), balances.keep()),
             section: Section::of(&coins, &balances, replay_from),
             tables: Some((coins, balances)),
             buffer,
@@ -273,6 +275,7 @@ impl<C: FixedTable<36, 12>, B: FixedTable<4, 8>> CoinStore<C, B> {
             spare: Some(spare),
             next: replay_from,
             table_bytes,
+            views_bytes: u64::MAX,
         }
     }
 
@@ -408,6 +411,22 @@ impl<C: FixedTable<36, 12>, B: FixedTable<4, 8>> CoinStore<C, B> {
         Ok(())
     }
 
+    /// Sets the most memory, outside the budget, that readers' views of
+    /// replaced files may keep, half for each table. Past it the oldest of
+    /// them stop reading; the store's own reads never do.
+    pub fn set_views_bytes(&mut self, bytes: u64) {
+        self.views_bytes = bytes;
+        self.cap_views();
+    }
+
+    /// Passes the views cap to the tables, if they are here.
+    fn cap_views(&mut self) {
+        if let Some((coins, balances)) = &mut self.tables {
+            coins.set_views_bytes(self.views_bytes / 2);
+            balances.set_views_bytes(self.views_bytes / 2);
+        }
+    }
+
     /// Sets the changes aside and hands out the tables to write them, which
     /// another thread can do while blocks go on being applied. Give the
     /// [`Save`] back to [`CoinStore::finish`].
@@ -444,8 +463,8 @@ impl<C: FixedTable<36, 12>, B: FixedTable<4, 8>> CoinStore<C, B> {
     /// Never for a save from this store, which holds the frozen buffer only
     /// together with it.
     pub fn finish(&mut self, save: Save<C, B>) {
-        let (coins, balances, written) = save.into_tables();
-        self.saved = (coins.snapshot(), balances.snapshot());
+        let (mut coins, mut balances, written) = save.into_tables();
+        self.saved = (coins.keep(), balances.keep());
         if written && let Some((frozen, height)) = self.frozen.take() {
             let mut spare = Arc::into_inner(frozen).expect("the save is gone");
             spare.clear();
@@ -453,6 +472,7 @@ impl<C: FixedTable<36, 12>, B: FixedTable<4, 8>> CoinStore<C, B> {
             self.section = Section::of(&coins, &balances, height);
         }
         self.tables = Some((coins, balances));
+        self.cap_views();
     }
 
     /// Saves every change before returning, on this thread.
@@ -493,8 +513,9 @@ impl<C: FixedTable<36, 12>, B: FixedTable<4, 8>> CoinStore<C, B> {
         share_memory(coins, balances, self.table_bytes, &self.buffer, (0, 0))?;
         let merged = coins.merge_step()? || balances.merge_step()?;
 
-        self.saved = (coins.snapshot(), balances.snapshot());
+        self.saved = (coins.keep(), balances.keep());
         self.section = Section::of(coins, balances, self.section.replay_from);
+        self.cap_views();
 
         Ok(merged)
     }
@@ -528,11 +549,12 @@ impl<C: FixedTable<36, 12>, B: FixedTable<4, 8>> CoinStore<C, B> {
         let (coins, balances) = self.tables.as_mut().ok_or(Error::Saving)?;
         merge::install(coins, balances, self.table_bytes, &self.buffer, merged)?;
 
-        self.saved = (coins.snapshot(), balances.snapshot());
+        self.saved = (coins.keep(), balances.keep());
         // After a failed save the tables wait for it to be done again.
         if self.frozen.is_none() {
             self.section = Section::of(coins, balances, self.section.replay_from);
         }
+        self.cap_views();
 
         Ok(())
     }

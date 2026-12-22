@@ -56,6 +56,11 @@ pub enum Error {
     #[error("{}: the merge no longer fits the table", .0.display())]
     Stale(PathBuf),
 
+    /// A reader's view of files replaced since holds more than the writer
+    /// allows, so it no longer reads them.
+    #[error("{}: this view is too old to read, take a new one", .0.display())]
+    StaleView(PathBuf),
+
     /// The section given to open or commit does not fit.
     #[error("invalid list section: {0}")]
     Section(&'static str),

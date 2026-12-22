@@ -71,6 +71,12 @@ impl<const K: usize, const V: usize> FixedTable<K, V> for Memory<K, V> {
         Ok(())
     }
 
+    fn keep(&mut self) -> Self {
+        self.snapshot()
+    }
+
+    fn set_views_bytes(&mut self, _: u64) {}
+
     fn snapshot(&self) -> Self {
         self.clone()
     }

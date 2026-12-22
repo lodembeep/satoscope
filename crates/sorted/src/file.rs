@@ -198,13 +198,21 @@ impl<T: Table> Writer<T> {
     }
 }
 
+/// First key and offset of each block.
+type Index<T> = Vec<(<T as Table>::Key, u64)>;
+
 /// An open file, with its index in memory, and its filter while it is loaded.
+/// A replaced file that only readers hold may lose its index too, and then
+/// no longer reads.
 pub(crate) struct Reader<T: Table> {
     pub(crate) meta: FileMeta,
     path: PathBuf,
     file: File,
-    /// First key and offset of each block.
-    index: Vec<(T::Key, u64)>,
+    /// First key and offset of each block, until the views cap takes it.
+    index: RwLock<Option<Index<T>>>,
+    index_bytes: u64,
+    blocks: usize,
+    first: T::Key,
     filter_offset: u64,
     index_offset: u64,
     rows: u64,
@@ -274,7 +282,7 @@ impl<T: Table> Reader<T> {
             .filter(|size| *size > 0 && size % entry == 0)
             .ok_or_else(|| damaged("wrong index size"))?;
         let (entries, last) = bytes.split_at(entries);
-        let index = entries
+        let mut index = entries
             .chunks_exact(entry)
             .map(|chunk| {
                 let (key, offset) = chunk.split_at(T::KEY_LEN);
@@ -283,12 +291,18 @@ impl<T: Table> Reader<T> {
             .collect::<Option<Vec<_>>>()
             .ok_or_else(|| damaged("bad index"))?;
         let last = T::read_key(last).ok_or_else(|| damaged("bad index"))?;
+        // Collected without knowing the count, it may have room for twice.
+        index.shrink_to_fit();
+        let first = index[0].0;
 
         Ok(Self {
             meta,
             path,
             file,
-            index,
+            index_bytes: (index.capacity() * size_of::<(T::Key, u64)>()) as u64,
+            blocks: index.len(),
+            first,
+            index: RwLock::new(Some(index)),
             filter_offset,
             index_offset,
             rows,
@@ -298,16 +312,52 @@ impl<T: Table> Reader<T> {
     }
 
     pub(crate) fn first_key(&self) -> T::Key {
-        self.index[0].0
+        self.first
     }
 
     pub(crate) fn blocks(&self) -> usize {
-        self.index.len()
+        self.blocks
     }
 
-    /// Bytes of memory the index takes.
+    /// Bytes of memory the index takes while it is there.
     pub(crate) fn index_bytes(&self) -> u64 {
-        std::mem::size_of_val(self.index.as_slice()) as u64
+        self.index_bytes
+    }
+
+    pub(crate) fn has_index(&self) -> bool {
+        self.with_index(|_| ()).is_ok()
+    }
+
+    /// Frees the index, after which the file no longer reads, and says
+    /// whether it did. While a read is in it, it stays.
+    pub(crate) fn drop_index(&self) -> bool {
+        let old = match self.index.try_write() {
+            Ok(mut held) => held.take(),
+            Err(TryLockError::Poisoned(held)) => held.into_inner().take(),
+            Err(TryLockError::WouldBlock) => return false,
+        };
+        drop(old);
+        true
+    }
+
+    /// Runs `find` on the index. It never waits: the index is only locked
+    /// for writing to be taken away.
+    fn with_index<R>(&self, find: impl FnOnce(&[(T::Key, u64)]) -> R) -> Result<R, Error> {
+        let held = match self.index.try_read() {
+            Ok(held) => Some(held),
+            Err(TryLockError::Poisoned(held)) => Some(held.into_inner()),
+            Err(TryLockError::WouldBlock) => None,
+        };
+        held.as_ref()
+            .and_then(|held| held.as_deref())
+            .map(find)
+            .ok_or_else(|| Error::StaleView(self.path.clone()))
+    }
+
+    /// Stands for a read that is inside the index.
+    #[cfg(test)]
+    pub(crate) fn hold_index(&self) -> impl Drop + '_ {
+        self.index.read().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Bytes of memory the filter takes once loaded, 0 without one.
@@ -398,10 +448,12 @@ impl<T: Table> Reader<T> {
 
     /// The block that holds `key` if the file has it: the last one that
     /// starts at or before it, or the first.
-    pub(crate) fn block_of(&self, key: &T::Key) -> usize {
-        self.index
-            .partition_point(|(first, _)| first <= key)
-            .saturating_sub(1)
+    pub(crate) fn block_of(&self, key: &T::Key) -> Result<usize, Error> {
+        self.with_index(|index| {
+            index
+                .partition_point(|(first, _)| first <= key)
+                .saturating_sub(1)
+        })
     }
 
     /// Reads and checks block `number`, into `rows`.
@@ -414,11 +466,9 @@ impl<T: Table> Reader<T> {
             path: self.path.clone(),
             what,
         };
-        let (first, offset) = self.index[number];
-        let end = self
-            .index
-            .get(number + 1)
-            .map_or(self.filter_offset, |&(_, offset)| offset);
+        let ((first, offset), next) =
+            self.with_index(|index| (index[number], index.get(number + 1).copied()))?;
+        let end = next.map_or(self.filter_offset, |(_, offset)| offset);
         let size = end
             .checked_sub(offset)
             .filter(|_| end <= self.filter_offset)

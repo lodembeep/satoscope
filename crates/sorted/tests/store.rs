@@ -517,16 +517,13 @@ fn what_a_snapshot_holds_counts_until_it_is_gone() -> Result<()> {
     while store.merge_step()? {}
     commit(&mut store)?;
 
-    // The replaced files keep their indexes, not their filters.
+    // The replaced files keep their indexes, not their filters, and what
+    // readers hold is outside the share.
     let pinned = store.pinned_bytes();
     assert!(pinned > 0 && pinned < before);
     assert!(store.held_bytes() > pinned);
     let held = store.held_bytes();
-    assert!(store.minimum_bytes(0) > pinned);
-    assert!(matches!(
-        store.set_ram_bytes(pinned),
-        Err(Error::Share { .. })
-    ));
+    store.set_ram_bytes(held - pinned)?;
     assert_eq!(snapshot.get(&coin(5))?, Some([1; 12]));
 
     drop(snapshot);
@@ -783,5 +780,49 @@ fn a_reader_creates_and_deletes_nothing() -> Result<()> {
         Snapshot::<History>::open(&table, &section, tight),
         Err(Error::Share { .. })
     ));
+    Ok(())
+}
+
+/// The writer's own view always reads and counts in the share. A reader's
+/// view stops past the cap, and neither makes a save fail.
+#[test]
+fn an_old_view_never_stops_the_writer() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut store = Store::<Coins>::open(dir.path(), &[], hashed(u64::MAX))?;
+    let save = |store: &mut Store<Coins>| -> Result<()> {
+        store.flush(sorted_coins(0..100, Some([1; 12])))?;
+        while store.merge_step()? {}
+        commit(store)?;
+        Ok(())
+    };
+    save(&mut store)?;
+    // Room for the rows and their merges, and nothing for old views.
+    let share = store.minimum_bytes(100 * (FAN_IN as u64 + 1));
+    store.set_ram_bytes(share)?;
+    store.set_views_bytes(0);
+
+    let old = store.snapshot();
+    let own = store.keep();
+    let reader = own.clone();
+    for _ in 0..FAN_IN {
+        store.flush(sorted_coins(0..100, Some([2; 12])))?;
+    }
+    while store.merge_step()? {}
+    commit(&mut store)?;
+
+    assert_eq!(own.get(&coin(5))?, Some([1; 12]));
+    assert!(store.pinned_bytes() > 0);
+    assert!(store.minimum_bytes(0) > store.pinned_bytes());
+    drop(own);
+    // What only it held now goes past the cap, at the next write.
+    for _ in 0..20 {
+        save(&mut store)?;
+    }
+    assert_eq!(store.pinned_bytes(), 0);
+    for view in [old, reader] {
+        assert!(matches!(view.get(&coin(5)), Err(Error::StaleView(_))));
+        assert!(matches!(view.rows().map(|_| ()), Err(Error::StaleView(_))));
+    }
+    assert_eq!(store.get(&coin(5))?, Some([1; 12]));
     Ok(())
 }

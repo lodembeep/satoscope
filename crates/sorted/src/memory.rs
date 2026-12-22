@@ -3,10 +3,13 @@
 //! Block indexes must be loaded. Filters are loaded as far as the share has
 //! room, and dropped again when the indexes or a write need that room. A
 //! dropped filter is gone for snapshots too, which then read a block they
-//! could have skipped. An index stays as long as a snapshot holds its file.
+//! could have skipped. An index stays as long as the writer needs it: of the
+//! replaced files, the writer's own view keeps its indexes, counted in the
+//! share, and readers' views keep theirs only up to a cap, outside it.
 //! The writer never waits for a lookup: a filter that one is in stays, and
 //! stays counted, until a later turn.
 
+use std::collections::HashSet;
 use std::sync::{Arc, Weak};
 
 use crate::file::Reader;
@@ -19,6 +22,8 @@ use crate::{Error, Options};
 pub(crate) struct Ledger<T: Table> {
     /// Replaced files, which only older snapshots can still hold.
     retired: Vec<Weak<Reader<T>>>,
+    /// The files of each of the writer's own views.
+    own: Vec<Weak<HashSet<u64>>>,
     /// Bytes set aside for writes that are running.
     reserved: Vec<Weak<u64>>,
 }
@@ -27,6 +32,7 @@ impl<T: Table> Ledger<T> {
     pub(crate) fn new() -> Self {
         Self {
             retired: Vec::new(),
+            own: Vec::new(),
             reserved: Vec::new(),
         }
     }
@@ -44,13 +50,58 @@ impl<T: Table> Ledger<T> {
         token
     }
 
-    /// Index bytes of replaced files that older snapshots still hold.
-    pub(crate) fn pinned(&self) -> u64 {
+    /// Records a view of the writer's own, of the files `ids`, until the
+    /// returned mark is dropped.
+    pub(crate) fn keep(&mut self, ids: HashSet<u64>) -> Arc<HashSet<u64>> {
+        self.own.retain(|view| view.strong_count() > 0);
+        let ids = Arc::new(ids);
+        self.own.push(Arc::downgrade(&ids));
+        ids
+    }
+
+    /// Replaced files that still have their index, oldest first, each with
+    /// whether a view of the writer's own holds it.
+    fn replaced(&self) -> impl Iterator<Item = (Arc<Reader<T>>, bool)> {
+        let own: Vec<_> = self.own.iter().filter_map(Weak::upgrade).collect();
+
         self.retired
             .iter()
             .filter_map(Weak::upgrade)
-            .map(|file| file.index_bytes())
+            .filter(|file| file.has_index())
+            .map(move |file| {
+                let kept = own.iter().any(|ids| ids.contains(&file.meta.id));
+                (file, kept)
+            })
+    }
+
+    /// Index bytes of replaced files that the writer's own views hold.
+    pub(crate) fn own_bytes(&self) -> u64 {
+        self.replaced()
+            .filter(|(_, own)| *own)
+            .map(|(file, _)| file.index_bytes())
             .sum()
+    }
+
+    /// Index bytes of replaced files that only readers' views hold.
+    pub(crate) fn view_bytes(&self) -> u64 {
+        self.replaced()
+            .filter(|(_, own)| !*own)
+            .map(|(file, _)| file.index_bytes())
+            .sum()
+    }
+
+    /// Takes the indexes that only readers hold, oldest first, until they
+    /// are no more than `cap`. One that a read is in stays until later.
+    pub(crate) fn trim(&self, cap: u64) {
+        let mut held = self.view_bytes();
+        for (file, own) in self.replaced() {
+            if held <= cap {
+                break;
+            }
+            if !own && file.drop_index() {
+                held -= file.index_bytes();
+            }
+        }
     }
 
     /// Filter bytes of replaced files that a lookup was in when they were to
@@ -194,5 +245,31 @@ mod tests {
         assert!(replaced <= indexes);
         drop(lookup);
         assert_eq!(store.pinned_bytes(), indexes);
+
+        // The index, while a read is in it.
+        let read = file.hold_index();
+        store.set_views_bytes(0);
+        assert_eq!(store.pinned_bytes(), replaced);
+        drop(read);
+        store.set_views_bytes(0);
+        assert_eq!(store.pinned_bytes(), 0);
+    }
+
+    #[test]
+    fn an_index_takes_what_is_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        // A row a block, so the indexes have many entries.
+        let options = Options {
+            block_bytes: 1,
+            ram_bytes: u64::MAX,
+            ..Options::hashes()
+        };
+        let mut store = Store::<Fixed<36, 12>>::open(dir.path(), &[], options).unwrap();
+        store.flush(rows().take(17 * 7)).unwrap();
+
+        let entry = size_of::<([u8; 36], u64)>() as u64;
+        for file in store.snapshot().readers() {
+            assert_eq!(file.index_bytes(), file.blocks() as u64 * entry);
+        }
     }
 }

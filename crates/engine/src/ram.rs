@@ -3,9 +3,10 @@
 //! again at each save, since the parts grow.
 //!
 //! The order: the sync's own buffers, then what each part cannot work
-//! without, saves and merges included, then the rest by weight. Readers that
-//! hold old files get a part of the rest up to a cap, so they never make the
-//! limit too small and never pause the sync.
+//! without, saves and merges included, then the rest by weight. Before the
+//! weights, a part of the rest up to a cap is set aside for the old files
+//! that readers' views hold, so readers never make the limit too small and
+//! never pause the sync.
 //!
 //! # The sync's queues
 //!
@@ -142,8 +143,6 @@ pub struct Sizes {
     pub layers: u64,
     /// Bytes the logs keep (`Logs::ram_bytes`).
     pub logs: u64,
-    /// Bytes that only readers' old snapshots hold.
-    pub pinned: u64,
 }
 
 /// A share of the limit for each part. Together they are at most the limit.
@@ -157,7 +156,8 @@ pub struct Shares {
     pub layers: u64,
     /// The day index and miners of the logs.
     pub logs: u64,
-    /// Old files that readers hold. An older view is to be given up.
+    /// Old files that readers' views hold: the views cap, a third each for
+    /// coins, history and addresses (`set_views_bytes`).
     pub readers: u64,
     /// The budget of the coins and balances, buffers included.
     pub coins: u64,
@@ -213,7 +213,7 @@ pub fn split(limit: u64, sizes: &Sizes) -> Result<Shares, TooLittle> {
         .checked_sub(needed)
         .ok_or(TooLittle { limit, needed })?;
 
-    let readers = sizes.pinned.min(limit / READERS_PART).min(rest);
+    let readers = (limit / READERS_PART).min(rest);
     let pool = rest - readers;
     let [for_blocks, ..] = weighted(pool, WEIGHTS);
     let queues = Queues::of(for_blocks.min(CEILING.total()));
@@ -292,7 +292,6 @@ mod tests {
             rows_per_save: 600_000,
             layers: 50 << 20,
             logs: 1 << 20,
-            pinned: 10 << 20,
         }
     }
 
@@ -307,7 +306,6 @@ mod tests {
             rows_per_save: 600_000,
             layers: 200 << 20,
             logs: 100 << 20,
-            pinned: 100 * GB,
         }
     }
 
@@ -366,25 +364,21 @@ mod tests {
                 // Only rounding is left over.
                 assert!(u128::from(limit) - total(&shares) < 16);
                 assert!(shares.readers <= limit / READERS_PART);
-                assert!(shares.readers <= sizes.pinned);
                 assert_eq!(shares.sync, SYNC_FLOOR + shares.queues.total());
                 assert!(shares.queues.total() <= CEILING.total());
             }
         }
     }
 
-    /// Readers are served from the rest only, so whatever they hold, the
-    /// smallest limit that works stays the same.
+    /// Readers are served from the rest only, so they never raise the
+    /// smallest limit that works.
     #[test]
-    fn readers_never_make_the_limit_too_small() {
-        let held = Sizes {
-            pinned: u64::MAX,
-            ..normal()
-        };
+    fn readers_get_a_part_of_the_rest_up_to_a_cap() {
+        let sizes = normal();
+        let needed = needed(&sizes);
 
-        assert_eq!(needed(&held), needed(&normal()));
-        let shares = split(64 * GB, &held).unwrap();
-        assert_eq!(shares.readers, 4 * GB);
+        assert_eq!(split(needed, &sizes).unwrap().readers, 0);
+        assert_eq!(split(64 * GB, &sizes).unwrap().readers, 4 * GB);
     }
 
     #[test]

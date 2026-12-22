@@ -148,6 +148,7 @@ fn load<T: Table>(
     let snapshot = Snapshot {
         shift: options.shift,
         slices: Arc::new(slices),
+        _own: None,
     };
     Ok((section.next_id, snapshot))
 }
@@ -204,6 +205,8 @@ pub struct Store<T: Table> {
     /// Replaced files, not yet deleted.
     dropped: Vec<u64>,
     ledger: Ledger<T>,
+    /// The most that replaced files held by readers may keep.
+    views_bytes: u64,
 }
 
 impl<T: Table> Deref for Store<T> {
@@ -246,6 +249,7 @@ impl<T: Table> Store<T> {
             current,
             dropped: Vec::new(),
             ledger: Ledger::new(),
+            views_bytes: u64::MAX,
         };
         store.check_share(options.ram_bytes, memory::index_bytes(&store.current))?;
         memory::fit(&store.current, options.ram_bytes)?;
@@ -443,6 +447,7 @@ impl<T: Table> Store<T> {
         let next = Snapshot {
             shift: self.current.shift,
             slices: Arc::new(slices),
+            _own: None,
         };
         let kept: HashSet<u64> = next.readers().map(|file| file.meta.id).collect();
         let replaced: Vec<Arc<Reader<T>>> = self
@@ -454,7 +459,7 @@ impl<T: Table> Store<T> {
 
         // Until the change is taken on, the old files and the new are both
         // in memory.
-        let beside = self.ledger.pinned()
+        let beside = self.ledger.own_bytes()
             + self.ledger.reserved()
             + replaced.iter().map(|file| file.index_bytes()).sum::<u64>();
         self.check_share(self.options.ram_bytes, beside + memory::index_bytes(&next))?;
@@ -472,6 +477,8 @@ impl<T: Table> Store<T> {
         }
         self.current = next;
         self.next_id = next_id;
+        drop(replaced);
+        self.ledger.trim(self.views_bytes);
         Ok(())
     }
 
@@ -483,7 +490,8 @@ impl<T: Table> Store<T> {
     /// `ram_bytes`, and keeps the old share. Returns an error if a filter
     /// cannot be read.
     pub fn set_ram_bytes(&mut self, ram_bytes: u64) -> Result<(), Error> {
-        let beside = self.ledger.pinned() + self.ledger.reserved();
+        self.ledger.trim(self.views_bytes);
+        let beside = self.ledger.own_bytes() + self.ledger.reserved();
         self.check_share(ram_bytes, beside + memory::index_bytes(&self.current))?;
         self.options.ram_bytes = ram_bytes;
         let room = ram_bytes.saturating_sub(beside + self.ledger.stuck());
@@ -495,24 +503,47 @@ impl<T: Table> Store<T> {
     #[must_use]
     pub fn minimum_bytes(&self, rows: u64) -> u64 {
         let rows = rows.max(self.merge_rows());
-        self.ledger.pinned()
+        self.ledger.own_bytes()
             + self.ledger.reserved()
             + memory::index_bytes(&self.current)
             + memory::writing::<T>(&self.options, rows)
     }
 
     /// Memory the table takes now: indexes and loaded filters, the indexes
-    /// that only older snapshots hold, and what running writes set aside.
+    /// of replaced files that views hold, and what running writes set aside.
+    /// What readers' views hold is outside the share, up to their cap.
     #[must_use]
     pub fn held_bytes(&self) -> u64 {
         memory::loaded_bytes(&self.current) + self.pinned_bytes() + self.ledger.reserved()
     }
 
-    /// The part of [`Store::held_bytes`] that stays only because an older
-    /// snapshot holds files that were replaced.
+    /// The part of [`Store::held_bytes`] that stays only because a view
+    /// holds files that were replaced.
     #[must_use]
     pub fn pinned_bytes(&self) -> u64 {
-        self.ledger.pinned() + self.ledger.stuck()
+        self.ledger.own_bytes() + self.ledger.view_bytes() + self.ledger.stuck()
+    }
+
+    /// Sets the most bytes that replaced files held only by readers' views
+    /// may keep, outside the table's share. Past it the oldest of them stop
+    /// reading, and nothing here ever waits or fails for a reader. Without
+    /// a call they all stay.
+    pub fn set_views_bytes(&mut self, bytes: u64) {
+        self.views_bytes = bytes;
+        self.ledger.trim(bytes);
+    }
+
+    /// A view for the writer to read through while the table changes under
+    /// it, such as during a save. It always reads, and what it holds counts
+    /// in the share. A clone of it is a reader's view.
+    #[must_use]
+    pub fn keep(&mut self) -> Snapshot<T> {
+        let ids = self.current.readers().map(|file| file.meta.id).collect();
+
+        Snapshot {
+            _own: Some(self.ledger.keep(ids)),
+            ..self.current.clone()
+        }
     }
 
     /// Rows that the next merge step rewrites, 0 if none is due.
@@ -542,7 +573,8 @@ impl<T: Table> Store<T> {
     /// Sets `bytes` aside for a write until the token is dropped, and drops
     /// filters to make room.
     fn reserve(&mut self, bytes: u64) -> Result<Arc<u64>, Error> {
-        let beside = self.ledger.pinned() + self.ledger.reserved() + bytes;
+        self.ledger.trim(self.views_bytes);
+        let beside = self.ledger.own_bytes() + self.ledger.reserved() + bytes;
         self.check_share(
             self.options.ram_bytes,
             beside + memory::index_bytes(&self.current),

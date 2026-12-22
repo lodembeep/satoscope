@@ -1,7 +1,7 @@
 //! Reading: a [`Snapshot`] is the files that were valid at one moment, held
 //! open.
 
-use std::collections::{BTreeMap, btree_map};
+use std::collections::{BTreeMap, HashSet, btree_map};
 use std::sync::Arc;
 
 use codec::primitives::{AddrId, Height, TxIndex};
@@ -32,18 +32,21 @@ impl<T: Table> Clone for Run<T> {
 
 impl<T: Table> Run<T> {
     /// The file and block where the last row at or before `key` is.
-    fn block_at_or_before(&self, key: &T::Key) -> Option<(&Reader<T>, usize)> {
-        let file = self
+    fn block_at_or_before(&self, key: &T::Key) -> Result<Option<(&Reader<T>, usize)>, Error> {
+        let Some(file) = self
             .files
             .partition_point(|file| file.first_key() <= *key)
-            .checked_sub(1)?;
+            .checked_sub(1)
+        else {
+            return Ok(None);
+        };
         let file = &self.files[file];
-        Some((file, file.block_of(key)))
+        Ok(Some((file, file.block_of(key)?)))
     }
 
     /// The row with the largest key at or before `key`.
     fn at_or_before(&self, key: &T::Key) -> Result<Option<Row<T>>, Error> {
-        let Some((file, block)) = self.block_at_or_before(key) else {
+        let Some((file, block)) = self.block_at_or_before(key)? else {
             return Ok(None);
         };
         let mut rows = Vec::new();
@@ -54,7 +57,7 @@ impl<T: Table> Run<T> {
 
     /// The value of `key`, which may be a delete.
     fn get(&self, key: &T::Key) -> Result<Option<T::Value>, Error> {
-        let Some((file, block)) = self.block_at_or_before(key) else {
+        let Some((file, block)) = self.block_at_or_before(key)? else {
             return Ok(None);
         };
         if *key > file.last || !file.may_hold(key) {
@@ -73,12 +76,19 @@ impl<T: Table> Run<T> {
 pub(crate) type Slices<T> = BTreeMap<u32, Vec<Run<T>>>;
 
 /// The rows of a table as they were when the snapshot was taken. It holds
-/// its files open, so later merges take nothing from under it, and it can be
-/// used from other threads.
+/// its files open, and it can be used from other threads.
+///
+/// A reader's view is kept only while what such views hold fits the cap the
+/// writer set ([`crate::Store::set_views_bytes`]). Past it, a read of a file
+/// that was replaced since gives [`Error::StaleView`]: take a new snapshot.
+/// The writer's own view ([`crate::Store::keep`]) never does.
 pub struct Snapshot<T: Table> {
     /// A key's slice is its first four bytes shifted right by this.
     pub(crate) shift: u32,
     pub(crate) slices: Arc<Slices<T>>,
+    /// The mark of the writer's own view. A clone is a reader's and has
+    /// none.
+    pub(crate) _own: Option<Arc<HashSet<u64>>>,
 }
 
 impl<T: Table> Clone for Snapshot<T> {
@@ -86,6 +96,7 @@ impl<T: Table> Clone for Snapshot<T> {
         Self {
             shift: self.shift,
             slices: Arc::clone(&self.slices),
+            _own: None,
         }
     }
 }
@@ -109,6 +120,13 @@ impl<T: Table> Snapshot<T> {
             }
         }
         Ok(None)
+    }
+
+    /// The most runs any slice has. A read of a key looks at up to that
+    /// many files, so a writer lets merges catch up when it grows large.
+    #[must_use]
+    pub fn most_runs(&self) -> usize {
+        self.slices.values().map(Vec::len).max().unwrap_or(0)
     }
 
     pub(crate) fn readers(&self) -> impl Iterator<Item = &Arc<Reader<T>>> {
@@ -223,24 +241,24 @@ struct Cursor<'a, T: Table> {
 }
 
 impl<'a, T: Table> Cursor<'a, T> {
-    fn new(run: &'a Run<T>, from: Option<T::Key>) -> Self {
+    fn new(run: &'a Run<T>, from: Option<T::Key>) -> Result<Self, Error> {
         let mut file = 0;
         let mut block = 0;
         if let Some(from) = from {
             file = run.files.partition_point(|file| file.last < from);
             if let Some(reader) = run.files.get(file) {
-                block = reader.block_of(&from);
+                block = reader.block_of(&from)?;
             }
         }
 
-        Self {
+        Ok(Self {
             files: &run.files,
             from,
             file,
             block,
             rows: Vec::new(),
             row: 0,
-        }
+        })
     }
 
     fn next(&mut self) -> Result<Option<Row<T>>, Error> {
@@ -296,7 +314,7 @@ impl<'a, T: Table> Scan<'a, T> {
 
     fn open(&mut self, runs: &'a [Run<T>]) -> Result<(), Error> {
         for run in runs {
-            let mut cursor = Cursor::new(run, self.from);
+            let mut cursor = Cursor::new(run, self.from)?;
             if let Some(row) = cursor.next()? {
                 self.cursors.push((row, cursor));
             }
