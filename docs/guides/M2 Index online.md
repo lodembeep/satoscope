@@ -4,7 +4,7 @@
 
 Goal of the milestone: read every block from the network and fill the index tables, in a way that survives a crash and a reorg.
 
-Order: #6 to #10 get blocks in. #11, #12 and #58 turn them into rows. #13 and #14 make it safe and fast. #17 and #18 prove it on mainnet, up to height 100,000 (a full sync is not the goal). Reorgs (#15, #19) are planned now, no longer after a full sync.
+Order: #6 to #10 get blocks in. #11, #12 and #58 turn them into rows. #13 and #14 make it safe and fast. #17 and #18 prove it on mainnet, up to height 100,000 (a full sync is not the goal). Reorgs (#15, #19) are built.
 
 ---
 
@@ -287,7 +287,7 @@ if !batch.is_empty() {
 
 ## #15 Reorg undo records and rollback
 
-Planned now. Not built yet. Until it is, do not follow the tip on mainnet.
+Built. What is built today is in `docs/Phase 2.md`, section 6, "Reorgs and rollback".
 
 **Why.** Sometimes the last block or two get replaced. The index must take them back cleanly.
 

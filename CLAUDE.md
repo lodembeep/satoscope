@@ -45,10 +45,11 @@ document in the same change.
   mainnet blocks were indexed and checked against the real chain. Next is the
   sync to height 100,000 (#17). Decided on 2026-12-22: 100,000 blocks are
   enough, so a full mainnet sync is no longer the goal.
-- Reorg rollback (#15) and its test (#19) are planned now, no longer after a
-  full sync. Rollback is not built yet: a reorg at the tip stops the follower
-  for good (it does not restart), so do not follow the tip on mainnet before
-  #15.
+- Reorg rollback (#15) is built, and its test (#19) with it, including a
+  reorg on the regtest fixture. A peer whose chain has more work makes the
+  follower roll back up to 100 blocks (undo records, no amounts) and index the
+  new branch. A deeper reorg stops the follower. Blocks indexed before the
+  undo records existed cannot be rolled back.
 - Build order: sync to height 100,000 first, fast and solid, with minimal
   data. Range and fast scan modes and other toggles come after.
 

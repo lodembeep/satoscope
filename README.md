@@ -45,7 +45,7 @@ cargo run --release -p ingest --example index_chain -- seeds 128 ./satoscope-db 
 
 Without a last height, the same command indexes to the tip and then keeps
 indexing new blocks as they come. That is possible, but not the goal, and
-a reorg at the tip stops it (see below).
+a reorg at the tip is rolled back (see below).
 
 On a terminal the run draws progress bars, one for the headers and one for
 the blocks, with the speed and the time left. When the output is piped it
@@ -66,9 +66,12 @@ cargo run -p index --example dump_blocks -- ./satoscope-db | wc -l
 Ctrl+C commits what is done and exits. Peers that are slow or gone are
 replaced by the run itself. If it stops anyway, run the same command again
 with the same two directories. It resumes where the last commit was. A
-reorg at the tip stops the run. Rollback is planned in #15 and is not
-built yet, and a run limited to an old height, such as 100000, never meets
-a reorg. If the
+reorg at the tip is rolled back: when a peer shows a chain with more work,
+the run undoes the blocks that left the chain and indexes the new ones,
+printing `Reorg: rolled back N block(s), now at height H`. This works for
+the last 100 blocks. A deeper reorg stops the run with an error, as does a
+block that was indexed before undo records existed. A run limited to an old
+height, such as 100000, never meets a reorg. If the
 directories hold an index of another chain, for instance after resetting
 the regtest fixture, it stops at once with `indexed block N is not on the
 peer's chain`. Delete both directories and start again.

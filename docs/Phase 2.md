@@ -4,8 +4,9 @@
 
 Phase 2 turns fetched blocks into the index described in
 `docs/database-schema.md` (schema v3): `blocks`, `addr_dict`, `links` and
-`threads`. It covers issues #11, #12, #13, #14, #16 and #58, and the dev
-tools for the mainnet sync (#17).
+`threads`, and the `undo` records kept next to them. It covers issues #11,
+#12, #13, #14, #15, #16 and #58, and the dev tools for the mainnet sync
+(#17).
 
 Two rules apply everywhere:
 
@@ -39,8 +40,9 @@ drops the ones unused for longest.
 
 Ids start at 0 (the genesis address) and have no gaps, so the next id is
 the number of `addr_dict` rows. No counter is stored. Nothing removes an
-id today. Rollback (#15, planned, not built) will give back the ids of the
-blocks it removes, see `docs/database-schema.md`.
+id except a rollback (#15), which gives back the ids of the blocks it
+removes, see `docs/database-schema.md` and "Reorgs and rollback" in
+section 6.
 
 ## 4. Indexing a block
 
@@ -87,8 +89,8 @@ an error, since no crash can cause it.
 
 `Syncer::missing` returns the hashes still to fetch. It refuses to resume
 if the last indexed block is not on the peer's chain, with the error
-`indexed block N is not on the peer's chain` (`ResumeError::TipNotOnChain`).
-Rolling back is planned in issue #15 and is not built yet.
+`indexed block N is not on the peer's chain` (`ResumeError::TipNotOnChain`). When the peer's chain has more work, `follow`
+rolls the index back first (section 6, "Reorgs and rollback").
 
 A stop flag is checked between blocks. Once set, the blocks done so far
 are committed and the sync returns. A source that is waiting for a peer
@@ -124,19 +126,62 @@ rows in `blocks`. A later run with a higher limit, or none, resumes.
 - **Lost connection:** retried every second, then caught up. With a single
   peer, the first connection has to succeed. With several, a failure at
   any time moves on to the next peer (see "Several peers").
-- **Reorg:** if the peer's headers do not continue from the last known
-  block, following stops with an error and the index is left as it was.
-  Rolling back is planned in issue #15 and is not built yet.
+- **Reorg:** if the peer's headers leave the chain we know and its chain
+  has more work, the blocks that left are rolled back and the new ones are
+  indexed. See "Reorgs and rollback".
 
-### Reorgs at the tip
+### Reorgs and rollback
 
-Rollback is planned in #15 but not built. Until it is, a reorg of even one
-block at the tip stops the follower for good. The error is `NotOnChain`, it is not a connection error, so it
-is not retried, `follow` returns it, and `index_chain` exits. Nothing
-restarts it, and nothing is rolled back: the index keeps the blocks it has,
-including the ones that left the peer's chain. A run limited to height
-100,000 never meets one, since blocks that old cannot be replaced, but it
-matters before following the tip on mainnet.
+Issue #15. The network has no message for a reorg. One shows up as headers
+from the peer that leave the chain we know, so that is how it is noticed.
+
+- **Finding the fork.** `getheaders` sends a block locator like Bitcoin
+  Core's: the last 10 hashes one by one, then further and further back, then
+  the genesis. A peer answers from the newest of them that is on its chain,
+  so after a reorg its reply starts right after the fork. If the first
+  header continues a block we know but not the last one, `sync_headers`
+  returns `HeaderSyncError::Fork` and `follow` swaps the peer's branch into
+  its list of hashes. `rollback::fork` then finds the last indexed block that
+  is on that chain.
+- **Does the index follow?** Only if the peer's branch has more work. The
+  work of each header comes from its `bits`. The work of the indexed blocks
+  that left the chain is the sum of the `bits` kept in their undo records
+  (below). With less or equal work, `follow` fails with `LessWork`, which
+  counts as a connection error: it prints
+  `the peer is on a chain with less work than ours, retrying` and the next
+  peer is tried, with the index untouched. With more work, the blocks that
+  left the chain are rolled back, `follow` reports `Event::RolledBack`, and
+  the new blocks are indexed as usual.
+- **Undo records.** Each of the last 100 blocks (`UNDO_BLOCKS` in
+  `crates/index/src/undo.rs`) has a record in the `undo` database of the main
+  env, committed with the block's index rows: the `bits` of its header, the
+  coins it created, the coins it spent with their `addr_id`, and the
+  `addr_dict` keys of the addresses first seen in it. It holds no amounts.
+  When a block is indexed, the record of the block 100 below is deleted in
+  the same commit. A block indexed before undo records existed has none.
+  The record format is `codec::records::undo`.
+- **Rolling back,** newest block first (`crates/ingest/src/rollback.rs`):
+  1. In one transaction the UTXO map gets back the coins the blocks spent,
+     loses the coins they created, lowers its height and marks the rollback
+     as started (`rollback_to`).
+  2. In one transaction the index loses the blocks' `blocks`, `links` and
+     `threads` rows, their new `addr_dict` rows and their undo records.
+  3. The mark is removed.
+
+  A crash after step 1 leaves the mark, and `rollback::finish` does steps 2
+  and 3 when the databases are opened again.
+- **Ids are given back.** The address ids of the removed blocks are handed
+  out again by the next blocks, so ids keep following chain order and the
+  next id is again the number of `addr_dict` rows (see
+  `docs/database-schema.md`).
+- **Too deep.** A reorg that goes back further than the last 100 blocks, or
+  over a block that has no undo record, fails with
+  `RollbackError::TooDeep`: `could not roll back: block N cannot be rolled
+  back: only the last 100 blocks can` (`FollowError::Rollback`). It is not a
+  connection error, so `follow` returns it and `index_chain` exits.
+- **`NotOnChain`** now means only that the peer's headers do not link to
+  each other, or start from a block we do not know at all. It is still not
+  retried and still stops following.
 
 ### Peers and verification
 
@@ -218,8 +263,9 @@ With several, `follow` downloads blocks from many at once. The code is in
   catches up again.
 - **Headers and announcements** come from one peer at a time. If it fails
   to connect, drops, or sends unusable headers, the next peer in the list
-  takes over after the usual second. `NotOnChain` is not a failure of the
-  peer, it is a reorg, and still stops following (see "Reorgs at the tip").
+  takes over after the usual second. A fork is handled (see "Reorgs and
+  rollback"). `NotOnChain` is the one error that is not retried: it stops
+  following.
 - **Slow header peer.** Some public peers answer `getheaders` at a few
   hundred headers per second, which would make the header sync take most
   of an hour, while a good one sends 2,000 headers in well under a second.
@@ -278,12 +324,13 @@ kind is approved.
 - **Header chain validation.**
   - What: `sync_headers` checks that each header's `prev_blockhash` is the
     hash of the header before it, starting from the block it asked after.
-    If one does not link, it returns `HeaderSyncError::NotOnChain`. This is
-    also how a reorg is noticed: the peer's headers no longer continue from
-    the last known block. Proof of work is not checked, an accepted gap
-    (see "Peers and verification").
-  - Why: without it, a reorg or a bad peer would be read as a chain, and
-    blocks that do not continue the index would be indexed on top of it.
+    If they do not link to each other, or start from a block we do not
+    know, it returns `HeaderSyncError::NotOnChain`. A reply that starts from
+    an older block of ours is a reorg, `HeaderSyncError::Fork` (see "Reorgs
+    and rollback"). Proof of work is not checked, an accepted gap (see
+    "Peers and verification").
+  - Why: without it, a bad peer would be read as a chain, and blocks that
+    do not continue the index would be indexed on top of it.
   - Where: `sync_headers` and `HeaderSyncError::NotOnChain`, in
     `crates/ingest/src/header_sync.rs`.
 - **`network` argument of `index_chain`.**
@@ -354,6 +401,9 @@ stage.
   progress events and are printed above the bar.
 - `Indexed up to height <h>, UTXO cache hit rate <r>% (<hits> hits, <misses> misses)`,
   after each commit.
+- `Reorg: rolled back <n> block(s), now at height <h>`, when the peer's
+  chain has more work and the blocks that left it are rolled back
+  (section 6). Part of #15, not one of the approved extras in CLAUDE.md.
 - `Up to date at height <h>`, when the catch-up is done. With a last
   height, `<h>` is that limit or the tip if lower.
 - `<error>, retrying`, when a connection is lost (section 6). A slow header
@@ -419,12 +469,21 @@ fixture chain is indexed as well.
 an uninterrupted run, after: different batch sizes, clean stops, a crash
 between the two commits, and a child process killed with `kill -9` again
 and again until it finishes. It also checks that a failing source or a bad
-block stops every stage and keeps the earlier commits.
+block stops every stage and keeps the earlier commits. For rollback, it
+checks that undoing then redoing blocks gives the same rows, that a rolled
+back branch is replaced by the new one, that a rollback deeper than the undo
+records changes nothing, and that a crash during a rollback is finished when
+the databases are opened.
+
+`crates/ingest/tests/header_sync.rs` also checks that a chain that leaves
+ours is reported as a fork.
 
 `crates/ingest/tests/follow.rs` follows a small fake peer: new blocks must
-be indexed within a second, a dropped connection is made again, a reorg
-stops with an error, and a last height ends the run at that height, or at
-the tip if it is lower, and several peers are followed past the bad ones.
+be indexed within a second, a dropped connection is made again, and a last
+height ends the run at that height, or at the tip if it is lower. Several
+peers are followed past the bad ones. A reorg rolls back and indexes the new
+branch, and a branch without more work is ignored. A reorg on the regtest
+fixture is rolled back too (it needs the fixture).
 A unit test in `crates/ingest/src/follow.rs` checks the block counts and
 heights in the `Fetched` progress events.
 
