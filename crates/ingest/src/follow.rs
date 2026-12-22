@@ -1,0 +1,787 @@
+//! Catches up with the network, then indexes new blocks as a peer announces
+//! them.
+//!
+//! One async connection only listens for announcements. An announcement is
+//! just a wake-up: the blocks themselves come from a new catch-up, which
+//! asks for headers, so a missed announcement does no harm.
+//!
+//! The network has no message for a reorg. One shows up as headers that
+//! leave our chain. If the peer's chain has more work, counted from the
+//! headers' `bits`, the blocks that left it are rolled back. Otherwise the
+//! peer is left for another one.
+
+use std::net::{Shutdown, SocketAddr, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use bitcoin::consensus::encode::{deserialize_partial, serialize};
+use bitcoin::hashes::Hash;
+use bitcoin::p2p::Magic;
+use bitcoin::p2p::message::{NetworkMessage, RawNetworkMessage};
+use bitcoin::p2p::message_blockdata::Inventory;
+use bitcoin::pow::Work;
+use bitcoin::{Block, BlockHash};
+use codec::primitives::Height;
+use heed::Env;
+use index::IndexError;
+use index::blocks::BlocksDb;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::Notify;
+use tokio::task::{JoinSet, spawn_blocking};
+use tokio::time::{sleep, timeout};
+
+use crate::block_source::BlockSource;
+use crate::fetch::{FetchError, P2pBlockSource};
+use crate::handshake::{self, HandshakeError};
+use crate::header_sync::{HeaderSyncError, sync_headers};
+use crate::memory::Memory;
+use crate::multi_fetch::{Handle, MultiPeerSource, Replaced};
+use crate::rollback::{self, RollbackError, work_of};
+use crate::sync::{ResumeError, SaveTimes, SyncError, Syncer, WritingNow};
+
+/// Longest time a peer may take to answer a `getheaders` when there are other
+/// peers. A good one answers with 2,000 headers in well under a second.
+const HEADERS_REPLY_LIMIT: Duration = Duration::from_secs(2);
+
+/// Pause before connecting again after the connection is lost.
+const RETRY_DELAY: Duration = Duration::from_secs(1);
+
+/// Bitcoin Core pings every 2 minutes, so a longer silence means that the
+/// connection is dead.
+const SILENCE_LIMIT: Duration = Duration::from_mins(5);
+
+/// Time between two [`Event::Fetched`].
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(200);
+
+/// Magic, command, payload length and checksum.
+const MESSAGE_HEADER_SIZE: usize = 24;
+
+/// Largest payload accepted, the same limit as Bitcoin Core.
+const MAX_PAYLOAD_SIZE: usize = 4_000_000;
+
+/// Error produced while following the chain.
+#[derive(Debug, thiserror::Error)]
+pub enum FollowError {
+    /// Connecting to a peer failed.
+    #[error("could not connect: {0}")]
+    Connect(#[from] HandshakeError),
+
+    /// The connection that listens for announcements was lost.
+    #[error("connection lost: {0}")]
+    Lost(#[from] std::io::Error),
+
+    /// The headers could not be synced.
+    #[error("could not sync headers: {0}")]
+    Headers(#[from] HeaderSyncError),
+
+    /// The databases do not fit the peer's chain, or cannot be opened.
+    #[error(transparent)]
+    Resume(#[from] ResumeError),
+
+    /// The peer's chain leaves ours, but has no more work.
+    #[error("the peer is on a chain with less work than ours")]
+    LessWork,
+
+    /// The blocks that left the chain could not be rolled back.
+    #[error("could not roll back: {0}")]
+    Rollback(#[from] RollbackError),
+
+    /// Fetching or indexing blocks failed.
+    #[error(transparent)]
+    Sync(#[from] SyncError<FetchError>),
+}
+
+impl FollowError {
+    /// Whether connecting again can help.
+    fn is_connection(&self) -> bool {
+        match self {
+            Self::Connect(_)
+            | Self::Lost(_)
+            | Self::LessWork
+            | Self::Sync(SyncError::Source(_)) => true,
+            Self::Headers(error) => !matches!(error, HeaderSyncError::NotOnChain { .. }),
+            Self::Resume(_) | Self::Rollback(_) | Self::Sync(_) => false,
+        }
+    }
+}
+
+/// Something worth telling the user.
+#[derive(Debug)]
+pub enum Event<'a> {
+    /// Connected to a peer, to catch up with it.
+    Connected {
+        /// What the peer calls itself.
+        user_agent: &'a str,
+        /// Height of the peer's tip, as it says.
+        height: i32,
+    },
+
+    /// More headers arrived.
+    Headers {
+        /// Height of the last one.
+        height: usize,
+        /// Height of the peer's tip, as it says.
+        target: i32,
+    },
+
+    /// A reorg: blocks that left the chain were rolled back.
+    RolledBack {
+        /// Height of the last block kept.
+        height: u32,
+        /// Number of blocks rolled back.
+        blocks: u32,
+    },
+
+    /// Blocks are arriving. Sent a few times per second at most.
+    Fetched {
+        /// Height of the last block received.
+        height: usize,
+        /// Height of the last block to fetch.
+        target: usize,
+        /// Peers that blocks are downloaded from now.
+        connected_peers: usize,
+        /// Peers to download from, once all are connected.
+        wanted_peers: usize,
+        /// Blocks received during this catch-up.
+        blocks: usize,
+        /// Their total size in bytes.
+        bytes: usize,
+        /// Time since the first one was asked for.
+        elapsed: Duration,
+    },
+
+    /// A peer failed or was too slow, and another one takes its place.
+    PeerReplaced(&'a Replaced),
+
+    /// What the writer is doing. Sent a few times per second.
+    Indexing {
+        /// The writer's state.
+        now: WritingNow,
+        /// Height of the last block to index.
+        target: usize,
+    },
+
+    /// Blocks were committed.
+    Committed {
+        /// Height of the last one.
+        height: Height,
+        /// Spent coins found in memory during this catch-up.
+        hits: u64,
+        /// Spent coins read from disk during this catch-up.
+        misses: u64,
+        /// How long each part of the save took.
+        took: SaveTimes,
+    },
+
+    /// Every block the peer has, up to `last_height`, is indexed.
+    UpToDate {
+        /// Height of the last one.
+        height: usize,
+    },
+
+    /// The connection failed and is about to be tried again.
+    Retrying(&'a FollowError),
+}
+
+/// What to follow, and how.
+#[derive(Debug, Clone)]
+pub struct Config {
+    /// Peers to use. Blocks are downloaded from several at once, and the
+    /// rest comes from one of them.
+    pub peers: Vec<SocketAddr>,
+    /// Magic of its network.
+    pub magic: Magic,
+    /// Genesis block of its network.
+    pub genesis: BlockHash,
+    /// Most block requests in flight at once, if there is a single peer.
+    pub window: usize,
+    /// Transactions per commit while catching up.
+    pub batch_txs: usize,
+    /// Height of the last block to index, or `None` to follow the tip.
+    pub last_height: Option<usize>,
+    /// How much memory the sync is given.
+    pub memory: Memory,
+}
+
+/// Indexes every block the peers have, then each new one, until `shutdown`
+/// completes. What was indexed by then is committed. With a `last_height`,
+/// it returns once that block, or the tip if it is lower, is indexed.
+///
+/// A lost connection is retried, with the next peer if there are several.
+/// With a single one, the first connection has to succeed.
+///
+/// # Errors
+///
+/// Returns an error if a single peer refuses the first connection, a database operation
+/// fails, or the peer's chain no longer holds the last indexed block.
+///
+/// # Panics
+///
+/// Panics if there is no peer, or if indexing a block panics.
+pub async fn follow(
+    config: Config,
+    env: Env,
+    utxo_env: Env,
+    shutdown: impl Future<Output = ()>,
+    on_event: impl FnMut(Event<'_>) + Send + 'static,
+) -> Result<(), FollowError> {
+    assert!(!config.peers.is_empty(), "there is no peer to follow");
+
+    let stop = Arc::new(Stop::default());
+    let (peers, magic) = (config.peers.clone(), config.magic);
+    let last_height = config.last_height;
+    let mut peers = peers.iter().copied().cycle();
+    let mut peer = config.peers[0];
+    let several = config.peers.len() > 1;
+    let hashes = indexed_chain(&env, &utxo_env, config.genesis)?;
+    let mut follower = Follower {
+        env,
+        utxo_env,
+        bits: vec![0; hashes.len()],
+        hashes,
+        config,
+        stop: Arc::clone(&stop),
+        on_event,
+    };
+    tokio::pin!(shutdown);
+
+    // Listening starts before catching up, so no block falls in between.
+    let mut listener = if several {
+        None
+    } else {
+        Some(Listener::connect(peer, magic).await?)
+    };
+
+    loop {
+        let result = if let Some(listener) = &mut listener {
+            let mut task = spawn_blocking(move || {
+                let result = follower.catch_up(peer);
+                (follower, result)
+            });
+            let done = tokio::select! {
+                done = &mut task => done,
+                () = &mut shutdown => {
+                    stop.set();
+                    task.await
+                }
+            };
+            let result;
+            (follower, result) = done.expect("indexing panicked");
+
+            if stop.is_set() {
+                return result;
+            }
+
+            match result {
+                Ok(()) if last_height.is_some() => return Ok(()),
+                Ok(()) => tokio::select! {
+                    result = listener.announcement() => result,
+                    () = &mut shutdown => return Ok(()),
+                },
+                Err(error) => Err(error),
+            }
+        } else {
+            peer = peers.next().expect("there is a peer");
+            tokio::select! {
+                connected = Listener::connect(peer, magic) => connected.map(|new| listener = Some(new)),
+                () = &mut shutdown => return Ok(()),
+            }
+        };
+
+        if let Err(error) = result {
+            if !error.is_connection() {
+                return Err(error);
+            }
+
+            (follower.on_event)(Event::Retrying(&error));
+            listener = None;
+
+            tokio::select! {
+                () = sleep(RETRY_DELAY) => {}
+                () = &mut shutdown => return Ok(()),
+            }
+        }
+    }
+}
+
+/// The indexed block hashes, from genesis up, so that headers are asked
+/// for from the last indexed block on. Just `genesis` if nothing is
+/// indexed.
+///
+/// A rollback that a crash interrupted is finished first, or its blocks
+/// would be taken for the known chain.
+fn indexed_chain(
+    env: &Env,
+    utxo_env: &Env,
+    genesis: BlockHash,
+) -> Result<Vec<BlockHash>, RollbackError> {
+    rollback::finish(env, utxo_env)?;
+    let blocks = BlocksDb::open(env)?;
+    let rtxn = env.read_txn().map_err(IndexError::Lmdb)?;
+    let mut hashes = blocks
+        .entries(&rtxn)?
+        .map(|entry| entry.map(|(_, row)| BlockHash::from_byte_array(row.hash)))
+        .collect::<Result<Vec<_>, _>>()?;
+    if hashes.is_empty() {
+        hashes.push(genesis);
+    }
+    Ok(hashes)
+}
+
+fn no_work() -> Work {
+    Work::from_be_bytes([0; 32])
+}
+
+/// The blocking side: everything that touches the databases.
+struct Follower<F> {
+    config: Config,
+    env: Env,
+    utxo_env: Env,
+
+    /// The chain as last seen, from genesis up.
+    hashes: Vec<BlockHash>,
+
+    /// The `bits` of each header in `hashes`, to weigh it against another
+    /// chain. Only those above a fork are needed, and they come from the
+    /// peer's headers, so the ones of indexed blocks are left at 0.
+    bits: Vec<u32>,
+
+    stop: Arc<Stop>,
+    on_event: F,
+}
+
+impl<F: FnMut(Event<'_>) + Send> Follower<F> {
+    /// Work of the known chain above the block at `at`.
+    fn work_above(&self, at: usize) -> Work {
+        self.bits[at + 1..]
+            .iter()
+            .fold(no_work(), |work, &bits| work + work_of(bits))
+    }
+
+    /// Indexes every block the peer has and the index does not.
+    fn catch_up(&mut self, peer: SocketAddr) -> Result<(), FollowError> {
+        match self.try_catch_up(peer) {
+            // Stopping cuts the connection, which is then no error.
+            Err(error) if self.stop.is_set() && error.is_connection() => Ok(()),
+            result => result,
+        }
+    }
+
+    /// Extends the known chain with the peer's headers. Where they leave it,
+    /// the peer's branch replaces ours: whether the index follows is
+    /// decided by [`Follower::drop_left_blocks`].
+    fn sync_headers(
+        &mut self,
+        stream: &mut TcpStream,
+        reply_limit: Option<Duration>,
+        target: i32,
+    ) -> Result<(), FollowError> {
+        let magic = self.config.magic;
+        loop {
+            let (bits, on_event) = (&mut self.bits, &mut self.on_event);
+            let result = sync_headers(
+                stream,
+                magic,
+                &mut self.hashes,
+                reply_limit,
+                |headers, count| {
+                    bits.extend(headers.iter().map(|header| header.bits.to_consensus()));
+                    on_event(Event::Headers {
+                        height: count - 1,
+                        target,
+                    });
+                },
+            );
+            match result {
+                Ok(()) => break,
+                Err(HeaderSyncError::Fork { at, headers }) => {
+                    self.hashes.truncate(at + 1);
+                    self.bits.truncate(at + 1);
+                    self.hashes
+                        .extend(headers.iter().map(bitcoin::block::Header::block_hash));
+                    self.bits
+                        .extend(headers.iter().map(|header| header.bits.to_consensus()));
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(())
+    }
+
+    /// Rolls back the indexed blocks that left the known chain, if it has
+    /// more work.
+    fn drop_left_blocks(&mut self) -> Result<(), FollowError> {
+        // They may have left it during this run or before it.
+        rollback::finish(&self.env, &self.utxo_env)?;
+        if let Some(fork) = rollback::fork(&self.env, &self.hashes)? {
+            let at = usize::try_from(fork.height).expect("a height fits in usize");
+            if self.work_above(at) <= fork.work {
+                return Err(FollowError::LessWork);
+            }
+            if let Some(height) = fork.too_deep {
+                return Err(RollbackError::TooDeep { height }.into());
+            }
+            rollback::roll_back(&self.env, &self.utxo_env, Height(fork.height))?;
+            (self.on_event)(Event::RolledBack {
+                height: fork.height,
+                blocks: fork.blocks,
+            });
+        }
+        Ok(())
+    }
+
+    fn try_catch_up(&mut self, peer: SocketAddr) -> Result<(), FollowError> {
+        let magic = self.config.magic;
+
+        let (mut stream, version) = handshake::connect(peer, magic)?;
+        let connection = stream.try_clone()?;
+        self.stop.cut_on_stop(move || {
+            // Fails only if the connection is already closed.
+            let _ = connection.shutdown(Shutdown::Both);
+        });
+        (self.on_event)(Event::Connected {
+            user_agent: &version.user_agent,
+            height: version.start_height,
+        });
+
+        // With other peers to turn to, a slow one is not waited for.
+        let reply_limit = (self.config.peers.len() > 1).then_some(HEADERS_REPLY_LIMIT);
+        stream.set_read_timeout(reply_limit.or(Some(handshake::READ_TIMEOUT)))?;
+        self.sync_headers(&mut stream, reply_limit, version.start_height)?;
+        stream.set_read_timeout(Some(handshake::READ_TIMEOUT))?;
+
+        self.drop_left_blocks()?;
+        let syncer = Syncer::open(&self.env, &self.utxo_env, self.config.memory)?;
+
+        let tip = self.hashes.len() - 1;
+        let last = self.config.last_height.map_or(tip, |last| last.min(tip));
+
+        let mut missing = syncer.missing(&self.hashes)?.to_vec();
+        missing.truncate(missing.len().saturating_sub(tip - last));
+        let first_height = last + 1 - missing.len();
+        let mut handle = None;
+        let source: Box<dyn BlockSource<Error = FetchError> + Send> = if self.config.peers.len() > 1
+        {
+            let source = MultiPeerSource::new(self.config.peers.clone(), magic, &missing);
+            let stop_handle = source.handle();
+            self.stop.cut_on_stop(move || stop_handle.close());
+            handle = Some(source.handle());
+            Box::new(source)
+        } else {
+            let window = self.config.window;
+            Box::new(P2pBlockSource::new(&mut stream, magic, missing, window))
+        };
+
+        // Fetching and committing report from two different threads.
+        let on_event = Mutex::new(&mut self.on_event);
+        let send = |event: Event<'_>| {
+            (on_event.lock().unwrap_or_else(PoisonError::into_inner))(event);
+        };
+
+        let start = Instant::now();
+        let mut source = Progress {
+            first_height,
+            last_height: last,
+            source,
+            handle,
+            blocks: 0,
+            bytes: 0,
+            start,
+            last_event: start,
+            on_event: send,
+        };
+
+        let writing = syncer.writing();
+        let done = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            // Reports the writer even while nothing arrives, during a save.
+            scope.spawn(|| {
+                while !done.load(Ordering::Relaxed) {
+                    send(Event::Indexing {
+                        now: writing.now(),
+                        target: last,
+                    });
+                    std::thread::sleep(PROGRESS_INTERVAL);
+                }
+            });
+
+            // Set even if `run` panics, since the scope waits for the
+            // reporter before passing the panic on.
+            let _done = SetOnDrop(&done);
+            syncer.run(
+                &mut source,
+                self.config.batch_txs,
+                &self.stop.flag,
+                |height, utxo| {
+                    send(Event::Committed {
+                        height,
+                        hits: utxo.hits(),
+                        misses: utxo.misses(),
+                        took: writing.now().last_save,
+                    });
+                },
+            )
+        })?;
+
+        if !self.stop.is_set() {
+            (self.on_event)(Event::UpToDate { height: last });
+        }
+
+        Ok(())
+    }
+}
+
+/// Reports how fast blocks arrive from `source`.
+struct Progress<S, F> {
+    source: S,
+
+    /// Set if `source` uses several peers.
+    handle: Option<Handle>,
+
+    /// Height of the last block of `source`.
+    last_height: usize,
+
+    /// Height of the first block of `source`.
+    first_height: usize,
+
+    blocks: usize,
+    bytes: usize,
+    start: Instant,
+    last_event: Instant,
+    on_event: F,
+}
+
+impl<S, F> BlockSource for Progress<Box<S>, F>
+where
+    S: BlockSource + ?Sized,
+    F: FnMut(Event<'_>),
+{
+    type Error = S::Error;
+
+    fn next_block(&mut self) -> Result<Option<Block>, Self::Error> {
+        let Some(block) = self.source.next_block()? else {
+            return Ok(None);
+        };
+
+        self.blocks += 1;
+        self.bytes += block.total_size();
+
+        if self.last_event.elapsed() >= PROGRESS_INTERVAL {
+            self.last_event = Instant::now();
+
+            let mut peers = (1, 1);
+            if let Some(handle) = &self.handle {
+                peers = (handle.connected(), handle.wanted());
+                for replaced in handle.take_replaced() {
+                    (self.on_event)(Event::PeerReplaced(&replaced));
+                }
+            }
+
+            (self.on_event)(Event::Fetched {
+                height: self.first_height + self.blocks - 1,
+                target: self.last_height,
+                connected_peers: peers.0,
+                wanted_peers: peers.1,
+                blocks: self.blocks,
+                bytes: self.bytes,
+                elapsed: self.start.elapsed(),
+            });
+        }
+
+        Ok(Some(block))
+    }
+}
+
+/// Sets its flag when dropped.
+struct SetOnDrop<'a>(&'a AtomicBool);
+
+impl Drop for SetOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Tells the blocking side to stop, even while it waits for a peer.
+#[derive(Default)]
+struct Stop {
+    flag: AtomicBool,
+    cut: Mutex<Option<Box<dyn Fn() + Send>>>,
+}
+
+impl Stop {
+    fn is_set(&self) -> bool {
+        self.flag.load(Ordering::Relaxed)
+    }
+
+    fn set(&self) {
+        let cut = self.cut.lock().unwrap_or_else(PoisonError::into_inner);
+        self.flag.store(true, Ordering::Relaxed);
+
+        if let Some(cut) = &*cut {
+            cut();
+        }
+    }
+
+    /// Sets how to cut the connections in use, and does it at once if
+    /// already stopped.
+    fn cut_on_stop(&self, new: impl Fn() + Send + 'static) {
+        let mut cut = self.cut.lock().unwrap_or_else(PoisonError::into_inner);
+
+        if self.is_set() {
+            new();
+        }
+        *cut = Some(Box::new(new));
+    }
+}
+
+/// Listens for block announcements on its own connection and task, so that
+/// no message is ever read halfway.
+struct Listener {
+    announced: Arc<Notify>,
+
+    /// Holds the one listening task, and aborts it on drop.
+    task: JoinSet<std::io::Error>,
+}
+
+impl Listener {
+    async fn connect(peer: SocketAddr, magic: Magic) -> Result<Self, FollowError> {
+        let stream = spawn_blocking(move || {
+            let (stream, _version) = handshake::connect(peer, magic)?;
+            stream.set_nonblocking(true)?;
+            Ok::<_, FollowError>(stream)
+        })
+        .await
+        .expect("the handshake panicked")?;
+
+        let mut stream = tokio::net::TcpStream::from_std(stream)?;
+        let announced = Arc::new(Notify::new());
+        let mut task = JoinSet::new();
+
+        task.spawn({
+            let announced = Arc::clone(&announced);
+            async move {
+                loop {
+                    if let Err(error) = listen(&mut stream, magic, &announced).await {
+                        return error;
+                    }
+                }
+            }
+        });
+
+        Ok(Self { announced, task })
+    }
+
+    /// Waits for a new block. Several announcements in a row may count as
+    /// one.
+    async fn announcement(&mut self) -> Result<(), FollowError> {
+        tokio::select! {
+            () = self.announced.notified() => Ok(()),
+            Some(error) = self.task.join_next() => {
+                Err(FollowError::Lost(error.expect("the listener panicked")))
+            }
+        }
+    }
+}
+
+/// Reads one message, and handles it if it is a `ping` or announces a block.
+async fn listen(
+    stream: &mut tokio::net::TcpStream,
+    magic: Magic,
+    announced: &Notify,
+) -> std::io::Result<()> {
+    let mut header = [0; MESSAGE_HEADER_SIZE];
+    timeout(SILENCE_LIMIT, stream.read_exact(&mut header)).await??;
+
+    let length = u32::from_le_bytes(header[16..20].try_into().expect("4 bytes"));
+    let length = usize::try_from(length).unwrap_or(usize::MAX);
+    if header[..4] != magic.to_bytes() || length > MAX_PAYLOAD_SIZE {
+        return Err(std::io::Error::other("invalid message header"));
+    }
+
+    let mut payload = vec![0; length];
+    timeout(SILENCE_LIMIT, stream.read_exact(&mut payload)).await??;
+
+    match &header[4..16] {
+        b"ping\0\0\0\0\0\0\0\0" => {
+            let (nonce, _) = deserialize_partial(&payload).map_err(std::io::Error::other)?;
+            let pong = RawNetworkMessage::new(magic, NetworkMessage::Pong(nonce));
+            stream.write_all(&serialize(&pong)).await?;
+        }
+        b"inv\0\0\0\0\0\0\0\0\0" => {
+            let (items, _): (Vec<Inventory>, _) =
+                deserialize_partial(&payload).map_err(std::io::Error::other)?;
+
+            if items
+                .iter()
+                .any(|item| matches!(item, Inventory::Block(_) | Inventory::WitnessBlock(_)))
+            {
+                announced.notify_one();
+            }
+        }
+        _ => {}
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use bitcoin::Network;
+    use bitcoin::constants::genesis_block;
+
+    use super::*;
+
+    struct Blocks(usize);
+
+    impl BlockSource for Blocks {
+        type Error = std::convert::Infallible;
+
+        fn next_block(&mut self) -> Result<Option<Block>, Self::Error> {
+            if self.0 == 0 {
+                return Ok(None);
+            }
+
+            self.0 -= 1;
+            Ok(Some(genesis_block(Network::Regtest)))
+        }
+    }
+
+    #[test]
+    fn progress_counts_blocks_from_the_first_height() {
+        let mut events = Vec::new();
+        let long_ago = Instant::now()
+            .checked_sub(PROGRESS_INTERVAL)
+            .expect("the machine has been up for a few seconds");
+        let mut source = Progress {
+            source: Box::new(Blocks(3)),
+            handle: None,
+            first_height: 100,
+            last_height: 102,
+            blocks: 0,
+            bytes: 0,
+            start: long_ago,
+            last_event: long_ago,
+            on_event: |event: Event<'_>| {
+                if let Event::Fetched {
+                    height,
+                    blocks,
+                    bytes,
+                    ..
+                } = event
+                {
+                    events.push((height, blocks, bytes));
+                }
+            },
+        };
+
+        source.next_block().unwrap();
+        source.next_block().unwrap();
+        source.last_event = long_ago;
+        source.next_block().unwrap();
+        assert!(source.next_block().unwrap().is_none());
+
+        let size = genesis_block(Network::Regtest).total_size();
+        assert_eq!(events, [(100, 1, size), (102, 3, 3 * size)]);
+    }
+}

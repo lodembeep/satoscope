@@ -5,10 +5,10 @@
 /// Current on-disk database layout version.
 ///
 /// Increment this whenever an incompatible storage layout change is introduced.
-use heed::EnvOpenOptions;
+use heed::{EnvFlags, EnvOpenOptions};
 use std::path::Path;
 
-pub const LAYOUT_VERSION: u32 = 2;
+pub const LAYOUT_VERSION: u32 = 3;
 const METADATA_DB: &str = "metadata";
 const LAYOUT_VERSION_KEY: &[u8] = b"layout_version";
 
@@ -25,6 +25,9 @@ pub enum IndexError {
 
     /// LMDB returned an error.
     Lmdb(heed::Error),
+
+    /// A stored record's bytes could not be decoded.
+    Codec(codec::error::CodecError),
 }
 
 impl std::fmt::Display for IndexError {
@@ -37,6 +40,7 @@ impl std::fmt::Display for IndexError {
                 )
             }
             Self::Lmdb(error) => write!(f, "LMDB error: {error}"),
+            Self::Codec(error) => write!(f, "could not decode record: {error}"),
         }
     }
 }
@@ -49,9 +53,9 @@ impl std::error::Error for IndexError {}
 /// on Linux this stays virtual and sparse rather than consuming disk space.
 const MAP_SIZE: usize = 2 * 1024 * 1024 * 1024 * 1024; // 2 TiB
 
-/// Number of named databases the environment holds: the metadata database
-/// plus one database per record type.
-const MAX_DBS: u32 = 7;
+/// Number of named databases the environment holds: the metadata database,
+/// one database per record type, and the undo records.
+const MAX_DBS: u32 = 6;
 
 /// Opens an LMDB environment and validates its layout version.
 ///
@@ -66,6 +70,9 @@ pub fn open_env(path: impl AsRef<Path>) -> Result<heed::Env, IndexError> {
         EnvOpenOptions::new()
             .max_dbs(MAX_DBS)
             .map_size(MAP_SIZE)
+            // Reads are random keys: reading ahead of them only loads pages
+            // that nobody needs.
+            .flags(EnvFlags::NO_READ_AHEAD)
             .open(path)
             .map_err(IndexError::Lmdb)?
     };
@@ -116,3 +123,24 @@ pub fn open_env(path: impl AsRef<Path>) -> Result<heed::Env, IndexError> {
 
     Ok(env)
 }
+
+/// The `addr_dict` database: script hash maps to addr_id.
+pub mod addr_dict;
+
+/// The `blocks` database: block height to hash, time and first addr_id.
+pub mod blocks;
+
+/// The `links` database: the addresses on each side of a transaction.
+pub mod links;
+
+/// The `threads` database: the transactions an address appears in.
+pub mod threads;
+
+/// The undo records of the last blocks, kept next to the index.
+pub mod undo;
+
+/// The UTXO map, in its own LMDB environment.
+pub mod utxo;
+
+/// Write-back cache in front of the UTXO map.
+pub mod utxo_cache;

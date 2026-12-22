@@ -3,17 +3,17 @@
 /// Block database records.
 pub mod blocks;
 
-/// Transaction database records.
-pub mod tx;
-
 /// Address dictionary database records.
 pub mod addr_dict;
 
-/// Reverse address dictionary database records.
-pub mod addr_rev;
+/// Link database records: the addresses on each side of a transaction.
+pub mod links;
 
-/// Address output database records.
-pub mod addr_out;
+/// Thread database records: the transactions an address appears in.
+pub mod threads;
 
-/// Transaction edge database records.
-pub mod tx_edges;
+/// UTXO map records: outpoint to `addr_id`.
+pub mod utxo;
+
+/// Undo records: what rolling a block back needs.
+pub mod undo;

@@ -1,0 +1,579 @@
+mod common;
+
+use std::convert::Infallible;
+use std::fs;
+use std::io::{BufRead, BufReader};
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::sleep;
+use std::time::Duration;
+
+use bitcoin::{Block, BlockHash};
+use codec::primitives::Height;
+use common::{block, coinbase, op_return, outpoint, script, tx};
+use heed::types::Bytes;
+use heed::{CommitOrAbort, Env};
+use index::blocks::BlocksDb;
+use index::utxo::UtxoDb;
+use index::utxo_cache::UtxoCache;
+use ingest::block_source::BlockSource;
+use ingest::indexer::{Indexer, IndexerError};
+use ingest::memory::Memory;
+use ingest::prepare::PreparedBlock;
+use ingest::rollback;
+use ingest::sync::{ResumeError, SyncError, Syncer};
+
+const CHILD_DIR: &str = "SATOSCOPE_TEST_SYNC_DIR";
+const COMMIT_LINE: &str = "committed height ";
+
+struct SliceSource<'a>(std::slice::Iter<'a, Block>);
+
+impl BlockSource for SliceSource<'_> {
+    type Error = Infallible;
+
+    fn next_block(&mut self) -> Result<Option<Block>, Self::Error> {
+        Ok(self.0.next().cloned())
+    }
+}
+
+/// Each block pays a new address and one of a few old ones. A later block
+/// spends one of the coins, and the same block spends the other half the
+/// time.
+fn chain(len: u32) -> Vec<Block> {
+    fork(&[], len, 0)
+}
+
+/// `chain` continued from `prefix` up to `len` blocks, with coinbases that
+/// differ by `salt`. The new blocks spend some of the coins that the blocks
+/// of another branch from the same prefix also spend.
+fn fork(prefix: &[Block], len: u32, salt: u32) -> Vec<Block> {
+    let mut blocks: Vec<Block> = prefix.to_vec();
+    let start = u32::try_from(prefix.len()).unwrap();
+
+    for height in start..len {
+        let mut txs = vec![coinbase(height + salt)];
+
+        if let Some(previous) = blocks.last() {
+            let pay = tx(
+                &[outpoint(&previous.txdata[0], 1)],
+                vec![
+                    script(&height.to_be_bytes()),
+                    op_return(),
+                    script(&[u8::try_from(height % 7).unwrap()]),
+                ],
+            );
+
+            if height % 2 == 0 {
+                txs.push(pay.clone());
+                txs.push(tx(&[outpoint(&pay, 0)], vec![script(b"shop")]));
+            } else {
+                txs.push(pay);
+            }
+
+            if let Some(older) = blocks
+                .len()
+                .checked_sub(9)
+                .and_then(|i| blocks[i].txdata.get(1))
+            {
+                txs.push(tx(&[outpoint(older, 2)], vec![script(b"old")]));
+            }
+        }
+
+        blocks.push(block(txs));
+    }
+
+    blocks
+}
+
+fn open(dir: &Path) -> (Env, Env) {
+    let (main, utxo) = (dir.join("main"), dir.join("utxo"));
+    fs::create_dir_all(&main).unwrap();
+    fs::create_dir_all(&utxo).unwrap();
+
+    (
+        index::open_env(main).unwrap(),
+        index::utxo::open_env(utxo).unwrap(),
+    )
+}
+
+/// Syncs `blocks` into `dir`, resuming from whatever is there. Returns the
+/// height of every commit.
+fn sync(dir: &Path, blocks: &[Block], batch_txs: usize) -> Vec<u32> {
+    let stop = AtomicBool::new(false);
+    sync_until(dir, blocks, batch_txs, &stop, |_| {})
+}
+
+fn sync_until(
+    dir: &Path,
+    blocks: &[Block],
+    batch_txs: usize,
+    stop: &AtomicBool,
+    mut on_commit: impl FnMut(Height),
+) -> Vec<u32> {
+    let (main, utxo) = open(dir);
+    let hashes: Vec<BlockHash> = blocks.iter().map(Block::block_hash).collect();
+
+    let syncer = Syncer::open(&main, &utxo, Memory::default()).unwrap();
+    let start = blocks.len() - syncer.missing(&hashes).unwrap().len();
+    let mut source = SliceSource(blocks[start..].iter());
+
+    let mut commits = Vec::new();
+    syncer
+        .run(&mut source, batch_txs, stop, |height, _| {
+            commits.push(height.0);
+            on_commit(height);
+        })
+        .unwrap();
+
+    commits
+}
+
+type Rows = Vec<(Vec<u8>, Vec<u8>)>;
+
+fn table(env: &Env, name: &str) -> Rows {
+    let wtxn = env.write_txn().unwrap();
+    let db = env
+        .create_databases_and_commit(wtxn, |opener, wtxn| {
+            opener
+                .create_database::<Bytes, Bytes>(wtxn, Some(name))
+                .map(CommitOrAbort::<_, ()>::Commit)
+        })
+        .unwrap()
+        .unwrap_commit();
+
+    let rtxn = env.read_txn().unwrap();
+    db.iter(&rtxn)
+        .unwrap()
+        .map(|entry| entry.map(|(key, value)| (key.to_vec(), value.to_vec())))
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+/// Every row of every table of both environments.
+fn rows(dir: &Path) -> Vec<(&'static str, Rows)> {
+    let (main, utxo) = open(dir);
+
+    let mut rows: Vec<_> = ["blocks", "addr_dict", "links", "threads", "undo"]
+        .map(|name| (name, table(&main, name)))
+        .into();
+    rows.extend(["utxo", "state"].map(|name| (name, table(&utxo, name))));
+
+    assert!(rows.iter().all(|(_, rows)| !rows.is_empty()));
+    rows
+}
+
+/// Rows of an uninterrupted run in a single batch.
+fn clean_rows(blocks: &[Block]) -> Vec<(&'static str, Rows)> {
+    let dir = tempfile::tempdir().unwrap();
+    assert_eq!(sync(dir.path(), blocks, usize::MAX).len(), 1);
+    rows(dir.path())
+}
+
+#[test]
+fn batch_size_and_restarts_do_not_change_the_rows() {
+    let blocks = chain(40);
+    let dir = tempfile::tempdir().unwrap();
+
+    assert_eq!(sync(dir.path(), &blocks[..1], 1), [0]);
+    assert!(sync(dir.path(), &blocks[..25], 10).len() > 2);
+    assert!(sync(dir.path(), &blocks[..25], 10).is_empty(), "up to date");
+    sync(dir.path(), &blocks, 1);
+
+    assert_eq!(rows(dir.path()), clean_rows(&blocks));
+}
+
+#[test]
+fn the_lookups_ahead_of_the_writer_change_no_row() {
+    let blocks = chain(40);
+    let dir = tempfile::tempdir().unwrap();
+
+    // The indexer alone, without the syncer's lookups ahead of it.
+    {
+        let (main, utxo_env) = open(dir.path());
+        let utxo = UtxoDb::open(&utxo_env).unwrap();
+        let mut indexer = Indexer::open(&main, UtxoCache::new(utxo), Memory::default()).unwrap();
+        let mut wtxn = main.write_txn().unwrap();
+        let mut utxo_wtxn = utxo_env.write_txn().unwrap();
+        for (height, block) in (0..).zip(&blocks) {
+            let block = PreparedBlock::new(block);
+            indexer
+                .index_block(&block, Height(height), &mut wtxn, &utxo_wtxn)
+                .unwrap();
+        }
+        indexer.flush(&mut wtxn, &mut utxo_wtxn).unwrap();
+        utxo.set_height(&mut utxo_wtxn, Height(39)).unwrap();
+        wtxn.commit().unwrap();
+        utxo_wtxn.commit().unwrap();
+    }
+
+    assert_eq!(rows(dir.path()), clean_rows(&blocks));
+}
+
+#[test]
+fn the_writer_tells_which_block_it_is_on() {
+    let blocks = chain(10);
+    let dir = tempfile::tempdir().unwrap();
+    let (main, utxo) = open(dir.path());
+    let syncer = Syncer::open(&main, &utxo, Memory::default()).unwrap();
+    let writing = syncer.writing();
+    let stop = AtomicBool::new(false);
+
+    let mut seen = Vec::new();
+    syncer
+        .run(&mut SliceSource(blocks.iter()), 1, &stop, |height, _| {
+            let now = writing.now();
+            assert!(!now.saving, "the save is over");
+            seen.push((height.0, now.height, now.done == now.txs));
+        })
+        .unwrap();
+
+    let expected: Vec<_> = (0..10).map(|height| (height, height, true)).collect();
+    assert_eq!(seen, expected);
+    assert_eq!(
+        writing.now().txs,
+        u32::try_from(blocks[9].txdata.len()).unwrap()
+    );
+}
+
+#[test]
+fn stop_commits_the_blocks_done_so_far() {
+    let blocks = chain(40);
+    let dir = tempfile::tempdir().unwrap();
+    let stop = AtomicBool::new(false);
+
+    let commits = sync_until(dir.path(), &blocks, 10, &stop, |_| {
+        stop.store(true, Ordering::Relaxed);
+    });
+    assert_eq!(commits.len(), 1);
+    assert_eq!(
+        rows(dir.path()),
+        clean_rows(&blocks[..=commits[0] as usize])
+    );
+
+    sync(dir.path(), &blocks, 10);
+    assert_eq!(rows(dir.path()), clean_rows(&blocks));
+}
+
+#[test]
+fn a_source_that_fails_after_stop_is_not_an_error() {
+    let blocks = chain(40);
+    let dir = tempfile::tempdir().unwrap();
+
+    {
+        let (main, utxo) = open(dir.path());
+        let stop = AtomicBool::new(false);
+        let mut source = CutSource(blocks[..25].iter(), &stop);
+        Syncer::open(&main, &utxo, Memory::default())
+            .unwrap()
+            .run(&mut source, usize::MAX, &stop, |_, _| {})
+            .unwrap();
+    }
+
+    sync(dir.path(), &blocks, 10);
+    assert_eq!(rows(dir.path()), clean_rows(&blocks));
+}
+
+#[test]
+fn a_crash_between_the_two_commits_is_repaired() {
+    let blocks = chain(40);
+
+    // The UTXO map one batch behind, and with nothing committed at all.
+    for committed in [0, 20] {
+        let dir = tempfile::tempdir().unwrap();
+        let utxo = dir.path().join("utxo");
+        let saved = dir.path().join("saved");
+
+        // Putting the UTXO map of an earlier run next to the finished index
+        // is what a crash between the two commits leaves behind.
+        sync(dir.path(), &blocks[..committed], usize::MAX);
+        fs::create_dir(&saved).unwrap();
+        fs::copy(utxo.join("data.mdb"), saved.join("data.mdb")).unwrap();
+        sync(dir.path(), &blocks[..30], usize::MAX);
+        fs::remove_dir_all(&utxo).unwrap();
+        fs::rename(&saved, &utxo).unwrap();
+
+        sync(dir.path(), &blocks, 10);
+        assert_eq!(rows(dir.path()), clean_rows(&blocks));
+    }
+}
+
+/// Yields its blocks, then fails.
+struct FailingSource<'a>(std::slice::Iter<'a, Block>);
+
+impl BlockSource for FailingSource<'_> {
+    type Error = std::io::Error;
+
+    fn next_block(&mut self) -> Result<Option<Block>, Self::Error> {
+        match self.0.next() {
+            Some(block) => Ok(Some(block.clone())),
+            None => Err(std::io::Error::other("connection lost")),
+        }
+    }
+}
+
+/// Yields its blocks, then sets the stop flag and fails, like a connection
+/// cut by Ctrl+C.
+struct CutSource<'a>(std::slice::Iter<'a, Block>, &'a AtomicBool);
+
+impl BlockSource for CutSource<'_> {
+    type Error = std::io::Error;
+
+    fn next_block(&mut self) -> Result<Option<Block>, Self::Error> {
+        if let Some(block) = self.0.next() {
+            return Ok(Some(block.clone()));
+        }
+
+        self.1.store(true, Ordering::Relaxed);
+        Err(std::io::Error::other("connection cut"))
+    }
+}
+
+#[test]
+fn a_crash_with_the_utxo_map_further_behind_than_the_undo_records_is_repaired() {
+    let blocks = chain(160);
+    // A fork above the height of the UTXO map, within the undo records.
+    let other = fork(&blocks[..61], 170, 1000);
+
+    for reorg in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let utxo = dir.path().join("utxo");
+        let saved = dir.path().join("saved");
+
+        // The UTXO map at height 19, the index at 149 in a single batch:
+        // 130 blocks behind, more than the 100 undo records.
+        sync(dir.path(), &blocks[..20], usize::MAX);
+        fs::create_dir(&saved).unwrap();
+        fs::copy(utxo.join("data.mdb"), saved.join("data.mdb")).unwrap();
+        sync(dir.path(), &blocks[..150], usize::MAX);
+        fs::remove_dir_all(&utxo).unwrap();
+        fs::rename(&saved, &utxo).unwrap();
+
+        if reorg {
+            roll_back(dir.path(), 60);
+            sync(dir.path(), &other, 10);
+            assert_eq!(rows(dir.path()), clean_rows(&other));
+        } else {
+            sync(dir.path(), &blocks, 10);
+            assert_eq!(rows(dir.path()), clean_rows(&blocks));
+        }
+    }
+}
+
+#[test]
+fn errors_stop_every_stage_and_keep_the_commits() {
+    let blocks = chain(200);
+    let dir = tempfile::tempdir().unwrap();
+
+    {
+        let (main, utxo) = open(dir.path());
+        let syncer = Syncer::open(&main, &utxo, Memory::default()).unwrap();
+        let mut source = FailingSource(blocks[..150].iter());
+        let result = syncer.run(&mut source, 10, &AtomicBool::new(false), |_, _| {});
+        assert!(matches!(result, Err(SyncError::Source(_))));
+
+        // A gap in the chain, with more blocks behind it than the queues hold.
+        let syncer = Syncer::open(&main, &utxo, Memory::default()).unwrap();
+        let mut source = SliceSource(blocks[160..].iter());
+        let result = syncer.run(&mut source, 10, &AtomicBool::new(false), |_, _| {});
+        assert!(matches!(
+            result,
+            Err(SyncError::Indexer(IndexerError::MissingCoin { .. }))
+        ));
+    }
+
+    sync(dir.path(), &blocks, 10);
+    assert_eq!(rows(dir.path()), clean_rows(&blocks));
+}
+
+#[test]
+fn databases_that_do_not_fit_are_rejected() {
+    let blocks = chain(10);
+    let dir = tempfile::tempdir().unwrap();
+    sync(dir.path(), &blocks, usize::MAX);
+
+    let (main, utxo) = open(dir.path());
+    let mut hashes: Vec<BlockHash> = blocks.iter().map(Block::block_hash).collect();
+    let syncer = Syncer::open(&main, &utxo, Memory::default()).unwrap();
+
+    assert_eq!(syncer.missing(&hashes).unwrap(), []);
+    assert!(matches!(
+        syncer.missing(&hashes[..9]),
+        Err(ResumeError::TipNotOnChain { height: 9 })
+    ));
+    hashes[9] = hashes[8];
+    assert!(matches!(
+        syncer.missing(&hashes),
+        Err(ResumeError::TipNotOnChain { height: 9 })
+    ));
+
+    // A finished UTXO map next to an empty index.
+    let empty = tempfile::tempdir().unwrap();
+    let empty = index::open_env(empty.path()).unwrap();
+    assert!(matches!(
+        Syncer::open(&empty, &utxo, Memory::default()),
+        Err(ResumeError::UtxoAhead)
+    ));
+}
+
+/// Every row but the undo records, which a rollback keeps from further back
+/// than a run that never went higher.
+fn rows_but_undo(dir: &Path) -> Vec<(&'static str, Rows)> {
+    rows(dir)
+        .into_iter()
+        .filter(|(name, _)| *name != "undo")
+        .collect()
+}
+
+fn roll_back(dir: &Path, to: u32) {
+    let (main, utxo) = open(dir);
+    rollback::roll_back(&main, &utxo, Height(to)).unwrap();
+}
+
+#[test]
+fn rolling_back_then_redoing_gives_the_same_rows() {
+    // Longer than the undo records go back, so that old ones are dropped.
+    let blocks = chain(300);
+    let dir = tempfile::tempdir().unwrap();
+    sync(dir.path(), &blocks, 10);
+
+    roll_back(dir.path(), 220);
+    let clean = tempfile::tempdir().unwrap();
+    sync(clean.path(), &blocks[..221], usize::MAX);
+    assert_eq!(rows_but_undo(dir.path()), rows_but_undo(clean.path()));
+
+    sync(dir.path(), &blocks, 10);
+    assert_eq!(rows(dir.path()), clean_rows(&blocks));
+}
+
+#[test]
+fn a_rolled_back_branch_is_replaced_by_the_new_one() {
+    let blocks = chain(40);
+    // The new branch spends coins that the old one spent above the fork.
+    let other = fork(&blocks[..31], 45, 1000);
+    let dir = tempfile::tempdir().unwrap();
+    sync(dir.path(), &blocks, 10);
+
+    roll_back(dir.path(), 30);
+    sync(dir.path(), &other, 10);
+    assert_eq!(rows(dir.path()), clean_rows(&other));
+}
+
+#[test]
+fn a_rollback_deeper_than_the_undo_records_changes_nothing() {
+    let blocks = chain(150);
+    let dir = tempfile::tempdir().unwrap();
+    sync(dir.path(), &blocks, 10);
+    let before = rows(dir.path());
+
+    let (main, utxo) = open(dir.path());
+    assert!(matches!(
+        rollback::roll_back(&main, &utxo, Height(40)),
+        Err(rollback::RollbackError::TooDeep { height: 49 })
+    ));
+    drop((main, utxo));
+    assert_eq!(rows(dir.path()), before);
+}
+
+#[test]
+fn a_crash_during_a_rollback_is_finished_on_open() {
+    let blocks = chain(40);
+    let other = fork(&blocks[..31], 45, 1000);
+
+    // Stopped after step 1, after step 2, and before the UTXO map had the
+    // last batch of the index.
+    for case in 0..3 {
+        let dir = tempfile::tempdir().unwrap();
+        sync(dir.path(), &blocks, 10);
+
+        if case == 2 {
+            // The UTXO map of a run that stopped at 35.
+            let partial = tempfile::tempdir().unwrap();
+            sync(partial.path(), &blocks[..36], usize::MAX);
+            fs::copy(
+                partial.path().join("utxo").join("data.mdb"),
+                dir.path().join("utxo").join("data.mdb"),
+            )
+            .unwrap();
+        }
+
+        let (main, utxo) = open(dir.path());
+        rollback::start(&main, &utxo, Height(30)).unwrap();
+        if case == 1 {
+            rollback::finish(&main, &utxo).unwrap();
+            // Marked again, as if the crash came before the mark was
+            // removed. Starting again changes nothing else.
+            rollback::start(&main, &utxo, Height(30)).unwrap();
+        }
+        drop((main, utxo));
+
+        sync(dir.path(), &other, 10);
+        assert_eq!(rows(dir.path()), clean_rows(&other), "case {case}");
+    }
+}
+
+/// Runs in the child process of the test below, and does nothing otherwise.
+#[test]
+fn killed_child() {
+    if let Some(dir) = std::env::var_os(CHILD_DIR) {
+        let stop = AtomicBool::new(false);
+        sync_until(Path::new(&dir), &chain(300), 5, &stop, |height| {
+            println!("{COMMIT_LINE}{}", height.0);
+        });
+    }
+}
+
+#[test]
+fn kill_dash_nine_at_any_point_resumes_cleanly() {
+    let blocks = chain(300);
+    let dir = tempfile::tempdir().unwrap();
+    let mut kills = 0;
+
+    // Each child is killed after a few commits, while it works on the next
+    // one, so every attempt gets further and the last one finishes.
+    for attempt in 0.. {
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "killed_child", "--nocapture"])
+            .env(CHILD_DIR, dir.path())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+
+        let wanted = 1 + attempt % 7;
+        // Kept open until the kill, or the child would die of a broken pipe.
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        let commits = lines
+            .by_ref()
+            .filter(|line| line.as_ref().unwrap().contains(COMMIT_LINE))
+            .take(wanted)
+            .count();
+
+        if commits < wanted {
+            assert!(child.wait().unwrap().success(), "the child failed");
+            break;
+        }
+
+        // Spreads the kills over the work between two commits.
+        sleep(Duration::from_micros(300 * (attempt as u64 % 5)));
+        child.kill().unwrap();
+        child.wait().unwrap();
+        kills += 1;
+    }
+
+    let (main, utxo) = open(dir.path());
+    let tip = BlocksDb::open(&main)
+        .unwrap()
+        .last(&main.read_txn().unwrap())
+        .unwrap()
+        .map(|(key, _)| key.height);
+    let utxo_height = UtxoDb::open(&utxo)
+        .unwrap()
+        .height(&utxo.read_txn().unwrap())
+        .unwrap();
+    assert_eq!((tip, utxo_height), (Some(Height(299)), Some(Height(299))));
+    drop((main, utxo));
+
+    println!("killed {kills} times");
+    assert!(kills > 10);
+    assert_eq!(rows(dir.path()), clean_rows(&blocks));
+}

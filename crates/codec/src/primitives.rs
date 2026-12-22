@@ -4,16 +4,16 @@ use crate::error::CodecError;
 use crate::traits::{Decode, Encode};
 
 /// Represents a Bitcoin block height.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Height(pub u32);
 
 /// Represents a transaction index within a block.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TxIndex(pub u32);
 
 /// Represents an internal script identifier.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct AddrId(pub u64);
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct AddrId(pub u32);
 
 /// Represents a raw 32-byte hash digest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -58,7 +58,7 @@ impl Decode for TxIndex {
 }
 
 impl Encode for AddrId {
-    type Bytes = [u8; 8];
+    type Bytes = [u8; 4];
 
     fn encode(&self) -> Self::Bytes {
         self.0.to_be_bytes()
@@ -67,12 +67,12 @@ impl Encode for AddrId {
 
 impl Decode for AddrId {
     fn decode(bytes: &[u8]) -> Result<Self, CodecError> {
-        let bytes: [u8; 8] = bytes.try_into().map_err(|_| CodecError::InvalidLength {
-            expected: 8,
+        let bytes: [u8; 4] = bytes.try_into().map_err(|_| CodecError::InvalidLength {
+            expected: 4,
             actual: bytes.len(),
         })?;
 
-        Ok(Self(u64::from_be_bytes(bytes)))
+        Ok(Self(u32::from_be_bytes(bytes)))
     }
 }
 

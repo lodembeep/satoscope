@@ -1,0 +1,697 @@
+# Indexing Blocks
+
+## 1. Purpose
+
+Phase 2 turns fetched blocks into the index described in
+`docs/database-schema.md` (schema v3): `blocks`, `addr_dict`, `links` and
+`threads`, and the `undo` records kept next to them. It covers issues #11,
+#12, #13, #14, #15, #16 and #58, and the dev tools for the mainnet sync
+(#17).
+
+Two rules apply everywhere:
+
+- `OP_RETURN` outputs are not addresses. They get no `addr_id` and appear
+  in no table.
+- No amounts or balances are stored, in the index or in the UTXO map.
+
+## 2. The UTXO map
+
+An input names the coin it spends (txid, vout), not its address. The UTXO
+map bridges that gap: `outpoint -> addr_id`, written when an output is
+created and removed when it is spent.
+
+It is sync state, not part of the index, so `index::utxo` gives it its own
+LMDB environment. It carries the same layout version as the index, and a
+map with another version, or with coins but no version, is rejected.
+
+Both environments (the index and the UTXO map) are opened with LMDB's
+`NO_READ_AHEAD` flag (`open_env` in `crates/index/src/lib.rs` and
+`utxo.rs`). Reads are random keys, so the kernel's read-ahead would only
+load pages that nobody asked for.
+
+`index::utxo_cache::UtxoCache` sits in front of it. New coins stay in
+memory until the next flush, so a coin spent before that never touches
+the disk. Spending a coin that is on disk leaves a marker in memory, and
+the flush deletes it. The cache counts hits (spent coins found in memory)
+and misses (spent coins read from disk).
+
+## 3. Interning scripts
+
+`ingest::indexer::Interner` turns a `scriptPubKey` into its `addr_id`:
+hash it with SHA256, look the hash up in `addr_dict`, and if it is new,
+store it with the next id. A cache of recently used scripts saves repeated
+lookups. It keeps two generations of scripts and drops the older one when
+the newer is full, so the ones unused for longest go first. Both are
+reserved up front. Without a memory target (section 7) the cache holds the
+last 15 to 29 million scripts, about 1.2 GB. With one, it is sized from the
+target:
+
+- The target is in GB, for satoscope as a whole. It is not a hard limit.
+- The sync's own buffers count as 6 GB (`BUFFERS_GB` in
+  `crates/ingest/src/memory.rs`): blocks downloaded ahead, the queues
+  between the stages, and the coins and rows of a batch.
+- A third of the rest goes to the address cache. The rest is left to the
+  system, which caches the database files in it, and may give it more or
+  less. A hash map has a power of two of slots, so the cache takes the
+  largest size that fits: at 42 GB it takes about 9.9 GB.
+- A target under 10 GB (`MIN_GB`) is refused, since the cache would be
+  smaller than without a target. So is one over the machine's memory,
+  read from `/proc/meminfo`. The messages are `<n> GB of memory is too
+  little: the sync needs at least 10 GB` and `<n> GB of memory is more than
+  this machine's <m> GB`.
+
+Ids start at 0 (the genesis address) and have no gaps, so the next id is
+the number of `addr_dict` rows. No counter is stored. Nothing removes an
+id except a rollback (#15), which gives back the ids of the blocks it
+removes, see `docs/database-schema.md` and "Reorgs and rollback" in
+section 6.
+
+## 4. Indexing a block
+
+The work is split in two. `ingest::prepare::PreparedBlock::new` does
+everything that only needs the CPU: it hashes the block, its txids and its
+scripts, and drops `OP_RETURN` outputs. `ingest::indexer::Indexer` then
+does everything that needs the databases.
+
+The indexer takes prepared blocks in chain order, genesis first. For each
+block it appends the `blocks` row, with the next free id as its
+`first addr_id`. Then, for each transaction, inputs first:
+
+- **Inputs** (coinbase excluded): take the coin out of the UTXO map to get
+  its address. A coin that is not in the map is an error, never skipped.
+- **Outputs**: intern the script and add the coin to the UTXO map.
+- Append the `links` row, listing each address once per side.
+- Queue one `threads` row per address, even if it is on both sides.
+
+Going one transaction at a time lets a transaction spend the outputs of an
+earlier one in the same block.
+
+`Indexer::flush` sorts the queued `threads` rows, reads the pages they go to
+on every core, writes the rows, and flushes the UTXO cache. The rows go to
+random places, so the reads bring those pages into memory first and the
+writer then waits less for the disk. They are read in short read
+transactions of 256 keys (`READ_KEYS` in `indexer.rs`), because pages that a
+reader still sees cannot be reused, which makes the file grow, and the
+results are thrown away (`ThreadsDb::touch` reads the pages where a key is
+or would go, and nothing else). Nothing writes to `threads` between two
+commits, so these are the pages the writes then change. No row changes. A
+failed read only means that the write reads from the disk.
+
+## 5. Checkpoints and resume
+
+`ingest::sync::Syncer` commits each time enough transactions are pending.
+It counts transactions, not blocks, because early blocks are nearly empty.
+
+- **The index** needs no separate marker: its last `blocks` row is the
+  last indexed block, committed together with the rest of its rows.
+- **The UTXO map** stores the height of the last block applied to it,
+  written in the same transaction as the coins. It exists only for this
+  resume.
+
+The two environments cannot commit together, so the index always goes
+first. After a crash between the two commits the UTXO map is behind. On
+the next start, the missing blocks are fetched again and applied to the
+UTXO map only, using the ids already in `addr_dict`.
+
+`Syncer::open` compares the two heights. Equal means nothing to repair, a
+lower or missing UTXO height means blocks to replay, and a higher one is
+an error, since no crash can cause it.
+
+`Syncer::missing` returns the hashes still to fetch. It refuses to resume
+if the last indexed block is not on the peer's chain, with the error
+`indexed block N is not on the peer's chain` (`ResumeError::TipNotOnChain`).
+`follow` never reaches it for an index of another chain: it asks the peer
+for the headers after the last indexed block, and the peer cannot continue
+from it, so the run stops first with `could not sync headers: the peer's
+chain does not continue from block <hash>` (`HeaderSyncError::NotOnChain`,
+not retried). When the peer's chain has more work, `follow` rolls the index
+back first (section 6, "Reorgs and rollback").
+
+A stop flag is checked between blocks. Once set, the blocks done so far
+are committed and the sync returns. A source that is waiting for a peer
+would delay that, so Ctrl+C also cuts the connection, and
+the error this causes is ignored. Without Ctrl+C, 30 seconds of silence
+from the peer is an error.
+
+`Syncer::run` has four stages, joined by bounded queues (64 blocks, and
+24 for the third):
+
+1. One thread reads blocks from the source.
+2. One thread prepares them on every core with rayon, which keeps their
+   order.
+3. One thread looks up, ahead of the writer, the scripts in `addr_dict`
+   and the spent coins in the UTXO map, for up to 24 blocks ahead
+   (`LOOKUP_LEAD`). It takes up to 8 blocks together (`LOOKUP_BATCH`) and
+   reads on every core, in short read transactions of 256 keys
+   (`LOOKUP_KEYS`), since pages that a reader still sees cannot be
+   reused, which makes the files grow. The results are thrown away: the
+   writer looks everything up again, in its own transaction. The point is
+   only that the pages are in memory by then, so that the writer waits
+   less for the disk. A failed lookup only means that the writer reads
+   from the disk. No row changes.
+4. The calling thread is the only writer, and applies them in height order.
+
+The writer keeps what it is doing in a few atomic counters (`Writing`,
+read through `Syncer::writing()` as `WritingNow`): the height of its block,
+the block's number of transactions, how many are indexed, whether a batch is
+being saved, and how long the last save took. They cost nothing to update.
+`follow` reads them for the `Indexing` progress event (section 7).
+
+If a stage fails, it drops its end of the queue and the others stop.
+
+## 6. Following the tip
+
+`ingest::follow::follow` catches up with its peer, then waits for its block
+announcements, on tokio. One connection only listens: it answers pings, and
+an `inv` holding a block is a wake-up. Each wake-up starts another
+catch-up, over its own connection, which asks for the headers after the
+last known block. A missed announcement is therefore harmless. A start does
+the same, from the last indexed block (see "Slow header peer").
+
+Everything that touches LMDB is blocking code, run by `spawn_blocking`.
+
+`Config::last_height` limits a run (issue #17). With `Some(n)`, the first
+catch-up stops at height `n`, or at the peer's tip if that is lower, and
+`follow` returns without listening for announcements. With `None` it
+follows the tip. Height 0 is the genesis block, so `Some(n)` leaves `n + 1`
+rows in `blocks`. A later run with a higher limit, or none, resumes.
+
+- **Lost connection:** retried every second, then caught up. With a single
+  peer, the first connection has to succeed. With several, a failure at
+  any time moves on to the next peer (see "Several peers").
+- **Reorg:** if the peer's headers leave the chain we know and its chain
+  has more work, the blocks that left are rolled back and the new ones are
+  indexed. See "Reorgs and rollback".
+
+### Reorgs and rollback
+
+Issue #15. The network has no message for a reorg. One shows up as headers
+from the peer that leave the chain we know, so that is how it is noticed.
+
+- **Finding the fork.** `getheaders` sends a block locator like Bitcoin
+  Core's: the last 10 hashes one by one, then further and further back, then
+  the genesis. A peer answers from the newest of them that is on its chain,
+  so after a reorg its reply starts right after the fork. If the first
+  header continues a block we know but not the last one, `sync_headers`
+  returns `HeaderSyncError::Fork` and `follow` swaps the peer's branch into
+  its list of hashes. `rollback::fork` then finds the last indexed block that
+  is on that chain.
+- **Does the index follow?** Only if the peer's branch has more work. The
+  work of each header comes from its `bits`. The work of the indexed blocks
+  that left the chain is the sum of the `bits` kept in their undo records
+  (below), counted down from the last block for as long as records exist.
+  The fork is found at any depth, so a peer that is on our chain but far
+  behind (more than 100 blocks, say) is weighed like any other. With less or
+  equal work, at any depth, `follow` fails with `LessWork`, which
+  counts as a connection error: it prints
+  `the peer is on a chain with less work than ours, retrying` and the next
+  peer is tried, with the index untouched. With more work, the blocks that
+  left the chain are rolled back, `follow` reports `Event::RolledBack`, and
+  the new blocks are indexed as usual.
+- **Undo records.** Each of the last 100 blocks (`UNDO_BLOCKS` in
+  `crates/index/src/undo.rs`) has a record in the `undo` database of the main
+  env, committed with the block's index rows: the `bits` of its header, the
+  coins it created, the coins it spent with their `addr_id`, and the
+  `addr_dict` keys of the addresses first seen in it. It holds no amounts.
+  When a block is indexed, the record of the block 100 below is deleted in
+  the same commit. A block indexed before undo records existed has none.
+  The record format is `codec::records::undo`.
+- **Rolling back,** newest block first (`crates/ingest/src/rollback.rs`):
+  1. In one transaction the UTXO map gets back the coins the blocks spent,
+     loses the coins they created, lowers its height and marks the rollback
+     as started (`rollback_to`).
+  2. In one transaction the index loses the blocks' `blocks`, `links` and
+     `threads` rows, their new `addr_dict` rows and their undo records.
+  3. The mark is removed.
+
+  A crash after step 1 leaves the mark, and `rollback::finish` does steps 2
+  and 3 when the databases are opened again.
+- **Ids are given back.** The address ids of the removed blocks are handed
+  out again by the next blocks, so ids keep following chain order and the
+  next id is again the number of `addr_dict` rows (see
+  `docs/database-schema.md`).
+- **Too deep.** Only a branch with more work than ours whose fork is further
+  back than the last 100 blocks, or goes over a block with no undo record,
+  fails with `RollbackError::TooDeep`: `could not roll back: block N cannot
+  be rolled back: only the last 100 blocks can` (`FollowError::Rollback`). It
+  is not a connection error, so `follow` returns it and `index_chain` exits
+  with nothing changed. A branch with no more work is skipped at any depth.
+  One limit: our side of the work comparison counts only the blocks that
+  still have an undo record, the last 100. So a competing branch that forks
+  more than 100 blocks back can stop the follower with `TooDeep` even if its
+  work is less than that of our whole branch above the fork.
+- **`NotOnChain`** now means only that the peer's headers do not link to
+  each other, or start from a block we do not know at all. It is still not
+  retried and still stops following.
+
+### Peers and verification
+
+Decisions of 2026-12-21:
+
+- **No node.** Satoscope never needs or suggests running one (hard rule in
+  `CLAUDE.md`), so a sync reads from public mainnet peers. The only source of peers is the DNS seeds in
+  Bitcoin Core's chainparams, written into the code. There is no `addr`
+  gossip and no other list. The seed operators are mostly Bitcoin Core
+  developers, and that trust is accepted. A single address still works
+  as one peer, as a debugging option only.
+- **Known, accepted gap: blocks and headers are not verified beyond
+  linking.** A header must continue the previous one (see below), but its
+  proof of work is not checked, and a block is not checked against the
+  merkle root of its header. A peer could therefore send altered
+  transactions under a header that links. This was weighed and declined on
+  purpose, because of the trust above, and on 2026-12-22 the person
+  postponed both checks again, knowing their cost. Nothing should be added
+  for them unasked.
+- **What the gap means for rollback.** The work of a peer's branch is read
+  from the `bits` of its headers, and those are not checked against their
+  hashes. Until proof of work is checked, a peer that lies about the work
+  of its chain could make `follow` replace up to the last 100 indexed
+  blocks with blocks that are not real. This is accepted for now.
+- **Multi-peer download** and **`indicatif` progress bars** (plain lines
+  when the output is not a terminal) are approved. Both are on the closed
+  list of exceptions in `CLAUDE.md`, and are described below and in
+  section 7.
+
+### Several peers
+
+`Config::peers` holds the addresses to use. With one, the sync is as
+before: one connection, with `Config::window` block requests in flight.
+With several, `follow` downloads blocks from many at once. The code is in
+`crates/ingest/src/peers.rs`, `multi_fetch.rs` and `follow.rs`.
+
+- **Finding peers.** `peers::from_dns_seeds` asks the seven mainnet DNS
+  seeds of Bitcoin Core v32.1 (`src/kernel/chainparams.cpp`, listed in
+  `peers.rs`) for addresses, port 8333. It takes them in turn from each
+  seed, so that no seed supplies all the first peers, and drops duplicates.
+  A seed that does not answer is skipped. If none answers, `index_chain`
+  stops with an error. There is no other source. `index_chain` uses it when
+  its address is `seeds`, on mainnet only.
+
+  Do not confuse the two numbers. The 7 DNS seeds are host names that are
+  asked once for addresses, and each answers with a few dozen of them, so
+  the run knows many more peers than it connects to. The download starts
+  with 16 connected at the same time and keeps between 4 and 50, see
+  "Peer speed". The seeds themselves are only asked for addresses, not
+  connected to.
+- **Chunks.** `multi_fetch::MultiPeerSource` cuts the blocks to fetch into
+  chunks of consecutive ones. A chunk aims at about 1 MB, going by a moving
+  average of the size of recent blocks: up to 16 small blocks (16 is Bitcoin
+  Core's limit per peer), or a single big one, so that a big block does not
+  wait behind 15 others on one slow peer. Before any block was seen, a
+  chunk has 16. Each worker has one peer and one chunk at a time. Only 250
+  blocks (under 1 GB of the largest ones, 4 MB each) are handed out ahead of
+  the next block the indexer needs, so memory stays bounded. The source
+  returns the blocks in order, so the indexer does not change.
+- **A peer is replaced when:**
+  - it fails in any way: it does not connect, the handshake or a read
+    fails, or it sends something wrong. Connecting gives up after 5 seconds
+    (`CONNECT_TIMEOUT` in `handshake.rs`, for every connection, single peer
+    included), since many public peers are unreachable;
+  - it lacks old blocks: right after the handshake, a peer that does not
+    announce `NODE_NETWORK` (a pruned peer) is dropped;
+  - it is the slow one in a race: see "Slow chunks" below;
+  - it is under the minimum speed: see "Peer speed" below.
+
+  A peer that was connected and is replaced for failing or being slow is
+  reported, with the reason (see section 7). A peer that never connected,
+  or is dropped as pruned, is skipped without a report. A replaced peer
+  goes to the back of the list and is tried again once all the others were. A worker waits half a second between peers.
+- **Slow chunks.** A chunk can still take a long time even from a good
+  peer, so slow has to be measured against what is usual.
+  - The code keeps a moving average of the time recent finished chunks took
+    (new average = 7/8 of the old one plus 1/8 of the new time), because
+    the blocks grow a lot along the chain.
+  - The chunk the indexer is waiting for is slow once it has taken twice
+    that average, and never before 3 seconds.
+  - Then one free worker, the helper, downloads it as well. A chunk has at
+    most one helper.
+  - The first to finish wins. If the helper wins, the first worker's peer
+    is replaced. If the first worker wins, the helper keeps its peer and
+    connects to it again, since the rest of the chunk is still on its way
+    on the old connection, then takes another chunk.
+- **Peer speed.** Each peer should send at least 0.5 MB/s (`MIN_SPEED`). The
+  person asked for at most 50 peers, each at 0.5 MB/s or more (2026-12-22,
+  first set at 1 MB/s and lowered the same day). How the number of peers is
+  steered is the code's design, in `multi_fetch.rs`:
+  - The download starts with 16 peers and keeps between 4 (`MIN_WORKERS`)
+    and 50 (`WORKERS`). It never uses more than the known peers.
+  - A peer's speed is judged once it has sent 8 MB in chunks of at least
+    0.5 MB (`MEASURED_CHUNK`, smaller ones take mostly the round trip), and
+    again after each further 8 MB.
+  - **A slow peer is replaced, but only while the reader waits.** A peer
+    under 0.5 MB/s leaves, and another address takes its place, as long as
+    another address is available, but only if the reader (the indexer) had
+    to wait for a block since that peer's measure began, that is since its
+    start or its last judgment. While the indexer sets the pace, the
+    download buffer is full and the peers wait. They then share the
+    connection in bursts whenever the indexer takes blocks, so their speed
+    says nothing about them, and good peers would be replaced. The person
+    approved this rule on 2026-12-22. The line says
+    `<x> MB/s, under 0.5 MB/s`. This does not change the number of peers.
+    The cap of 50, the climb and the helper on the oldest chunk are not
+    affected.
+  - **The number of peers** is steered by the bytes received from all peers
+    together over the last 10 seconds (`RATE_WINDOW`). Each judgment of any
+    peer is also a chance to change the number, once the last change has
+    had time to show in that rate: 20 seconds (`SETTLE_TIME`) after peers
+    were added, 1 minute (`HOLD_TIME`) after they were taken back.
+    - With room, a quarter more peers are added (at least one, up to 50),
+      and the rate and the number of connected peers are noted.
+    - After 20 seconds, the added peers are tested once. The rate should
+      have grown by half of what the connected new peers should bring
+      (the noted rate per connected peer times their number), and by at
+      least 10% (`MIN_GROWTH`), which is more than the rate varies by
+      itself. If so, there is room again, and a quarter more are added. This
+      goes on up to 50.
+    - If not, the connection is full. The count goes back to what it was
+      before the addition: the next peers that leave are not replaced. It
+      then stays there for a minute before more are tried. It never goes
+      under 4.
+    - If most of the added peers have not connected (about half of them
+      should have), the test waits, up to 40 seconds (twice `SETTLE_TIME`).
+      After that it counts as room, since dead addresses say nothing about
+      the connection.
+    - If a worker had to wait for the indexer, because the blocks handed out
+      ahead were not taken yet, the connection is not the limit, and it
+      counts as room too.
+    - With no change yet, or after the hold, there is room.
+- **No peer works:** if no new chunk arrives for 2 minutes, the download
+  fails. `follow` treats that as a lost connection, waits a second and
+  catches up again.
+- **Headers and announcements** come from one peer at a time. If it fails
+  to connect, drops, or sends unusable headers, the next peer in the list
+  takes over after the usual second. A fork is handled (see "Reorgs and
+  rollback"). `NotOnChain` is the one error that is not retried: it stops
+  following.
+- **Slow header peer.** Some public peers answer `getheaders` at a few
+  hundred headers per second, which would make the header sync take most
+  of an hour, while a good one sends 2,000 headers in well under a second.
+  With several peers, a reply that takes more than 2 seconds
+  (`HEADERS_REPLY_LIMIT` in `follow.rs`) ends the connection with
+  `HeaderSyncError::TooSlow`, which is a connection error: the next peer
+  continues from the headers already received, since each reply is added
+  to the list before the check. While headers are synced, the read timeout
+  of the stream is that limit, and it goes back to 30 seconds afterwards.
+  With a single peer nothing changes. The headers are kept in memory only,
+  but a start does not download them all again. `follow` first fills its
+  list with the hashes of the indexed blocks, read from the `blocks` table
+  after any interrupted rollback is finished (`indexed_chain` in
+  `crates/ingest/src/follow.rs`), so the locator asks the peer only for the
+  headers after the last indexed block. With nothing indexed, the list
+  starts with the genesis hash. The `bits` of the indexed blocks are not
+  kept and stay 0, since only those above a fork are weighed, and they come
+  from the peer's headers and the undo records. A reorg while the follower
+  was stopped still shows up as headers that leave the list, and is rolled
+  back as usual (see "Reorgs and rollback"). The index needs no change.
+- **Stopping:** Ctrl+C cuts every connection and commits what is indexed.
+- **`window`** is used only with a single peer. With several, chunks are
+  sized by block size (see "Chunks"), and the argument is ignored.
+
+### Additions beyond issue #16
+
+Issue #16 asked for following the tip. The five items below go beyond its
+text. They were kept on purpose (decision of 2026-12-21), because a
+follower that runs for days on mainnet needs them. They are the approved
+exceptions to "no extra mechanics" in `CLAUDE.md`, and nothing more of the
+kind is approved.
+
+- **Reconnect retry, every second.**
+  - What: when the listening connection or a catch-up fails in a way that
+    connecting again can fix, `follow` reports `Event::Retrying`, drops the
+    listener, waits one second and connects again. Only the first
+    connection has to succeed, with a single peer. With several peers, the
+    next one is used. Errors from the databases, from resuming and
+    from indexing a bad block are never retried.
+  - Why: a peer restarts, or a socket dies, and the follower must carry on
+    without a person.
+  - Where: `RETRY_DELAY` and the `follow` loop, and
+    `FollowError::is_connection`, in `crates/ingest/src/follow.rs`.
+- **Listener silence limit, 5 minutes.**
+  - What: the listening connection reads with a 5 minute timeout. When it
+    expires, the connection counts as lost and is retried as above.
+  - Why: Bitcoin Core pings every 2 minutes, so 5 minutes of silence means
+    the connection is dead, even if the socket does not say so. Without the
+    limit, the follower would wait forever for an announcement that cannot
+    arrive.
+  - Where: `SILENCE_LIMIT` and `listen`, in `crates/ingest/src/follow.rs`.
+- **Read timeout on handshake streams, 30 seconds.**
+  - What: every stream made by `handshake::connect` has a 30 second read
+    timeout. It covers the handshake, header sync and block fetching over
+    that stream. A timeout is an I/O error. In `follow` it is retried like
+    any lost connection. It is the same 30 seconds of silence that section 5
+    mentions. Making the connection gives up after 5 seconds.
+  - Why: a peer that accepts the connection and then says nothing would
+    block a blocking read for ever, including the one that must be cut on
+    Ctrl+C.
+  - Where: `READ_TIMEOUT`, `CONNECT_TIMEOUT` and `connect` in
+    `crates/ingest/src/handshake.rs`.
+    The listener switches to non-blocking reads after the handshake, so
+    only the 5 minute limit applies to it from then on.
+- **Header chain validation.**
+  - What: `sync_headers` checks that each header's `prev_blockhash` is the
+    hash of the header before it, starting from the block it asked after.
+    If they do not link to each other, or start from a block we do not
+    know, it returns `HeaderSyncError::NotOnChain`. A reply that starts from
+    an older block of ours is a reorg, `HeaderSyncError::Fork` (see "Reorgs
+    and rollback"). Proof of work is not checked, an accepted gap (see
+    "Peers and verification").
+  - Why: without it, a bad peer would be read as a chain, and blocks that
+    do not continue the index would be indexed on top of it.
+  - Where: `sync_headers` and `HeaderSyncError::NotOnChain`, in
+    `crates/ingest/src/header_sync.rs`.
+- **`network` argument of `index_chain`.**
+  - What: an optional fifth argument that names the network: `bitcoin`
+    (default), `regtest` and so on. It sets the magic and the genesis hash
+    passed to `follow`.
+  - Why: the same example runs the mainnet sync (#17) and the dev tests
+    against the regtest fixture.
+  - Where: `crates/ingest/examples/index_chain.rs`. The command is in
+    `README.md`.
+
+## 7. Dev tools
+
+`crates/ingest/examples/index_chain.rs` indexes a chain from public peers
+(`seeds`), then follows the tip. A single address is for debugging only. Ctrl+C commits and exits, and running it
+again resumes. `crates/index/examples/dump_blocks.rs` and `dump_links.rs`
+print the `blocks` and `links` rows. The commands, and how to run a test
+sync on mainnet, are in `README.md`.
+
+**Commit size.** `index_chain` commits every 200,000 transactions by
+default (`BATCH_TXS` in `crates/ingest/examples/index_chain.rs`), or when it
+stops. It is the optional eighth argument, so that save sizes can be
+compared without a rebuild. It prints `Saving every <n> transactions.` at
+the start, and 0 is refused. Indexing stops during a save, so a bigger batch
+means fewer and longer pauses, and a crash loses at most one batch of work.
+A smaller batch is not necessarily faster: in a trial on mainnet at 50,000,
+each save still took 8 to 10 seconds, for only 21 to 28 blocks, so the saves
+cost more in all. No size above 200,000 has been measured yet, so none is
+recommended. A fresh sync that is killed before its first commit starts over
+from block 0. Every block has at least its coinbase transaction, so with
+the default the first commit comes at most about 200,000 blocks in, and in
+practice much sooner since later blocks hold many transactions.
+
+**Arguments of `index_chain`,** in order, each optional: peer address
+(`seeds`) or one address for debugging, window (`16`), main db directory
+(`./satoscope-db`), UTXO db directory (`./satoscope-utxo-db`), network
+(`bitcoin`), last height (none), memory in GB (none) and transactions per
+save (`200000`). A later argument
+needs the ones before it. The last height maps to `Config::last_height`
+(section 6). The memory maps to `Config::memory` and sizes the address cache
+(section 3). It prints one line at the start: `Memory: <n> GB in all, as a
+target, not a hard limit. address cache <x> GB, the rest is left to the
+system's file cache.`, or `Memory: no target given, address cache <x> GB.`
+without it. A target that does not fit is refused with the messages of
+section 3. With no
+argument at all it starts a full mainnet sync in the current folder, and
+follows the tip. The regtest fixture needs its address and `regtest` spelled
+out.
+
+`seeds` as the address finds public peers through the DNS seeds and
+downloads from many of them (section 6, "Several peers"). It works on
+`bitcoin` only. The window is ignored then, but it still has to be there to
+give the later arguments their position: `seeds 128 ./db ./utxo bitcoin
+10000`.
+
+**Progress** comes from `follow` as events, and `index_chain` shows it on
+stderr. On a terminal (stdout is one and stderr can draw) it draws
+`indicatif` bars. Anywhere else, such as `| tee run.log`, it prints plain
+lines, so that a log stays readable: at most one line every 5 seconds for
+the headers and one for the blocks, and one more when a stage ends. The
+other lines are the same in both modes, and are printed above the bar.
+
+The event and the line are not the same thing. `follow` sends `Fetched`
+about every 200 milliseconds while blocks arrive (`PROGRESS_INTERVAL` in
+`follow.rs`), and `Headers` after each reply of the peer, so a bar moves
+smoothly. It also sends `Indexing`, with what the writer is doing, at the
+same interval while blocks are being indexed, even when nothing arrives,
+for instance during a save. `index_chain` keeps one line in 5 seconds when it prints lines
+(`LINE_INTERVAL` in `index_chain.rs`), and always prints the last one of a
+stage.
+
+- `Connecting, <n> known peer(s)...`, once at the start.
+- `Connected to <user agent>, its tip is at height <n>`, after each
+  handshake that starts a catch-up. With several peers it names the one
+  serving the headers. The height is what that peer says.
+- **Headers**, until the target is reached. On mainnet this phase took
+  about 75 seconds in the first run, and nothing is stored yet, so stopping
+  with Ctrl+C then is safe.
+- **Blocks**, from the first block to fetch up to the target. The speed is
+  that of the whole run so far, with the megabytes per second of the data
+  received, and the peers: `<connected>/<wanted> peers`. Wanted is the
+  number of workers, between 4 and 50 as the connection allows (see "Peer
+  speed"), and fewer if there are fewer known peers or fewer chunks left.
+  Connected is how many of them have a connection now, so it drops while peers are being replaced. A single address shows
+  `1/1 peers`.
+- `Peer <address> replaced: <reason>`, one line for each peer that was
+  connected and gave up its place. The reason is `too slow`, which is the
+  slow chunk rule (section 6), or the error that made it fail, such as
+  `the peer closed the connection` or `the peer stopped sending`. A peer
+  that leaves for being under 0.5 MB/s has the reason `<x> MB/s, under 0.5
+  MB/s` (the
+  wording is in `docs/Phase 1.md`, section 4). The lines come with the
+  progress events and are printed above the bar.
+- What the writer is doing, under the blocks bar, as a second line. The bar
+  only counts the blocks received, and they are only taken when the writer
+  is ready for them, so without this line it stands still during a save.
+  - `Indexing block <h>/<target> (<p>%): <done>/<txs> txs`, while a block is
+    being indexed. `<h>` is the block the writer is on, `<target>` is the
+    last height of the run (the tip, or the last height argument), `<p>` is
+    `<h>` as a share of `<target>` with two decimals, `<txs>` is the number
+    of transactions in the block and `<done>` how many are indexed. Numbers
+    have commas between groups of three digits.
+  - `Saving the blocks up to <h>/<target> (<p>%)...`, while a batch is being
+    saved (the flush and the two commits).
+
+  Nothing is shown until the writer has a first block. Without a terminal,
+  there is no second line: the same text is printed as a plain line, at most
+  one every 5 seconds (`LINE_INTERVAL`).
+- `Indexed up to height <h>, saved in <s> s (threads <a>, coins <b>, index
+  commit <c>, coin commit <d>), UTXO cache hit rate <r>% (<hits> hits,
+  <misses> misses)`, after each commit. `<s>` is how long the save took,
+  with one decimal. It is the sum of four parts, in seconds, timed apart to
+  show which one makes a save slow:
+  - `threads`: the `threads` rows, sorted, with the read of their pages on
+    every core before they are written;
+  - `coins`: writing the coin changes of the UTXO map and its height;
+  - `index commit`: committing the index;
+  - `coin commit`: committing the UTXO map.
+
+  Pages that the write transactions write to disk while blocks are being
+  indexed, before the save starts, are not in these four times.
+- `Reorg: rolled back <n> block(s), now at height <h>`, when the peer's
+  chain has more work and the blocks that left it are rolled back
+  (section 6). Approved by the person on 2026-12-22 and on the closed list
+  in `CLAUDE.md`.
+- `Up to date at height <h>`, when the catch-up is done. With a last
+  height, `<h>` is that limit or the tip if lower.
+- `<error>, retrying`, when a connection is lost (section 6). A slow header
+  peer prints `could not sync headers: the peer is too slow, retrying`, and
+  the sync goes on with the next peer.
+
+Both modes count from where this run began, so a resumed sync does not
+count the blocks it already had. The numbers below are only an example of
+the format. On a terminal, the bar for the current stage is redrawn in
+place and removed when the stage ends:
+
+```
+Headers [=========================>              ] 640,000/981,234 8,102/s 00:00:42 left
+Blocks [=====>                                   ] 1,520/10,000 410/s 0.9 MB/s, 16/16 peers, 00:00:20 left
+Indexing block 1,498/10,000 (14.98%): 1,240/2,105 txs
+```
+
+In a log, the same stages are plain lines:
+
+```
+Connecting, 140 known peer(s)...
+Connected to /Satoshi:30.0.0/, its tip is at height 981234
+Headers: 52000 of 981234, 8100/s 00:01:54 left
+Headers: 981234 of 981234, 8102/s 00:00:00 left
+Blocks: 1520 of 10000, 410/s 0.9 MB/s, 16/16 peers, 00:00:20 left
+Peer 203.0.113.7:8333 replaced: too slow
+Indexing block 1,800/10,000 (18.00%): 1,240/2,105 txs
+Saving the blocks up to 1,800/10,000 (18.00%)...
+Indexed up to height 1800, saved in 4.2 s (threads 0.4, coins 0.6, index commit 2.9, coin commit 0.3), UTXO cache hit rate 61% (1200 hits, 760 misses)
+Up to date at height 10000
+```
+
+**The time left is optimistic.** It extends the average speed since the
+start of the stage to the blocks that remain. Early blocks are nearly
+empty and later ones are full, so blocks per second falls as the chain
+grows, and the real time left is longer than shown. Use it as a lower
+bound. The same holds, less strongly, for headers.
+
+`dump_blocks` prints each block hash in explorer order, so it can be pasted
+into an explorer. The database keeps the raw digest, as the schema says,
+which is the same bytes reversed: a stored hash that ends in zeros is the
+explorer's hash that starts with them.
+
+The two paths printed at the end, `Main env at` and `UTXO env at`, go to
+stdout. That is why a log needs `2>&1 | tee run.log`.
+
+**Test plan for the mainnet sync (#17).** The syncs are run by hand, with
+`seeds`. The target is height 100000 (decided on 2026-12-22: 100,000 blocks
+are enough, a full sync is not the goal). First a run limited to height
+10000, then `dump_blocks | wc -l` must print 10001. Running it again with
+the same directories resumes. Peers that are slow, pruned or gone are
+replaced by the run itself, so a different address is not needed. Only
+after that does the run to height 100000 start, and `dump_blocks | wc -l`
+must then print 100001.
+
+## 8. Testing
+
+`crates/ingest/tests/indexer.rs` compares every table, row by row, against
+small hand-built blocks, since the fixture chain only holds coinbase
+transactions: a normal spend, a spend inside the same block, an address
+paid twice, an address on both sides, `OP_RETURN` outputs, a coin spent
+after it was flushed, a restart, and unknown or already spent coins. The
+fixture chain is indexed as well.
+
+`crates/ingest/tests/sync.rs` compares every row of both environments with
+an uninterrupted run, after: different batch sizes, clean stops, a crash
+between the two commits, and a child process killed with `kill -9` again
+and again until it finishes. It also checks that a failing source or a bad
+block stops every stage and keeps the earlier commits. For rollback, it
+checks that undoing then redoing blocks gives the same rows, that a rolled
+back branch is replaced by the new one, that a rollback deeper than the undo
+records changes nothing, and that a crash during a rollback is finished when
+the databases are opened. A test also checks that the lookups ahead of the
+writer change no row, by comparing with the indexer run alone, and that the
+writer tells which block it is on after each commit. A unit test in
+`crates/index/src/threads.rs` checks that touching keys changes no row.
+
+Unit tests in `crates/ingest/src/memory.rs` check that the default is the
+old cache, that a third of what the buffers leave goes to the addresses,
+and that targets that do not fit are refused.
+
+On mainnet, the kill test (#18) ran a sync to last height 100000, killed
+several times and restarted each time. It matched an uninterrupted run
+exactly: 100,001 `blocks` rows and 216,577 `links` rows. For that test the
+commit size was lowered to 1,000 transactions, so that a kill could land
+after a commit (see "Commit size" in section 7 for the usual size).
+
+`crates/ingest/tests/header_sync.rs` also checks that a chain that leaves
+ours is reported as a fork.
+
+`crates/ingest/tests/follow.rs` follows a small fake peer: new blocks must
+be indexed within a second, a dropped connection is made again, and a last
+height ends the run at that height, or at the tip if it is lower. Several
+peers are followed past the bad ones. A reorg rolls back and indexes the new
+branch, and a branch without more work is ignored. A reorg on the regtest
+fixture is rolled back too (it needs the fixture).
+A unit test in `crates/ingest/src/follow.rs` checks the block counts and
+heights in the `Fetched` progress events.
+
+`crates/ingest/tests/multi_fetch.rs` downloads from several fake peers, some
+of them bad: blocks come out in order and every peer helps, bad peers are
+replaced and reported once each, a mute peer does not hold up the others,
+closing wakes up the reader, and an empty list of blocks is the end. Unit
+tests in `crates/ingest/src/multi_fetch.rs` run the real judging code
+against a model of a connection shared by the peers (chunks of 1 MB, noise
+in the speeds, late connections, half to 70% of the addresses dead, an
+indexer that pauses or is slow, a full connection, and one that frees up),
+each with five random seeds, and with periodic saves of the indexer. They check that with room the count climbs to
+50 and stays, that a full connection keeps fewer peers without collapsing
+to the minimum, that a connection that frees up gets more peers, that
+fast peers on a full connection keep at least the minimum, and that peers
+are not replaced while a slow indexer saves. Other tests
+check that a chunk holds about a megabyte and the slow chunk rule.

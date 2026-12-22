@@ -1,0 +1,14 @@
+services:
+  bitcoind:
+    image: bitcoin/bitcoin
+    command:
+      - -regtest
+      - -server
+      - -rpcuser=satoscope
+      - -rpcpassword=satoscope
+      - -rpcallowip=0.0.0.0/0
+      - -rpcbind=0.0.0.0
+      - -listenonion=0
+    ports:
+      - "18444:18444"
+      - "18443:18443"

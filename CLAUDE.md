@@ -1,0 +1,162 @@
+# Satoscope
+
+Bitcoin indexer and map, in Rust. It reads blocks from public peers over raw
+P2P and stores which addresses exist and which transactions link them.
+
+## Hard rules
+
+Settled decisions. Do not reopen them, ask about them, or plan around them.
+
+- **`OP_RETURN` is never indexed.** An output whose script starts with
+  `OP_RETURN` is not an address: no `addr_id`, no row in any table, no UTXO
+  entry, not listed among a transaction's outputs.
+- **No amounts and no balances are stored.** Not in the index, not in the
+  sync UTXO map, not in rollups, not in undo records. If a feature needs an
+  amount, it reads the block on demand and keeps only its result.
+  A balance index may come later as an optional toggle. Do not prepare for it.
+- **No full node.** Satoscope never requires or suggests running a Bitcoin
+  node. It syncs from public peers via the chainparams DNS seeds, and
+  `seeds` is the only sync path. A single peer address exists only as a
+  debugging option. The one node in the repository is the throwaway regtest
+  fixture for dev tests (`docker-compose.yml`), and docs mention it only
+  under "Dev tests (regtest fixture)". Decided on 2026-12-21: the project
+  has no node and does not want one. Never write "your node",
+  "own node", "run bitcoind" or "pass your node's IP" in code, docs or
+  replies.
+
+## Which document wins
+
+Read these before planning. When two disagree, the higher one wins:
+
+1. What the user says now.
+2. This file.
+3. `docs/database-schema.md` (schema v3).
+4. The GitHub issue being worked on.
+5. `docs/Phase *.md` (what is built today).
+6. `docs/guides/*.md` (how-to notes only, never a source of decisions).
+
+If you find a document that breaks a hard rule, follow the rule and fix the
+document in the same change.
+
+## Where things stand
+
+- The index is on schema v3 (#58), and syncing resumes after a crash (#13).
+- Parsing is parallel (#14) and the tip is followed (#16). The first 10,000
+  mainnet blocks were indexed and checked against the real chain. Next is the
+  sync to height 100,000 (#17). Decided on 2026-12-22: 100,000 blocks are
+  enough, so a full mainnet sync is no longer the goal.
+- Reorg rollback (#15) is built, and its test (#19) with it, including a
+  reorg on the regtest fixture. A peer whose chain has more work makes the
+  follower roll back up to 100 blocks (undo records, no amounts) and index the
+  new branch. A peer with less work is skipped at any depth. Only a deeper
+  fork with more work stops the follower. Blocks indexed before the
+  undo records existed cannot be rolled back.
+- Build order: sync to height 100,000 first, fast and solid, with minimal
+  data. Range and fast scan modes and other toggles come after.
+
+## Working here
+
+- Do exactly what was asked. No extra mechanics, knobs or scenarios.
+  Approved exceptions, kept by decision on 2026-12-21 (what each does and
+  why is in `docs/Phase 2.md`, sections 6 and 7). From #16:
+  - a 1 second reconnect retry loop (`crates/ingest/src/follow.rs`),
+  - a 5 minute listener silence limit (`crates/ingest/src/follow.rs`),
+  - a 30 second read timeout on handshake streams
+    (`crates/ingest/src/handshake.rs`),
+  - header chain validation, `NotOnChain` (`crates/ingest/src/header_sync.rs`),
+  - the `network` argument of `index_chain`
+    (`crates/ingest/examples/index_chain.rs`).
+
+  From #17, approved the same day:
+  - the optional last height that stops a run, `Config::last_height`
+    (`crates/ingest/src/follow.rs`) and the sixth argument of `index_chain`,
+  - the progress events and the lines `index_chain` prints for them
+    (`crates/ingest/src/follow.rs`, `crates/ingest/examples/index_chain.rs`),
+  - downloading blocks from several peers at once, with its peer rules and
+    the 5 second connection limit (`crates/ingest/src/multi_fetch.rs`,
+    `peers.rs`, `follow.rs` and `handshake.rs`),
+  - a 2 second limit on header replies when there are several peers, so a
+    slow header peer is left for the next one (`crates/ingest/src/follow.rs`
+    and `header_sync.rs`),
+  - the connected and wanted peer count in the block progress, and the
+    `Peer <address> replaced: <reason>` lines (`crates/ingest/src/follow.rs`,
+    `multi_fetch.rs` and `crates/ingest/examples/index_chain.rs`),
+  - `indicatif` progress bars, which fall back to plain lines when the
+    output is not a terminal (`crates/ingest/examples/index_chain.rs`),
+  - `dump_blocks` printing block hashes in explorer order, the reverse of
+    the stored bytes (`crates/index/examples/dump_blocks.rs`).
+
+  From the faster sync, approved on 2026-12-22 (the person said "use 42gb
+  of ram, let's go improve sync" and asked for the RAM to be easy to
+  configure):
+  - a stage that looks up addresses and coins ahead of the writer
+    (`crates/ingest/src/sync.rs`),
+  - the memory target in GB, the seventh argument of `index_chain`, which
+    sizes the address cache (`crates/ingest/src/memory.rs`,
+    `script_cache.rs` and `crates/ingest/examples/index_chain.rs`),
+  - LMDB `NO_READ_AHEAD` on both environments (`crates/index/src/lib.rs`
+    and `utxo.rs`),
+  - reading the pages of the sorted `threads` rows on every core at the
+    start of a save, before they are written (`crates/ingest/src/indexer.rs`
+    and `crates/index/src/threads.rs`). The person said "ok go" to it on
+    2026-12-22.
+
+  From the progress display, asked for by the person on 2026-12-22 (the
+  block being indexed, its share of the chain and its transactions, because
+  the bar only moved at each save):
+  - the `Indexing` event, and the line under the bar or every 5 seconds in a
+    log: `Indexing block <h>/<target> (<p>%): <done>/<txs> txs`, or `Saving
+    the blocks up to <h>/<target> (<p>%)...` (`crates/ingest/src/follow.rs`,
+    `sync.rs` and `crates/ingest/examples/index_chain.rs`),
+  - the time of each save on the commit line, split into its four parts
+    (`threads`, coins, index commit, coin commit).
+
+  From the save size, after the person asked on 2026-12-22 to try more than
+  200,000 transactions per save (making it an argument was the
+  coordinator's choice, and it passed review):
+  - the transactions per save as the eighth argument of `index_chain`,
+    default 200,000 (`crates/ingest/examples/index_chain.rs`).
+
+  From the restart speed-up, approved on 2026-12-22:
+  - asking peers only for the headers after the last indexed block when
+    `follow` starts, instead of from the genesis
+    (`crates/ingest/src/follow.rs`).
+
+  From the peer count rule, approved on 2026-12-22:
+  - at most 50 peers, each expected to send at least 0.5 MB/s (first set at
+    1 MB/s, lowered by the person the same day), with the peer count
+    steered by their speed (`crates/ingest/src/multi_fetch.rs`). A slow peer
+    is replaced only while the reader has to wait for blocks (approved by
+    the person on 2026-12-22).
+
+  From #15, approved on 2026-12-22:
+  - the `Reorg: rolled back N block(s), now at height H` line that
+    `index_chain` prints (`crates/ingest/examples/index_chain.rs`).
+
+  This list is closed. Anything else beyond the issue text needs a decision.
+- The person runs every sync. Threads never sync from or benchmark against
+  real peers, not even briefly. Tests use the fake peers and the regtest
+  fixture. Decided on 2026-12-22.
+- Ingest talks P2P through `BlockSource`, never RPC. RPC is only for the
+  regtest dev scripts.
+- Mainnet peers come only from the DNS seeds in Bitcoin Core's chainparams,
+  no `addr` gossip, no other source. The seed operators are mostly Bitcoin
+  Core developers, and that trust is accepted.
+- Accepted gap: no merkle root check of blocks and no proof of work check of
+  headers. Declined on purpose on 2026-12-21, postponed again on 2026-12-22
+  as a known cost. Do not add either unasked. Until proof of work is checked,
+  a peer that lies about its chain's work could make the follower replace up
+  to the last 100 blocks. See `docs/Phase 2.md`, section 6.
+- Before calling work done:
+  `cargo fmt --all -- --check`,
+  `cargo clippy --workspace --all-targets -- -D warnings`,
+  `cargo test --workspace`.
+- Update the matching `docs/Phase *.md` in the same change as the code.
+- Commits carry no Claude attribution: no `Co-Authored-By` naming Claude and
+  no session line. Each persona signs its own commits with its trailer:
+  - `Co-Authored-By: Mr. Meeseeks <meeseeks@satoscope.invalid>` for code,
+  - `Co-Authored-By: The Scribe <scribe@satoscope.invalid>` for docs,
+  - `Co-Authored-By: Tech Priest <techpriest@satoscope.invalid>` for reviews
+    (the Tech Priest is read-only, so it rarely commits).
+
+  Decided on 2026-12-21. History is not rewritten.

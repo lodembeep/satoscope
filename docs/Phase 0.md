@@ -36,11 +36,10 @@ Its implementation includes:
 The record modules are:
 
 - `addr_dict`
-- `addr_out`
-- `addr_rev`
 - `blocks`
-- `tx`
-- `tx_edges`
+- `links`
+- `threads`
+- `utxo` (sync state, not part of the index)
 
 The implementation uses explicit binary representations rather than relying on implicit serialization formats.
 
@@ -70,7 +69,7 @@ Composite keys concatenate their encoded components.
 
 For example:
 
-`(addr_id, height, tx_index, vout)`
+`(addr_id, height, tx_index)`
 
 With fixed-width big-endian components, lexicographical byte ordering matches tuple ordering.
 
@@ -86,7 +85,7 @@ The database has a metadata database containing the layout version.
 
 The current version is defined by:
 
-`LAYOUT_VERSION = 2`
+`LAYOUT_VERSION = 3`
 
 The metadata key is:
 

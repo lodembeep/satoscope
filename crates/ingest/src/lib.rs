@@ -1,1 +1,40 @@
-// Library entry point.
+//! Block ingestion.
+
+/// Abstraction over where blocks come from, and a fixture-backed impl of it.
+pub mod block_source;
+
+/// P2P impl of `BlockSource`: pipelined `getdata` block fetch.
+pub mod fetch;
+
+/// `version` / `verack` handshake with a Bitcoin P2P peer.
+pub mod handshake;
+
+/// `getheaders` sync of the block hashes up to the peer's tip.
+pub mod header_sync;
+
+/// Turns blocks into index rows: `blocks`, `addr_dict`, `links`,
+/// `threads`, and the UTXO map.
+pub mod indexer;
+
+/// Follows the chain: catches up, then indexes new blocks as they come.
+pub mod follow;
+
+/// How much memory the sync is given, and how it is shared.
+pub mod memory;
+
+/// Downloads blocks from several peers at once.
+pub mod multi_fetch;
+
+/// Finds public peers.
+pub mod peers;
+
+/// Hashes blocks down to what the index needs, without a database.
+pub mod prepare;
+
+/// Rolls the index and the UTXO map back after a reorg.
+pub mod rollback;
+
+mod script_cache;
+
+/// Checkpointed, resumable indexing of a block source.
+pub mod sync;

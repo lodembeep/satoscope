@@ -13,3 +13,11 @@ Thumbs.db
 .env
 .env.*
 !.env.example
+
+# Local LMDB envs from the dev tools (see README.md)
+satoscope-db/
+satoscope-utxo-db/
+
+# Logs and stray LMDB files
+*.log
+*.mdb

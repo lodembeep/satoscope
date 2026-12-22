@@ -7,7 +7,9 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+codec = { version = "0.0.0", path = "../codec" }
 heed = "0.23.1"
 
 [dev-dependencies]
+anyhow = "1.0.105"
 tempfile = "3"
