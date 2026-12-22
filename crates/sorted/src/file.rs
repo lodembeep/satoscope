@@ -16,7 +16,7 @@ use std::fs::{self, File};
 use std::io::{self, BufWriter, Write};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::{PoisonError, RwLock};
+use std::sync::{PoisonError, RwLock, TryLockError};
 
 use codec::checksum::crc32c;
 
@@ -326,13 +326,28 @@ impl<T: Table> Reader<T> {
             .is_some()
     }
 
-    fn set_filter(&self, filter: Option<Vec<u8>>) {
-        *self.filter.write().unwrap_or_else(PoisonError::into_inner) = filter;
+    /// Sets the filter unless a lookup is in it, and says whether it did.
+    /// It never waits: the system may have parked the thread that looks up.
+    fn try_set_filter(&self, filter: Option<Vec<u8>>) -> bool {
+        let old = match self.filter.try_write() {
+            Ok(mut held) => std::mem::replace(&mut *held, filter),
+            Err(TryLockError::Poisoned(held)) => std::mem::replace(&mut *held.into_inner(), filter),
+            Err(TryLockError::WouldBlock) => return false,
+        };
+        drop(old);
+        true
     }
 
-    /// Frees the filter, for every holder of the file.
-    pub(crate) fn drop_filter(&self) {
-        self.set_filter(None);
+    /// Frees the filter, for every holder of the file, and says whether it
+    /// did. While a lookup is in it, it stays.
+    pub(crate) fn drop_filter(&self) -> bool {
+        self.try_set_filter(None)
+    }
+
+    /// Stands for a lookup that is inside the filter.
+    #[cfg(test)]
+    pub(crate) fn hold_filter(&self) -> std::sync::RwLockReadGuard<'_, Option<Vec<u8>>> {
+        self.filter.read().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn read_filter(&self) -> Result<Vec<u8>, Error> {
@@ -355,11 +370,12 @@ impl<T: Table> Reader<T> {
         Ok(bytes)
     }
 
-    /// Reads and checks the filter, if the file has one.
+    /// Reads and checks the filter, if the file has one. While a lookup is
+    /// in the empty place, it stays unloaded.
     pub(crate) fn load_filter(&self) -> Result<(), Error> {
         if self.filter_bytes() > 0 && !self.filter_loaded() {
             let filter = self.read_filter()?;
-            self.set_filter(Some(filter));
+            self.try_set_filter(Some(filter));
         }
         Ok(())
     }

@@ -458,11 +458,14 @@ impl<T: Table> Store<T> {
             + self.ledger.reserved()
             + replaced.iter().map(|file| file.index_bytes()).sum::<u64>();
         self.check_share(self.options.ram_bytes, beside + memory::index_bytes(&next))?;
-        for file in &replaced {
-            file.drop_filter();
-        }
+        let stuck: u64 = replaced
+            .iter()
+            .filter(|file| file.filter_loaded() && !file.drop_filter())
+            .map(|file| file.filter_bytes())
+            .sum();
         // Before the change is taken on, so that a failure changes nothing.
-        memory::fit(&next, self.options.ram_bytes - beside)?;
+        let taken = beside + stuck + self.ledger.stuck();
+        memory::fit(&next, self.options.ram_bytes.saturating_sub(taken))?;
 
         for file in &replaced {
             self.ledger.retire(file);
@@ -483,7 +486,8 @@ impl<T: Table> Store<T> {
         let beside = self.ledger.pinned() + self.ledger.reserved();
         self.check_share(ram_bytes, beside + memory::index_bytes(&self.current))?;
         self.options.ram_bytes = ram_bytes;
-        memory::fit(&self.current, ram_bytes - beside)
+        let room = ram_bytes.saturating_sub(beside + self.ledger.stuck());
+        memory::fit(&self.current, room)
     }
 
     /// The smallest share in which a flush of `rows` rows runs, and the
@@ -501,14 +505,14 @@ impl<T: Table> Store<T> {
     /// that only older snapshots hold, and what running writes set aside.
     #[must_use]
     pub fn held_bytes(&self) -> u64 {
-        memory::loaded_bytes(&self.current) + self.ledger.pinned() + self.ledger.reserved()
+        memory::loaded_bytes(&self.current) + self.pinned_bytes() + self.ledger.reserved()
     }
 
     /// The part of [`Store::held_bytes`] that stays only because an older
     /// snapshot holds files that were replaced.
     #[must_use]
     pub fn pinned_bytes(&self) -> u64 {
-        self.ledger.pinned()
+        self.ledger.pinned() + self.ledger.stuck()
     }
 
     /// Rows that the next merge step rewrites, 0 if none is due.
@@ -543,7 +547,11 @@ impl<T: Table> Store<T> {
             self.options.ram_bytes,
             beside + memory::index_bytes(&self.current),
         )?;
-        memory::fit(&self.current, self.options.ram_bytes - beside)?;
+        let room = self
+            .options
+            .ram_bytes
+            .saturating_sub(beside + self.ledger.stuck());
+        memory::fit(&self.current, room)?;
         Ok(self.ledger.set_aside(bytes))
     }
 

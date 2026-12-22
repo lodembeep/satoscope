@@ -4,6 +4,8 @@
 //! room, and dropped again when the indexes or a write need that room. A
 //! dropped filter is gone for snapshots too, which then read a block they
 //! could have skipped. An index stays as long as a snapshot holds its file.
+//! The writer never waits for a lookup: a filter that one is in stays, and
+//! stays counted, until a later turn.
 
 use std::sync::{Arc, Weak};
 
@@ -51,6 +53,17 @@ impl<T: Table> Ledger<T> {
             .sum()
     }
 
+    /// Filter bytes of replaced files that a lookup was in when they were to
+    /// go. Drops those that are free now.
+    pub(crate) fn stuck(&self) -> u64 {
+        self.retired
+            .iter()
+            .filter_map(Weak::upgrade)
+            .filter(|file| file.filter_loaded() && !file.drop_filter())
+            .map(|file| file.filter_bytes())
+            .sum()
+    }
+
     pub(crate) fn reserved(&self) -> u64 {
         self.reserved
             .iter()
@@ -91,8 +104,7 @@ pub(crate) fn fit<T: Table>(table: &Snapshot<T>, room: u64) -> Result<(), Error>
         if held <= room {
             break;
         }
-        if file.filter_loaded() {
-            file.drop_filter();
+        if file.filter_loaded() && file.drop_filter() {
             held -= file.filter_bytes();
         }
     }
@@ -100,11 +112,13 @@ pub(crate) fn fit<T: Table>(table: &Snapshot<T>, room: u64) -> Result<(), Error>
         if file.filter_loaded() {
             continue;
         }
-        held = held.saturating_add(file.filter_bytes());
-        if held > room {
+        if held.saturating_add(file.filter_bytes()) > room {
             break;
         }
         file.load_filter()?;
+        if file.filter_loaded() {
+            held += file.filter_bytes();
+        }
     }
     Ok(())
 }
@@ -130,4 +144,55 @@ pub(crate) fn writing<T: Table>(options: &Options, rows: u64) -> u64 {
     }
 
     index.saturating_add(writer)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{FAN_IN, Fixed, Store};
+
+    fn rows() -> impl Iterator<Item = ([u8; 36], Option<[u8; 12]>)> {
+        (0..=u8::MAX).map(|n| ([n; 36], Some([1; 12])))
+    }
+
+    /// A writer that waited here would hang, since the lookup it would wait
+    /// for is on its own thread.
+    #[test]
+    fn a_filter_in_use_stays_counted_and_goes_later() {
+        let dir = tempfile::tempdir().unwrap();
+        let options = Options {
+            ram_bytes: u64::MAX,
+            ..Options::hashes()
+        };
+        let mut store = Store::<Fixed<36, 12>>::open(dir.path(), &[], options).unwrap();
+        store.flush(rows()).unwrap();
+        let everything = store.held_bytes();
+        let snapshot = store.snapshot();
+        let indexes = index_bytes(&snapshot);
+        let file = snapshot.readers().next().unwrap();
+        let filter = file.filter_bytes();
+        assert!(filter > 0);
+
+        // Among the current files.
+        let lookup = file.hold_filter();
+        store.set_ram_bytes(indexes).unwrap();
+        assert_eq!(store.held_bytes(), indexes + filter);
+        drop(lookup);
+        store.set_ram_bytes(indexes).unwrap();
+        assert_eq!(store.held_bytes(), indexes);
+
+        // In a file that a merge replaces.
+        store.set_ram_bytes(u64::MAX).unwrap();
+        assert_eq!(store.held_bytes(), everything);
+        let lookup = file.hold_filter();
+        for _ in 1..FAN_IN {
+            store.flush(rows()).unwrap();
+        }
+        while store.merge_step().unwrap() {}
+        let replaced = file.index_bytes();
+        assert_eq!(store.pinned_bytes(), indexes + filter);
+        assert!(replaced <= indexes);
+        drop(lookup);
+        assert_eq!(store.pinned_bytes(), indexes);
+    }
 }
