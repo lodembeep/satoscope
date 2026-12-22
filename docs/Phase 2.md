@@ -143,6 +143,12 @@ from the peer is an error.
    from the disk. No row changes.
 4. The calling thread is the only writer, and applies them in height order.
 
+The writer keeps what it is doing in a few atomic counters (`Writing`,
+read through `Syncer::writing()` as `WritingNow`): the height of its block,
+the block's number of transactions, how many are indexed, whether a batch is
+being saved, and how long the last save took. They cost nothing to update.
+`follow` reads them for the `Indexing` progress event (section 7).
+
 If a stage fails, it drops its end of the queue and the others stop.
 
 ## 6. Following the tip
@@ -490,7 +496,9 @@ other lines are the same in both modes, and are printed above the bar.
 The event and the line are not the same thing. `follow` sends `Fetched`
 about every 200 milliseconds while blocks arrive (`PROGRESS_INTERVAL` in
 `follow.rs`), and `Headers` after each reply of the peer, so a bar moves
-smoothly. `index_chain` keeps one line in 5 seconds when it prints lines
+smoothly. It also sends `Indexing`, with what the writer is doing, at the
+same interval while blocks are being indexed, even when nothing arrives,
+for instance during a save. `index_chain` keeps one line in 5 seconds when it prints lines
 (`LINE_INTERVAL` in `index_chain.rs`), and always prints the last one of a
 stage.
 
@@ -516,8 +524,24 @@ stage.
   MB/s` (the
   wording is in `docs/Phase 1.md`, section 4). The lines come with the
   progress events and are printed above the bar.
-- `Indexed up to height <h>, UTXO cache hit rate <r>% (<hits> hits, <misses> misses)`,
-  after each commit.
+- What the writer is doing, under the blocks bar, as a second line. The bar
+  only counts the blocks received, and they are only taken when the writer
+  is ready for them, so without this line it stands still during a save.
+  - `Indexing block <h>/<target> (<p>%): <done>/<txs> txs`, while a block is
+    being indexed. `<h>` is the block the writer is on, `<target>` is the
+    last height of the run (the tip, or the last height argument), `<p>` is
+    `<h>` as a share of `<target>` with two decimals, `<txs>` is the number
+    of transactions in the block and `<done>` how many are indexed. Numbers
+    have commas between groups of three digits.
+  - `Saving the blocks up to <h>/<target> (<p>%)...`, while a batch is being
+    saved (the flush and the two commits).
+
+  Nothing is shown until the writer has a first block. Without a terminal,
+  there is no second line: the same text is printed as a plain line, at most
+  one every 5 seconds (`LINE_INTERVAL`).
+- `Indexed up to height <h>, saved in <s> s, UTXO cache hit rate <r>% (<hits> hits, <misses> misses)`,
+  after each commit. `<s>` is how long the save took, from the flush to the
+  second commit, with one decimal.
 - `Reorg: rolled back <n> block(s), now at height <h>`, when the peer's
   chain has more work and the blocks that left it are rolled back
   (section 6). Approved by the person on 2026-12-22 and on the closed list
@@ -536,6 +560,7 @@ place and removed when the stage ends:
 ```
 Headers [=========================>              ] 640,000/981,234 8,102/s 00:00:42 left
 Blocks [=====>                                   ] 1,520/10,000 410/s 0.9 MB/s, 16/16 peers, 00:00:20 left
+Indexing block 1,498/10,000 (14.98%): 1,240/2,105 txs
 ```
 
 In a log, the same stages are plain lines:
@@ -547,7 +572,9 @@ Headers: 52000 of 981234, 8100/s 00:01:54 left
 Headers: 981234 of 981234, 8102/s 00:00:00 left
 Blocks: 1520 of 10000, 410/s 0.9 MB/s, 16/16 peers, 00:00:20 left
 Peer 203.0.113.7:8333 replaced: too slow
-Indexed up to height 1800, UTXO cache hit rate 61% (1200 hits, 760 misses)
+Indexing block 1,800/10,000 (18.00%): 1,240/2,105 txs
+Saving the blocks up to 1,800/10,000 (18.00%)...
+Indexed up to height 1800, saved in 4.2 s, UTXO cache hit rate 61% (1200 hits, 760 misses)
 Up to date at height 10000
 ```
 
@@ -592,7 +619,8 @@ checks that undoing then redoing blocks gives the same rows, that a rolled
 back branch is replaced by the new one, that a rollback deeper than the undo
 records changes nothing, and that a crash during a rollback is finished when
 the databases are opened. A test also checks that the lookups ahead of the
-writer change no row, by comparing with the indexer run alone.
+writer change no row, by comparing with the indexer run alone, and that the
+writer tells which block it is on after each commit.
 
 Unit tests in `crates/ingest/src/memory.rs` check that the default is the
 old cache, that a third of what the buffers leave goes to the addresses,

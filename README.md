@@ -56,6 +56,12 @@ cargo run --release -p ingest --example index_chain -- seeds 128 ./satoscope-db 
 Without it, the address cache takes about 1.2 GB. A target under 10 GB, or
 over the machine's memory, is refused with a message.
 
+On a terminal, a line under the blocks bar says what the writer is doing,
+such as `Indexing block 43,125/100,000 (43.13%): 1,240/2,105 txs` or
+`Saving the blocks up to 43,125/100,000 (43.13%)...`, so that you can tell
+a save from a stall. Without a terminal, it is a plain line every 5
+seconds.
+
 Without a last height, the same command indexes to the tip and then keeps
 indexing new blocks as they come. That is possible, but not the goal, and
 a reorg at the tip is rolled back (see below).

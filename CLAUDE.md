@@ -97,6 +97,15 @@ document in the same change.
   - LMDB `NO_READ_AHEAD` on both environments (`crates/index/src/lib.rs`
     and `utxo.rs`).
 
+  From the progress display, asked for by the person on 2026-12-22 (the
+  block being indexed, its share of the chain and its transactions, because
+  the bar only moved at each save):
+  - the `Indexing` event, and the line under the bar or every 5 seconds in a
+    log: `Indexing block <h>/<target> (<p>%): <done>/<txs> txs`, or `Saving
+    the blocks up to <h>/<target> (<p>%)...` (`crates/ingest/src/follow.rs`,
+    `sync.rs` and `crates/ingest/examples/index_chain.rs`),
+  - the time of each save on the commit line.
+
   From the restart speed-up, approved on 2026-12-22:
   - asking peers only for the headers after the last indexed block when
     `follow` starts, instead of from the genesis
