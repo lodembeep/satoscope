@@ -3,7 +3,7 @@
 //!
 //! Ctrl+C commits what is done and exits. Running it again resumes.
 //!
-//! Usage: `cargo run -p ingest --example index_chain -- [addr] [window] [main-db-dir] [utxo-db-dir] [network] [last-height] [memory-gb] [batch-txs]`
+//! Usage: `cargo run -p ingest --example index_chain -- [addr] [window] [main-db-dir] [utxo-db-dir] [network] [last-height] [memory-gb] [batch-txs] [peers]`
 //! With `seeds` as the address, it downloads from many public mainnet peers,
 //! found through the DNS seeds of Bitcoin Core. Any other address is a single
 //! peer, and the window is how many blocks to request from it at once.
@@ -16,7 +16,8 @@
 //! address cache takes about 1.2 GB. The batch is how many transactions
 //! are saved at once: by default 200,000, or fewer if the memory is too
 //! small for them. A batch entered with a memory that cannot hold it is
-//! refused, naming the largest that fits.
+//! refused, naming the largest that fits. The peers are how many to download
+//! from at once, at least, 100 by default.
 
 mod progress;
 
@@ -25,6 +26,7 @@ use bitcoin::Network;
 use ingest::clusters::Regrouped;
 use ingest::follow::{Config, follow};
 use ingest::memory::{self, Memory};
+use ingest::multi_fetch::DEFAULT_PEERS;
 use progress::Display;
 
 /// Groups the clusters once a run has reached its last height, after the
@@ -124,6 +126,15 @@ async fn main() -> anyhow::Result<()> {
 
     let memory_arg = args.next();
     let (memory, batch_txs) = memory_and_batch(memory_arg, args.next())?;
+    let min_peers = args
+        .next()
+        .map(|arg| {
+            arg.parse()
+                .with_context(|| format!("invalid number of peers: {arg}"))
+        })
+        .transpose()?
+        .unwrap_or(DEFAULT_PEERS);
+    ensure!(min_peers > 0, "there must be at least one peer");
     eprintln!("Saving every {batch_txs} transactions.");
 
     std::fs::create_dir_all(&main_dir).with_context(|| format!("creating {main_dir}"))?;
@@ -156,6 +167,7 @@ async fn main() -> anyhow::Result<()> {
         magic,
         genesis,
         window,
+        min_peers,
         batch_txs,
         last_height,
         memory,

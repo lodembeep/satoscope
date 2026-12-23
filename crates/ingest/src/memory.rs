@@ -397,7 +397,7 @@ const HEADER_BYTES: u64 = 80 + 3 * 32;
 
 /// The most each queue holds beyond [`SYNC_FLOOR`], from the lengths today:
 /// 250 blocks ahead with chunks of up to 16 for a helper and the reader,
-/// and 50 peers receiving; 64 blocks in each of two queues; a lookup batch
+/// and 100 blocks being received; 64 blocks in each of two queues; a lookup batch
 /// of 8; 24 blocks looked up ahead.
 pub const CEILING: Queues = Queues {
     ahead: engine::ram::CEILING.ahead,
@@ -617,7 +617,7 @@ mod tests {
         let line = memory.to_string();
         assert!(
             line.starts_with(
-                "address cache 9.9 GB, blocks in flight up to 10.9 GB, a save up to 1"
+                "address cache 9.9 GB, blocks in flight up to 11.1 GB, a save up to 1"
             ),
             "{line}"
         );

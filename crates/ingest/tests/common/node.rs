@@ -71,6 +71,8 @@ pub enum Behavior {
     Pruned,
     /// Honest, but sends blocks at 200 kB/s.
     Throttled,
+    /// Honest, but takes this many milliseconds before each block.
+    Paced(u64),
 }
 
 /// A node that speaks just enough of the P2P protocol.
@@ -197,7 +199,8 @@ impl FakeNode {
                         | Behavior::Pruned
                         | Behavior::SlowAtGenesis
                         | Behavior::SlowHeaders
-                        | Behavior::Throttled => {}
+                        | Behavior::Throttled
+                        | Behavior::Paced(_) => {}
                     }
                     let genesis = self.blocks.lock().unwrap()[0].block_hash();
                     let at_genesis = items[0] == Inventory::WitnessBlock(genesis);
@@ -224,6 +227,9 @@ impl FakeNode {
                                 512.. => 40,
                                 _ => 0,
                             };
+                            thread::sleep(Duration::from_millis(millis));
+                        }
+                        if let Behavior::Paced(millis) = self.behavior {
                             thread::sleep(Duration::from_millis(millis));
                         }
                         let message = NetworkMessage::Block(block);

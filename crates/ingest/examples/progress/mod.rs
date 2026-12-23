@@ -171,6 +171,9 @@ impl Display {
                 ));
             }
             Event::Opened(memory) => self.line(&memory.to_string()),
+            Event::FewerPeers { fit, wanted } => self.line(&format!(
+                "Memory: the limit holds {fit} downloads of large blocks at once, fewer than the {wanted} peers asked for. The others wait when blocks are large."
+            )),
             Event::UpToDate { height } => {
                 self.finish_bar();
                 self.line(&format!("Up to date at height {height}"));

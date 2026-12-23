@@ -15,7 +15,8 @@ use common::node::{Behavior, FakeNode, linked_chain};
 use common::{script, tx};
 use ingest::block_source::BlockSource;
 use ingest::fetch::FetchError;
-use ingest::multi_fetch::{MultiPeerSource, Replaced};
+use ingest::memory::CEILING;
+use ingest::multi_fetch::{DEFAULT_PEERS, MultiPeerSource, Replaced, peers_that_fit};
 
 fn source(peers: &[&FakeNode], blocks: &[Block]) -> MultiPeerSource {
     let peers: Vec<SocketAddr> = peers.iter().map(|node| node.addr).collect();
@@ -81,7 +82,7 @@ fn a_mute_peer_does_not_hold_up_the_others() {
 
 #[test]
 fn a_slow_chunk_gets_one_helper_which_keeps_its_peer() {
-    // The 50 workers run out of work 250 blocks ahead, while the first chunk
+    // The workers run out of work at the window ahead, while the first chunk
     // takes 4 seconds. The helper joins after 3, is just as slow, and loses.
     // The work left after that is enough for a new peer to get some.
     let blocks = linked_chain(1100);
@@ -90,7 +91,10 @@ fn a_slow_chunk_gets_one_helper_which_keeps_its_peer() {
 
     let mut peers: Vec<&FakeNode> = slow.iter().collect();
     peers.push(&spare);
-    assert_eq!(read_all(&mut source(&peers, &blocks)), blocks);
+    let addrs: Vec<SocketAddr> = peers.iter().map(|node| node.addr).collect();
+    let hashes: Vec<BlockHash> = blocks.iter().map(Block::block_hash).collect();
+    let mut source = MultiPeerSource::within(addrs, Magic::REGTEST, &hashes, CEILING.ahead, 16);
+    assert_eq!(read_all(&mut source), blocks);
 
     let on_first_chunk: usize = slow
         .iter()
@@ -128,9 +132,11 @@ fn fast_peers_make_room_for_more_and_a_slow_one_is_replaced() {
 
     let mut peers = vec![slow.addr];
     peers.extend(fast.iter().map(|node| node.addr));
-    let mut source = MultiPeerSource::new(peers, Magic::REGTEST, &hashes);
+    // Fewer workers than the 13 chunks of 16 blocks, so that each one gets
+    // some of them, the slow one too.
+    let mut source = MultiPeerSource::within(peers, Magic::REGTEST, &hashes, CEILING.ahead, 12);
     let handle = source.handle();
-    assert_eq!(handle.wanted(), 16);
+    assert_eq!(handle.wanted(), 12);
 
     let mut most = 0;
     for hash in &hashes {
@@ -139,7 +145,7 @@ fn fast_peers_make_room_for_more_and_a_slow_one_is_replaced() {
         most = most.max(handle.wanted());
     }
     assert!(source.next_block().unwrap().is_none());
-    assert!(most > 16, "{most}");
+    assert!(most > 12, "{most}");
 
     // It learns that it lost once its block is done, which no longer
     // waits for the slow sending.
@@ -187,7 +193,83 @@ fn a_download_with_room_for_one_block_still_gets_every_block() {
     let hashes: Vec<BlockHash> = blocks.iter().map(Block::block_hash).collect();
 
     for budget in [0, 12_000_000, 40_000_000] {
-        let mut source = MultiPeerSource::within(peers.clone(), Magic::REGTEST, &hashes, budget);
+        let mut source = MultiPeerSource::within(
+            peers.clone(),
+            Magic::REGTEST,
+            &hashes,
+            budget,
+            DEFAULT_PEERS,
+        );
         assert_eq!(read_all(&mut source), blocks, "budget {budget}");
     }
+}
+
+/// What a download from `peers` peers of different speeds took.
+struct Paced {
+    took: Duration,
+    /// Peers that were asked for blocks.
+    asked: usize,
+    most_held: u64,
+}
+
+fn paced_download(blocks: &[Block], peers: u64, budget: u64) -> Paced {
+    let shared = Arc::new(Mutex::new(blocks.to_vec()));
+    // Between 100 and 280 ms a block of 20 kB: 70 to 200 kB/s.
+    let nodes: Vec<FakeNode> = (0..peers)
+        .map(|peer| FakeNode::start_sharing(&shared, Behavior::Paced(100 + 20 * (peer % 10))))
+        .collect();
+    let addrs: Vec<SocketAddr> = nodes.iter().map(|node| node.addr).collect();
+    let hashes: Vec<BlockHash> = blocks.iter().map(Block::block_hash).collect();
+
+    let start = Instant::now();
+    let count = nodes.len();
+    let mut source = MultiPeerSource::within(addrs, Magic::REGTEST, &hashes, budget, count);
+    let handle = source.handle();
+    for hash in &hashes {
+        let block = source.next_block().unwrap().expect("a block");
+        assert_eq!(block.block_hash(), *hash, "in order");
+    }
+
+    Paced {
+        took: start.elapsed(),
+        asked: nodes
+            .iter()
+            .filter(|node| node.requests.load(Ordering::Relaxed) > 0)
+            .count(),
+        most_held: handle.most_held_bytes(),
+    }
+}
+
+#[test]
+fn a_hundred_peers_all_have_work_and_are_faster_than_25_within_the_budget() {
+    // Few enough that the fake nodes look them up quickly.
+    let mut blocks = linked_chain(1200);
+    for block in &mut blocks {
+        block
+            .txdata
+            .push(tx(&[OutPoint::null()], vec![script(&[0; 20_000])]));
+    }
+    let budget = 100_000_000;
+    assert_eq!(peers_that_fit(600_000_000), 100);
+
+    let few = paced_download(&blocks, 25, budget);
+    let many = paced_download(&blocks, 100, budget);
+    for (peers, run) in [(25, &few), (100, &many)] {
+        println!(
+            "{peers} peers: {} asked, {:.1} s, {:.0} blocks/s, at most {} MB held",
+            run.asked,
+            run.took.as_secs_f64(),
+            1200.0 / run.took.as_secs_f64(),
+            run.most_held / 1_000_000,
+        );
+        assert!(run.most_held <= budget, "{} bytes", run.most_held);
+    }
+    assert_eq!((few.asked, many.asked), (25, 100));
+    // Four times the peers: at least half as fast again, on a busy machine.
+    assert!(
+        many.took * 3 < few.took * 2,
+        "{:?} {:?}",
+        many.took,
+        few.took
+    );
 }

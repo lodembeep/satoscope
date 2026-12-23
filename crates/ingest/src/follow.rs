@@ -35,7 +35,7 @@ use crate::fetch::{FetchError, P2pBlockSource};
 use crate::handshake::{self, HandshakeError};
 use crate::header_sync::{HeaderSyncError, sync_headers};
 use crate::memory::{EngineMemory, Memory};
-use crate::multi_fetch::{Handle, MultiPeerSource, Replaced};
+use crate::multi_fetch::{Handle, MultiPeerSource, Replaced, peers_that_fit};
 use crate::rollback::{RollbackError, work_of};
 use crate::store::{Lmdb, Store, Writer};
 use crate::sync::{ResumeError, SaveTimes, SyncError, WritingNow};
@@ -141,6 +141,10 @@ pub enum Event<'a> {
     /// start of a run into it.
     Opened(EngineMemory),
 
+    /// The memory limit holds fewer downloads at once than the peers asked
+    /// for, when blocks are large. Sent once.
+    FewerPeers { fit: usize, wanted: usize },
+
     /// Blocks are arriving. Sent a few times per second at most.
     Fetched {
         /// Height of the last block received.
@@ -204,6 +208,8 @@ pub struct Config {
     pub genesis: BlockHash,
     /// Most block requests in flight at once, if there is a single peer.
     pub window: usize,
+    /// Peers to download from at once, at least, if there are several.
+    pub min_peers: usize,
     /// Transactions per commit while catching up.
     pub batch_txs: usize,
     /// Height of the last block to index, or `None` to follow the tip.
@@ -333,6 +339,7 @@ async fn follow_in<S: Store>(
         config,
         stop: Arc::clone(&stop),
         on_event,
+        said_fit: false,
     };
     tokio::pin!(shutdown);
 
@@ -417,6 +424,9 @@ struct Follower<S, F> {
 
     stop: Arc<Stop>,
     on_event: F,
+
+    /// Whether [`Event::FewerPeers`] was sent.
+    said_fit: bool,
 }
 
 impl<S: Store, F: FnMut(Event<'_>) + Send> Follower<S, F> {
@@ -531,11 +541,18 @@ impl<S: Store, F: FnMut(Event<'_>) + Send> Follower<S, F> {
         let mut download = None;
         let source: Box<dyn BlockSource<Error = FetchError> + Send> = if self.config.peers.len() > 1
         {
+            let wanted = self.config.min_peers.min(self.config.peers.len());
+            let fit = peers_that_fit(writer.ahead_bytes());
+            if fit < wanted && !self.said_fit {
+                self.said_fit = true;
+                (self.on_event)(Event::FewerPeers { fit, wanted });
+            }
             let source = MultiPeerSource::within(
                 self.config.peers.clone(),
                 magic,
                 &missing,
                 writer.ahead_bytes(),
+                self.config.min_peers,
             );
             let stop_handle = source.handle();
             self.stop.cut_on_stop(move || stop_handle.close());

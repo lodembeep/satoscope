@@ -6,6 +6,7 @@ mod common;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bitcoin::hashes::{Hash, sha256};
@@ -17,7 +18,7 @@ use codec::records::blocks::BlockKey;
 use codec::records::rollups::{Day, Level};
 use codec::records::threads::{ThreadsKey, ThreadsValue};
 use codec::records::utxo::UtxoKey;
-use common::node::FakeNode;
+use common::node::{Behavior, FakeNode};
 use common::{Random, block, coinbase, op_return, outpoint, script, tx_paying};
 use engine::Reader;
 use ingest::follow::{Config, Event, FollowError, Grouped, follow, follow_engine};
@@ -173,6 +174,8 @@ enum Index<'a> {
 
 struct Running {
     up_to_date: mpsc::UnboundedReceiver<usize>,
+    /// The heights of the saves.
+    saved: mpsc::UnboundedReceiver<u32>,
     shutdown: oneshot::Sender<()>,
     /// What the run ends with: the engine's also says what it grouped.
     task: tokio::task::JoinHandle<Result<Option<Grouped>, FollowError>>,
@@ -187,12 +190,14 @@ impl Running {
         memory: Memory,
     ) -> Self {
         let (events, up_to_date) = mpsc::unbounded_channel();
+        let (on_save, saved) = mpsc::unbounded_channel();
         let (shutdown, stopped) = oneshot::channel::<()>();
         let config = Config {
             peers,
             magic: Magic::REGTEST,
             genesis,
             window: 4,
+            min_peers: ingest::multi_fetch::DEFAULT_PEERS,
             batch_txs: 5,
             last_height,
             memory,
@@ -200,10 +205,14 @@ impl Running {
         let stopped = async move {
             let _ = stopped.await;
         };
-        let on_event = move |event: Event<'_>| {
-            if let Event::UpToDate { height } = event {
+        let on_event = move |event: Event<'_>| match event {
+            Event::UpToDate { height } => {
                 let _ = events.send(height);
             }
+            Event::Committed { height, .. } => {
+                let _ = on_save.send(height.0);
+            }
+            _ => {}
         };
 
         let task = match index {
@@ -222,6 +231,7 @@ impl Running {
 
         Self {
             up_to_date,
+            saved,
             shutdown,
             task,
         }
@@ -496,4 +506,106 @@ async fn the_engine_answers_as_the_lmdb_index_does() {
     }
     let reader = Reader::open(dir.path(), 1 << 30).unwrap();
     assert!(reader.grouping().unwrap().is_some());
+}
+
+/// The groups of an engine folder: the last block grouped, the group of each
+/// address, and what the groups did each day of `chain`.
+fn groups(dir: &Path, chain: &[Block]) -> impl PartialEq + std::fmt::Debug + use<> {
+    let mut reader = Reader::open(dir, 1 << 30).unwrap();
+    let ids = reader.next_addr_id().unwrap().0;
+    let (listed, groups) = reader.grouping().unwrap().expect("grouped");
+    let through = listed.through;
+    let of: Vec<AddrId> = (0..ids)
+        .map(|id| groups.group_of(AddrId(id)).unwrap())
+        .collect();
+    let days: BTreeSet<u32> = chain
+        .iter()
+        .map(|block| block.header.time / 86_400)
+        .collect();
+    let did: Vec<_> = days
+        .into_iter()
+        .map(|day| {
+            let rows = reader.group_bucket(Level::Day, Day(day)).unwrap();
+            rows.expect("grouped")
+                .map(Result::unwrap)
+                .collect::<Vec<_>>()
+        })
+        .collect();
+
+    (through, of, did)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_stopped_by_ctrl_c_is_finished_by_the_same_command() {
+    let (shared, coins) = shared();
+    let chain = branch(&shared, &coins, 15, 1_000, &[(0, b"x")]);
+    let genesis = chain[0].block_hash();
+    let last = chain.len() - 1;
+    let node = FakeNode::start(&chain);
+    let run =
+        |index, peer| Running::start(index, vec![peer], genesis, Some(last), Memory::default());
+
+    let lmdb = tempfile::tempdir().unwrap();
+    run(Index::Lmdb(lmdb.path()), node.addr).end().await;
+    let whole = tempfile::tempdir().unwrap();
+    run(Index::Engine(whole.path()), node.addr).end().await;
+
+    // The same, stopped after its first save.
+    let dir = tempfile::tempdir().unwrap();
+    let slow = FakeNode::start_as(&chain, Behavior::Paced(20));
+    let mut stopped = run(Index::Engine(dir.path()), slow.addr);
+    stopped.saved.recv().await.expect("a save");
+    stopped.stop().await;
+    let part = Reader::open(dir.path(), 1 << 30).unwrap();
+    let tip = part.tip().unwrap().expect("saved");
+    assert!((tip.0 as usize) < last, "stopped part way, at {}", tip.0);
+    assert!(part.grouping().unwrap().is_none());
+    drop(part);
+
+    let grouped = run(Index::Engine(dir.path()), node.addr).end().await;
+    assert!(matches!(grouped, Some(Grouped::New { .. })), "{grouped:?}");
+    // Blocks, addresses, coins, day counts, links and miner tags.
+    compare(lmdb.path(), dir.path(), &[&chain]);
+    assert_eq!(groups(dir.path(), &chain), groups(whole.path(), &chain));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_the_engine_says_once_how_it_shares_the_limit() {
+    let (shared, _) = shared();
+    let node = FakeNode::start(&shared);
+    for engine in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config {
+            peers: vec![node.addr],
+            magic: Magic::REGTEST,
+            genesis: shared[0].block_hash(),
+            window: 4,
+            min_peers: 1,
+            batch_txs: 500,
+            last_height: Some(shared.len() - 1),
+            memory: Memory::default(),
+        };
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let events = Arc::clone(&seen);
+        let on_event = move |event: Event<'_>| match event {
+            Event::Opened(_) => events.lock().unwrap().push("opened"),
+            Event::Connected { .. } => events.lock().unwrap().push("connected"),
+            _ => {}
+        };
+        let never = std::future::pending::<()>();
+        if engine {
+            follow_engine(config, dir.path(), never, on_event)
+                .await
+                .unwrap();
+        } else {
+            let (main, utxo) = open_lmdb(dir.path());
+            follow(config, main, utxo, never, on_event).await.unwrap();
+        }
+        let want: &[&str] = if engine {
+            &["opened", "connected"]
+        } else {
+            &["connected"]
+        };
+        assert_eq!(*seen.lock().unwrap(), want);
+    }
 }

@@ -24,9 +24,11 @@
 //!
 //! - a queue takes a block while it fits its budget, and always one when it
 //!   is empty,
-//! - a block still on its way counts as [`MAX_BLOCK`],
+//! - a block on its way counts at the size of the recent ones, and at its
+//!   own size once the peer says it, before it is read; one that does not
+//!   fit is not read, unless the reader needs it next,
 //! - a chunk is cut to what [`Queues::ahead`] has room for, down to one
-//!   block: `BLOCKS_AHEAD` of 1 alone still hands out up to 16,
+//!   block,
 //! - [`Queues::downloaded`] counts the batch prepare holds while its queue
 //!   refills, so the queue itself gets half of it.
 //!
@@ -105,12 +107,12 @@ const DAY_SLICE_PART: u64 = 50;
 /// the bytes two peers are receiving.
 pub const SYNC_FLOOR: u64 = (6 * DECODED + 4 * PREPARED + 2) * MAX_BLOCK;
 
-/// The most each queue can use, from the lengths in `ingest` today:
-/// `BLOCKS_AHEAD` 250 with chunks of up to 16 blocks for a helper and the
-/// reader, and 50 peers receiving; `QUEUE_BLOCKS` 64 twice;
+/// The most each queue can use, from the lengths in `ingest`: 250 blocks
+/// handed out ahead with chunks of up to 16 for a helper and the reader,
+/// and 100 blocks being received; `QUEUE_BLOCKS` 64 twice;
 /// `LOOKUP_BATCH` 8; `LOOKUP_LEAD` 24.
 pub const CEILING: Queues = Queues {
-    ahead: ((250 + 2 * 16) * DECODED + 50) * MAX_BLOCK,
+    ahead: ((250 + 2 * 16) * DECODED + 100) * MAX_BLOCK,
     downloaded: 2 * 64 * DECODED * MAX_BLOCK,
     prepared: (64 + 8) * PREPARED * MAX_BLOCK,
     looked_up: 24 * PREPARED * MAX_BLOCK,

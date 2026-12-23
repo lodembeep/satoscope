@@ -1689,6 +1689,25 @@ mod tests {
         assert_eq!(engine.take_saved().unwrap().unwrap().tip, tip);
     }
 
+    /// However large a batch the sync saves at, the engine holds no more
+    /// than its write buffers: full ones are saved without being asked.
+    #[test]
+    fn full_buffers_are_saved_without_being_asked() {
+        let least = ram::split(0, &ram::Sizes::default()).unwrap_err().needed;
+        let dir = tempfile::tempdir().unwrap();
+        let mut engine = Engine::open(dir.path(), least + (64 << 20)).unwrap();
+        let mut saved = 0;
+        for _ in 0..200 {
+            busy(&mut engine);
+            let store = &engine.unspent.store;
+            assert!(store.buffer_bytes() < store.buffer_room());
+            let rows = engine.load.rows * ram::ROW_BYTES;
+            assert!(rows == 0 || rows < engine.shares.buffers / 2);
+            saved += usize::from(engine.take_saved().unwrap().is_some());
+        }
+        assert!(saved > 0, "nothing was saved");
+    }
+
     #[test]
     fn a_save_asked_for_beside_another_begins_when_that_one_is_done() {
         let dir = tempfile::tempdir().unwrap();

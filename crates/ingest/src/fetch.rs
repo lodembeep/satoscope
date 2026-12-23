@@ -4,6 +4,7 @@ use std::collections::VecDeque;
 
 use bitcoin::consensus::encode::{self, CheckedData};
 use bitcoin::consensus::{Decodable, Encodable};
+use bitcoin::hashes::{Hash, sha256d};
 use bitcoin::io;
 use bitcoin::p2p::Magic;
 use bitcoin::p2p::message::{CommandString, NetworkMessage, RawNetworkMessage};
@@ -22,6 +23,10 @@ pub enum FetchError {
     /// A message could not be read or decoded.
     #[error("{}", describe(.0))]
     Decode(#[from] encode::Error),
+
+    /// The caller has no room for the block the peer is about to send.
+    #[error("no room for the next block")]
+    NoRoom,
 
     /// No peer delivers blocks, or the download was stopped.
     #[error("no peer delivers blocks")]
@@ -89,6 +94,38 @@ impl<'s, S: io::Read + io::Write> P2pBlockSource<'s, S> {
 
         Ok(())
     }
+
+    /// [`BlockSource::next_block`], which asks `room` before it takes in a
+    /// block, with the block's size in bytes. On `false` it reads no more
+    /// and returns [`FetchError::NoRoom`]: the stream is then in the middle
+    /// of a message and of no further use.
+    ///
+    /// # Errors
+    ///
+    /// As [`BlockSource::next_block`], and [`FetchError::NoRoom`].
+    pub fn next_block_within(
+        &mut self,
+        room: impl FnOnce(usize) -> bool,
+    ) -> Result<Option<Block>, FetchError> {
+        self.fill_window()?;
+
+        let Some(expected) = self.in_flight.pop_front() else {
+            return Ok(None);
+        };
+
+        let block = recv_block(self.stream, self.magic, room)?;
+
+        if block.block_hash() != expected {
+            return Err(FetchError::UnexpectedBlock {
+                expected,
+                actual: block.block_hash(),
+            });
+        }
+
+        self.fill_window()?;
+
+        Ok(Some(block))
+    }
 }
 
 /// Says what went wrong while reading a message. A failed read only says
@@ -114,21 +151,48 @@ pub(crate) fn describe(error: &encode::Error) -> String {
 /// rust-bitcoin does not always decode every message type cleanly. Since
 /// we only care about `block` here, anything else is skipped unparsed.
 /// A `ping` gets its `pong`, since a peer drops a connection that leaves
-/// pings unanswered for 20 minutes.
-fn recv_block<S: io::Read + io::Write>(stream: &mut S, magic: Magic) -> Result<Block, FetchError> {
+/// pings unanswered for 20 minutes. `room` is asked once the size of the
+/// block is known, before any of it is taken in.
+fn recv_block<S: io::Read + io::Write>(
+    stream: &mut S,
+    magic: Magic,
+    room: impl FnOnce(usize) -> bool,
+) -> Result<Block, FetchError> {
     loop {
         let _magic = Magic::consensus_decode(stream)?;
         let command = CommandString::consensus_decode(stream)?;
-        let payload = CheckedData::consensus_decode(stream)?.into_data();
 
-        match command.as_ref() {
-            "block" => return Ok(Block::consensus_decode(&mut payload.as_slice())?),
-            "ping" => {
-                let nonce = u64::consensus_decode(&mut payload.as_slice())?;
-                RawNetworkMessage::new(magic, NetworkMessage::Pong(nonce))
-                    .consensus_encode(stream)?;
+        if command.as_ref() == "block" {
+            let length = u32::consensus_decode(stream)? as usize;
+            let checksum = <[u8; 4]>::consensus_decode(stream)?;
+            if length > encode::MAX_VEC_SIZE {
+                return Err(encode::Error::OversizedVectorAllocation {
+                    requested: length,
+                    max: encode::MAX_VEC_SIZE,
+                }
+                .into());
             }
-            _ => {}
+            if !room(length) {
+                return Err(FetchError::NoRoom);
+            }
+            let mut payload = vec![0; length];
+            stream.read_exact(&mut payload)?;
+            let hash = sha256d::Hash::hash(&payload).to_byte_array();
+            let actual = [hash[0], hash[1], hash[2], hash[3]];
+            if actual != checksum {
+                return Err(encode::Error::InvalidChecksum {
+                    expected: checksum,
+                    actual,
+                }
+                .into());
+            }
+            return Ok(Block::consensus_decode(&mut payload.as_slice())?);
+        }
+
+        let payload = CheckedData::consensus_decode(stream)?.into_data();
+        if command.as_ref() == "ping" {
+            let nonce = u64::consensus_decode(&mut payload.as_slice())?;
+            RawNetworkMessage::new(magic, NetworkMessage::Pong(nonce)).consensus_encode(stream)?;
         }
     }
 }
@@ -137,23 +201,6 @@ impl<S: io::Read + io::Write> BlockSource for P2pBlockSource<'_, S> {
     type Error = FetchError;
 
     fn next_block(&mut self) -> Result<Option<Block>, Self::Error> {
-        self.fill_window()?;
-
-        let Some(expected) = self.in_flight.pop_front() else {
-            return Ok(None);
-        };
-
-        let block = recv_block(self.stream, self.magic)?;
-
-        if block.block_hash() != expected {
-            return Err(FetchError::UnexpectedBlock {
-                expected,
-                actual: block.block_hash(),
-            });
-        }
-
-        self.fill_window()?;
-
-        Ok(Some(block))
+        self.next_block_within(|_| true)
     }
 }

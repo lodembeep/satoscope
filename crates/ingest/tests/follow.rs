@@ -78,6 +78,7 @@ impl Running {
             magic: MAGIC,
             genesis,
             window: 4,
+            min_peers: ingest::multi_fetch::DEFAULT_PEERS,
             batch_txs: 5,
             last_height,
             memory: Memory::default(),
