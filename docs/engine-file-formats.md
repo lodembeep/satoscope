@@ -12,12 +12,13 @@ section 6.1) and, in `crates/ingest`, `fe08b70`, `8666a30`, `481c6ba`,
 After those, `1952e91` (the mark of the engine's folder, section 1, reviewed
 and approved), `ae6e589` (buckets read in passes, section 6.1) and `ac8cbc4`
 and `e80e18f` (the CoinJoin limit in the list, which is format 2, and what
-`prepare_grouping` answers, sections 2.1, 4.1 and 9.1) were read. `ac8cbc4`
-was reviewed, and `e80e18f` is the change that review asked for. `ae6e589` and
-`e80e18f` are still in review. Not covered: work that is not committed.
-Nothing here is on `m3` or `main`, and the person has not merged the engine.
-Where this document and the code differ, the code wins, and the document is
-wrong. The joining layer (`crates/engine`) is still changing: see section 9.
+`prepare_grouping` answers, sections 2.1, 4.1 and 9.1) were read, and so was
+`5a5609a` (the queue of closed days, section 9). `ac8cbc4` and its fix
+`e80e18f` are reviewed and approved. `ae6e589` is still in review, and so is
+`5a5609a`. Not covered: work that is not committed. Nothing here is on `m3` or
+`main`, and the person has not merged the engine. Where this document and the
+code differ, the code wins, and the document is wrong. The joining layer
+(`crates/engine`) is still changing: see section 9.
 
 The examples are worked out from the code by hand (a script that follows
 the encoders). Tests write them with the real code and compare them with
@@ -757,7 +758,7 @@ inside another gives the outer reason back when it ends. The reasons:
 | `memory` | A buffer is full while a save still runs: the coin buffer is at its room, or the rows waiting are half the buffers' share. This is the one wait for a save, and the buffer being full is why. Also, merges still hold what the save or a new split of the RAM needs (`make_room`, and `share` while the tables do not fit), and a stopped grouping still holds its memory past what the system's part has left (section 9). |
 | `save` | The disk is low: `append` makes a save of what is appended and reads the free space again (section 5.1, free disk space). A running save is waited for first, since `save` does. |
 | `merges` | A slice of a table has more than `MOST_RUNS` runs when a save begins: it waits for merges until it does not. |
-| `days` | The next day closed before the day before it was written, or the days hold more memory than `Days::set_room_bytes` gave them (section 9), or `finish_days` is waiting at the end of a run. |
+| `days` | The days that closed, written and queued, take more memory than `Days::set_room_bytes` gave them, so the appends wait until days are written and they fit (section 9). Also a new split of the RAM that does not fit while days wait, which writes the queued days first (`Days::make_room`), and `finish_days` waiting for all of them at the end of a run. |
 
 The tests of the `memory` and `merges` waits hold the save or the merge with a
 gate that the wait opens, so they use no clock (`bee7528`).
@@ -992,12 +993,15 @@ grouping, until `refresh` is called.
   `rule`, `coinjoin_min` and the files' numbers, and `Groups` answers
   `group_of`, `members`, `rows` and `bucket` from the pages of its three
   files. `Reader::group_bucket(level, day)` gives the bucket of a day, week,
-  month or year as `Groups::rows` does, read as `Reader::bucket` is: the
+  month or year as `Groups::rows` does, and like `Reader::bucket` it takes
+  `&mut self`, returns an iterator that reads in passes, and ends it after an
+  error: the
   groups of two or more from `days`, and each address that is alone, named by
   itself, from the engine's own days, both cut at the covered day, so a bucket
   is complete (`complete`) only if its last day is not after it. An address
-  with a row in `days` the same day is not counted again from the logs. It keeps no index in memory, so it adds
-  nothing to `ram_bytes`.
+  with a row in `days` the same day is not counted again from the logs.
+  Its three files keep no index in memory, and reading a bucket takes the part
+  set aside for buckets above, not more.
 
 ## 7. The rules that keep data right
 
@@ -1085,6 +1089,7 @@ grouping, until `refresh` is called.
 | Page of `days`, full (255 entries and a checksum) | 4,084 bytes |
 | Pages of a grouping between two syncs | 4,096 (about 16 MiB) |
 | Tries of the engine's reader when the writer changes files | 100 |
+| What a reader sets aside to read one bucket | an eighth of `ram_bytes`, or three times the busiest day's counts and miners plus 1 MiB (`PASS_MIN`), if that is more |
 
 ## 9. Still changing: the joining layer (`crates/engine`)
 
@@ -1103,7 +1108,8 @@ reader, the pauses and the days of the join at `d90bb1b`):
   waits for the save before (section 5.1). The blocks wait only for the four
   reasons of the table in section 5.1: memory (a buffer full while a save
   runs, merges or a stopped grouping holding what is needed), the disk being
-  low, a slice with more than 32 runs, and a day being written. The folder
+  low, a slice with more than 32 runs, and closed days that take more memory
+  than they were given. The folder
   is refused at opening if the process may not open 2048 files.
 - The RAM limit is split among the parts (`ram.rs`), and the part for views
   is the cap on the old files that views taken inside the writer hold (item 5
@@ -1114,24 +1120,34 @@ reader, the pauses and the days of the join at `d90bb1b`):
 - Reorgs are built: `Engine::cut_to` (section 5.2). What `Logs::cut_to`
   refuses is refused here too.
 - Days are built as the module `engine::days`: `Days` counts a block once no
-  reorg can reach it, and writes a day as soon as a block of a later day is
-  counted. A day is written on a thread of its own, from memory, past the end
-  of `days.log` (section 2.6), so blocks go on being appended. It is in the
+  reorg can reach it, and closes a day as soon as a block of a later day is
+  counted. A closed day is written on a thread of its own, from memory, past
+  the end of `days.log` (section 2.6), so blocks go on being appended, and one
+  day is written at a time. Days that close meanwhile wait in a queue, in
+  memory, and are written oldest first (`5a5609a`, in review). A day is in the
   logs, whole, only once `Days::follow` or `Days::collect` finds it done, and
-  the save after that commits it. A save never waits for it: one that begins
-  before leaves it out, and after a crash or a close the day is counted again
-  from the blocks, which `Days::open` reads again past the last day written
-  (nothing of its own is on disk but `days.log`). The blocks wait for the
-  thread only if the next day closes before it is done, or if the days take
-  more memory than `Days::set_room_bytes` gave them (`Days::waits` counts
-  both). A day that cannot be written is told by the call that finds out, and
-  the next call reads the blocks from the logs again, so no count shifts.
-  `bucket` and `edges` answer a day, week, month or year. The join drives it:
-  `append` calls `Days::follow`, a save calls `Days::collect` before it
-  begins, the RAM split calls `set_slice_bytes` and `set_room_bytes`, and
-  `Engine::finish_days` waits for the day under way at the end of a run (this
-  wiring was read in `ea66af9` and `a1b96fb`, only as far as it touches the
-  above).
+  the save after that commits it. A save never waits for them: one that begins
+  before leaves them out, and after a crash or a close the days not written
+  are counted again from the blocks, which `Days::open` reads again past the
+  last day written, one day at a time however many there are (nothing of their
+  own is on disk but `days.log`). The blocks wait only while the days, those
+  being written and those queued, take more memory than `Days::set_room_bytes`
+  gave them, and then until they fit (`Days::waits` counts the waits and their
+  time). A new split of the RAM that does not fit also writes the queued days
+  first (`Days::make_room`), before it fails. A queued day that closed out of
+  a reorg's reach and is within it again after a reorg shortened the chain
+  waits until the chain has grown, and is read again if the reorg went into
+  it. A day that cannot be written is told by the call that finds out, and
+  neither it nor the days after it are in the logs: the next call reads the
+  blocks from the logs again, so no count shifts. `Days::queued_bytes` is the
+  part of the days' memory that the queue takes. `bucket` and `edges` answer a
+  day, week, month or year; `Reader::bucket` reads one in passes (section
+  6.1). The join drives it: `append` calls `Days::follow`, a save calls
+  `Days::collect` before it begins, the RAM split calls `set_slice_bytes` and
+  `set_room_bytes`, and `Engine::finish_days` waits for every closed day to be
+  written at the end of a run, leaving for later one that a reorg has brought
+  back within reach (this wiring was read in `ea66af9` and `a1b96fb`, and the
+  queue in `5a5609a`, only as far as it touches the above).
 - The grouping of the addresses (section 4.1) is rebuilt on a thread of its
   own. It takes its memory from the sync's address cache alone, in two calls:
   `prepare_grouping(limit)` (the CoinJoin limit, section 4.1) lowers the
