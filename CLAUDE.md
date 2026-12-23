@@ -219,14 +219,21 @@ document in the same change.
 
   From #60 (the sync follows the entered RAM limit), waiting for the
   person's yes: the code is built on `m3` and reviewed, but the person has
-  not confirmed these two points yet, so they are not approved. Do not treat
-  them as settled until they are:
+  not confirmed these four points yet, so they are not approved. Do not
+  treat them as settled until they are:
   - the smallest limit is 1 GB (`MIN_GB`, from `smallest_limit()` in
     `crates/ingest/src/memory.rs`), where it was 10 GB, and a target under
     it is refused with `MemoryError::TooSmall`,
   - a number of transactions per save entered that does not fit the limit
     is refused at the start, naming the largest that does
-    (`MemoryError::SaveTooLarge`, `crates/ingest/src/memory.rs`).
+    (`MemoryError::SaveTooLarge`, `crates/ingest/src/memory.rs`),
+  - a save that ends early, before a block whose priced bytes would take it
+    past its share of the limit, besides ending at the number of
+    transactions entered (`save_price` in `crates/ingest/src/memory.rs`,
+    `crates/ingest/src/sync.rs`),
+  - the memory line of `index_chain` naming the split: the address cache,
+    the blocks in flight and the most a save may take
+    (`crates/ingest/examples/index_chain.rs`).
 
   From the restart speed-up, approved on 2026-12-22:
   - asking peers only for the headers after the last indexed block when
