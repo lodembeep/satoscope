@@ -61,6 +61,8 @@ pub(crate) struct EngineStore {
     /// Whether blocks were appended since the last save that was waited
     /// for.
     unsaved: bool,
+    /// Spent coins that the same block had made.
+    made_hits: u64,
 }
 
 impl EngineStore {
@@ -74,7 +76,13 @@ impl EngineStore {
             cache: ScriptCache::new(generation),
             generation,
             unsaved: false,
+            made_hits: 0,
         })
+    }
+
+    /// How the engine shares the limit now.
+    pub(crate) fn shares(&self) -> engine::ram::Shares {
+        *self.engine.shares()
     }
 
     /// Ends a run: what was appended is saved. A run that reached its last
@@ -123,6 +131,13 @@ impl EngineStore {
             }
             self.engine.save()?;
         }
+    }
+
+    /// The spent coins found so far in memory, and read from the files.
+    fn coin_reads(&self) -> (u64, u64) {
+        let (memory, files) = self.engine.coin_reads();
+
+        (memory + self.made_hits, files)
     }
 
     /// Makes the address cache fit its share, which changes with each save.
@@ -261,6 +276,8 @@ impl Writer for EngineWriter<'_> {
     {
         let queues = self.store.engine.shares().queues;
         let first = self.store.engine.lookahead();
+        // The counts of this catch-up start here.
+        let reads_before = self.store.coin_reads();
 
         thread::scope(|scope| {
             let (block_tx, block_rx) = budget::channel(QUEUE_BLOCKS, queues.downloaded);
@@ -281,6 +298,7 @@ impl Writer for EngineWriter<'_> {
                 queues,
                 on_ahead,
                 on_save,
+                reads_before,
             };
             // Returning drops the receiver, which ends the other stages.
             appending.write(&looked_up_rx, batch_txs, stop)
@@ -299,6 +317,8 @@ struct Appending<'a, A, F> {
     queues: engine::ram::Queues,
     on_ahead: A,
     on_save: F,
+    /// [`EngineStore::coin_reads`] when the catch-up began.
+    reads_before: (u64, u64),
 }
 
 impl<A: FnMut(u64), F: FnMut(Saved)> Appending<'_, A, F> {
@@ -398,11 +418,12 @@ impl<A: FnMut(u64), F: FnMut(Saved)> Appending<'_, A, F> {
             index_commit: saved.commit,
             ..SaveTimes::default()
         });
+        let (memory, files) = self.store.coin_reads();
         if let Some(height) = saved.tip {
             (self.on_save)(Saved {
                 height,
-                hits: 0,
-                misses: 0,
+                hits: memory - self.reads_before.0,
+                misses: files - self.reads_before.1,
             });
         }
 
@@ -515,7 +536,9 @@ impl Rows {
                 height: height.0,
                 outpoint,
             })?;
-            self.made.remove(&key);
+            if self.made.remove(&key).is_some() {
+                store.made_hits += 1;
+            }
             self.gone.insert(key);
             self.spent.push((key, coin));
             coins.push(coin);

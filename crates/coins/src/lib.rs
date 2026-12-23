@@ -303,6 +303,21 @@ impl<C: FixedTable<36, 12>, B: FixedTable<4, 8>> CoinStore<C, B> {
         Ok(self.coin_change(key)?.value)
     }
 
+    /// [`CoinStore::get`], and whether what is known of the coin was in
+    /// memory, so that the saved tables were not read.
+    ///
+    /// # Errors
+    ///
+    /// As [`CoinStore::get`].
+    pub fn find(&self, key: &UtxoKey) -> Result<(Option<UtxoValue>, bool), Error> {
+        let in_memory = self.buffer.coins.contains_key(key)
+            || self
+                .frozen_change(|buffer| buffer.coins.get(key).copied())
+                .is_some();
+
+        Ok((self.get(key)?, in_memory))
+    }
+
     /// The balance of an address, zero if it holds no coin.
     ///
     /// # Errors

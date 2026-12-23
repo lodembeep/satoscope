@@ -309,6 +309,32 @@ impl fmt::Display for Memory {
     }
 }
 
+/// How a run into the engine shares the limit entered, for its first line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EngineMemory {
+    /// The limit, in bytes.
+    pub limit: u64,
+    /// The engine's split of it.
+    pub shares: engine::ram::Shares,
+}
+
+impl fmt::Display for EngineMemory {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let shares = &self.shares;
+        write!(
+            f,
+            "Memory: {} GB in all, as a limit the engine shares out. address cache {}, blocks in \
+             flight up to {}, coins and balances up to {}, history and addresses up to {}. What \
+             a part does not use is left to the system's file cache.",
+            self.limit / GB,
+            Size(shares.address_cache),
+            Size(SYNC_FLOOR + shares.queues.total()),
+            Size(shares.coins),
+            Size(shares.history + shares.addresses + shares.buffers)
+        )
+    }
+}
+
 /// Bytes shown in GB, or in MB under 1 GB.
 struct Size(u64);
 

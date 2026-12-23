@@ -33,8 +33,7 @@ pub fn clusters_grouped(through: u32, coinjoins: u64, coinjoin_min: u32) -> Stri
 /// Shows progress bars on a terminal, and plain lines anywhere else.
 pub struct Display {
     /// Whether the run indexes into the engine's folder, which saves in
-    /// fewer parts than LMDB, keeps no count of cache hits and can say why
-    /// it waits.
+    /// other parts than LMDB.
     engine: bool,
 
     has_bars: bool,
@@ -146,27 +145,32 @@ impl Display {
                 misses,
                 took,
             } => {
+                let rate = (hits * 100).checked_div(hits + misses).unwrap_or(0);
                 let s = |part: Duration| part.as_secs_f64();
-                let mut line = format!(
-                    "Indexed up to height {}, saved in {:.1} s (threads {:.1}, coins {:.1}, index commit {:.1}",
-                    height.0,
-                    s(took.total()),
-                    s(took.threads),
-                    s(took.coins),
-                    s(took.index_commit)
-                );
-                if self.engine {
-                    // One commit for everything, and no count of cache hits.
-                    line.push(')');
+                // The engine has one commit for everything.
+                let parts = if self.engine {
+                    format!(
+                        "history and addresses {:.1}, coins {:.1}, commit {:.1}",
+                        s(took.threads),
+                        s(took.coins),
+                        s(took.index_commit)
+                    )
                 } else {
-                    let rate = (hits * 100).checked_div(hits + misses).unwrap_or(0);
-                    line = format!(
-                        "{line}, coin commit {:.1}), UTXO cache hit rate {rate}% ({hits} hits, {misses} misses)",
+                    format!(
+                        "threads {:.1}, coins {:.1}, index commit {:.1}, coin commit {:.1}",
+                        s(took.threads),
+                        s(took.coins),
+                        s(took.index_commit),
                         s(took.coin_commit)
-                    );
-                }
-                self.line(&line);
+                    )
+                };
+                self.line(&format!(
+                    "Indexed up to height {}, saved in {:.1} s ({parts}), UTXO cache hit rate {rate}% ({hits} hits, {misses} misses)",
+                    height.0,
+                    s(took.total())
+                ));
             }
+            Event::Opened(memory) => self.line(&memory.to_string()),
             Event::UpToDate { height } => {
                 self.finish_bar();
                 self.line(&format!("Up to date at height {height}"));

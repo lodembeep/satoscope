@@ -36,6 +36,7 @@ pub use reader::Reader;
 use days::{DayWaits, Days};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 pub use codec::primitives::{AddrId, Height, TxIndex};
@@ -382,6 +383,8 @@ pub struct Engine {
     merger: Merger,
     logs: Logs,
     days: Days,
+    /// The coins [`Engine::coin`] found in memory, and in the files.
+    coin_reads: [AtomicU64; 2],
     /// The bytes of the days that the last split of the limit counted.
     days_sized: u64,
     tables: Tables,
@@ -490,6 +493,7 @@ impl Engine {
             unspent: Unspent::new(store, section.replay_from.0),
             logs,
             days,
+            coin_reads: Default::default(),
             days_sized,
             tables,
             dir,
@@ -1308,7 +1312,24 @@ impl Engine {
     /// Returns an error if the coins are damaged or cannot be read.
     pub fn coin(&self, key: &UtxoKey) -> Result<Option<UtxoValue>, Error> {
         self.usable()?;
-        self.unspent.get(key)
+        let (coin, in_memory) = self.unspent.find(key)?;
+        if coin.is_some() {
+            self.coin_reads[usize::from(!in_memory)].fetch_add(1, Ordering::Relaxed);
+        }
+
+        Ok(coin)
+    }
+
+    /// The coins [`Engine::coin`] has found so far: those memory had, and
+    /// those read from the files.
+    #[must_use]
+    pub fn coin_reads(&self) -> (u64, u64) {
+        let [memory, files] = &self.coin_reads;
+
+        (
+            memory.load(Ordering::Relaxed),
+            files.load(Ordering::Relaxed),
+        )
     }
 
     /// The transactions of an address with its balance after each, oldest
@@ -1435,6 +1456,33 @@ mod tests {
             )],
             spent: &[],
         })
+    }
+
+    #[test]
+    fn coins_are_counted_as_read_from_memory_or_from_the_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut engine = Engine::open(dir.path(), 1 << 30).unwrap();
+        // The coin of the block at `number`.
+        let key = |number: u32| {
+            let mut txid = [0; 32];
+            txid[..4].copy_from_slice(&number.to_be_bytes());
+            UtxoKey { txid, vout: 0 }
+        };
+        let found = |engine: &Engine, number| engine.coin(&key(number)).unwrap().is_some();
+        pay(&mut engine).unwrap();
+        assert!(found(&engine, 0));
+        assert_eq!(engine.coin_reads(), (1, 0));
+
+        // Block 0 is in the files once no reorg can reach it.
+        for _ in 0..110 {
+            pay(&mut engine).unwrap();
+        }
+        engine.save().unwrap();
+        assert!(found(&engine, 0) && found(&engine, 110));
+        assert_eq!(engine.coin_reads(), (2, 1));
+        // What is not there is neither.
+        assert!(!found(&engine, 5_000));
+        assert_eq!(engine.coin_reads(), (2, 1));
     }
 
     #[test]

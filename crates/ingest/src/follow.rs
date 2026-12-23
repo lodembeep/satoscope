@@ -34,7 +34,7 @@ use crate::engine_store::EngineStore;
 use crate::fetch::{FetchError, P2pBlockSource};
 use crate::handshake::{self, HandshakeError};
 use crate::header_sync::{HeaderSyncError, sync_headers};
-use crate::memory::Memory;
+use crate::memory::{EngineMemory, Memory};
 use crate::multi_fetch::{Handle, MultiPeerSource, Replaced};
 use crate::rollback::{RollbackError, work_of};
 use crate::store::{Lmdb, Store, Writer};
@@ -136,6 +136,10 @@ pub enum Event<'a> {
         /// Number of blocks rolled back.
         blocks: u32,
     },
+
+    /// The engine's folder is open, and the limit shared. Sent once, at the
+    /// start of a run into it.
+    Opened(EngineMemory),
 
     /// Blocks are arriving. Sent a few times per second at most.
     Fetched {
@@ -282,10 +286,16 @@ pub async fn follow_engine(
     config: Config,
     dir: &Path,
     shutdown: impl Future<Output = ()>,
-    on_event: impl FnMut(Event<'_>) + Send + 'static,
+    mut on_event: impl FnMut(Event<'_>) + Send + 'static,
 ) -> Result<Option<Grouped>, FollowError> {
-    let store = EngineStore::open(dir, config.memory.target_bytes())?;
-    let (store, result) = follow_in(config, store, shutdown, on_event).await;
+    let limit = config.memory.target_bytes();
+    let store = EngineStore::open(dir, limit)?;
+    on_event(Event::Opened(EngineMemory {
+        limit,
+        shares: store.shares(),
+    }));
+    // Boxed: the engine is large, and the future holds it.
+    let (store, result) = Box::pin(follow_in(config, store, shutdown, on_event)).await;
     match result {
         Ok(reached) => store.end(reached),
         Err(error) => {

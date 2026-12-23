@@ -78,9 +78,15 @@ impl Unspent {
 
     /// An unspent coin, or `None` if it is unknown or spent.
     pub(crate) fn get(&self, key: &UtxoKey) -> Result<Option<UtxoValue>, Error> {
+        Ok(self.find(key)?.0)
+    }
+
+    /// An unspent coin, or `None` if it is unknown or spent, and whether
+    /// memory had it, the newest blocks or the changes not yet saved.
+    pub(crate) fn find(&self, key: &UtxoKey) -> Result<(Option<UtxoValue>, bool), Error> {
         match self.over.get(key) {
-            Some(&(coin, _)) => Ok(coin),
-            None => Ok(self.store.get(key)?),
+            Some(&(coin, _)) => Ok((coin, true)),
+            None => Ok(self.store.find(key)?),
         }
     }
 

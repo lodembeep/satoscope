@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use codec::primitives::Height;
 use ingest::follow::Event;
+use ingest::memory::EngineMemory;
 use ingest::multi_fetch::Replaced;
 use ingest::sync::{PauseReason, SaveTimes, WritingNow};
 use progress::Display;
@@ -120,10 +121,47 @@ fn the_engine_prints_the_same_lines_but_for_the_save() {
     let (mut display, lines) = display(true, false);
     run(&mut display);
 
-    let save = "Indexed up to height 12000, saved in 2.0 s (threads 1.2, coins 0.3, index \
-                commit 0.4)";
+    let save = "Indexed up to height 12000, saved in 2.0 s (history and addresses 1.2, coins \
+                0.3, commit 0.4), UTXO cache hit rate 75% (3 hits, 1 misses)";
     let expected = [&BEFORE_SAVE[..], &[save], &AFTER_SAVE[..]].concat();
     assert_eq!(lines(), expected);
+}
+
+#[test]
+fn the_engine_says_how_it_shares_the_limit() {
+    let shares = engine::ram::Shares {
+        sync: 0,
+        queues: engine::ram::Queues {
+            ahead: 100_000_000,
+            downloaded: 200_000_000,
+            prepared: 300_000_000,
+            looked_up: 400_000_000,
+        },
+        layers: 0,
+        logs: 0,
+        day_slice: 0,
+        readers: 0,
+        coins: 2_000_000_000,
+        history: 500_000_000,
+        addresses: 300_000_000,
+        buffers: 200_000_000,
+        address_cache: 1_500_000_000,
+        system: 0,
+    };
+    let (mut display, lines) = display(true, false);
+    display.show(&Event::Opened(EngineMemory {
+        limit: 8_000_000_000,
+        shares,
+    }));
+
+    assert_eq!(
+        lines(),
+        [
+            "Memory: 8 GB in all, as a limit the engine shares out. address cache 1.5 GB, blocks \
+          in flight up to 1.2 GB, coins and balances up to 2.0 GB, history and addresses up to \
+          1.0 GB. What a part does not use is left to the system's file cache."
+        ]
+    );
 }
 
 #[test]
