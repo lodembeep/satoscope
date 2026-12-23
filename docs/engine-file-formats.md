@@ -11,8 +11,10 @@ section 6.1) and, in `crates/ingest`, `fe08b70`, `8666a30`, `481c6ba`,
 `17b18f3` and `ac67833` (the sync into the engine, section 9.1) were read.
 After those, `1952e91` (the mark of the engine's folder, section 1, reviewed
 and approved), `ae6e589` (buckets read in passes, section 6.1) and `ac8cbc4`
-(the CoinJoin limit in the list, which is format 2, sections 2.1 and 4.1) were
-read, the last two still in review. Not covered: work that is not committed.
+and `e80e18f` (the CoinJoin limit in the list, which is format 2, and what
+`prepare_grouping` answers, sections 2.1, 4.1 and 9.1) were read. `ac8cbc4`
+was reviewed, and `e80e18f` is the change that review asked for. `ae6e589` and
+`e80e18f` are still in review. Not covered: work that is not committed.
 Nothing here is on `m3` or `main`, and the person has not merged the engine.
 Where this document and the code differ, the code wins, and the document is
 wrong. The joining layer (`crates/engine`) is still changing: see section 9.
@@ -640,16 +642,22 @@ the Scribe did not run) and 1,000,000 for the smallest slice (the same figure wi
 
 **The CoinJoin limit (#22).** `Engine::prepare_grouping(limit)` takes N, and a
 limit under 2 is refused with `GroupsError::CoinJoinMinTooSmall` before
-anything changes. `Engine::coinjoin_min()` gives the limit of the groups made
-last, those that wait for a save included, or 5 if there are none, and the end
-of a sync passes it, so a run keeps it. A grouping made with another limit
-does not count as done: the saved blocks are grouped again, with no sync, and
-readers see the old groups until a save names the new ones. A rebuild that
-stops before a save names it changes nothing: the old limit and groups stay,
-also after the folder is opened again. Asking again with another limit while a
-rebuild is prepared and not started changes its limit. The test
-`another_limit_groups_the_same_blocks_again` (`crates/engine/src/grouping.rs`)
-groups at 5, at 3 and at 5 again, which the Scribe did not run.
+anything changes. It answers `Preparation::Prepared(bytes)` (a grouping is
+prepared, and the sync's address cache may hold that many bytes from now on),
+`UpToDate` (the chain is too short, or what is saved is grouped already at
+this limit) or `Busy` (a grouping is under way or waits for a save to name it,
+so this limit was not taken: ask again after that save, `e80e18f`).
+`Engine::coinjoin_min()` gives the limit of the groups one can read, those the
+last save named, or 5 if there are none. `Engine::pending_coinjoin_min()`
+gives that of a grouping prepared, under way or waiting for its save, if there
+is one. A grouping made with another limit does not count as done: the saved
+blocks are grouped again, with no sync, and readers see the old groups until a
+save names the new ones. A rebuild that stops before a save names it changes
+nothing: the old limit and groups stay, also after the folder is opened again.
+Asking again with another limit while a rebuild is prepared and not started
+changes its limit. The test `another_limit_groups_the_same_blocks_again`
+(`crates/engine/src/grouping.rs`) groups at 5, at 3 and at 5 again, and asks
+for 5 during the regroup at 3, which the Scribe did not run.
 
 **The switch.** A grouping is rebuilt on a thread of its own, and is not
 named until a save does it:
@@ -1211,11 +1219,12 @@ it. It moves with the rest of this section.
 - **The end of a run.** A run that stopped before its last height saves what
   was appended and ends. One that reached it also calls `finish_days` and
   saves, then empties the address cache (the grouping borrows its memory), and
-  if `prepare_grouping` finds something to group, starts the grouping, waits
-  for it with `finish_grouping`, and saves again. It passes
-  `Engine::coinjoin_min()` as the CoinJoin limit, so a run keeps the limit
-  last chosen, which is 5 for a folder with no grouping yet (`ac8cbc4`,
-  section 4.1).
+  asks for a grouping with the limit last chosen:
+  `Engine::pending_coinjoin_min()` if a regroup is still to be saved, else
+  `Engine::coinjoin_min()`, which is 5 for a folder with no grouping yet
+  (`ac8cbc4`, `e80e18f`, section 4.1). On `Prepared` it starts the grouping,
+  and on `Busy` it asks again after the save. It waits for each with
+  `finish_grouping`, saves, and asks again until the answer is `UpToDate`.
 - **The test** (`crates/ingest/tests/engine.rs`, `17b18f3`) serves one chain
   from fake peers into the LMDB index and into the engine and compares the
   answers: blocks, links, ids, balances, histories, coins, miners, and the
