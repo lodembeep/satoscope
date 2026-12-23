@@ -908,8 +908,7 @@ impl Engine {
         self.unspent.store.set_budget(shares.coins)?;
         self.days.set_slice_bytes(shares.day_slice);
         self.split = shares;
-        self.grouping.fit(shares.address_cache);
-        self.lend();
+        self.refit();
         let store = &self.unspent.store;
         let waiting = store
             .buffer_bytes()
@@ -921,12 +920,30 @@ impl Engine {
         Ok(())
     }
 
+    /// Lends out of a new split. A rebuild that its address cache no longer
+    /// holds gives up. It keeps its memory until its thread has ended, and
+    /// if the system's part does not hold the rest either, the blocks wait
+    /// for that: the only other way is past the limit.
+    fn refit(&mut self) {
+        if self.grouping.bytes() > self.split.address_cache {
+            self.grouping.give_up();
+            let spare = self.split.address_cache.saturating_add(self.split.system);
+            if self.grouping.bytes() > spare {
+                self.grouping.collect(true);
+            }
+        }
+        self.lend();
+    }
+
     /// Takes what is set aside for a grouping out of the address cache's
-    /// share. No part that something waits on changes, so no block waits for
-    /// the grouping.
+    /// share, and what that does not hold, of one that was told to stop, out
+    /// of the system's part.
     fn lend(&mut self) {
         let mut shares = self.split;
-        shares.address_cache = shares.address_cache.saturating_sub(self.grouping.bytes());
+        let from_cache = self.grouping.bytes().min(shares.address_cache);
+        shares.address_cache -= from_cache;
+        let rest = self.grouping.bytes() - from_cache;
+        shares.system = shares.system.saturating_sub(rest);
         self.shares = shares;
         // A day being written may also take what the system was left.
         let room = self.days.ram_bytes().saturating_add(shares.system);

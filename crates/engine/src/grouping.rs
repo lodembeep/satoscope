@@ -23,7 +23,7 @@ use logs::{LogError, Section, Snapshot};
 
 use crate::Error;
 use crate::background::Job;
-use crate::clusters::{self, Built, GroupFiles, GroupsError};
+use crate::clusters::{self, Built, GroupFiles, Groups, GroupsError};
 
 /// The part of the grouping in the list.
 pub(crate) const CLUSTERS: u8 = 4;
@@ -173,7 +173,16 @@ pub(crate) struct Grouping {
     /// Holds the next rebuild until it is told to go.
     #[cfg(test)]
     pub(crate) gate: Option<std::sync::mpsc::Receiver<()>>,
+
+    /// Holds the next rebuild once its files are written, whatever it is
+    /// told: it says it is there, and waits.
+    #[cfg(test)]
+    pub(crate) end: Option<EndGate>,
 }
+
+/// The two ends of [`Grouping::end`].
+#[cfg(test)]
+pub(crate) type EndGate = (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
 
 impl Grouping {
     /// The groupings of the engine's folder, whose list has `sections`.
@@ -205,6 +214,8 @@ impl Grouping {
             done: None,
             #[cfg(test)]
             gate: None,
+            #[cfg(test)]
+            end: None,
         })
     }
 
@@ -271,6 +282,8 @@ impl Grouping {
         let told = Arc::clone(&stop);
         #[cfg(test)]
         let gate = self.gate.take();
+        #[cfg(test)]
+        let end = self.end.take();
         let job = Job::start(move || {
             #[cfg(test)]
             if let Some(gate) = gate {
@@ -279,9 +292,13 @@ impl Grouping {
                     thread::yield_now();
                 }
             }
-            Ok(rebuild(
-                saved, &dir, through, addresses, number, ram_bytes, &told,
-            ))
+            let written = build_through(saved, &dir, through, addresses, number, ram_bytes, &told);
+            #[cfg(test)]
+            if let Some((there, go)) = end {
+                let _ = there.send(());
+                let _ = go.recv();
+            }
+            Ok(settle(written, &dir, number, &told))
         });
         self.running = Some(Rebuild {
             stop: Stop(stop),
@@ -299,11 +316,9 @@ impl Grouping {
         self.planned.take().is_some()
     }
 
-    /// Gives up, if the cache's share no longer holds what was set aside.
-    pub(crate) fn fit(&mut self, cache: u64) {
-        if self.bytes() <= cache {
-            return;
-        }
+    /// Gives up what is prepared, and tells the rebuild under way to stop.
+    /// That one keeps its memory until it is collected.
+    pub(crate) fn give_up(&mut self) {
         if self.give_up_plan() {
             self.done = Some(Err(GroupsError::Stopped.into()));
         }
@@ -355,11 +370,18 @@ impl Grouping {
     pub(crate) fn name(&mut self) -> Option<Named> {
         let mut replaced = None;
         if let Some(ready) = self.ready.take() {
-            let folder = |listed: Listed| {
-                let number = listed.files.number.to_string();
-                self.dir.join(FOLDER).join(number)
-            };
-            replaced = self.listed.replace(ready).map(folder);
+            // Naming one that is not there would delete the one before for
+            // nothing. Its files are only opened, not read.
+            match Groups::open(&self.dir.join(FOLDER), ready.files) {
+                Ok(_) => {
+                    let folder = |listed: Listed| {
+                        let number = listed.files.number.to_string();
+                        self.dir.join(FOLDER).join(number)
+                    };
+                    replaced = self.listed.replace(ready).map(folder);
+                }
+                Err(error) => self.done = Some(Err(error.into())),
+            }
         }
 
         self.listed.map(|listed| Named {
@@ -369,10 +391,10 @@ impl Grouping {
     }
 }
 
-/// Builds grouping `number` through `through`, which no reorg reaches: one
+/// Writes grouping `number` through `through`, which no reorg reaches: one
 /// that cuts the logs meanwhile only makes it start over on what is saved
-/// then. What one that failed or was stopped wrote is deleted.
-fn rebuild(
+/// then.
+fn build_through(
     mut saved: Snapshot,
     dir: &Path,
     through: Height,
@@ -382,25 +404,38 @@ fn rebuild(
     stop: &AtomicBool,
 ) -> Result<Built, GroupsError> {
     let folder = dir.join(FOLDER);
-    let built = loop {
+    loop {
         let built = clusters::group(&saved, through, addresses, &folder, number, ram_bytes, stop);
         match built {
             Err(GroupsError::Logs(LogError::Reorged)) => {
                 thread::sleep(RETRY);
-                match Snapshot::open(dir) {
-                    Ok(now) => saved = now,
-                    Err(error) => break Err(error.into()),
-                }
+                saved = Snapshot::open(dir)?;
             }
-            built => break built,
+            built => return built,
         }
+    }
+}
+
+/// What a rebuild gives: what it wrote, unless it failed or was told to
+/// stop, which also deletes its folder. `stop` is read once, so that a stop
+/// that comes late cannot delete the folder and leave it to be named.
+fn settle(
+    written: Result<Built, GroupsError>,
+    dir: &Path,
+    number: u64,
+    stop: &AtomicBool,
+) -> Result<Built, GroupsError> {
+    let written = if stop.load(Ordering::Relaxed) {
+        Err(GroupsError::Stopped)
+    } else {
+        written
     };
-    if built.is_err() || stop.load(Ordering::Relaxed) {
+    if written.is_err() {
         // If this fails, the next open deletes it.
-        let _ = fs::remove_dir_all(folder.join(number.to_string()));
+        let _ = fs::remove_dir_all(dir.join(FOLDER).join(number.to_string()));
     }
 
-    built
+    written
 }
 
 #[cfg(test)]
@@ -723,5 +758,125 @@ mod tests {
 
         assert!(named(dir.path()).is_none());
         assert_eq!(folders(dir.path()), [""; 0]);
+    }
+
+    /// An engine with a grouping listed, and the next one started and held
+    /// with its files written. Returns what lets it end.
+    fn held_at_its_end(dir: &Path) -> (Engine, mpsc::Sender<()>) {
+        let mut engine = Engine::open(dir, RAM).unwrap();
+        grow(&mut engine, 150);
+        engine.save().unwrap();
+        group(&mut engine);
+        grow(&mut engine, 180);
+        engine.save().unwrap();
+
+        let (there, arrived) = mpsc::channel();
+        let (go, wait) = mpsc::channel();
+        engine.grouping.end = Some((there, wait));
+        assert!(start(&mut engine).is_some());
+        arrived.recv().unwrap();
+        assert_eq!(folders(dir), ["1", "2"]);
+
+        (engine, go)
+    }
+
+    #[test]
+    fn a_stop_that_comes_as_it_ends_keeps_the_grouping_before() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut engine, go) = held_at_its_end(dir.path());
+
+        engine.grouping.give_up();
+        go.send(()).unwrap();
+        assert!(matches!(
+            engine.finish_grouping(),
+            Err(Error::Grouping(GroupsError::Stopped))
+        ));
+        engine.save().unwrap();
+        drop(engine);
+
+        let engine = Engine::open(dir.path(), RAM).unwrap();
+        check(&named(dir.path()).unwrap(), 48);
+        assert_eq!(folders(dir.path()), ["1"]);
+        drop(engine);
+    }
+
+    #[test]
+    fn a_save_names_only_a_grouping_whose_files_are_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut engine, go) = held_at_its_end(dir.path());
+        go.send(()).unwrap();
+        engine.finish_grouping().unwrap().unwrap();
+        fs::remove_dir_all(dir.path().join(FOLDER).join("2")).unwrap();
+
+        engine.save().unwrap();
+        check(&named(dir.path()).unwrap(), 48);
+        assert!(matches!(
+            engine.prepare_grouping(),
+            Err(Error::Grouping(GroupsError::Gone { number: 2 }))
+        ));
+    }
+
+    /// All the engine counts against its limit: the shares, and what a
+    /// grouping holds.
+    fn counted(engine: &Engine) -> u64 {
+        let shares = engine.shares();
+        let parts = [
+            shares.sync,
+            shares.layers,
+            shares.logs,
+            shares.day_slice,
+            shares.readers,
+            shares.coins,
+            shares.history,
+            shares.addresses,
+            shares.buffers,
+            shares.address_cache,
+            shares.system,
+        ];
+
+        parts.iter().sum::<u64>() + engine.grouping.bytes()
+    }
+
+    #[test]
+    fn what_a_rebuild_holds_is_counted_until_its_thread_has_ended() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut engine, go) = held_at_its_end(dir.path());
+        let loan = engine.grouping.bytes();
+        assert!(counted(&engine) <= RAM);
+
+        // As if a new split left the cache half of the loan.
+        engine.split.address_cache = loan / 2;
+        engine.split.system = loan;
+        engine.refit();
+        // Told to stop, and not ended: all of the loan is still counted,
+        // the rest of it from the system's part.
+        assert_eq!(engine.grouping.bytes(), loan);
+        assert_eq!(engine.shares().address_cache, 0);
+        assert_eq!(engine.shares().system, loan - (loan - loan / 2));
+        assert!(counted(&engine) <= RAM);
+
+        go.send(()).unwrap();
+        assert!(matches!(
+            engine.finish_grouping(),
+            Err(Error::Grouping(GroupsError::Stopped))
+        ));
+        assert_eq!(engine.grouping.bytes(), 0);
+        assert_eq!(engine.shares().address_cache, loan / 2);
+    }
+
+    #[test]
+    fn a_split_with_no_room_for_a_rebuild_waits_for_it_to_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut engine, go) = held_at_its_end(dir.path());
+
+        engine.split.address_cache = 0;
+        engine.split.system = 0;
+        let ends = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(200));
+            go.send(()).unwrap();
+        });
+        engine.refit();
+        assert_eq!(engine.grouping.bytes(), 0);
+        ends.join().unwrap();
     }
 }
