@@ -12,13 +12,15 @@ section 6.1) and, in `crates/ingest`, `fe08b70`, `8666a30`, `481c6ba`,
 After those, `1952e91` (the mark of the engine's folder, section 1, reviewed
 and approved), `ae6e589` (buckets read in passes, section 6.1) and `ac8cbc4`
 and `e80e18f` (the CoinJoin limit in the list, which is format 2, and what
-`prepare_grouping` answers, sections 2.1, 4.1 and 9.1) were read, and so was
-`5a5609a` (the queue of closed days, section 9). `ac8cbc4` and its fix
-`e80e18f` are reviewed and approved. `ae6e589` is still in review, and so is
-`5a5609a`. Not covered: work that is not committed. Nothing here is on `m3` or
-`main`, and the person has not merged the engine. Where this document and the
-code differ, the code wins, and the document is wrong. The joining layer
-(`crates/engine`) is still changing: see section 9.
+`prepare_grouping` answers, sections 2.1, 4.1 and 9.1) were read. Last came
+`5a5609a` (the queue of closed days, section 9) and `d8cbbb0` (the links of a
+bucket read in passes, and the frames of a day's links, sections 2.6 and 6.1).
+`ac8cbc4` and its fix `e80e18f` are reviewed and approved. `ae6e589`,
+`5a5609a` and `d8cbbb0` are still in review. Not covered: work that is not
+committed. Nothing here is on `m3` or `main`, and the person has not merged
+the engine. Where this document and the code differ, the code wins, and the
+document is wrong. The joining layer (`crates/engine`) is still changing: see
+section 9.
 
 The examples are worked out from the code by hand (a script that follows
 the encoders). Tests write them with the real code and compare them with
@@ -274,21 +276,27 @@ frame of it. The rows of counts and the miners are sorted by `addr_id`, each
 once.
 
 - **Links (kinds 3 and 4, issue #25).** The links between addresses of a day
-  come in any number of frames, so that none has to be held whole: the
-  writer fills a slice of input addresses at a time, each within its share
-  of the RAM limit (`Shares::day_slice`, at least 20 MB, `DAY_SLICE_MIN`, which
-  is more than `MAX_EDGE_PAIRS` links at the 96 bytes a link that the code
-  assumes). Each `Edges` row is a link from
-  an input address to an output address of a transaction, counted once per
-  transaction (an address to itself is no link), with the number of the day's
-  transactions that made it (a count, no amounts). The rows are sorted
+  come in any number of frames, so that none has to be held whole: the writer
+  fills a slice of input addresses at a time, each within its share of the RAM
+  limit (`Shares::day_slice`, at least 20 MB, `DAY_SLICE_MIN`, which is more
+  than `MAX_EDGE_PAIRS` links at the 96 bytes a link that the code assumes),
+  and writes a slice that has more than 65,536 links as frames of at most that
+  many (`EDGE_FRAME_LINKS`, `d8cbbb0`, in review), so that a reader takes
+  little to read one. A frame written before that, with more links, is read
+  the same, and the format number is not changed. Each `Edges` row is a link
+  from an input address to an output address of a transaction, counted once
+  per transaction (an address to itself is no link), with the number of the
+  day's transactions that made it (a count, no amounts). The rows are sorted
   by (`from`, `to`), and each frame goes on where the one before stopped, so
-  across the frames of a day `from` only grows, and one input address is
-  never split between two frames. A transaction with more than
-  `MAX_EDGE_PAIRS` (10,000) links has no `Edges` rows: it is a row of `Big`,
-  and its links are worked out from its row in `links.log` when asked. `Big`
-  has no frame if the day has no such transaction, and when it has, it
-  follows the first `Edges` frame, in chain order.
+  across the frames of a day `from` only grows (it does not fall). Until
+  `d8cbbb0` one input address was never split between two frames. Now it may
+  be, when a slice is cut into frames, though a pair (`from`, `to`) is still
+  in one frame of a slice only. A reader adds up a pair that it finds in more
+  than one frame all the same. A transaction with more than `MAX_EDGE_PAIRS`
+  (10,000) links has no `Edges` rows: it is a row of `Big`, and its links are
+  worked out from its row in `links.log` when asked. `Big` has no frame if the
+  day has no such transaction, and when it has, it follows the first `Edges`
+  frame, in chain order.
 - **Reading.** `Snapshot::day(day)` and `days(range)` give the counts and the
   miners, and skip the frames of links. `Snapshot::day_links(day)` gives the
   frames of links a part at a time, and each part is an error if it cannot
@@ -986,8 +994,21 @@ grouping, until `refresh` is called.
   measured: the busiest year of the whole chain has some 250 to 350 million
   rows, 3 to 4 GB, so with some 200 million ids that year takes about 5 passes
   with 1 GB and about 50 with 100 MB; up to block 100,000 a year is under a
-  million rows, one pass. `Reader::edges` does not keep to the part set aside:
-  it loads its whole bucket, which is still to be done.
+  million rows, one pass.
+  `Reader::edges(level, day)` (`d8cbbb0`, in review) reads the links of a bucket
+  the same way: it takes `&mut self` and returns an iterator of ((`from`,
+  `to`), count) in that order, which reads in passes over the days of the
+  bucket, in the same part of the RAM limit, adds up a pair that is in more
+  than one frame or day, and ends after an error (`BucketError::Overflow` if a
+  sum does not fit). A pass holds one frame of a day's links beside what it
+  adds up. The links of a transaction with too many to count are worked out
+  again from its row in each pass. `Snapshot::largest_day` now also counts the
+  largest frame of links, and once a day is written the reader adds
+  `BIG_ROW_BYTES` (5,000,000) for the row of such a transaction to the three
+  times that it counts for what one day or frame takes, before the 1 MiB
+  (`PASS_MIN`). The number of passes of a year of links is a guess of the
+  commit's, around 25 with 1 GB if a year has a billion distinct pairs, which
+  nobody measured. `days::edges` still loads a whole bucket at once.
 - **The grouping.** `Reader::grouping()` gives the grouping the list names, as
   `(Listed, &Groups)`, or nothing if none was saved: `Listed` has `through`,
   `rule`, `coinjoin_min` and the files' numbers, and `Groups` answers
@@ -1089,7 +1110,8 @@ grouping, until `refresh` is called.
 | Page of `days`, full (255 entries and a checksum) | 4,084 bytes |
 | Pages of a grouping between two syncs | 4,096 (about 16 MiB) |
 | Tries of the engine's reader when the writer changes files | 100 |
-| What a reader sets aside to read one bucket | an eighth of `ram_bytes`, or three times the busiest day's counts and miners plus 1 MiB (`PASS_MIN`), if that is more |
+| What a reader sets aside to read one bucket | an eighth of `ram_bytes`, or three times the largest day (counts and miners) or frame of links plus 5,000,000 bytes (`BIG_ROW_BYTES`) and 1 MiB (`PASS_MIN`), if that is more |
+| Links of one frame of a day's links, as written (`EDGE_FRAME_LINKS`) | 65,536, older frames may have more |
 
 ## 9. Still changing: the joining layer (`crates/engine`)
 
