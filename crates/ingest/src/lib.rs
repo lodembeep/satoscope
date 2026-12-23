@@ -9,9 +9,6 @@ pub mod budget;
 /// Groups addresses spent together: a batch job after a sync.
 pub mod clusters;
 
-/// Spots likely `CoinJoin`s, which the clusters leave out.
-pub mod coinjoin;
-
 /// P2P impl of `BlockSource`: pipelined `getdata` block fetch.
 pub mod fetch;
 

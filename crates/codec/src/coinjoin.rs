@@ -12,9 +12,6 @@
 //! one address read as one of twice the value. No `CoinJoin` tool pays one
 //! address twice, and where it happens the transaction is missed, never
 //! skipped wrongly.
-//!
-//! A copy of `ingest::coinjoin` as `m3` has it, which `ingest` is to use
-//! instead once the branches meet. The tests are its tests.
 
 /// The least number of outputs of one value, and of input addresses, that
 /// makes a transaction a likely `CoinJoin`.

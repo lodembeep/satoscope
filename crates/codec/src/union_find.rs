@@ -1,8 +1,4 @@
 //! The union-find that joins the addresses spent together (#27).
-//!
-//! A copy of the one in `ingest::clusters` as `m3` has it, which `ingest`
-//! is to use instead once the branches meet. The first two tests are its
-//! tests.
 
 /// A union-find over ids `0..len`, whose roots are always the smallest id
 /// of their group, so the result never depends on the order of the joins.

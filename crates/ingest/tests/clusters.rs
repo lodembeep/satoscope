@@ -9,6 +9,7 @@ use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
 use bitcoin::{Block, BlockHash, ScriptBuf};
+use codec::coinjoin::is_likely_coinjoin;
 use codec::primitives::{AddrId, Height};
 use codec::records::blocks::BlockKey;
 use codec::records::clusters::{AddrClusterKey, ClusterDayKey, ClusterId, ClustersState};
@@ -23,7 +24,6 @@ use index::rollups::RollupsDb;
 use index::undo::UNDO_BLOCKS;
 use ingest::block_source::BlockSource;
 use ingest::clusters::{BYTES_PER_ADDRESS, ClusterError, FILTER_VERSION, Regrouped, regroup};
-use ingest::coinjoin::is_likely_coinjoin;
 use ingest::memory::Memory;
 use ingest::rollback::{self, RollbackError};
 use ingest::sync::Syncer;

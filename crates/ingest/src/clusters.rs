@@ -9,19 +9,21 @@
 //!
 //! The transaction at `tx_index` 0 is a coinbase and joins nothing: the
 //! input a repeated coinbase lists is the coin it made unspendable. A
-//! likely `CoinJoin` ([`crate::coinjoin`]) joins nothing either, since its
+//! likely `CoinJoin` ([`codec::coinjoin`]) joins nothing either, since its
 //! inputs belong to strangers. The state records the filter's version, so
 //! a grouping made with another filter is made again.
 
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
+use codec::coinjoin::{MIN_EQUAL_OUTPUTS, is_likely_coinjoin};
 use codec::primitives::{AddrId, Height};
 use codec::records::blocks::BlockKey;
 use codec::records::clusters::{
     AddrClusterKey, ClusterDayKey, ClusterId, ClusterMemberKey, ClustersState,
 };
 use codec::records::rollups::{Day, DayRollupValue, count_tx};
+use codec::union_find::UnionFind;
 use heed::Env;
 use index::IndexError;
 use index::blocks::BlocksDb;
@@ -29,12 +31,7 @@ use index::clusters::{ClustersDb, through_for};
 use index::links::LinksDb;
 use index::rollups::RollupsDb;
 
-use crate::coinjoin::{MIN_EQUAL_OUTPUTS, is_likely_coinjoin};
-
-/// The version of the filter that keeps a transaction from grouping its
-/// inputs. 0 was none, 1 is [`is_likely_coinjoin`] with five equal
-/// outputs. Raise it with any change to the rule or its constant.
-pub const FILTER_VERSION: u32 = 1;
+pub use codec::coinjoin::FILTER_VERSION;
 
 /// Memory a grouping takes per address, at most: the union-find's parent
 /// (4 bytes), the member pairs to sort (8 bytes, for an address in a
@@ -110,53 +107,6 @@ pub enum Regrouped {
     /// A new grouping is current. It left out this many likely
     /// `CoinJoin`s.
     New(ClustersState, u64),
-}
-
-/// A union-find over ids `0..len`, whose roots are always the smallest id
-/// of their group, so the result never depends on the order of the joins.
-#[derive(Debug, Clone)]
-pub struct UnionFind {
-    parent: Vec<u32>,
-}
-
-impl UnionFind {
-    /// Every id in a group of its own.
-    #[must_use]
-    pub fn new(len: u32) -> Self {
-        Self {
-            parent: (0..len).collect(),
-        }
-    }
-
-    /// The root of `id`'s group. Shortens the path on the way.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `id` is out of range.
-    pub fn find(&mut self, id: u32) -> u32 {
-        let mut root = id;
-        while self.parent[root as usize] != root {
-            root = self.parent[root as usize];
-        }
-        let mut id = id;
-        while self.parent[id as usize] != root {
-            let next = self.parent[id as usize];
-            self.parent[id as usize] = root;
-            id = next;
-        }
-        root
-    }
-
-    /// Joins the groups of `a` and `b`, under the smaller root.
-    ///
-    /// # Panics
-    ///
-    /// Panics if either id is out of range.
-    pub fn union(&mut self, a: u32, b: u32) {
-        let (a, b) = (self.find(a), self.find(b));
-        let (low, high) = (a.min(b), a.max(b));
-        self.parent[high as usize] = low;
-    }
 }
 
 /// What a grouping starts from, all read before anything is written.
@@ -398,7 +348,7 @@ impl Grouped {
     /// Points every parent at its root, and marks each root with another
     /// member.
     fn new(groups: &mut UnionFind) -> Self {
-        let len = u32::try_from(groups.parent.len()).unwrap_or(u32::MAX);
+        let len = groups.len();
         let mut bits = vec![0_u64; (len as usize).div_ceil(64)];
         for id in 0..len {
             let root = groups.find(id);
@@ -437,7 +387,7 @@ fn write(
     grouped: &Grouped,
     generation: u8,
 ) -> Result<(), ClusterError> {
-    let addresses = u32::try_from(groups.parent.len()).unwrap_or(u32::MAX);
+    let addresses = groups.len();
     let mut count = 0;
     for id in 0..addresses {
         count += usize::from(grouped.root(groups, id).is_some());
@@ -567,47 +517,4 @@ fn put_days(
     }
     wtxn.commit().map_err(IndexError::Lmdb)?;
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_group_is_rooted_at_its_smallest_id_in_any_order() {
-        let mut groups = UnionFind::new(10);
-        groups.union(7, 7);
-        assert_eq!(groups.find(7), 7, "joined with itself");
-        groups.union(9, 4);
-        groups.union(4, 6);
-        groups.union(6, 2);
-        assert_eq!([2, 4, 6, 9].map(|id| groups.find(id)), [2; 4]);
-        assert_eq!(groups.find(3), 3);
-
-        // The same joins in reverse give the same roots.
-        let mut reverse = UnionFind::new(10);
-        for (a, b) in [(6, 2), (4, 6), (9, 4)] {
-            reverse.union(b, a);
-        }
-        assert_eq!(
-            (0..10).map(|id| reverse.find(id)).collect::<Vec<_>>(),
-            (0..10).map(|id| groups.find(id)).collect::<Vec<_>>()
-        );
-    }
-
-    #[test]
-    fn a_long_chain_is_found_without_recursion() {
-        let len = 1_000_000;
-        let mut groups = UnionFind::new(len);
-        for id in 1..len {
-            // Each new id under the last root keeps the chain one long.
-            groups.parent[id as usize] = id - 1;
-        }
-        assert_eq!(groups.find(len - 1), 0);
-        assert_eq!(
-            groups.parent[(len - 1) as usize],
-            0,
-            "the path is shortened"
-        );
-    }
 }
