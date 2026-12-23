@@ -258,12 +258,38 @@ document in the same change.
     `follow` starts, instead of from the genesis
     (`crates/ingest/src/follow.rs`).
 
-  From the peer count rule, approved on 2026-12-22:
-  - at most 50 peers, each expected to send at least 0.5 MB/s (first set at
-    1 MB/s, lowered by the person the same day), with the peer count
-    steered by their speed (`crates/ingest/src/multi_fetch.rs`). A slow peer
-    is replaced only while the reader has to wait for blocks (approved by
-    the person on 2026-12-22).
+  From the peer count rule, approved on 2026-12-22 and changed on
+  2026-12-23:
+  - each peer is expected to send at least 0.5 MB/s (first set at 1 MB/s,
+    lowered by the person on 2026-12-22), with the peer count steered by
+    their speed (`crates/ingest/src/multi_fetch.rs`). A slow peer is
+    replaced only while the reader has to wait for blocks (approved by the
+    person on 2026-12-22),
+  - at least 100 peers download at once, where the limit was at most 50. The
+    person said on 2026-12-23: "a new test with proper progress and 100
+    peers minimum" (`crates/ingest/src/multi_fetch.rs`).
+
+  From the 100 peers, built on `engine` and reviewed, but the person has not
+  confirmed these mechanics yet, so they are not approved. Do not treat
+  them as settled until they are:
+  - the number of peers as an argument of `index_chain` (the ninth) and of
+    `engine_sync` (the eighth), 100 by default, and a download that adds at
+    most as many peers again as that number (`crates/ingest/src/follow.rs`,
+    `multi_fetch.rs`, `crates/ingest/examples/index_chain.rs` and
+    `engine_sync.rs`),
+  - the blocks handed out ahead following the number of peers (250 or two
+    chunks a peer, whichever is more), a block on its way counted at the
+    size of the recent ones and at its own size once the peer says it,
+    before it is read, and a connection dropped when a block does not fit
+    the memory (`FetchError::NoRoom`), and a helper for a slow next chunk
+    while there is still new work (`crates/ingest/src/multi_fetch.rs` and
+    `fetch.rs`),
+  - the `FewerPeers` event and the `Memory:` line that says the limit holds
+    fewer downloads of large blocks than the peers asked for
+    (`crates/ingest/src/follow.rs`, `crates/ingest/examples/progress/mod.rs`),
+  - `engine_sync` taking the arguments of `index_chain` in its order and
+    showing the same progress display from one shared module
+    (`crates/ingest/examples/engine_sync.rs` and `progress/mod.rs`).
 
   From #15, approved on 2026-12-22:
   - the `Reorg: rolled back N block(s), now at height H` line that

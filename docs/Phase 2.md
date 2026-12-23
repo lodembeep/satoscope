@@ -77,9 +77,10 @@ target:
 
   Those five are `needed`. What is left is shared like this:
   - **Queues.** Half of it goes to the queues of the sync, up to today's
-    lengths (`CEILING`, reached from 23 GB up with the default save size;
-    a larger one needs more). Each queue has a share of bytes besides its
-    length (section 5).
+    lengths (`CEILING`, reached from 23 GB up with the default save size,
+    measured before `489b486` raised it for 100 blocks being received, so
+    the figure was not worked out again; a larger save needs more). Each
+    queue has a share of bytes besides its length (section 5).
   - **Address cache.** What it got before the split, a third of what a fixed
     `BUFFERS_GB` of 6 GB left, wherever the rest still fits `needed` and the
     queues, so the usual runs do not change: at 42 GB it takes about 9.9 GB.
@@ -620,25 +621,33 @@ With several, `follow` downloads blocks from many at once. The code is in
   Do not confuse the two numbers. The 7 DNS seeds are host names that are
   asked once for addresses, and each answers with a few dozen of them, so
   the run knows many more peers than it connects to. The download starts
-  with 16 connected at the same time and keeps between 4 and 50, see
-  "Peer speed". The seeds themselves are only asked for addresses, not
-  connected to.
+  with 100 connected at the same time, or the number entered, and never goes
+  below it, see "Peer speed". The seeds themselves are only asked for
+  addresses, not connected to.
 - **Chunks.** `multi_fetch::MultiPeerSource` cuts the blocks to fetch into
   chunks of consecutive ones. A chunk aims at about 1 MB, going by a moving
   average of the size of recent blocks: up to 16 small blocks (16 is Bitcoin
   Core's limit per peer), or a single big one, so that a big block does not
   wait behind 15 others on one slow peer. Before any block was seen, a
-  chunk has 16. Each worker has one peer and one chunk at a time. Only 250
-  blocks (under 1 GB of the largest ones, 4 MB each) are handed out ahead of
-  the next block the indexer needs, and `follow` also gives the download a
-  share of bytes from the split: a block on its way counts as the largest a
-  peer may send, decoded (a peer can send 4 MB for any header, the merkle
-  root being unchecked), and an arrived one at its decoded size (`DECODED`
-  times its size). A chunk is cut to the
-  room left, and none is handed out once it is full, besides one block when
-  nothing is held. An abandoned chunk and a helper's copy of the one the
-  reader waits for are always handed out. So memory stays bounded. The source
-  returns the blocks in order, so the indexer does not change.
+  chunk has 16. Each worker has one peer and one chunk at a time. Blocks are
+  handed out ahead of the next block the indexer needs up to a window of 250,
+  or two chunks of 16 for each peer if that is more (`BLOCKS_AHEAD`), so that
+  every peer has work, and `follow` also gives the download a share of bytes
+  from the split. A worker at work counts as its chunk at the size expected
+  from the recent blocks (a moving average), decoded (`DECODED` times its
+  size), so with more peers, or a smaller share, the chunks get shorter. A
+  peer says how large a block is before it sends it, and that block then
+  counts at its own size: if it does not fit the share, the chunk is dropped
+  before the block is read (`FetchError::NoRoom`, which ends that
+  connection) and fetched again when there is room. The chunk the indexer
+  needs next is never dropped or refused, or the download could stop, and
+  the share is also checked for an abandoned chunk. So memory stays bounded,
+  though a peer can send 4 MB for any header, the merkle root being
+  unchecked. The source returns the blocks in order, so the indexer does not
+  change. The 100 peers, the window, the counting by recent sizes and the drop
+  on `NoRoom` are built on `engine` and reviewed. Only the 100 peers at least
+  are the person's words (2026-12-23). The rest waits for their yes (see
+  `CLAUDE.md`).
 - **A peer is replaced when:**
   - it fails in any way: it does not connect, the handshake or a read
     fails, or it sends something wrong. Connecting gives up after 5 seconds
@@ -667,11 +676,16 @@ With several, `follow` downloads blocks from many at once. The code is in
     connects to it again, since the rest of the chunk is still on its way
     on the old connection, then takes another chunk.
 - **Peer speed.** Each peer should send at least 0.5 MB/s (`MIN_SPEED`). The
-  person asked for at most 50 peers, each at 0.5 MB/s or more (2026-12-22,
-  first set at 1 MB/s and lowered the same day). How the number of peers is
-  steered is the code's design, in `multi_fetch.rs`:
-  - The download starts with 16 peers and keeps between 4 (`MIN_WORKERS`)
-    and 50 (`WORKERS`). It never uses more than the known peers.
+  person asked for each peer at 0.5 MB/s or more (2026-12-22, first set at
+  1 MB/s and lowered the same day), and on 2026-12-22 for at most 50 peers,
+  which became at least 100 on 2026-12-23. How the number of peers is steered
+  is the code's design, in `multi_fetch.rs`:
+  - The download starts with the number of peers asked for, 100 by default
+    (`DEFAULT_PEERS`, an optional argument of `index_chain` and
+    `engine_sync`), never goes below it, and adds at most as many again, so
+    at most 200 with the default. It never uses more than the known peers or
+    chunks to fetch. The person asked for at least 100 on 2026-12-23. The
+    cap of twice that number, and the argument, wait for their yes.
   - A peer's speed is judged once it has sent 8 MB in chunks of at least
     0.5 MB (`MEASURED_CHUNK`, smaller ones take mostly the round trip), and
     again after each further 8 MB.
@@ -685,25 +699,25 @@ With several, `follow` downloads blocks from many at once. The code is in
     says nothing about them, and good peers would be replaced. The person
     approved this rule on 2026-12-22. The line says
     `<x> MB/s, under 0.5 MB/s`. This does not change the number of peers.
-    The cap of 50, the climb and the helper on the oldest chunk are not
+    The cap, the climb and the helper on the oldest chunk are not
     affected.
   - **The number of peers** is steered by the bytes received from all peers
     together over the last 10 seconds (`RATE_WINDOW`). Each judgment of any
     peer is also a chance to change the number, once the last change has
     had time to show in that rate: 20 seconds (`SETTLE_TIME`) after peers
     were added, 1 minute (`HOLD_TIME`) after they were taken back.
-    - With room, a quarter more peers are added (at least one, up to 50),
-      and the rate and the number of connected peers are noted.
+    - With room, a quarter more peers are added (at least one, up to the
+      cap), and the rate and the number of connected peers are noted.
     - After 20 seconds, the added peers are tested once. The rate should
       have grown by half of what the connected new peers should bring
       (the noted rate per connected peer times their number), and by at
       least 10% (`MIN_GROWTH`), which is more than the rate varies by
       itself. If so, there is room again, and a quarter more are added. This
-      goes on up to 50.
+      goes on up to the cap.
     - If not, the connection is full. The count goes back to what it was
       before the addition: the next peers that leave are not replaced. It
       then stays there for a minute before more are tried. It never goes
-      under 4.
+      under the number asked for.
     - If most of the added peers have not connected (about half of them
       should have), the test waits, up to 40 seconds (twice `SETTLE_TIME`).
       After that it counts as room, since dead addresses say nothing about
@@ -715,7 +729,7 @@ With several, `follow` downloads blocks from many at once. The code is in
       added none. This holds only while the reader has not had to wait for
       a block since the last change. If it did wait, the peers were slow
       too: a full queue then counts as room, and the number may grow, up
-      to 50. Nothing left to fetch at all counts as room as well.
+      to the cap. Nothing left to fetch at all counts as room as well.
     - With no change yet, or after the hold, there is room.
 - **No peer works:** if no new chunk arrives for 2 minutes, the download
   fails. `follow` treats that as a lost connection, waits a second and
@@ -869,9 +883,11 @@ transactions.
 **Arguments of `index_chain`,** in order, each optional: peer address
 (`seeds`) or one address for debugging, window (`16`), main db directory
 (`./satoscope-db`), UTXO db directory (`./satoscope-utxo-db`), network
-(`bitcoin`), last height (none), memory in GB (none) and transactions per save
-(`200000`, or fewer when the memory is small). A later argument needs the ones
-before it. The last height maps to `Config::last_height` (section 6). The
+(`bitcoin`), last height (none), memory in GB (none), transactions per save
+(`200000`, or fewer when the memory is small) and peers (`100`, the fewest to
+download from at once, see section 6, "Peer speed"; the argument waits for
+the person's yes, see `CLAUDE.md`). A later argument needs the ones before
+it. The last height maps to `Config::last_height` (section 6). The
 memory maps to `Config::memory` and sizes the address cache (section 3). It
 prints one line at the start: `Memory: <n> GB in all, as a target, not a hard
 limit. address cache <x> GB, blocks in flight up to <y> GB, a save up to <z>
@@ -914,8 +930,9 @@ stage.
 - **Blocks**, from the first block to fetch up to the target. The speed is
   that of the whole run so far, with the megabytes per second of the data
   received, and the peers: `<connected>/<wanted> peers`. Wanted is the
-  number of workers, between 4 and 50 as the connection allows (see "Peer
-  speed"), and fewer if there are fewer known peers or fewer chunks left.
+  number of workers, between the number of peers asked for and twice that as
+  the connection allows (see "Peer speed"), and fewer if there are fewer
+  known peers or fewer chunks left.
   Connected is how many of them have a connection now, so it drops while peers are being replaced. A single address shows
   `1/1 peers`.
 - `Peer <address> replaced: <reason>`, one line for each peer that was
@@ -1149,8 +1166,10 @@ tests in `crates/ingest/src/multi_fetch.rs` run the real judging code
 against a model of a connection shared by the peers (chunks of 1 MB, noise
 in the speeds, late connections, half to 70% of the addresses dead, an
 indexer that pauses or is slow, a full connection, and one that frees up),
-each with five random seeds, and with periodic saves of the indexer. They check that with room the count climbs to
-50 and stays, that a full connection keeps fewer peers without collapsing
+each with five random seeds, and with periodic saves of the indexer. The model
+has a cap of 100 peers, a start of 16 and a floor of 4, except where a test
+asks for a number of peers. They check that with room the count climbs to
+the cap and stays, that a full connection keeps fewer peers without collapsing
 to the minimum, that a connection that frees up gets more peers, that
 fast peers on a full connection keep at least the minimum, and that peers
 are not replaced while a slow indexer saves. One of them
@@ -1159,3 +1178,13 @@ reader rule above: a fast indexer that saves for 20 to 60 seconds every 40
 to 90 fills the queue during every save, and in all 48 runs (four patterns of
 saves, twelve seeds each) the count still reaches 40 peers or more. Other tests
 check that a chunk holds about a megabyte and the slow chunk rule.
+The test `a_hundred_peers_all_have_work_and_are_faster_than_25_within_the_budget`
+in `crates/ingest/tests/multi_fetch.rs`
+serves 1,200 blocks from fake peers that each send 70 to 200 kB/s and share
+no connection, once to 25 and once to 100 peers, with a share of bytes of
+100 MB. It checks that every peer was asked for blocks, that the download
+never held more than the share, and that 100 peers take less than two
+thirds of the time of 25. The fake peers do not share a link, and the test
+compares times, so a busy machine can fail it. A reviewer reported 11.1 s
+for 25 peers and 5.7 s for 100 on the fake peers, which the Scribe did not
+run.

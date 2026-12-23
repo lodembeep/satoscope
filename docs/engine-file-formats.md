@@ -1283,16 +1283,34 @@ it. It moves with the rest of this section.
   made while no block comes, and that what a run did not save is indexed
   again. The comparison passed on test blocks, as the coordinator reported; it
   was not run against real peers, and the Scribe did not run it.
-- **`engine_sync`** (`crates/ingest/examples/engine_sync.rs`).
-  `cargo run --release -p ingest --example engine_sync -- <folder>
-  <last-height> <memory-gb>` syncs mainnet from the peers of the DNS seeds
-  into the engine's folder, so that its speed can be compared with
-  `index_chain` without touching that build or its databases. The example's
-  own text says to raise the open files limit first (`ulimit -n 4096`). Ctrl+C
-  saves what is done and exits. It prints what the engine's appends are paused
+- **`engine_sync`** (`crates/ingest/examples/engine_sync.rs`). `cargo run
+  --release -p ingest --example engine_sync -- <addr> <window> <folder>
+  <network> <last-height|tip> <memory-gb> [batch-txs] [peers]` takes the
+  arguments of `index_chain` in its order, with one folder for its two folders
+  (`489b486`, reviewed). The old order, `<folder> <last-height> <memory-gb>`,
+  no longer works, and the memory is required. With `seeds` as the address it
+  syncs from the peers of the DNS seeds, on `bitcoin` only, into the engine's
+  folder, so that its speed can be compared with `index_chain` without
+  touching that build or its databases. Any other address is a single peer,
+  and the window is how many blocks to ask it for at once. With `tip` as the
+  last height it follows the chain. The batch is the save size, as for
+  `index_chain` (`7ef8188`, reviewed): by default 200,000 transactions or
+  fewer if the limit is too small for them, and a batch the limit cannot hold
+  is refused. The peers are how many to download from at once, at least: 100
+  if the argument is left out (the download is described in `docs/Phase 2.md`,
+  section 6). It shows the same progress display as `index_chain`, from one
+  module they share (`crates/ingest/examples/progress`, `73a5ec2`, reviewed):
+  the bars, the `Peer <address> replaced` lines, the memory line that says how
+  the engine shares the limit, and a save line that names the engine's own
+  parts and shows how many spent coins were found in memory and how many were
+  read from its files. It leaves out the coin commit time, which the engine
+  has no counterpart of. It also prints what the engine's appends are paused
   for, which comes from `Writing::pausing` and `WritingNow::paused`, with the
-  reasons of section 5.1 (`PauseReason`). No speed of it has been measured:
-  the person runs every sync, and nobody else syncs from real peers.
+  reasons of section 5.1 (`PauseReason`). The engine refuses to open if the
+  process may open fewer than 2048 files, and its error says which `ulimit -n`
+  to use. That is advice for a limit that is too low, not a step every run
+  needs. Ctrl+C saves what is done and exits. No speed of it has been
+  measured: the person runs every sync, and nobody else syncs from real peers.
 
 ## 10. Where the code and its comments disagree
 
