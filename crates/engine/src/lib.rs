@@ -14,6 +14,7 @@
 //! fits, what is appended is saved and no more is taken.
 
 mod background;
+mod lookahead;
 mod reader;
 mod tables;
 mod unspent;
@@ -21,6 +22,7 @@ mod unspent;
 pub mod clusters;
 pub mod days;
 pub mod ram;
+pub use lookahead::Lookahead;
 pub use reader::Reader;
 
 use days::Days;
@@ -928,6 +930,17 @@ impl Engine {
         self.tables.history(addr_id)
     }
 
+    /// The saved tables as they are now, for other threads to read ahead of
+    /// the writer. Cheap: nothing is read or copied.
+    #[must_use]
+    pub fn lookahead(&self) -> Lookahead {
+        let (coins, balances) = self.unspent.store.snapshots();
+        let history = self.tables.history_view();
+        let addresses = self.tables.addresses_view();
+
+        Lookahead::new(history, addresses, coins, balances)
+    }
+
     /// How the RAM limit is shared, as of the last save that began. The
     /// sync takes the budgets of its queues from here.
     #[must_use]
@@ -1220,6 +1233,64 @@ mod tests {
         let logs = logs::Snapshot::open(dir.path()).unwrap();
         assert!(logs.day(days::Day(2)).unwrap().is_some());
         assert!(tags(&logs, 71) && !tags(&logs, 72));
+    }
+
+    #[test]
+    fn reading_ahead_beside_the_writer_is_never_wrong_and_never_holds_it() {
+        let hash = |number: u32| {
+            let mut hash = [0; 32];
+            hash[..4].copy_from_slice(&number.to_be_bytes());
+            hash
+        };
+        let key = move |number| UtxoKey {
+            txid: hash(number),
+            vout: 0,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let mut engine = Engine::open(dir.path(), 1 << 30).unwrap();
+        for _ in 0..150 {
+            pay(&mut engine).unwrap();
+        }
+        engine.save().unwrap();
+
+        // Block 10 is in the files, and block 149 is not.
+        let first = engine.lookahead();
+        assert_eq!(first.addr_id(&hash(10)), Some(AddrId(10)));
+        assert_eq!(first.coin(&key(10)).unwrap().addr_id, AddrId(10));
+        assert_eq!(first.addr_id(&hash(149)), None);
+        assert_eq!(first.coin(&key(149)), None);
+
+        let (send, receive) = std::sync::mpsc::channel::<Lookahead>();
+        let reading = std::thread::spawn(move || {
+            let mut found = 0;
+            for ahead in receive {
+                for number in (0..230).step_by(5) {
+                    if let Some(addr_id) = ahead.addr_id(&hash(number)) {
+                        assert_eq!(addr_id, AddrId(number));
+                        found += 1;
+                    }
+                    if let Some(coin) = ahead.coin(&key(number)) {
+                        assert_eq!(coin.addr_id, AddrId(number));
+                    }
+                    ahead.touch(AddrId(number));
+                }
+            }
+            found
+        });
+        // Enough saves for several merges to replace files under the reads.
+        for _ in 0..80 {
+            pay(&mut engine).unwrap();
+            engine.start_save().unwrap();
+            send.send(engine.lookahead()).unwrap();
+        }
+        drop(send);
+        assert!(reading.join().unwrap() > 0);
+        engine.wait().unwrap();
+
+        // Its files were replaced since: it reads them still, or nothing.
+        assert!(matches!(first.addr_id(&hash(10)), Some(AddrId(10)) | None));
+        assert_eq!(engine.merge_waits, 0);
+        assert_eq!(engine.balance(AddrId(10)).unwrap(), 50);
     }
 
     #[test]
