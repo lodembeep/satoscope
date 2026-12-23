@@ -7,8 +7,8 @@
 //!   commit point of the whole engine.
 //! - `blocks.log`: one fixed-size record per block, at its height.
 //! - `links.log`: one frame per block, with a row per transaction.
-//! - `days.log`: one frame per finished day, with its activity counts and
-//!   miners.
+//! - `days.log`: the frames of each finished day: its links between
+//!   addresses and big transactions, then its activity counts and miners.
 //! - `addrs/`: the script hash of each address, at its `addr_id`.
 //! - `coins/`: one frame per block, with the coins it created and spent.
 //!
@@ -39,7 +39,7 @@ mod tests;
 
 pub use frames::{BlockRecord, Coins, DayLinks, DayRecord, Section};
 pub use snapshot::Snapshot;
-pub use store::{Block, Commit, Committed, Logs};
+pub use store::{Block, Commit, Committed, DayWriter, Logs, WrittenDay};
 
 /// Errors of the logs.
 #[derive(Debug)]

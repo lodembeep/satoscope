@@ -41,7 +41,9 @@ fn save(logs: &mut Logs) {
 }
 
 /// The logs as after a crash: what was not saved is gone.
-fn reopen(dir: &Path, logs: Logs) -> (Logs, Days) {
+fn reopen(dir: &Path, logs: Logs, days: Days) -> (Logs, Days) {
+    // A day being written holds the folder until its thread is done.
+    drop(days);
     drop(logs);
     let mut logs = Logs::open(dir).unwrap();
     let days = Days::open(&mut logs).unwrap();
@@ -226,7 +228,7 @@ fn days_and_miners_stay_right_through_reorgs_saves_and_reopening() {
                         }
                         if height.is_multiple_of(61) && reopens < height {
                             reopens = height;
-                            (logs, days) = reopen(dir.path(), logs);
+                            (logs, days) = reopen(dir.path(), logs, days);
                             if seed == 1 {
                                 days.set_slice_bytes(96 * 4);
                             }
@@ -236,6 +238,7 @@ fn days_and_miners_stay_right_through_reorgs_saves_and_reopening() {
                             assert!(height >= saved.min(from));
                         }
                     }
+                    days.finish(&mut logs).unwrap();
                     check(&logs, &expected);
                 }
                 Step::Reorg(depth) => {
@@ -253,6 +256,8 @@ fn days_and_miners_stay_right_through_reorgs_saves_and_reopening() {
         }
 
         let expected = Expected::of(&chain);
+        days.finish(&mut logs).unwrap();
+        save(&mut logs);
         check(&logs, &expected);
         check_buckets(&logs, &expected);
         // What a reader in this process sees is what is saved.
@@ -344,12 +349,14 @@ fn a_day_written_and_not_saved_is_counted_again() {
     // The last block of day 10 has 100 blocks above it, not yet 101.
     assert_eq!(logs.rollup_mark(), None);
     mine(&mut logs, &mut days, 11, 0);
+    days.finish(&mut logs).unwrap();
     assert_eq!(logs.rollup_mark().unwrap().height, Height(29));
 
-    let (mut logs, mut days) = reopen(dir.path(), logs);
+    let (mut logs, mut days) = reopen(dir.path(), logs, days);
     assert_eq!(logs.rollup_mark(), None);
     assert!(!logs.is_miner(AddrId(0)));
     mine(&mut logs, &mut days, 11, 0);
+    days.finish(&mut logs).unwrap();
     assert_eq!(logs.rollup_mark().unwrap().height, Height(29));
     assert_eq!(outputs(&logs, 10), [(0, 30)]);
     assert!(logs.is_miner(AddrId(0)));
@@ -374,6 +381,7 @@ fn a_counted_block_that_reorgs_take_away_is_not_counted() {
     for _ in 0..101 {
         mine(&mut logs, &mut days, 11, 1);
     }
+    days.finish(&mut logs).unwrap();
 
     assert_eq!(outputs(&logs, 10), [(0, 50), (1, 150)]);
 }
@@ -410,8 +418,8 @@ fn a_big_transaction_is_listed_and_its_links_read_from_its_row() {
         })
         .unwrap();
     }
-    // The days of blocks that are there already are written on open.
-    Days::open(&mut logs).unwrap();
+    // The days of blocks that are there already are written from the open.
+    Days::open(&mut logs).unwrap().finish(&mut logs).unwrap();
     assert_eq!(
         logs.rollup_mark(),
         Some(RollupMark {

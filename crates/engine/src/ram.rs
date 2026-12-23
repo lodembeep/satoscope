@@ -74,9 +74,12 @@ const HEADER_BYTES: u64 = 3 * 32 + 4;
 /// written.
 pub const LINK_BYTES: u64 = 96;
 
-/// The least slice of a day's links: as many as the largest transaction
-/// that is counted can make.
-pub const DAY_SLICE_MIN: u64 = MAX_EDGE_PAIRS as u64 * LINK_BYTES;
+/// The smallest slice a day's links are written in, 20 MB. It holds more
+/// than the links of the largest transaction that is counted
+/// (`MAX_EDGE_PAIRS`). Each slice is one pass over the day's blocks, so a
+/// smaller one makes a busy day take seconds longer to write.
+pub const DAY_SLICE_MIN: u64 = 20_000_000;
+const _: () = assert!(DAY_SLICE_MIN >= MAX_EDGE_PAIRS as u64 * LINK_BYTES);
 
 /// The most of the limit a slice of a day's links takes: a fiftieth.
 const DAY_SLICE_PART: u64 = 50;

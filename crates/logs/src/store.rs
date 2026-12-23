@@ -6,10 +6,11 @@ use std::io;
 use std::ops::Deref;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use codec::primitives::{AddrId, Height};
 use codec::records::links::LinksValue;
+use codec::records::rollups::{Day, DayRollupValue};
 use codec::records::undo::UNDO_BLOCKS;
 use codec::records::utxo::{UtxoKey, UtxoValue};
 
@@ -37,6 +38,91 @@ impl Drop for Lock {
         // process being started has for a moment. If this fails, closing
         // still gives it up.
         let _ = self.0.unlock();
+    }
+}
+
+/// The day a [`DayWriter`] writes. The logs know one is under way for as
+/// long as something holds this.
+#[derive(Debug)]
+struct Pending {
+    day: Day,
+    last_height: Height,
+}
+
+/// A day being written, on any thread, from [`Logs::start_day`]. It writes
+/// past the end of the days log, where nothing reads: the day is there only
+/// once [`Logs::finish_day`] takes it. Dropped before that, it leaves bytes
+/// that the next day is written over.
+#[derive(Debug)]
+pub struct DayWriter {
+    file: Arc<File>,
+    pending: Arc<Pending>,
+    /// Where the day starts.
+    offset: u64,
+    /// Where its next frame goes.
+    end: u64,
+
+    /// Held so that no other writer opens the logs while this writes.
+    _lock: Arc<Lock>,
+}
+
+/// A day that is written whole, for [`Logs::finish_day`].
+#[derive(Debug)]
+pub struct WrittenDay {
+    writer: DayWriter,
+    miners: Vec<AddrId>,
+}
+
+impl DayWriter {
+    /// Writes a part of the day's links between addresses.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LogError::Full`] if the part does not fit in a frame, or an
+    /// error if the write fails. The day cannot be finished then.
+    pub fn links(&mut self, part: &DayLinks) -> Result<(), LogError> {
+        let Pending { day, last_height } = *self.pending;
+        let bytes = encode_day_links(day, last_height, part)
+            .ok_or(LogError::Full("links in one part of a day"))?;
+
+        self.write(&bytes)
+    }
+
+    /// Writes the day's rows and miners, after its links.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LogError::Day`] if rows or miners are not in `addr_id`
+    /// order, [`LogError::Full`] if they do not fit in a frame, or an error
+    /// if the write fails.
+    pub fn close(
+        mut self,
+        rows: Vec<(AddrId, DayRollupValue)>,
+        miners: Vec<AddrId>,
+    ) -> Result<WrittenDay, LogError> {
+        if !rows.is_sorted_by(|a, b| a.0 < b.0) || !miners.is_sorted_by(|a, b| a < b) {
+            return Err(LogError::Day("its addresses are out of order"));
+        }
+        let record = DayRecord {
+            day: self.pending.day,
+            last_height: self.pending.last_height,
+            rows,
+            miners,
+        };
+        let bytes = encode_day(&record).ok_or(LogError::Full("rows in one day"))?;
+        self.write(&bytes)?;
+
+        Ok(WrittenDay {
+            writer: self,
+            miners: record.miners,
+        })
+    }
+
+    fn write(&mut self, bytes: &[u8]) -> Result<(), LogError> {
+        self.file.write_all_at(bytes, self.end)?;
+        self.end += bytes.len() as u64;
+
+        Ok(())
     }
 }
 
@@ -86,6 +172,9 @@ pub struct Logs {
 
     /// Set from [`Logs::start_commit`] to [`Logs::finish_commit`].
     committing: bool,
+
+    /// The day a [`DayWriter`] writes, if one does.
+    day: Weak<Pending>,
 
     lock: Arc<Lock>,
 }
@@ -209,6 +298,9 @@ impl Logs {
         let mut head = load(dir, segment_bytes, list, true)?;
 
         cut_files(&mut head)?;
+        // Only here: a day is never rolled back, and while the logs are open
+        // one may be being written past the mark.
+        head.days.set_len(head.marks.days_len)?;
         delete_old(&mut head)?;
         match fs::remove_file(dir.join(NEW_LIST)) {
             Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error.into()),
@@ -220,6 +312,7 @@ impl Logs {
             committed: watched(dir, head.clone()),
             head,
             committing: false,
+            day: Weak::new(),
             lock,
         })
     }
@@ -310,45 +403,78 @@ impl Logs {
         record: &DayRecord,
         links: impl IntoIterator<Item = Result<DayLinks, LogError>>,
     ) -> Result<(), LogError> {
-        let head = &mut self.head;
+        let mut writer = self.start_day(record.day, record.last_height)?;
+        for part in links {
+            writer.links(&part?)?;
+        }
+        let written = writer.close(record.rows.clone(), record.miners.clone())?;
+
+        self.finish_day(written)
+    }
+
+    /// Starts a day that is written apart from appending, on any thread.
+    /// Blocks can be appended and saved all along.
+    ///
+    /// Until [`Logs::finish_day`] the day is not there, and a save leaves it
+    /// out. A reorg cannot cut into it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LogError::Day`] if the day or its last block is not after
+    /// the one before, if it is too close to the tip, or if another day is
+    /// being written.
+    pub fn start_day(&mut self, day: Day, last_height: Height) -> Result<DayWriter, LogError> {
+        let head = &self.head;
+        if self.day.strong_count() > 0 {
+            return Err(LogError::Day("another one is being written"));
+        }
         if head
             .day_index
             .last()
-            .is_some_and(|last| record.day <= last.day || record.last_height <= last.last_height)
+            .is_some_and(|last| day <= last.day || last_height <= last.last_height)
         {
             return Err(LogError::Day("it is not after the last one"));
         }
-        if u64::from(record.last_height.0) + u64::from(UNDO_BLOCKS) + 1
-            >= u64::from(head.marks.blocks)
-        {
+        if u64::from(last_height.0) + u64::from(UNDO_BLOCKS) + 1 >= u64::from(head.marks.blocks) {
             return Err(LogError::Day("a reorg could still reach its last block"));
         }
-        if !record.rows.is_sorted_by(|a, b| a.0 < b.0) || !record.miners.is_sorted_by(|a, b| a < b)
-        {
-            return Err(LogError::Day("its addresses are out of order"));
+
+        let pending = Arc::new(Pending { day, last_height });
+        self.day = Arc::downgrade(&pending);
+
+        Ok(DayWriter {
+            file: Arc::clone(&head.days),
+            pending,
+            offset: head.marks.days_len,
+            end: head.marks.days_len,
+            _lock: Arc::clone(&self.lock),
+        })
+    }
+
+    /// Adds the day that was written. It is committed by the next
+    /// [`Logs::start_commit`], which syncs its bytes before the list names
+    /// them.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LogError::Day`] if these logs did not start it.
+    pub fn finish_day(&mut self, written: WrittenDay) -> Result<(), LogError> {
+        let WrittenDay { writer, miners } = written;
+        if !std::ptr::eq(self.day.as_ptr(), Arc::as_ptr(&writer.pending)) {
+            return Err(LogError::Day("other logs started it"));
         }
 
-        let bytes = encode_day(record).ok_or(LogError::Full("rows in one day"))?;
-        // The day is there once `days_len` is past it: until then what is
-        // written here is cut off like any unfinished write.
-        let offset = head.marks.days_len;
-        let mut end = offset;
-        for part in links {
-            let part = encode_day_links(record.day, record.last_height, &part?)
-                .ok_or(LogError::Full("links in one part of a day"))?;
-            head.days.write_all_at(&part, end)?;
-            end += part.len() as u64;
-        }
-        head.days.write_all_at(&bytes, end)?;
-        head.marks.days_len = end + bytes.len() as u64;
+        let head = &mut self.head;
+        head.marks.days_len = writer.end;
         Arc::make_mut(&mut head.day_index).push(DayAt {
-            day: record.day,
-            last_height: record.last_height,
-            offset,
+            day: writer.pending.day,
+            last_height: writer.pending.last_height,
+            offset: writer.offset,
         });
-        if !record.miners.is_empty() {
-            Arc::make_mut(&mut head.miners).extend(&record.miners);
+        if !miners.is_empty() {
+            Arc::make_mut(&mut head.miners).extend(&miners);
         }
+        self.day = Weak::new();
 
         Ok(())
     }
@@ -483,12 +609,17 @@ impl Logs {
         if tip - last.0 > UNDO_BLOCKS {
             return Err(LogError::TooDeep { height: last.0 });
         }
-        if let Some(mark) = self.head.rollup_mark()
-            && last <= mark.height
+        // A day being written is as final as one that is.
+        let mark = match self.day.upgrade() {
+            Some(pending) => Some(pending.last_height),
+            None => self.head.rollup_mark().map(|mark| mark.height),
+        };
+        if let Some(mark) = mark
+            && last <= mark
         {
             return Err(LogError::BelowDays {
                 to: last.0,
-                mark: mark.height.0,
+                mark: mark.0,
             });
         }
 
@@ -620,12 +751,11 @@ fn write_list(dir: &Path, list: &List) -> Result<(), LogError> {
     Ok(())
 }
 
-/// Cuts every log at its mark.
+/// Cuts every log that a reorg shortens at its mark.
 fn cut_files(head: &mut Snapshot) -> Result<(), LogError> {
     let marks = head.marks;
     head.blocks.set_len(record_offset(marks.blocks))?;
     head.links.set_len(marks.links_len)?;
-    head.days.set_len(marks.days_len)?;
     head.addrs.truncate(u64::from(marks.addresses) * HASH_LEN)?;
     head.coins.truncate(marks.coins_len)
 }

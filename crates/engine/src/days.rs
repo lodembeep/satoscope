@@ -2,9 +2,17 @@
 //! (issue #59, step 5, and #25).
 //!
 //! [`Days::follow`] takes every appended block. It counts a block once no
-//! reorg can reach it, and writes a day with
-//! [`Logs::append_day_with_links`] as soon as a block of a later day is
-//! counted. The next save commits it.
+//! reorg can reach it, and writes a day as soon as a block of a later day is
+//! counted.
+//!
+//! A day is written on a thread of its own, from memory, so blocks go on
+//! being appended. It is in the logs, whole, only once [`Days::follow`] or
+//! [`Days::collect`] finds it done, and the save after that commits it. A
+//! save never waits for it: one that begins before leaves it out, and after
+//! a crash or a close it is counted again from the blocks. The blocks wait
+//! for the thread in two cases, both in [`Days::waits`]: the next day closes
+//! before it is done, or the days take more memory than
+//! [`Days::set_room_bytes`] gave them.
 //!
 //! The blocks still within reach of a reorg and those of the open day are
 //! held in memory, as the ids each transaction names, so nothing is read
@@ -21,6 +29,9 @@
 //! at the last day written.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::io;
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use codec::primitives::{AddrId, Height, TxIndex};
 use codec::records::edges::{DayEdges, MAX_EDGE_PAIRS, pairs};
@@ -28,7 +39,7 @@ use codec::records::links::{LinksEntry, LinksKey, LinksValue};
 pub use codec::records::rollups::{Day, DayRollupValue, Level};
 use codec::records::rollups::{bucket_is_complete, sum_by_id};
 use codec::records::undo::UNDO_BLOCKS;
-use logs::{DayLinks, DayRecord, LogError, Logs, Snapshot};
+use logs::{DayLinks, DayWriter, LogError, Logs, Snapshot, WrittenDay};
 
 use crate::ram::{DAY_SLICE_MIN, LINK_BYTES};
 
@@ -187,6 +198,41 @@ impl Open {
     }
 }
 
+/// Writes a counted day: its links a slice at a time, then its rows and
+/// miners.
+fn write(mut writer: DayWriter, open: Open, max_pairs: usize) -> Result<WrittenDay, LogError> {
+    for part in open.links(max_pairs) {
+        writer.links(&part?)?;
+    }
+    let Open { rows, miners, .. } = open;
+    let mut rows: Vec<_> = rows.into_iter().collect();
+    rows.sort_unstable_by_key(|row| row.0);
+    let mut miners: Vec<_> = miners.into_iter().collect();
+    miners.sort_unstable();
+
+    writer.close(rows, miners)
+}
+
+/// The thread that writes a day.
+struct Writing {
+    thread: JoinHandle<Result<WrittenDay, LogError>>,
+    /// Bytes the day takes until the thread is done.
+    bytes: u64,
+}
+
+/// The times the blocks waited for a day to be written.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DayWaits {
+    /// The next day closed before the one before it was written.
+    pub next_day: u64,
+
+    /// The days took more memory than they had room for.
+    pub ram: u64,
+
+    /// How long was waited, [`Days::finish`] included.
+    pub time: Duration,
+}
+
 /// Counts the days of one writer's logs.
 pub struct Days {
     /// The next block to count.
@@ -195,10 +241,43 @@ pub struct Days {
     newest: VecDeque<Sides>,
     /// The day of the block before `next`, until it is written.
     open: Option<Open>,
+    /// The day being written, if one is.
+    writing: Option<Writing>,
     /// The most bytes a day has taken.
     most: u64,
+    /// The most addresses a day has had. The map of the next one starts
+    /// with room for them, so that it does not grow while blocks wait.
+    most_addresses: usize,
     /// The most links in a slice of a day.
     slice_pairs: usize,
+    /// The most bytes the days may take while one is written.
+    room: u64,
+    waits: DayWaits,
+    /// Set when what is counted no longer fits the logs, after an error:
+    /// read them again before going on.
+    stale: bool,
+    /// The thread of the next day to be written starts once this is told.
+    #[cfg(test)]
+    gate: Option<std::sync::mpsc::Receiver<()>>,
+    /// Told when a wait for that thread begins, so that a test can hold it
+    /// until then.
+    #[cfg(test)]
+    on_wait: Option<std::sync::mpsc::Sender<()>>,
+    /// Makes the next day to be written fail.
+    #[cfg(test)]
+    fail: bool,
+}
+
+impl Drop for Days {
+    fn drop(&mut self) {
+        // No thread writes to the folder after it is let go. The day is not
+        // added, and is counted again from the blocks.
+        if let Some(writing) = self.writing.take() {
+            #[cfg(test)]
+            self.tell_waiting();
+            drop(writing.thread.join());
+        }
+    }
 }
 
 fn pairs_in(bytes: u64) -> usize {
@@ -208,8 +287,8 @@ fn pairs_in(bytes: u64) -> usize {
 }
 
 impl Days {
-    /// Reads the blocks of `logs` past the last day written, and writes the
-    /// days they close.
+    /// Reads the blocks of `logs` past the last day written, and starts
+    /// writing the days they close. It waits for all but the last of them.
     ///
     /// # Errors
     ///
@@ -220,10 +299,23 @@ impl Days {
             next: 0,
             newest: VecDeque::new(),
             open: None,
+            writing: None,
             most: 0,
+            most_addresses: 0,
             slice_pairs: pairs_in(DAY_SLICE_MIN),
+            room: u64::MAX,
+            waits: DayWaits::default(),
+            stale: false,
+            #[cfg(test)]
+            gate: None,
+            #[cfg(test)]
+            on_wait: None,
+            #[cfg(test)]
+            fail: false,
         };
         days.load(logs)?;
+        // No blocks have waited yet.
+        days.waits = DayWaits::default();
 
         Ok(days)
     }
@@ -234,21 +326,86 @@ impl Days {
         self.slice_pairs = pairs_in(bytes);
     }
 
+    /// The most memory the days may take, by [`Days::ram_bytes`], while one
+    /// is being written. Past it, [`Days::follow`] waits for that day.
+    /// Without a call, there is no limit.
+    pub fn set_room_bytes(&mut self, bytes: u64) {
+        self.room = bytes;
+    }
+
+    /// The times the blocks have waited since the folder was opened.
+    #[must_use]
+    pub fn waits(&self) -> DayWaits {
+        self.waits
+    }
+
+    #[cfg(test)]
+    fn tell_waiting(&mut self) {
+        if let Some(go) = self.on_wait.take() {
+            let _ = go.send(());
+        }
+    }
+
+    /// Adds the day being written to the logs if its thread is done, and
+    /// does not wait. Call it before a save begins.
+    ///
+    /// # Errors
+    ///
+    /// As [`Days::finish`].
+    pub fn collect(&mut self, logs: &mut Logs) -> Result<(), LogError> {
+        if self
+            .writing
+            .as_ref()
+            .is_some_and(|writing| writing.thread.is_finished())
+        {
+            self.finish(logs)?;
+        }
+
+        Ok(())
+    }
+
+    /// Waits for the day being written, if one is, and adds it to the logs.
+    /// Only for when every closed day has to be there: a save does not.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error that kept the day from being written. It is not in
+    /// the logs then, and the next call of [`Days::follow`] counts it again.
+    pub fn finish(&mut self, logs: &mut Logs) -> Result<(), LogError> {
+        let Some(writing) = self.writing.take() else {
+            return Ok(());
+        };
+        #[cfg(test)]
+        self.tell_waiting();
+        let start = Instant::now();
+        let written = writing.thread.join().unwrap_or_else(|_| {
+            Err(io::Error::other("the thread that writes a day stopped").into())
+        });
+        self.waits.time += start.elapsed();
+        let added = written.and_then(|day| logs.finish_day(day));
+        self.stale |= added.is_err();
+
+        added
+    }
+
     /// Takes the block just appended to `logs`, counts the blocks that have
-    /// got out of reach of a reorg, and writes the days they close. Call it
-    /// after every appended block.
+    /// got out of reach of a reorg, and starts writing the days they close.
+    /// Call it after every appended block.
     ///
     /// # Errors
     ///
     /// Returns an error if a day cannot be written, or, after reorgs that
-    /// took away a counted block, if the logs cannot be read. Open the
-    /// folder again then.
+    /// took away a counted block, if the logs cannot be read. The error of
+    /// a day's thread can come from a later call than the one that started
+    /// it. Nothing is counted wrong afterwards: the next call takes no
+    /// block from its arguments, but reads them all again from the logs.
     pub fn follow(
         &mut self,
         logs: &mut Logs,
         header_time: u32,
         links: &[LinksValue],
     ) -> Result<(), LogError> {
+        self.collect(logs)?;
         let Some(height) = logs.blocks().checked_sub(1) else {
             return Ok(());
         };
@@ -258,19 +415,31 @@ impl Days {
         let at = height
             .checked_sub(self.next)
             .map(|at| at as usize)
-            .filter(|&at| at <= self.newest.len());
+            .filter(|&at| at <= self.newest.len() && !self.stale);
         let Some(at) = at else {
             return self.load(logs);
         };
         // Blocks at this height and above went with a reorg.
         self.newest.truncate(at);
         self.newest.push_back(Sides::new(header_time, links));
+        self.settle(logs)?;
 
-        self.settle(logs)
+        if self.writing.is_some() && self.ram_bytes() > self.room {
+            self.waits.ram += 1;
+            self.finish(logs)?;
+        }
+
+        Ok(())
     }
 
     /// Starts again from the last day written.
     fn load(&mut self, logs: &mut Logs) -> Result<(), LogError> {
+        // The day being written first: what is read starts after it. One
+        // that failed is read again here.
+        if self.writing.is_some() {
+            self.finish(logs)?;
+        }
+        self.stale = true;
         self.next = logs.rollup_mark().map_or(0, |mark| mark.height.0 + 1);
         self.newest.clear();
         self.open = None;
@@ -285,6 +454,7 @@ impl Days {
                 .push_back(Sides::new(record.header_time, &links));
             self.settle(logs)?;
         }
+        self.stale = false;
 
         Ok(())
     }
@@ -296,7 +466,11 @@ impl Days {
             let Some(sides) = self.newest.pop_front() else {
                 break;
             };
-            self.count(logs, sides)?;
+            if let Err(error) = self.count(logs, sides) {
+                // The block is in neither `newest` nor a day.
+                self.stale = true;
+                return Err(error);
+            }
         }
 
         Ok(())
@@ -311,29 +485,16 @@ impl Days {
         };
         let day = Day::of_block(previous, sides.header_time);
 
-        if let Some(open) = self.open.as_ref().filter(|open| open.day < day) {
-            let mut rows: Vec<_> = open.rows.iter().map(|(&id, &row)| (id, row)).collect();
-            rows.sort_unstable_by_key(|row| row.0);
-            let mut miners: Vec<_> = open.miners.iter().copied().collect();
-            miners.sort_unstable();
-            logs.append_day_with_links(
-                &DayRecord {
-                    day: open.day,
-                    last_height: Height(self.next - 1),
-                    rows,
-                    miners,
-                },
-                open.links(self.slice_pairs),
-            )?;
-            self.most = self.most.max(open.ram_bytes());
-            self.open = None;
+        if self.open.as_ref().is_some_and(|open| open.day < day) {
+            self.start_writing(logs)?;
         }
 
         let first = self.next;
+        let addresses = self.most_addresses;
         self.open
             .get_or_insert_with(|| Open {
                 day,
-                rows: HashMap::new(),
+                rows: HashMap::with_capacity(addresses),
                 miners: HashSet::new(),
                 first,
                 blocks: Vec::new(),
@@ -345,15 +506,59 @@ impl Days {
         Ok(())
     }
 
-    /// The RAM counting takes, in bytes: the open day, or the largest one
-    /// so far if that was more, and the blocks a reorg can still reach. The
-    /// slices written are not in it.
+    /// Starts the thread that writes the open day, whose last block is the
+    /// one before `next`. Waits first for the day before, if that one is
+    /// still being written.
+    fn start_writing(&mut self, logs: &mut Logs) -> Result<(), LogError> {
+        if let Some(writing) = &self.writing {
+            self.waits.next_day += u64::from(!writing.thread.is_finished());
+            self.finish(logs)?;
+        }
+        let Some(day) = self.open.as_ref().map(|open| open.day) else {
+            return Ok(());
+        };
+        let writer = logs.start_day(day, Height(self.next - 1))?;
+        let Some(open) = self.open.take() else {
+            return Ok(());
+        };
+        let bytes = open.ram_bytes();
+        self.most = self.most.max(bytes);
+        self.most_addresses = self.most_addresses.max(open.rows.len());
+
+        let max_pairs = self.slice_pairs;
+        #[cfg(test)]
+        let (gate, fail) = (self.gate.take(), std::mem::take(&mut self.fail));
+        let thread = thread::Builder::new()
+            .name("day".to_owned())
+            .spawn(move || {
+                #[cfg(test)]
+                {
+                    if let Some(gate) = gate {
+                        // A test that never tells it fails, and does not hang.
+                        let _ = gate.recv_timeout(Duration::from_secs(60));
+                    }
+                    if fail {
+                        return Err(io::Error::other("made to fail").into());
+                    }
+                }
+                write(writer, open, max_pairs)
+            })?;
+        self.writing = Some(Writing { thread, bytes });
+
+        Ok(())
+    }
+
+    /// The RAM counting takes, in bytes: the day being written, the open
+    /// day, or the largest one so far if that was more, and the blocks a
+    /// reorg can still reach. The slice being written is not in it.
     #[must_use]
     pub fn ram_bytes(&self) -> u64 {
         let newest: u64 = self.newest.iter().map(Sides::bytes).sum();
         let open = self.open.as_ref().map_or(0, Open::ram_bytes);
 
-        self.most.max(open) + newest
+        let writing = self.writing.as_ref().map_or(0, |writing| writing.bytes);
+
+        writing + self.most.max(open) + newest
     }
 }
 
@@ -490,4 +695,240 @@ pub fn edges(logs: &Snapshot, level: Level, day: Day) -> Result<EdgeBucket, Buck
         rows: counts.into_iter().collect(),
         complete: is_complete(logs, level, day)?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+    use std::sync::mpsc::{Sender, channel};
+
+    use super::*;
+
+    /// Holds the thread of the next day written until it is told to go.
+    fn hold(days: &mut Days) -> Sender<()> {
+        let (go, gate) = channel();
+        days.gate = Some(gate);
+
+        go
+    }
+
+    /// Waits for the thread of the day being written to be done.
+    fn done(days: &Days) {
+        while !days.writing.as_ref().unwrap().thread.is_finished() {
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// How many coinbases day `day` counts: one for each of its blocks.
+    fn counted(logs: &Snapshot, day: u32) -> u32 {
+        logs.day(Day(day)).unwrap().unwrap().rows[0].1.as_output
+    }
+
+    fn open(dir: &Path) -> (Logs, Days) {
+        let mut logs = match Logs::create(dir) {
+            Err(LogError::AlreadyExists(_)) => Logs::open(dir).unwrap(),
+            created => created.unwrap(),
+        };
+        let days = Days::open(&mut logs).unwrap();
+
+        (logs, days)
+    }
+
+    /// Appends a block of `day` and lets the days follow.
+    fn mine(logs: &mut Logs, days: &mut Days, day: u32) -> Result<(), LogError> {
+        let height = logs.blocks();
+        let mut hash = [0; 32];
+        hash[..4].copy_from_slice(&height.to_be_bytes());
+        let links = [LinksValue {
+            inputs: Vec::new(),
+            outputs: vec![LinksEntry {
+                addr_id: AddrId(day),
+                amount: 1,
+            }],
+        }];
+        logs.append(logs::Block {
+            hash,
+            header_time: day * 86_400,
+            bits: 0,
+            links: &links,
+            new_addresses: &[],
+            created: &[],
+            spent: &[],
+        })?;
+        days.follow(logs, day * 86_400, &links)
+    }
+
+    /// Appends a block of day 10 and 101 of day 11: day 10 is closed, and
+    /// being written.
+    fn close_a_day(logs: &mut Logs, days: &mut Days) {
+        mine(logs, days, 10).unwrap();
+        for _ in 0..101 {
+            mine(logs, days, 11).unwrap();
+        }
+    }
+
+    fn save(logs: &mut Logs) {
+        let done = logs.start_commit().unwrap().run(&[]).unwrap();
+        logs.finish_commit(done).unwrap();
+    }
+
+    fn written(logs: &Snapshot, day: u32) -> bool {
+        logs.day(Day(day)).unwrap().is_some()
+    }
+
+    #[test]
+    fn blocks_and_saves_go_on_while_a_day_is_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut logs, mut days) = open(dir.path());
+        let go = hold(&mut days);
+        close_a_day(&mut logs, &mut days);
+        for _ in 0..5 {
+            mine(&mut logs, &mut days, 11).unwrap();
+        }
+        days.collect(&mut logs).unwrap();
+        save(&mut logs);
+        // Not half of it, in the logs or in what was saved.
+        assert!(!written(&logs, 10) && !written(&logs.snapshot(), 10));
+        assert!(!logs.is_miner(AddrId(10)));
+        assert!(logs.day_links(Day(10)).next().is_none());
+
+        // Once it is done, the next look puts it in.
+        go.send(()).unwrap();
+        done(&days);
+        days.collect(&mut logs).unwrap();
+        assert!(written(&logs, 10) && logs.is_miner(AddrId(10)));
+        assert!(!written(&logs.snapshot(), 10));
+        save(&mut logs);
+        assert!(written(&logs.snapshot(), 10));
+        assert_eq!((days.waits().next_day, days.waits().ram), (0, 0));
+    }
+
+    #[test]
+    fn a_reorg_while_a_day_is_written_cannot_cut_into_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut logs, mut days) = open(dir.path());
+        let go = hold(&mut days);
+        mine(&mut logs, &mut days, 10).unwrap();
+        mine(&mut logs, &mut days, 10).unwrap();
+        for _ in 0..101 {
+            mine(&mut logs, &mut days, 11).unwrap();
+        }
+        // Block 1 is the last of the day being written. A first reorg
+        // brings the tip near it, and a second would take it.
+        logs.cut_to(Height(2), &[]).unwrap();
+        assert!(matches!(
+            logs.cut_to(Height(0), &[]),
+            Err(LogError::BelowDays { mark: 1, .. })
+        ));
+        // A counted block of the open day went: it is read again, after the
+        // day being written is in.
+        go.send(()).unwrap();
+        for _ in 0..101 {
+            mine(&mut logs, &mut days, 12).unwrap();
+        }
+        days.finish(&mut logs).unwrap();
+        assert!(written(&logs, 10) && written(&logs, 11));
+        assert_eq!(counted(&logs, 11), 1);
+    }
+
+    #[test]
+    fn closing_while_a_day_is_written_waits_and_counts_it_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut logs, mut days) = open(dir.path());
+        let go = hold(&mut days);
+        close_a_day(&mut logs, &mut days);
+        save(&mut logs);
+        drop(logs);
+        // The thread still holds the folder.
+        assert!(matches!(Logs::open(dir.path()), Err(LogError::InUse(_))));
+        // It is told only by the wait itself, and the folder is free only
+        // once it has ended.
+        days.on_wait = Some(go);
+        drop(days);
+
+        // What was not written in time is written again from the blocks.
+        let (mut logs, mut days) = open(dir.path());
+        assert!(!written(&logs, 10));
+        days.finish(&mut logs).unwrap();
+        assert!(written(&logs, 10));
+    }
+
+    #[test]
+    fn the_next_day_waits_for_the_one_before() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut logs, mut days) = open(dir.path());
+        let go = hold(&mut days);
+        close_a_day(&mut logs, &mut days);
+        // The last of these closes day 11.
+        for _ in 0..100 {
+            mine(&mut logs, &mut days, 12).unwrap();
+        }
+        days.on_wait = Some(go);
+        mine(&mut logs, &mut days, 12).unwrap();
+        assert_eq!(days.waits().next_day, 1);
+        assert!(days.waits().time > Duration::ZERO);
+        assert!(written(&logs, 10) && !written(&logs, 11));
+        days.finish(&mut logs).unwrap();
+        assert!(written(&logs, 11));
+    }
+
+    #[test]
+    fn days_that_take_more_than_their_room_are_waited_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut logs, mut days) = open(dir.path());
+        days.set_room_bytes(0);
+        close_a_day(&mut logs, &mut days);
+        assert_eq!(days.waits().ram, 1);
+        assert!(written(&logs, 10));
+    }
+
+    #[test]
+    fn a_day_that_fails_is_told_by_a_later_block_and_nothing_shifts() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut logs, mut days) = open(dir.path());
+        days.fail = true;
+        close_a_day(&mut logs, &mut days);
+        done(&days);
+        // The call that finds out takes a block, and fails.
+        assert!(matches!(
+            mine(&mut logs, &mut days, 11),
+            Err(LogError::Io(_))
+        ));
+        assert!(!written(&logs, 10));
+        save(&mut logs);
+
+        // The same block again, as a caller might: the arguments are not
+        // counted a second time.
+        let links = logs
+            .links_block(Height(logs.blocks() - 1))
+            .unwrap()
+            .unwrap();
+        days.follow(&mut logs, 11 * 86_400, &links).unwrap();
+        for _ in 0..101 {
+            mine(&mut logs, &mut days, 12).unwrap();
+        }
+        days.finish(&mut logs).unwrap();
+        assert_eq!((counted(&logs, 10), counted(&logs, 11)), (1, 102));
+    }
+
+    #[test]
+    fn a_day_that_fails_while_the_next_one_waits_for_it_shifts_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut logs, mut days) = open(dir.path());
+        days.fail = true;
+        let go = hold(&mut days);
+        close_a_day(&mut logs, &mut days);
+        for _ in 0..100 {
+            mine(&mut logs, &mut days, 12).unwrap();
+        }
+        days.on_wait = Some(go);
+        // Closing day 11 waits for day 10, which failed: the block being
+        // counted then is not lost.
+        assert!(mine(&mut logs, &mut days, 12).is_err());
+        for _ in 0..101 {
+            mine(&mut logs, &mut days, 13).unwrap();
+        }
+        days.finish(&mut logs).unwrap();
+        assert_eq!([10, 11, 12].map(|day| counted(&logs, day)), [1, 101, 101]);
+    }
 }
