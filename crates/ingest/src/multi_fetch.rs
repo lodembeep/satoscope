@@ -17,21 +17,36 @@
 //! is room. Only the chunk the reader needs next is never dropped or
 //! refused, or the download could stop.
 //!
-//! If the reader is waiting for a block that takes much longer than usual,
-//! one free worker downloads it as well, so a slow peer cannot hold up the
-//! others. If the helper is faster, the slow peer is replaced.
+//! Each peer's speed is measured from its chunks of at least
+//! [`RANKED_CHUNK`], from the request to the last byte, and a chunk takes
+//! about [`CHUNK_TIME`] at that speed: a slow peer gets one block, never a
+//! minute of them, and one not measured yet just enough to measure it. A
+//! peer is fast at or above the median of the measured peers, so when all
+//! are slow the best still count as fast.
 //!
-//! Peers should each send at least [`MIN_SPEED`], which is judged once
-//! they have sent enough data in large chunks to tell. A peer under it is
-//! replaced, but only if the reader had to wait for a block since that
-//! peer's measure began: while the indexer sets the pace, the peers share
-//! the connection in bursts, and their speed says nothing about them. Whether the local connection has room for more peers is told
+//! If the chunk the reader needs next is late, twice what it takes the
+//! median peer and at least [`MIN_SLOW_AFTER`], one fast worker downloads it
+//! as well, one copy at a time, so a slow peer cannot hold up the others.
+//! If the helper is faster, the slow peer is replaced.
+//!
+//! A peer under [`TOO_SLOW`] of the median is replaced once it has been
+//! judged long enough, but only if an address is ready to take its place,
+//! and only if the reader had to wait for a block since that peer
+//! connected: while the indexer sets the pace, the peers share the
+//! connection in bursts, and their speed says nothing about them. An address
+//! that failed, closed the connection or was replaced rests [`FIRST_REST`],
+//! twice as long each time it does so again, up to [`LONGEST_REST`], until it
+//! sends a good chunk. The first connection to each address is made at
+//! once, and the others one every [`RECONNECT_GAP`] at most.
+//!
+//! Whether the local connection has room for more peers is told
 //! by the bytes received from all of them over the last [`RATE_WINDOW`]:
 //! a quarter more are added, slow ones or not, and after [`SETTLE_TIME`]
 //! the total should have grown by half of what they bring, and by more
 //! than its own unevenness. If it did, a quarter more are added again. If
 //! not, the connection is full: the number goes back to what it was,
-//! by not replacing the next peers that leave, and stays there for
+//! by not replacing the next peers that leave, slow ones leaving first,
+//! and stays there for
 //! [`HOLD_TIME`] before more are tried. Peers that have not connected yet
 //! are waited for, up to twice [`SETTLE_TIME`]. When the peers had to wait
 //! for the indexer, because the queue of downloaded blocks was full, their
@@ -42,7 +57,7 @@
 //! [`DEFAULT_PEERS`] unless told, never goes below it, and adds at most as
 //! many again.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::ops::Range;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -78,8 +93,29 @@ fn chunk_bytes(blocks: &[Block]) -> u64 {
         .sum()
 }
 
-/// Speed under which a peer is replaced, in bytes per second.
-pub const MIN_SPEED: f64 = 500_000.0;
+/// Only chunks of at least this many bytes give a peer's speed. Smaller
+/// ones take mostly the round trip.
+const RANKED_CHUNK: usize = 100_000;
+
+/// Time a chunk should take its peer, going by the peer's speed.
+const CHUNK_TIME: f64 = 5.0;
+
+/// A peer slower than this share of the median of the measured peers is
+/// replaced.
+const TOO_SLOW: f64 = 0.25;
+
+/// Ranked chunks, or time, after which a peer may be replaced for its speed.
+const JUDGED_CHUNKS: u32 = 2;
+const JUDGED_TIME: Duration = Duration::from_secs(10);
+
+/// First rest of an address that failed, closed the connection or was
+/// replaced, doubled each time it does so again, up to [`LONGEST_REST`].
+const FIRST_REST: Duration = Duration::from_secs(30);
+const LONGEST_REST: Duration = Duration::from_mins(10);
+
+/// Time between two connections to addresses connected to before, at
+/// least, over all workers: at most 10 a second.
+const RECONNECT_GAP: Duration = Duration::from_millis(100);
 
 /// Only chunks at least this big count toward a peer's speed. Smaller ones
 /// take mostly the round trip.
@@ -217,6 +253,18 @@ struct State {
     /// When the reader last had to wait for a block.
     reader_waited: Option<Instant>,
 
+    /// The speed of each worker's peer, once a chunk has measured it.
+    speeds: HashMap<usize, Speed>,
+
+    /// Addresses that rest before they are tried again.
+    rests: HashMap<SocketAddr, Rest>,
+
+    /// Addresses connected to before.
+    seen: HashSet<SocketAddr>,
+
+    /// When the next connection to an address of `seen` may be made.
+    next_reconnect: Option<Instant>,
+
     /// The last change in the number of workers.
     change: Option<Change>,
 
@@ -253,6 +301,31 @@ struct Running {
 
     /// When the first of them started.
     since: Instant,
+
+    /// When the last helper started on it.
+    helped: Option<Instant>,
+}
+
+/// A peer's speed.
+#[derive(Clone, Copy)]
+struct Speed {
+    /// Moving average of its ranked chunks, in bytes per second.
+    rate: f64,
+
+    /// Its ranked chunks.
+    chunks: u32,
+
+    /// When the worker connected to it.
+    since: Instant,
+}
+
+/// An address that rests.
+#[derive(Clone, Copy)]
+struct Rest {
+    until: Instant,
+
+    /// How long it rested last.
+    last: Duration,
 }
 
 /// A peer that was connected and gave up its place to another one.
@@ -482,25 +555,32 @@ impl Shared {
         loop {
             let peer = {
                 let mut state = self.lock();
-                while state.active >= state.workers
-                    && !state.closed
-                    && !state.finished(self.hashes.len())
-                {
+                loop {
+                    if state.closed || state.finished(self.hashes.len()) {
+                        return;
+                    }
+                    // An address that rests is waited for, never taken
+                    // early, and a worker without one is not at work.
+                    let mut wait = Duration::from_secs(1);
+                    if state.active < state.workers {
+                        if state.peers.is_empty() {
+                            return;
+                        }
+                        let now = Instant::now();
+                        match state.ready_address(now) {
+                            Ok(peer) => {
+                                state.active += 1;
+                                break peer;
+                            }
+                            Err(until) => wait = wait.min(until.saturating_duration_since(now)),
+                        }
+                    }
                     state = self
                         .changed
-                        .wait_timeout(state, Duration::from_secs(1))
+                        .wait_timeout(state, wait)
                         .unwrap_or_else(PoisonError::into_inner)
                         .0;
                 }
-                if state.closed || state.finished(self.hashes.len()) {
-                    return;
-                }
-                let peer = state.peers.pop_front();
-                state.active += usize::from(peer.is_some());
-                peer
-            };
-            let Some(peer) = peer else {
-                return;
             };
 
             // Any failure has the same remedy, which is another peer.
@@ -516,7 +596,11 @@ impl Shared {
             let mut state = self.lock();
             state.active -= 1;
             self.changed.notify_all();
+            state.speeds.remove(&worker);
             let was_connected = state.connections.remove(&worker).is_some();
+            if reason.is_some() {
+                state.rest(peer, Instant::now());
+            }
             if let Some(reason) = reason
                 && was_connected
                 && !state.closed
@@ -537,6 +621,10 @@ impl Shared {
     /// Downloads chunks from `peer` until none is left, it fails, or it is
     /// too slow.
     fn use_peer(&self, worker: usize, peer: SocketAddr) -> Result<Outcome, FetchError> {
+        let turn = self.lock().connect_turn(peer, Instant::now());
+        if let Some(wait) = turn {
+            thread::sleep(wait);
+        }
         let Ok((mut stream, version)) = handshake::connect(peer, self.magic) else {
             return Err(FetchError::NoPeer);
         };
@@ -553,10 +641,13 @@ impl Shared {
             }
             let connection = stream.try_clone().map_err(bitcoin::io::Error::from)?;
             state.connections.insert(worker, connection);
+            state.speeds.remove(&worker);
         }
+        let connected = Instant::now();
 
-        // Bytes of measured blocks, the time they took, and since when.
-        let (mut bytes, mut time, mut since) = (0, Duration::ZERO, Instant::now());
+        // Bytes of measured blocks and the time they took, for the number
+        // of peers.
+        let (mut bytes, mut time) = (0, Duration::ZERO);
 
         while let Some((index, is_helper)) = self.take_chunk(worker) {
             let start = Instant::now();
@@ -584,17 +675,26 @@ impl Shared {
                     state.add_time(took);
 
                     state.add_received(Instant::now(), size);
+                    // A good chunk ends its rests.
+                    state.rests.remove(&peer);
+                    if size >= RANKED_CHUNK {
+                        state.add_speed(worker, size, took, connected);
+                    }
                     if size >= MEASURED_CHUNK {
                         (bytes, time) = (bytes + size, time + took);
                     }
                     if bytes >= JUDGE_AFTER {
-                        let connected = state.connections.len();
-                        let verdict = state.judge(bytes, time, since, Instant::now(), connected);
+                        let peers = state.connections.len();
+                        state.judge(Instant::now(), peers);
                         self.changed.notify_all();
-                        if let Some(reason) = verdict {
-                            return Ok(Outcome::Slow(reason));
-                        }
-                        (bytes, time, since) = (0, Duration::ZERO, Instant::now());
+                        (bytes, time) = (0, Duration::ZERO);
+                    }
+                    if let Some(reason) = state.too_slow(worker, Instant::now()) {
+                        return Ok(Outcome::Slow(reason));
+                    }
+                    // The number of peers was cut: a slow one leaves.
+                    if state.active > state.workers && !state.is_fast(worker) {
+                        return Ok(Outcome::Finished);
                     }
                 }
                 // Closed while it waited for room.
@@ -620,26 +720,42 @@ impl Shared {
             }
 
             // A chunk whose worker failed. Then the one the reader needs
-            // if it takes long, or a slow peer would hold up all others
-            // while there is new work. Then a new one.
+            // if it is late, for a fast peer, or a slow peer would hold up
+            // all others while there is new work. Then a new one.
             let abandoned = state
                 .oldest_abandoned()
                 .filter(|&index| index == state.next_read || state.fits(state.chunks[index].len()));
-            let (next, slow_after) = (state.next_read, state.slow_after());
+            let next = state.next_read;
+            let late_after = state
+                .chunks
+                .get(next)
+                .map(|chunk| state.late_after(chunk.len()));
+            let fast = state.is_fast(worker);
             if abandoned.is_none()
+                && fast
+                && let Some(late_after) = late_after
                 && let Some(running) = state.running.get_mut(&next)
-                && running.workers == 1
-                && running.since.elapsed() >= slow_after
+                && running.workers < 3
+                // One copy at a time: another only once the helper failed,
+                // or is late too.
+                && running.helped.unwrap_or(running.since).elapsed() >= late_after
             {
                 running.workers += 1;
+                running.helped = Some(Instant::now());
                 state.receive(worker, next);
                 return Some((next, true));
             }
 
-            if let Some(index) = abandoned.or_else(|| state.new_chunk(self.hashes.len())) {
+            let speed = state.speeds.get(&worker).map(|speed| speed.rate);
+            if let Some(index) = abandoned.or_else(|| state.new_chunk(self.hashes.len(), speed)) {
                 state.next_new = state.next_new.max(index + 1);
                 let since = Instant::now();
-                state.running.insert(index, Running { workers: 1, since });
+                let running = Running {
+                    workers: 1,
+                    since,
+                    helped: None,
+                };
+                state.running.insert(index, running);
                 state.receive(worker, index);
                 return Some((index, false));
             }
@@ -750,7 +866,11 @@ impl State {
     /// ([`State::arrived`]) and for an abandoned chunk, but the chunk the
     /// reader needs next is always handed out, or a full budget of later
     /// chunks could keep the reader from it.
-    fn new_chunk(&mut self, blocks: usize) -> Option<usize> {
+    ///
+    /// A chunk takes about [`CHUNK_TIME`] at the `speed` of the peer that
+    /// asks for it. One whose speed is not known yet gets just enough to
+    /// measure it.
+    fn new_chunk(&mut self, blocks: usize, speed: Option<f64>) -> Option<usize> {
         let start = self.chunks.last().map_or(0, |last| last.end);
         let reading = self
             .chunks
@@ -764,12 +884,17 @@ impl State {
         #[expect(
             clippy::cast_possible_truncation,
             clippy::cast_sign_loss,
+            clippy::cast_precision_loss,
             reason = "the ratio is clamped to a small positive count"
         )]
         let len = self
             .block_size
             // One until a block says how large they are.
-            .map_or(1, |size| (CHUNK_BYTES / size) as usize)
+            .map_or(1, |size| match speed {
+                Some(speed) => (speed * CHUNK_TIME / size) as usize,
+                None => ((CHUNK_BYTES / size) as usize)
+                    .min((RANKED_CHUNK as f64 / size).ceil() as usize),
+            })
             .clamp(1, CHUNK_BLOCKS)
             .min(blocks - start);
         // Half the budget among all the peers, the other half for what
@@ -925,21 +1050,11 @@ impl State {
         bytes / RATE_WINDOW.as_secs_f64()
     }
 
-    /// Takes the speed of a peer, `bytes` in `time`, with `connected` peers
-    /// in all, changes the number of workers to match, and returns why the
-    /// peer should go, if it should. See the module documentation.
-    fn judge(
-        &mut self,
-        bytes: usize,
-        time: Duration,
-        since: Instant,
-        now: Instant,
-        connected: usize,
-    ) -> Option<String> {
-        #[expect(clippy::cast_precision_loss, reason = "a speed needs no precision")]
-        let speed = bytes as f64 / time.as_secs_f64().max(f64::MIN_POSITIVE);
+    /// Takes the bytes received from all peers at `now`, with `connected`
+    /// peers in all, and changes the number of workers to match. See the
+    /// module documentation.
+    fn judge(&mut self, now: Instant, connected: usize) {
         let total = self.rate(now);
-        let (speed_mb, min_mb) = (speed / 1e6, MIN_SPEED / 1e6);
 
         let settled = self.change.is_none_or(|change| {
             let wait = if change.added == 0 {
@@ -1015,11 +1130,126 @@ impl State {
                 None => {}
             }
         }
+    }
 
-        // While the reader has blocks, the peers are not what holds it up.
-        let waited = self.reader_waited.is_some_and(|at| at >= since);
-        (waited && speed < MIN_SPEED && !self.peers.is_empty())
-            .then(|| format!("{speed_mb:.2} MB/s, under {min_mb:.1} MB/s"))
+    /// Adds a ranked chunk of `bytes` in `took` to the speed of `worker`'s
+    /// peer, connected to `since`.
+    fn add_speed(&mut self, worker: usize, bytes: usize, took: Duration, since: Instant) {
+        #[expect(clippy::cast_precision_loss, reason = "a speed needs no precision")]
+        let rate = bytes as f64 / took.as_secs_f64().max(1e-3);
+        let speed = self.speeds.entry(worker).or_insert(Speed {
+            rate,
+            chunks: 0,
+            since,
+        });
+        if speed.chunks > 0 {
+            speed.rate = (speed.rate * 7.0 + rate) / 8.0;
+        }
+        speed.chunks += 1;
+    }
+
+    /// The median speed of the measured peers, if any is.
+    fn median_speed(&self) -> Option<f64> {
+        let mut rates: Vec<f64> = self.speeds.values().map(|speed| speed.rate).collect();
+        rates.sort_by(f64::total_cmp);
+        rates.get(rates.len() / 2).copied()
+    }
+
+    /// Whether `worker`'s peer counts as fast: at or above the median, or
+    /// any peer while none is measured. When all are slow, the best still
+    /// count as fast.
+    fn is_fast(&self, worker: usize) -> bool {
+        match self.median_speed() {
+            None => true,
+            Some(median) => self
+                .speeds
+                .get(&worker)
+                .is_some_and(|speed| speed.rate >= median),
+        }
+    }
+
+    /// Why `worker`'s peer should go, at `now`, if it should: under
+    /// [`TOO_SLOW`] of the median once it has been judged long enough. Only
+    /// if the reader had to wait since it connected, because while the
+    /// indexer sets the pace the peers' speed says nothing about them, and
+    /// only if an address is ready to take its place.
+    fn too_slow(&self, worker: usize, now: Instant) -> Option<String> {
+        let speed = self.speeds.get(&worker)?;
+        let median = self.median_speed()?;
+        let judged =
+            speed.chunks >= JUDGED_CHUNKS || now.duration_since(speed.since) >= JUDGED_TIME;
+        let waited = self.reader_waited.is_some_and(|at| at >= speed.since);
+        let ready = self.peers.iter().any(|peer| !self.rests_at(*peer, now));
+        (judged && waited && ready && speed.rate < median * TOO_SLOW).then(|| {
+            format!(
+                "{:.2} MB/s, under a quarter of the median {:.2} MB/s",
+                speed.rate / 1e6,
+                median / 1e6
+            )
+        })
+    }
+
+    /// Time after which the next chunk, of `blocks` blocks, is late: twice
+    /// what it takes the median peer, or twice the recent average while no
+    /// peer is measured, and never under [`MIN_SLOW_AFTER`].
+    fn late_after(&self, blocks: usize) -> Duration {
+        let Some(median) = self.median_speed() else {
+            return self.slow_after();
+        };
+        #[expect(clippy::cast_precision_loss, reason = "a size needs no precision")]
+        let bytes = (self.block_estimate() * blocks as u64) as f64;
+        Duration::from_secs_f64(2.0 * bytes / median.max(1.0)).max(MIN_SLOW_AFTER)
+    }
+
+    /// Whether `peer` rests at `now`.
+    fn rests_at(&self, peer: SocketAddr, now: Instant) -> bool {
+        self.rests.get(&peer).is_some_and(|rest| rest.until > now)
+    }
+
+    /// Takes the first address that does not rest, or tells when the first
+    /// rest ends.
+    fn ready_address(&mut self, now: Instant) -> Result<SocketAddr, Instant> {
+        if let Some(at) = self
+            .peers
+            .iter()
+            .position(|peer| !self.rests_at(*peer, now))
+        {
+            return Ok(self.peers.remove(at).expect("a position in the list"));
+        }
+        let first = self
+            .peers
+            .iter()
+            .filter_map(|peer| self.rests.get(peer))
+            .map(|rest| rest.until)
+            .min();
+        Err(first.unwrap_or(now))
+    }
+
+    /// Makes `peer` rest from `now`, twice as long as last time.
+    fn rest(&mut self, peer: SocketAddr, now: Instant) {
+        let last = self
+            .rests
+            .get(&peer)
+            .map_or(FIRST_REST, |rest| (rest.last * 2).min(LONGEST_REST));
+        self.rests.insert(
+            peer,
+            Rest {
+                until: now + last,
+                last,
+            },
+        );
+    }
+
+    /// Counts a connection to `peer` at `now`, and returns how long to wait
+    /// first: none for the first connection to an address, otherwise its
+    /// turn among the others connected to before.
+    fn connect_turn(&mut self, peer: SocketAddr, now: Instant) -> Option<Duration> {
+        if self.seen.insert(peer) {
+            return None;
+        }
+        let at = self.next_reconnect.map_or(now, |next| next.max(now));
+        self.next_reconnect = Some(at + RECONNECT_GAP);
+        Some(at - now).filter(|wait| !wait.is_zero())
     }
 
     /// Bytes the blocks handed out take: the finished chunks, and what each
@@ -1111,17 +1341,11 @@ mod tests {
     impl Model {
         /// Runs for `seconds`, and returns the number of workers wanted
         /// every second.
-        fn run(&self, seconds: u32) -> Vec<usize> {
-            self.run_counting(seconds).0
-        }
-
-        /// The number of workers each second, and how many peers were
-        /// replaced for their speed.
         #[expect(
             clippy::too_many_lines,
             reason = "one step of the model reads best whole"
         )]
-        fn run_counting(&self, seconds: u32) -> (Vec<usize>, usize) {
+        fn run(&self, seconds: u32) -> Vec<usize> {
             let mut random = Random(self.seed);
             let mut state = State {
                 peers: (0..self.pool.len())
@@ -1143,7 +1367,6 @@ mod tests {
             let mut slots: Vec<Slot> = Vec::new();
             let mut buffer = 0.0_f64;
             let mut wanted = Vec::new();
-            let mut replaced = 0;
 
             for step in 0..seconds * 10 {
                 let time = f64::from(step) * STEP;
@@ -1207,7 +1430,13 @@ mod tests {
                     _ => self.link,
                 };
                 let count = wants.len();
-                let mut verdicts = Vec::new();
+                let mut leaving = Vec::new();
+                let mut speeds: Vec<f64> = slots
+                    .iter()
+                    .filter_map(|slot| self.pool[slot.address])
+                    .collect();
+                speeds.sort_by(f64::total_cmp);
+                let median = speeds.get(speeds.len() / 2).copied().unwrap_or(0.0);
                 for (rank, &(index, want)) in wants.iter().enumerate() {
                     #[expect(clippy::cast_precision_loss, reason = "a test needs no precision")]
                     let fair = left / (count - rank) as f64;
@@ -1224,35 +1453,24 @@ mod tests {
                         slot.measured.0 += CHUNK;
                         slot.measured.1 += took;
                         if slot.measured.0 >= JUDGE_AFTER {
-                            let (bytes, time, since) = slot.measured;
                             slot.measured = (0, Duration::ZERO, now);
-                            let connected = connected_slots;
-                            if let Some(reason) = state.judge(bytes, time, since, now, connected) {
-                                let _ = reason;
-                                verdicts.push(index);
-                            }
+                            state.judge(now, connected_slots);
+                        }
+                        // As in the download: a slow peer leaves when the
+                        // number was cut.
+                        if self.pool[slot.address].is_some_and(|speed| speed < median) {
+                            leaving.push(index);
                         }
                     }
                 }
-
-                // A peer that goes is replaced by the next address, unless
-                // there are more peers than workers.
-                replaced += verdicts.len();
-                verdicts.sort_unstable();
-                for &index in verdicts.iter().rev() {
+                leaving.sort_unstable();
+                for &index in leaving.iter().rev() {
                     if slots.len() > state.workers {
                         slots.remove(index);
-                    } else {
-                        slots[index] = Slot {
-                            address: take_address(),
-                            connecting: 1.0,
-                            chunk: (0.0, 0.0),
-                            measured: (0, Duration::ZERO, now),
-                        };
                     }
                 }
             }
-            (wanted, replaced)
+            wanted
         }
     }
 
@@ -1353,6 +1571,17 @@ mod tests {
         }
     }
 
+    /// Gives `worker`'s peer a measured speed of `rate` bytes a second.
+    fn measured(shared: &Shared, worker: usize, rate: f64) {
+        let since = Instant::now();
+        let speed = Speed {
+            rate,
+            chunks: 1,
+            since,
+        };
+        shared.lock().speeds.insert(worker, speed);
+    }
+
     /// What a chunk of `blocks` blocks of 100 kB counts as.
     fn charge(blocks: u64) -> u64 {
         100_000 * (crate::memory::DECODED * blocks + 1)
@@ -1363,16 +1592,22 @@ mod tests {
         // Blocks of 100 kB: a chunk takes half the budget at most, and then
         // what is left.
         let shared = budgeted(100, 2 * charge(3), 100_000.0);
+        measured(&shared, 0, 1e6);
+        measured(&shared, 1, 1e6);
         assert_eq!(shared.take_chunk(0), Some((0, false)));
         assert_eq!(shared.lock().chunks[0], 0..3);
         assert_eq!(shared.take_chunk(1), Some((1, false)));
         assert_eq!(shared.lock().chunks[1], 3..6);
-        assert_eq!(shared.lock().new_chunk(100), None, "the budget is full");
+        assert_eq!(
+            shared.lock().new_chunk(100, None),
+            None,
+            "the budget is full"
+        );
 
         let shared = budgeted(100, 0, 100_000.0);
         assert_eq!(shared.take_chunk(0), Some((0, false)));
         assert_eq!(shared.lock().chunks[0], 0..1, "the reader needs it");
-        assert_eq!(shared.lock().new_chunk(100), None);
+        assert_eq!(shared.lock().new_chunk(100, None), None);
 
         let handle = Handle(Arc::new(shared));
         handle.set_ahead_bytes(charge(1) + charge(2));
@@ -1426,7 +1661,7 @@ mod tests {
             assert_eq!(shared.take_chunk(index), Some((index, false)));
         }
         assert_eq!(
-            shared.lock().new_chunk(10),
+            shared.lock().new_chunk(10, None),
             None,
             "the later chunks fill it"
         );
@@ -1443,7 +1678,7 @@ mod tests {
         state.done.insert(0, Vec::new());
         state.next_read = 1;
         state.done.remove(&0);
-        assert_eq!(state.new_chunk(10), Some(3));
+        assert_eq!(state.new_chunk(10, None), Some(3));
     }
 
     #[test]
@@ -1531,7 +1766,7 @@ mod tests {
     }
 
     #[test]
-    fn peers_are_not_replaced_while_a_slow_indexer_saves() {
+    fn the_peer_count_holds_while_a_slow_indexer_saves() {
         // 5 MB/s taken, with a save of 50 s every 2 minutes, on a link of
         // 12.5 MB/s: the peers mostly wait, and share the link when they
         // fill the buffer again.
@@ -1542,13 +1777,12 @@ mod tests {
             ..free_link()
         };
         for seed in 1..=5 {
-            let (wanted, replaced) = Model {
+            let wanted = Model {
                 seed,
                 pool: model.pool.clone(),
                 ..model
             }
-            .run_counting(1800);
-            assert!(replaced <= 10, "{replaced} replaced, {wanted:?}");
+            .run(1800);
             assert!(
                 wanted.iter().all(|&count| count >= START_WORKERS),
                 "{wanted:?}"
@@ -1582,23 +1816,31 @@ mod tests {
             ahead_budget: crate::memory::CEILING.ahead,
             ..State::default()
         };
-        assert_eq!(state.new_chunk(1000), Some(0), "unknown size: one block");
+        assert_eq!(
+            state.new_chunk(1000, None),
+            Some(0),
+            "unknown size: one block"
+        );
         assert_eq!(state.chunks[0], 0..1);
 
         state.add_size(16 * 200, 16);
-        state.new_chunk(1000);
+        state.new_chunk(1000, None);
         assert_eq!(state.chunks[1], 1..17, "small blocks: 16");
 
         for _ in 0..50 {
             state.add_size(1_500_000, 1);
         }
-        state.new_chunk(1000);
+        state.new_chunk(1000, None);
         assert_eq!(state.chunks[2], 17..18, "big blocks: one");
 
         state.add_size(250_000, 1);
         state.block_size = Some(250_000.0);
-        state.new_chunk(1000);
-        assert_eq!(state.chunks[3], 18..22, "in between: about 1 MB");
+        state.new_chunk(1000, Some(200_000.0));
+        assert_eq!(state.chunks[3], 18..22, "5 s of a peer at 200 kB/s");
+        state.new_chunk(1000, None);
+        assert_eq!(state.chunks[4], 22..23, "a peer not measured: one block");
+        state.new_chunk(1000, Some(10_000.0));
+        assert_eq!(state.chunks[5], 23..24, "a slow peer: one block");
     }
 
     #[test]
@@ -1624,6 +1866,156 @@ mod tests {
         // With none after it, the download is dead that long after it.
         let last = state.last_block.expect("a block");
         assert_eq!(state.stalls_at(start), last + STALL_LIMIT);
+    }
+
+    /// A state with `rates` measured, worker by worker, connected `ago`,
+    /// a reader that has waited, and one address ready.
+    fn ranked(rates: &[f64], ago: Duration) -> State {
+        let since = Instant::now().checked_sub(ago).expect("up for longer");
+        let mut state = State {
+            peers: [SocketAddr::from(([10, 0, 0, 1], 1))].into(),
+            reader_waited: Some(Instant::now()),
+            ..State::default()
+        };
+        for (worker, &rate) in rates.iter().enumerate() {
+            let chunks = JUDGED_CHUNKS;
+            state.speeds.insert(
+                worker,
+                Speed {
+                    rate,
+                    chunks,
+                    since,
+                },
+            );
+        }
+        state
+    }
+
+    #[test]
+    fn a_peer_under_a_quarter_of_the_median_is_replaced() {
+        let now = Instant::now();
+        let state = ranked(&[1e6, 1e6, 1e6, 0.2e6], Duration::from_secs(1));
+        assert!(state.too_slow(3, now).is_some());
+        assert!(state.too_slow(0, now).is_none());
+
+        let equal = ranked(&[30_000.0; 100], Duration::from_secs(1));
+        assert!(
+            (0..100).all(|worker| equal.too_slow(worker, now).is_none()),
+            "all slow, none replaced"
+        );
+
+        let mut once = ranked(&[1e6, 1e6, 1e6, 0.2e6], Duration::from_secs(1));
+        once.speeds.get_mut(&3).unwrap().chunks = 1;
+        assert!(once.too_slow(3, now).is_none(), "one chunk is not enough");
+        let later = now + JUDGED_TIME;
+        assert!(once.too_slow(3, later).is_some(), "time is");
+
+        let mut indexer = ranked(&[1e6, 1e6, 1e6, 0.2e6], Duration::from_secs(1));
+        indexer.reader_waited = indexer
+            .reader_waited
+            .and_then(|at| at.checked_sub(Duration::from_secs(5)));
+        assert!(
+            indexer.too_slow(3, now).is_none(),
+            "the indexer set the pace"
+        );
+
+        let mut alone = ranked(&[1e6, 1e6, 1e6, 0.2e6], Duration::from_secs(1));
+        let address = alone.peers[0];
+        alone.rest(address, now);
+        assert!(alone.too_slow(3, now).is_none(), "no address ready");
+    }
+
+    #[test]
+    fn the_best_count_as_fast_and_only_they_help() {
+        let state = ranked(&[10_000.0, 20_000.0, 30_000.0, 40_000.0], Duration::ZERO);
+        assert!(!state.is_fast(0) && !state.is_fast(1));
+        assert!(
+            state.is_fast(2) && state.is_fast(3),
+            "all slow: the best are fast"
+        );
+        assert!(!state.is_fast(9), "not measured");
+        assert!(State::default().is_fast(9), "nobody measured: anybody");
+
+        let shared = budgeted(1000, crate::memory::CEILING.ahead, 100_000.0);
+        measured(&shared, 0, 10_000.0);
+        measured(&shared, 1, 1e6);
+        measured(&shared, 2, 1e6);
+        assert_eq!(shared.take_chunk(0), Some((0, false)));
+        let long_ago = Instant::now()
+            .checked_sub(Duration::from_mins(1))
+            .expect("up for longer");
+        shared.lock().running.get_mut(&0).unwrap().since = long_ago;
+        measured(&shared, 3, 10_000.0);
+        assert_eq!(
+            shared.take_chunk(3),
+            Some((1, false)),
+            "a slow peer does not help"
+        );
+        assert_eq!(shared.take_chunk(1), Some((0, true)), "a fast one does");
+        assert_eq!(shared.take_chunk(2), Some((2, false)), "one copy at a time");
+
+        // A helper that is late too gets one more.
+        shared.lock().running.get_mut(&0).unwrap().helped = Some(long_ago);
+        assert_eq!(shared.take_chunk(2), Some((0, true)));
+        measured(&shared, 4, 1e6);
+        shared.lock().running.get_mut(&0).unwrap().helped = Some(long_ago);
+        assert_eq!(shared.take_chunk(4), Some((3, false)), "three at most");
+    }
+
+    #[test]
+    fn an_address_rests_twice_as_long_each_time_until_a_good_chunk() {
+        let now = Instant::now();
+        let (a, b) = (
+            SocketAddr::from(([10, 0, 0, 1], 1)),
+            SocketAddr::from(([10, 0, 0, 1], 2)),
+        );
+        let mut state = State {
+            peers: [a, b].into(),
+            ..State::default()
+        };
+        state.rest(a, now);
+        assert_eq!(state.ready_address(now), Ok(b), "a rests");
+        assert_eq!(
+            state.ready_address(now),
+            Err(now + FIRST_REST),
+            "until then"
+        );
+        state.peers.push_back(b);
+        assert_eq!(state.ready_address(now + FIRST_REST), Ok(a));
+
+        state.rest(a, now);
+        assert_eq!(state.rests[&a].until, now + 2 * FIRST_REST, "again: twice");
+        for _ in 0..10 {
+            state.rest(a, now);
+        }
+        assert_eq!(state.rests[&a].until, now + LONGEST_REST);
+        state.rests.remove(&a);
+        state.rest(a, now);
+        assert_eq!(
+            state.rests[&a].until,
+            now + FIRST_REST,
+            "after a good chunk"
+        );
+    }
+
+    #[test]
+    fn addresses_connected_to_before_wait_their_turn() {
+        let now = Instant::now();
+        let mut state = State::default();
+        let peers: Vec<SocketAddr> = (1..=100)
+            .map(|port| SocketAddr::from(([10, 0, 0, 1], port)))
+            .collect();
+        assert!(
+            peers
+                .iter()
+                .all(|&peer| state.connect_turn(peer, now).is_none()),
+            "a first connection waits for nobody"
+        );
+        assert_eq!(state.connect_turn(peers[0], now), None, "the first again");
+        assert_eq!(state.connect_turn(peers[1], now), Some(RECONNECT_GAP));
+        assert_eq!(state.connect_turn(peers[2], now), Some(2 * RECONNECT_GAP));
+        let later = now + Duration::from_secs(1);
+        assert_eq!(state.connect_turn(peers[3], later), None, "10 a second");
     }
 
     #[test]
