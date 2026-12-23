@@ -591,8 +591,160 @@ fn look_ahead<E: Send>(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::VecDeque;
+    use std::io;
+    use std::sync::mpsc;
+
+    use bitcoin::block::{Header, Version};
+    use bitcoin::transaction::Version as TxVersion;
+    use bitcoin::{
+        Amount, CompactTarget, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxMerkleNode,
+        TxOut, Witness, absolute::LockTime,
+    };
+
     use super::*;
     use crate::memory::SYNC_FLOOR;
+
+    /// Blocks that each pay a new address, the first block first.
+    fn chain(len: u32) -> Vec<bitcoin::Block> {
+        let mut blocks: Vec<bitcoin::Block> = Vec::new();
+        for height in 0..len {
+            let number = height.to_be_bytes();
+            let coinbase = Transaction {
+                version: TxVersion::TWO,
+                lock_time: LockTime::ZERO,
+                input: vec![TxIn {
+                    previous_output: OutPoint::null(),
+                    script_sig: ScriptBuf::from_bytes(number.to_vec()),
+                    sequence: Sequence::MAX,
+                    witness: Witness::default(),
+                }],
+                output: vec![TxOut {
+                    value: Amount::from_sat(1),
+                    script_pubkey: ScriptBuf::from_bytes(number.to_vec()),
+                }],
+            };
+            blocks.push(bitcoin::Block {
+                header: Header {
+                    version: Version::TWO,
+                    prev_blockhash: blocks
+                        .last()
+                        .map_or_else(BlockHash::all_zeros, bitcoin::Block::block_hash),
+                    merkle_root: TxMerkleNode::all_zeros(),
+                    time: 1_231_006_505 + height,
+                    bits: CompactTarget::from_consensus(0x207f_ffff),
+                    nonce: 0,
+                },
+                txdata: vec![coinbase],
+            });
+        }
+        blocks
+    }
+
+    /// Gives its blocks, then does what `then` says.
+    struct Source<F> {
+        blocks: VecDeque<bitcoin::Block>,
+        then: F,
+    }
+
+    impl<F: FnMut() -> io::Result<()>> BlockSource for Source<F> {
+        type Error = io::Error;
+
+        fn next_block(&mut self) -> io::Result<Option<bitcoin::Block>> {
+            match self.blocks.pop_front() {
+                Some(block) => Ok(Some(block)),
+                None => (self.then)().map(|()| None),
+            }
+        }
+    }
+
+    /// Indexes the blocks of `chain` below `end` that the store lacks, and
+    /// gives the heights told as saved to `on_save`.
+    fn run(
+        store: &mut EngineStore,
+        chain: &[bitcoin::Block],
+        end: usize,
+        batch_txs: usize,
+        then: impl FnMut() -> io::Result<()> + Send,
+        on_save: impl FnMut(Saved),
+    ) -> Result<(), SyncError<io::Error>> {
+        let hashes: Vec<BlockHash> = chain.iter().map(bitcoin::Block::block_hash).collect();
+        let writer = store.writer(hashes.len()).unwrap();
+        let next = hashes.len() - writer.missing(&hashes).unwrap().len();
+        let mut source = Source {
+            blocks: chain[next..end].to_vec().into(),
+            then,
+        };
+
+        writer.run(
+            &mut source,
+            batch_txs,
+            &AtomicBool::new(false),
+            |_| {},
+            on_save,
+        )
+    }
+
+    #[test]
+    fn a_save_asked_for_is_made_while_no_block_comes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = EngineStore::open(dir.path(), 1_000_000_000).unwrap();
+        let chain = chain(50);
+        let (saved, last_saved) = mpsc::channel();
+        let told = AtomicBool::new(false);
+        let flag = &told;
+
+        run(
+            &mut store,
+            &chain,
+            chain.len(),
+            1,
+            // The source ends only once the last block is told as saved.
+            move || {
+                let save = last_saved.recv_timeout(Duration::from_secs(20));
+                flag.store(save.is_ok(), Ordering::Relaxed);
+                Ok(())
+            },
+            |save| {
+                if save.height == Height(49) {
+                    let _ = saved.send(());
+                }
+            },
+        )
+        .unwrap();
+
+        assert!(
+            told.load(Ordering::Relaxed),
+            "the last save waited for another block"
+        );
+    }
+
+    #[test]
+    fn what_was_not_saved_is_indexed_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let chain = chain(10);
+        let ram = 1_000_000_000;
+        let mut store = EngineStore::open(dir.path(), ram).unwrap();
+        run(&mut store, &chain, 4, 1_000, || Ok(()), |_| {}).unwrap();
+
+        // The connection is lost, so this run saves nothing, and the engine
+        // is dropped like that.
+        let lost = || Err(io::ErrorKind::ConnectionReset.into());
+        let result = run(&mut store, &chain, 8, 1_000, lost, |_| {});
+        assert!(matches!(result, Err(SyncError::Source(_))), "{result:?}");
+        assert_eq!(store.engine.tip().unwrap(), Some(Height(7)));
+        drop(store);
+
+        let mut store = EngineStore::open(dir.path(), ram).unwrap();
+        assert_eq!(store.engine.tip().unwrap(), Some(Height(3)));
+        run(&mut store, &chain, chain.len(), 1_000, || Ok(()), |_| {}).unwrap();
+        assert_eq!(store.engine.tip().unwrap(), Some(Height(9)));
+        // Each block's address has one id, in chain order.
+        assert_eq!(store.engine.next_addr_id().unwrap(), AddrId(10));
+        for id in 0..10 {
+            assert_eq!(store.engine.balance(AddrId(id)).unwrap(), 1);
+        }
+    }
 
     #[test]
     fn what_the_sync_holds_and_the_engines_parts_stay_within_the_limit() {
