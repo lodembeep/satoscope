@@ -686,7 +686,8 @@ mod tests {
         }
         engine.finish_grouping().unwrap();
         engine.save().unwrap();
-        assert_eq!(engine.merge_waits, 0);
+        let waits = engine.waits();
+        assert_eq!((waits.memory.count, waits.merges.count), (0, 0));
         check(&named(dir.path()).unwrap(), 56);
     }
 

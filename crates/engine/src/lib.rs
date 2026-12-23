@@ -9,7 +9,8 @@
 //! The files hold the blocks that no reorg can reach: all but the newest
 //! 101. A save runs on a thread of its own, and so does a merge, while
 //! blocks go on being appended. The blocks wait only when a buffer is full
-//! and the save before it is not done, or when merges are too far behind.
+//! and the save before it is not done, or when merges are too far behind or
+//! hold memory that the next save needs. [`Engine::waits`] says which.
 //! When the disk runs low, fewer merges run at once, and if not even one
 //! fits, what is appended is saved and no more is taken.
 
@@ -27,10 +28,10 @@ pub use grouping::Listed;
 pub use lookahead::Lookahead;
 pub use reader::Reader;
 
-use days::Days;
+use days::{DayWaits, Days};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub use codec::primitives::{AddrId, Height, TxIndex};
 use codec::records::links::LinksValue;
@@ -273,6 +274,61 @@ pub struct Saved {
     pub coins: Duration,
     /// Making it all durable and deleting what it replaced.
     pub commit: Duration,
+    /// What the blocks waited for since the save told of before this one.
+    pub waits: Waits,
+}
+
+/// How often the blocks waited for one thing, and for how long in all.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Wait {
+    /// How often.
+    pub count: u64,
+    /// How long, in all.
+    pub time: Duration,
+}
+
+impl Wait {
+    fn add(&mut self, from: Instant) {
+        self.count += 1;
+        self.time += from.elapsed();
+    }
+
+    fn since(self, earlier: Self) -> Self {
+        Self {
+            count: self.count - earlier.count,
+            time: self.time.saturating_sub(earlier.time),
+        }
+    }
+}
+
+/// Why the blocks were paused. They go on by themselves.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Waits {
+    /// Paused for memory: merges held what the RAM limit had to give to a
+    /// save, until they were done.
+    pub memory: Wait,
+    /// The buffers were full and the save before was not done: the disk is
+    /// behind.
+    pub save: Wait,
+    /// A table had too many runs: the merges are behind.
+    pub merges: Wait,
+    /// A day was still being written.
+    pub days: DayWaits,
+}
+
+impl Waits {
+    fn since(self, earlier: Self) -> Self {
+        Self {
+            memory: self.memory.since(earlier.memory),
+            save: self.save.since(earlier.save),
+            merges: self.merges.since(earlier.merges),
+            days: DayWaits {
+                next_day: self.days.next_day - earlier.days.next_day,
+                ram: self.days.ram - earlier.days.ram,
+                time: self.days.time.saturating_sub(earlier.days.time),
+            },
+        }
+    }
 }
 
 /// The one writer of a folder.
@@ -319,9 +375,9 @@ pub struct Engine {
     /// Makes each save take this much longer.
     #[cfg(test)]
     slow_saves: std::time::Duration,
-    /// Times the blocks waited for a merge.
-    #[cfg(test)]
-    merge_waits: u64,
+    /// The waits of the appends, days apart, and what of them was told.
+    waits: Waits,
+    told: Waits,
     /// What the disk has free once a save is done, as if it deleted much.
     #[cfg(test)]
     freed_by_save: Option<u64>,
@@ -403,8 +459,8 @@ impl Engine {
             failed: false,
             #[cfg(test)]
             slow_saves: std::time::Duration::ZERO,
-            #[cfg(test)]
-            merge_waits: 0,
+            waits: Waits::default(),
+            told: Waits::default(),
             #[cfg(test)]
             freed_by_save: None,
         };
@@ -598,8 +654,24 @@ impl Engine {
             if engine.save.as_ref().is_some_and(Job::is_done) {
                 engine.finish_save()?;
             }
-            Ok(engine.saved.take())
+            let waits = engine.waits();
+            Ok(engine.saved.take().map(|saved| {
+                let told = std::mem::replace(&mut engine.told, waits);
+                Saved {
+                    waits: waits.since(told),
+                    ..saved
+                }
+            }))
         })
+    }
+
+    /// What the appends have waited for since the folder was opened.
+    #[must_use]
+    pub fn waits(&self) -> Waits {
+        Waits {
+            days: self.days.waits(),
+            ..self.waits
+        }
     }
 
     /// Waits until the counts, edges and miner tags of every day that has
@@ -808,6 +880,11 @@ impl Engine {
         if store.buffer_bytes() >= store.buffer_room()
             || (rows > 0 && rows >= self.shares.buffers / 2)
         {
+            if self.save.as_ref().is_some_and(|save| !save.is_done()) {
+                let from = Instant::now();
+                self.finish_save()?;
+                self.waits.save.add(from);
+            }
             self.begin_save()?;
         }
 
@@ -877,8 +954,8 @@ impl Engine {
         Ok(())
     }
 
-    /// Shares the RAM limit again, as large as everything is now.
-    fn share(&mut self) -> Result<(), Error> {
+    /// What the parts are sized from, as everything is now.
+    fn sizes_now(&self) -> (Load, ram::Sizes) {
         let load = Load {
             rows: self.load.rows.max(self.last_load.rows),
             coins: self.load.coins.max(self.last_load.coins),
@@ -888,18 +965,31 @@ impl Engine {
         sizes.logs += self.days.ram_bytes();
         sizes.layers = self.tables.unsaved() * ram::ROW_BYTES + self.unspent.ram_bytes();
 
+        (load, sizes)
+    }
+
+    /// Shares the RAM limit again, as large as everything is now.
+    fn share(&mut self) -> Result<(), Error> {
+        let (load, sizes) = self.sizes_now();
         let shares = ram::split(self.ram_bytes, &sizes)?;
         let mut shares = keep_coins(shares, self.coins_floor, self.ram_bytes)?;
         // Merges that run hold memory of the shares as they were, and the
         // coins do not say how much.
+        let mut paused = None;
         while !self.merger.is_idle() {
             match keep_coins(shares, self.shares.coins, self.ram_bytes) {
                 Ok(kept) if self.tables.fits(kept.history, kept.addresses) => {
                     shares = kept;
                     break;
                 }
-                _ => self.wait_for_a_merge()?,
+                _ => {
+                    paused.get_or_insert_with(Instant::now);
+                    self.wait_for_a_merge()?;
+                }
             }
+        }
+        if let Some(from) = paused {
+            self.waits.memory.add(from);
         }
         // A third of the readers' part each: history, addresses and coins.
         let views = shares.readers / 3;
@@ -967,10 +1057,6 @@ impl Engine {
     /// tables.
     fn wait_for_a_merge(&mut self) -> Result<(), Error> {
         let stores = self.tables.stores().ok_or(Error::Failed)?;
-        #[cfg(test)]
-        {
-            self.merge_waits += 1;
-        }
         self.merger.wait_one(stores, &mut self.unspent.store)?;
         self.tables.refresh();
 
@@ -979,6 +1065,7 @@ impl Engine {
 
     /// Waits for merges while a slice has too many runs.
     fn catch_up(&mut self) -> Result<(), Error> {
+        let mut paused = None;
         while self.too_many_runs() {
             if let Some(stores) = self.tables.stores() {
                 self.merger.start(stores, &mut self.unspent.store)?;
@@ -986,7 +1073,11 @@ impl Engine {
             if self.merger.is_idle() {
                 break;
             }
+            paused.get_or_insert_with(Instant::now);
             self.wait_for_a_merge()?;
+        }
+        if let Some(from) = paused {
+            self.waits.merges.add(from);
         }
 
         Ok(())
@@ -1002,6 +1093,7 @@ impl Engine {
     /// Waits for merges until the save of the tables has the memory it
     /// takes beside those that still run.
     fn make_room(&mut self, history_rows: u64, addresses: u64) -> Result<(), Error> {
+        let mut paused = None;
         while !self.merger.is_idle() {
             let stores = self.tables.stores().ok_or(Error::Failed)?;
             if stores.history.minimum_bytes(history_rows) <= self.shares.history
@@ -1009,7 +1101,11 @@ impl Engine {
             {
                 break;
             }
+            paused.get_or_insert_with(Instant::now);
             self.wait_for_a_merge()?;
+        }
+        if let Some(from) = paused {
+            self.waits.memory.add(from);
         }
 
         Ok(())
@@ -1262,14 +1358,64 @@ mod tests {
             coins.most_runs(),
             balances.most_runs(),
         ];
-        let days = engine.days.waits();
-        eprintln!(
-            "waits for a merge: {}, for a day: {days:?}, runs: {runs:?}",
-            engine.merge_waits
-        );
-        assert_eq!(engine.merge_waits, 0);
+        let waits = engine.waits();
+        eprintln!("{waits:?}, runs: {runs:?}");
+        assert_eq!((waits.memory.count, waits.merges.count), (0, 0));
         assert_eq!(engine.balance(AddrId(0)).unwrap(), 0);
         assert_eq!(engine.balance(AddrId(100)).unwrap(), 1);
+    }
+
+    #[test]
+    fn the_blocks_pause_for_memory_and_say_so() {
+        // The least that can be split, and a little for the data.
+        let least = ram::split(0, &ram::Sizes::default()).unwrap_err().needed;
+        let limit = least + (64 << 20);
+        let dir = tempfile::tempdir().unwrap();
+        let mut engine = Engine::open(dir.path(), limit).unwrap();
+        // Still running when the next save is due.
+        engine.merger.slow = Duration::from_secs(3);
+        while engine.merger.is_idle() {
+            busy(&mut engine);
+            engine.save().unwrap();
+        }
+        assert_eq!(engine.waits(), Waits::default());
+        engine.take_saved().unwrap();
+
+        // As if the merges that run had started when the coins had more than
+        // the limit can leave them now. No data this small makes a merge
+        // hold that much.
+        engine.shares.coins = limit;
+        busy(&mut engine);
+        engine.start_save().unwrap();
+        assert!(engine.save.is_some(), "it did not go on by itself");
+
+        // It went on by itself, once the merges had let go.
+        let shares = engine.shares();
+        let parts = [
+            shares.sync,
+            shares.layers,
+            shares.logs,
+            shares.day_slice,
+            shares.readers,
+            shares.coins,
+            shares.history,
+            shares.addresses,
+            shares.buffers,
+            shares.address_cache,
+            shares.system,
+        ];
+        assert!(parts.iter().sum::<u64>() <= limit, "{shares:?}");
+        engine.wait().unwrap();
+        let told = engine.take_saved().unwrap().unwrap().waits;
+        assert_eq!(told.memory.count, 1);
+        assert!(told.memory.time > Duration::from_millis(100), "{told:?}");
+        assert_eq!(engine.waits().memory, told.memory);
+
+        // Told once.
+        engine.save().unwrap();
+        let next = engine.take_saved().unwrap().unwrap().waits;
+        assert_eq!(next.memory, Wait::default());
+        busy(&mut engine);
     }
 
     #[test]
@@ -1448,7 +1594,7 @@ mod tests {
 
         // Its files were replaced since: it reads them still, or nothing.
         assert!(matches!(first.addr_id(&hash(10)), Some(AddrId(10)) | None));
-        assert_eq!(engine.merge_waits, 0);
+        assert_eq!(engine.waits().memory.count + engine.waits().merges.count, 0);
         assert_eq!(engine.balance(AddrId(10)).unwrap(), 50);
     }
 

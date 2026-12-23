@@ -11,7 +11,7 @@ use sorted::{AddrDict, History};
 use crate::grouping::Named;
 use crate::tables::{Stores, Write};
 use crate::unspent::{self, COINS};
-use crate::{Error, Height, Saved};
+use crate::{Error, Height, Saved, Waits};
 
 /// A save under way, which the thread gives back written and committed.
 pub(crate) struct Saving {
@@ -86,6 +86,8 @@ fn save(
             tables: table_time,
             coins: coin_time,
             commit: lap(),
+            // Filled in when the save is told of.
+            waits: Waits::default(),
         },
     })
 }
