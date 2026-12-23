@@ -795,8 +795,17 @@ repeats, and gives `DiskLow` only when the disk is short by more than they
 hold, or when no merge runs and none owes its files to the next save.
 `disk_needed` is twice what the buffers and the rows in memory will write in
 the next save, plus a margin of 256 MiB (`DISK_MARGIN`). It is recomputed
-whenever the RAM is shared (when a save begins, and when the headers
-are counted). A merge starts only if what it reads fits in the free space
+whenever the RAM is shared (when a save begins, and when the headers are
+counted), and the figure a block is checked against (`Engine::needed_now`,
+`c306ff8`, in review) depends on whether a save runs. While one does, it is
+the figure that save began with, since the save is still writing it. With no
+save running, it is worked out from what waits to be written then, so that
+room is not asked for again for what a save has already put on the disk:
+before `c306ff8` it stayed the figure from when the last save began, and an
+append could find the disk short, save, and then go on at the next block with
+the smaller figure (a commit measured 10 such stops in 12 runs on a simulated
+small disk before, and none in 12 after, which the Scribe did not repeat). A
+merge starts only if what it reads fits in the free space
 beyond `disk_needed` and beyond what the merges already running may still
 take (each may take as much as the size of its input files). One that does
 not fit is left for later, and fewer merges run at once. At most one merge
