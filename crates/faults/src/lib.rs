@@ -395,6 +395,24 @@ impl Run {
         self.status.code() == Some(STOPPED)
     }
 
+    /// For each write, in order, the bytes written before it: with that much
+    /// room, [`Fault::DiskFull`] comes at that write.
+    #[must_use]
+    pub fn rooms(&self) -> Vec<u64> {
+        let mut written = 0;
+
+        self.changes
+            .iter()
+            .zip(&self.details)
+            .filter(|(change, _)| matches!(change, Change::Write(_)))
+            .map(|(_, detail)| {
+                let before = written;
+                written += detail.end - detail.start;
+                before
+            })
+            .collect()
+    }
+
     /// Checks the order of the syncs around every rename onto a file named
     /// `name`, which is a commit: what a power cut could lose. Everything
     /// written before a commit has to be part of it: the process must not

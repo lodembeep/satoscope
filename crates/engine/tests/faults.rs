@@ -1307,18 +1307,22 @@ fn a_crash_or_a_refused_change_leaves_one_whole_grouping() {
     let chain = Expected::of(&blocks);
     let saved = grouped_start(&chain);
 
-    // Blocks beside the grouping, then none until it is built.
-    for late in [true, false] {
-        let (whole_dir, whole) = grouping_child(&saved, Fault::None, late);
-        let near = around_the_grouping(&whole.changes);
-        assert!(near.len() > 10, "only {near:?}");
+    // Blocks beside the grouping, then none until it is built. With blocks
+    // beside it the changes come in another order from run to run, so a kind
+    // of change that is made once may be met by no fault: what was hit is
+    // checked over both, against the quiet run.
+    let wholes = [true, false].map(|late| (late, grouping_child(&saved, Fault::None, late)));
+    let (_, (quiet_dir, quiet)) = &wholes[1];
 
-        for fault in [Fault::StopBefore as fn(u64) -> Fault, Fault::Refuse] {
-            let hits = Hits::default();
+    for fault in [Fault::StopBefore as fn(u64) -> Fault, Fault::Refuse] {
+        let hits = Hits::default();
+        for (late, (_, whole)) in &wholes {
+            let near = around_the_grouping(&whole.changes);
+            assert!(near.len() > 10, "only {near:?}");
             let one = |number| {
                 let fault = fault(number);
                 let _under = Under(fault);
-                let (dir, run) = grouping_child(&saved, fault, late);
+                let (dir, run) = grouping_child(&saved, fault, *late);
                 hits.add(dir.path(), &run);
                 regrouped(dir.path(), &run, &blocks, &chain, fault);
                 run.stopped() || run.changes.contains(&Change::Refused)
@@ -1329,9 +1333,9 @@ fn a_crash_or_a_refused_change_leaves_one_whole_grouping() {
                 let at = usize::try_from(at).unwrap();
                 near.get(at).map(|&number| one(number)).is_some()
             });
-            let name = format!("a grouping, {:?}, blocks beside it {late}", fault(1));
-            hits.check(&name, whole_dir.path(), &whole, false);
         }
+        let name = format!("a grouping, {:?}", fault(1));
+        hits.check(&name, quiet_dir.path(), quiet, false);
     }
 }
 
@@ -1340,19 +1344,28 @@ fn a_disk_that_fills_leaves_one_whole_grouping() {
     let blocks = coinjoins().0;
     let chain = Expected::of(&blocks);
     let saved = grouped_start(&chain);
-    let (whole_dir, whole) = grouping_child(&saved, Fault::None, true);
+    let (quiet_dir, quiet) = grouping_child(&saved, Fault::None, false);
     let hits = Hits::default();
-
-    let room = |number| (0..number).fold(0, |room: u64, _| room.saturating_add(room / 16 + 13));
-    series(|number| {
-        let fault = Fault::DiskFull(room(number * stride()));
+    let full = |room, late| {
+        let fault = Fault::DiskFull(room);
         let _under = Under(fault);
-        let (dir, run) = grouping_child(&saved, fault, true);
+        let (dir, run) = grouping_child(&saved, fault, late);
         hits.add(dir.path(), &run);
         regrouped(dir.path(), &run, &blocks, &chain, fault);
         run.changes.contains(&Change::Full)
+    };
+
+    let room = |number| (0..number).fold(0, |room: u64, _| room.saturating_add(room / 16 + 13));
+    series(|number| full(room(number * stride()), true));
+    // The steps of `room` grow, and can pass over a small write: then the
+    // room at which each write of the quiet run has none.
+    let step = usize::try_from(stride()).unwrap();
+    let rooms: Vec<u64> = quiet.rooms().into_iter().step_by(step).collect();
+    series(|at| {
+        let room = rooms.get(usize::try_from(at).unwrap());
+        room.map(|&room| full(room, false)).is_some()
     });
-    hits.check("a grouping, a full disk", whole_dir.path(), &whole, true);
+    hits.check("a grouping, a full disk", quiet_dir.path(), &quiet, true);
 }
 
 #[test]

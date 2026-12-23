@@ -163,6 +163,8 @@ fn a_full_disk_takes_the_bytes_it_has_room_for() {
     // Room for all of it.
     let (_dir, run) = under(Fault::DiskFull(12), false);
     assert!(!run.changes.contains(&Change::Full), "{}", run.output);
+    // Ten bytes, then two.
+    assert_eq!(run.rooms(), [0, 10]);
 }
 
 #[test]
