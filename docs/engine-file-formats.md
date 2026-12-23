@@ -1,20 +1,25 @@
 # The storage engine: file formats and rules (issue #59)
 
 Status: describes the code on the local branch `engine` up to commit
-`6120ff9` (crates `sorted`, `logs`, `coins` and the part of `engine` that is
+`0c86a5c` (crates `sorted`, `logs`, `coins` and the part of `engine` that is
 committed). The formats were read at `bef70d2` and the changes up to
-`6120ff9` were read after that. Work that is not committed was not read. Nothing here is on `m3` or `main`, and the
+`0c86a5c` were read after that. Later commits (the reader, the join's
+days, the files of a grouping) and work that is not committed were not
+read. Nothing here is on `m3` or `main`, and the
 person has not merged the engine. Where this document and the code differ, the code wins,
 and the document is wrong. The joining layer (`crates/engine`) is still
 changing: see section 9.
 
 The examples are worked out from the code by hand (a script that follows
-the encoders), not produced by running the engine. The Tech Priest's review
-reports that the examples up to `5321b7e` were written by the real code and
-matched byte for byte, and that the sums were recomputed by a separate
-script (the Scribe did not run that). The two frames of section 2.6 that
-came after (kinds 3 and 4) were worked out with the same script, and were
-not run through the engine.
+the encoders). Tests write them with the real code and compare them with
+bytes copied from this document (`crates/logs/src/tests.rs`, from the
+comment "The tests below write the examples", and
+`crates/sorted/tests/format_examples.rs`, commits `743e4fd` and `e706e8c`).
+They compare the code with the document, so a change of the document alone
+goes unnoticed: change an example here, and the test has to change with it.
+The Tech Priest's review also reports that the examples up to `5321b7e`
+matched the code byte for byte (the Scribe did not run it). Which tests
+pass was not checked by the Scribe.
 
 All numbers in files are big-endian, except where a section says
 "variable-length integer". Every checksum is CRC32C (Castagnoli, the
@@ -241,8 +246,9 @@ once.
 - **Links (kinds 3 and 4, issue #25).** The links between addresses of a day
   come in any number of frames, so that none has to be held whole: the
   writer fills a slice of input addresses at a time, each within its share
-  of the RAM limit (`Shares::day_slice`, at least `MAX_EDGE_PAIRS` times 96
-  bytes, the 96 an estimate from the code). Each `Edges` row is a link from
+  of the RAM limit (`Shares::day_slice`, at least 20 MB, `DAY_SLICE_MIN`, which
+  is more than `MAX_EDGE_PAIRS` links at the 96 bytes a link that the code
+  assumes). Each `Edges` row is a link from
   an input address to an output address of a transaction, counted once per
   transaction (an address to itself is no link), with the number of the day's
   transactions that made it (a count, no amounts). The rows are sorted
@@ -283,9 +289,28 @@ of each.)
 A day is only written once it is out of reach of a reorg: its last block
 plus 101 must be below the number of blocks. The day and the last block
 must be higher than those of the day before. The writer finds the days by
-reading the whole log when it opens, and the last one whole. A day is there
-once `days_len` in the list is past it: until then what was written is cut
-off like any unfinished write.
+reading the whole log when it opens, and the last one whole.
+
+**What counts is `days_len` in the list.** A day is there only once it is
+finished and `days_len` is past it. A day is written by a thread of its own
+(`Logs::start_day`, which gives a `DayWriter`, then its frames, then
+`Logs::finish_day`), from memory, at the end of the log: it writes past
+`days_len`, where nothing reads, while blocks go on being appended and saved.
+So bytes may be in `days.log` past the length that the list names, and they
+do not count:
+
+- a day that is still being written;
+- a day that was written and not yet finished or not yet in a save;
+- the bytes of a day that was dropped or failed. The next day is written over
+  them, from `days_len`.
+
+Only one day is written at a time (`start_day` refuses another). A save
+names only finished days: `Logs::start_commit` freezes `days_len` as it is
+then, and `Commit::run` syncs `days.log` before the list that names those
+days is renamed (section 5.1). A day that was still being written at that
+moment goes in the next save. At the next open the log is cut at the
+`days_len` of the list, and the day that was not in it is counted again from
+the logs (section 9). A reorg does not cut `days.log` (section 5.2).
 
 ## 3. The sorted files
 
@@ -468,7 +493,9 @@ it. A reader opens each table with `sorted::Snapshot::open` and the section.
    opened again. Merges that are due run on another thread and are put in
    between saves, and leave the same kind of files.
 3. **`Commit::run`: the logs are made durable.** The sections are checked
-   (section 7). `links.log`, `days.log` and `blocks.log` are synced, then the
+   (section 7). `links.log`, `days.log` and `blocks.log` are synced (the days
+that the list will name are finished, and their bytes are synced here, before
+the rename; a day that is still being written is not named), then the
    segments of `addrs/` and `coins/` that were written, and their folder if a
    file was created or deleted. *A crash here:* the list is the old one, and
    the logs are longer than it says. They are cut back to the list when
@@ -489,16 +516,27 @@ Nothing in a save blocks appending, and nothing waits for a reader.
 
 **Free disk space (`Engine::append`, and the merges).** Before each block the
 engine reads the free space of the folder's disk (`statvfs`, the space
-available to the process). If it is below `disk_needed`, the block is not
-taken: what was appended before it is saved, and `append` gives `DiskLow`
-with the free and the needed bytes. It works again once there is room.
+available to the process). If it is below `disk_needed`, or if the blocks are
+stuck on a merge that does not fit (below), the block is not taken: what was
+appended before it is saved, which also deletes the files that the save
+replaced, and the free space is read again. If it is enough now, the block
+is taken and the sync goes on. If it is still too little, `append` gives
+`DiskLow` with the free and the needed bytes, and it works again once there
+is room.
 `disk_needed` is twice what the buffers and the rows in memory will write in
 the next save, plus a margin of 256 MiB (`DISK_MARGIN`). It is recomputed
 whenever the RAM is shared (when a save begins, and when the headers
 are counted). A merge starts only if what it reads fits in the free space
 beyond `disk_needed` and beyond what the merges already running may still
 take (each may take as much as the size of its input files). One that does
-not fit is left for later, and fewer merges run at once. The blocks stop
+not fit is left for later, and fewer merges run at once. At most one merge
+runs per core (`std::thread::available_parallelism`, 4 if it cannot be read),
+and the parts (history, addresses, coins and balances) take turns to pick
+first. A history or address merge is also kept only if a flush of the rows of
+the next save still fits in that part's share of the RAM beside it
+(`prepare_merge_beside`); if it does not, it is left for later. The coins
+and the balances pick the table with more runs first, and when a merge of
+one does not fit the disk, the other is looked at. The blocks stop
 only when a slice of a table has more than 32 runs (`MOST_RUNS`) and no merge
 fits: then what is appended is saved and `DiskLow` says the needed bytes,
 `disk_needed` plus the merge. A merge that waited for the tables and found
@@ -511,7 +549,8 @@ write does, and a failed write leaves the folder as last saved (section 7).
 
 1. It refuses while a save is under way (`Committing`), if the new last block
    is above the tip (`NoBlock`), more than 100 blocks below it (`TooDeep`), or
-   at or below the last block that a written day counts (`BelowDays`).
+   at or below the last block that a written day counts, or that a day that
+   is being written counts (`BelowDays`).
 2. Each part's section must fit the logs as they will be after the cut: it
    replays from at most the new number of blocks and holds ids up to at
    most the new number of addresses, or it is refused (`PartRefusesCut`). So is
@@ -521,8 +560,9 @@ write does, and a failed write leaves the folder as last saved (section 7).
 4. **The list is renamed**, with the cut counter one higher and the marks of
    the cut. **This is the commit point.** Readers see the new count before a
    byte of a log changes.
-5. The logs are cut: `blocks.log`, `links.log` and `days.log` are shortened,
-   and the segments of `addrs/` and `coins/` that start at or after the new
+5. The logs are cut: `blocks.log` and `links.log` are shortened (not
+   `days.log`: a day is never rolled back, and one may be being written past
+   its end), and the segments of `addrs/` and `coins/` that start at or after the new
    end are deleted and the last one is shortened. These changes are not
    synced here: the next save syncs them. *A crash anywhere after the
    rename:* the list is the new one and the logs are longer, and opening cuts
@@ -559,7 +599,8 @@ writes until the folder is opened again.
    list is `NoList`. The last block's `links` row, its coin frame and its
    addresses, the last day, and that no section asks for deleted data, are
    read and checked.
-3. The logs are cut back to the list. The segment files that end before the
+3. The logs are cut back to the list. `days.log` is cut here and only here,
+   at the `days_len` of the list. The segment files that end before the
    starts are deleted. `list.tmp` is deleted.
 4. Each table is opened from the section in the list, and the sorted files
    that no section names are deleted (`Store::sweep`, called by the engine).
@@ -702,8 +743,8 @@ Short, because it moves (read at `6120ff9`):
   rows of the newest blocks are in memory, and are made again from the logs
   when it opens, from the smallest `replay_from` of the three parts.
 - A save runs on a thread of its own, and so does each merge, while blocks go
-  on being appended. Every merge that is due and fits starts, and a save looks
-  after them between its parts. The blocks wait only when a buffer is full and
+  on being appended. The merges that are due and fit start, one a core at
+  most, and a save looks after them between its parts. The blocks wait only when a buffer is full and
   the save before it is not done, or when a slice has more than 32 runs. The
   folder is refused at opening if the process may not open 2048 files.
 - The RAM limit is split among the parts (`ram.rs`), and the readers' part of
@@ -714,12 +755,20 @@ Short, because it moves (read at `6120ff9`):
 - Reorgs are built: `Engine::cut_to` (section 5.2). What `Logs::cut_to`
   refuses is refused here too.
 - Days are built as the module `engine::days`: `Days` counts a block once no
-  reorg can reach it, writes a day with `Logs::append_day_with_links` when a
-  block of a later day is counted, and reads again from the logs what it
-  lost after a reorg or a restart (nothing of its own is on disk but
-  `days.log`). `bucket` and `edges` answer a day, week, month or year.
-  How the engine drives it is changing, so it is left out here; the frames it
-  writes are in section 2.6.
+  reorg can reach it, and writes a day as soon as a block of a later day is
+  counted. A day is written on a thread of its own, from memory, past the end
+  of `days.log` (section 2.6), so blocks go on being appended. It is in the
+  logs, whole, only once `Days::follow` or `Days::collect` finds it done, and
+  the save after that commits it. A save never waits for it: one that begins
+  before leaves it out, and after a crash or a close the day is counted again
+  from the blocks, which `Days::open` reads again past the last day written
+  (nothing of its own is on disk but `days.log`). The blocks wait for the
+  thread only if the next day closes before it is done, or if the days take
+  more memory than `Days::set_room_bytes` gave them (`Days::waits` counts
+  both). A day that cannot be written is told by the call that finds out, and
+  the next call reads the blocks from the logs again, so no count shifts.
+  `bucket` and `edges` answer a day, week, month or year. At `0c86a5c` the
+  join does not call `Days::collect` before a save or `set_room_bytes` yet.
 - Not built: the readers' side of the engine.
 - Open design points, from the issue: how a reader in another program gets the
   newest 101 blocks, and the version policy.
