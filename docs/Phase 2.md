@@ -731,9 +731,14 @@ With several, `follow` downloads blocks from many at once. The code is in
       too: a full queue then counts as room, and the number may grow, up
       to the cap. Nothing left to fetch at all counts as room as well.
     - With no change yet, or after the hold, there is room.
-- **No peer works:** if no new chunk arrives for 2 minutes, the download
-  fails. `follow` treats that as a lost connection, waits a second and
-  catches up again.
+- **No peer works:** if no block at all arrives from any peer for 2
+  minutes (`STALL_LIMIT`, counted from the last block of any peer, or from
+  when the reader began to wait if none came since), the download fails.
+  Until `ba311a4` the 2 minutes ran from when the reader began to wait for
+  its next chunk, and with 100 peers on a slow line a chunk of large blocks
+  could take longer than that while blocks kept arriving, so a resumed sync
+  failed and started over. `follow` treats the failure as a lost connection,
+  waits a second and catches up again.
 - **Headers and announcements** come from one peer at a time. If it fails
   to connect, drops, or sends unusable headers, the next peer in the list
   takes over after the usual second. A fork is handled (see "Reorgs and
