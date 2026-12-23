@@ -6,8 +6,11 @@ committed). The formats were read at `bef70d2` and the changes up to
 `0c86a5c` were read after that. After it, only the files of the grouping of
 addresses (section 4.1, with `days`), the engine's reader (section 6.1), the
 pauses of the join and `start_save` (section 5.1) and the few lines of the join
-that these touch were read. Not covered: how the
-reader's memory covers the newest blocks, and work that is not committed. Nothing here is on `m3` or `main`, and the
+that these touch were read. Since then, the commits `bee7528` (what a reader's
+memory counts, section 6.1) and, in `crates/ingest`, `fe08b70`, `8666a30`,
+`481c6ba`, `17b18f3` and `ac67833` (the sync into the engine, section 9.1)
+were read, the last of them still in review. Not covered: work that is not
+committed. Nothing here is on `m3` or `main`, and the
 person has not merged the engine. Where this document and the code differ, the code wins,
 and the document is wrong. The joining layer (`crates/engine`) is still
 changing: see section 9.
@@ -711,6 +714,9 @@ inside another gives the outer reason back when it ends. The reasons:
 | `merges` | A slice of a table has more than `MOST_RUNS` runs when a save begins: it waits for merges until it does not. |
 | `days` | The next day closed before the day before it was written, or the days hold more memory than `Days::set_room_bytes` gave them (section 9), or `finish_days` is waiting at the end of a run. |
 
+The tests of the `memory` and `merges` waits hold the save or the merge with a
+gate that the wait opens, so they use no clock (`bee7528`).
+
 Two waits are not pauses and are not counted: `cut_to` for a reorg waits for
 a save that runs or is due (`Engine::wait`), and `finish_grouping` waits for
 the rebuild of a grouping at the end of a run. Nothing else makes the sync
@@ -878,9 +884,21 @@ grouping, until `refresh` is called.
 - **Opening.** It opens the logs with `logs::Snapshot::open`, each table
   from its section with `sorted::Snapshot::open`, and the grouping of the list
   (section 4.1), with the block indexes and filters of the tables kept within
-  `ram_bytes`. The blocks that no table holds yet are read from the logs into
-  memory, as the writer does when it opens. How that memory is counted is
-  still changing, and is left out here.
+  `ram_bytes`. The blocks that no table holds yet, at most 101, are read from
+  the logs into memory, as the writer does when it opens, and they count
+  against `ram_bytes` too (`bee7528`). They are read twice: the first pass
+  only adds up what they would take, so that nothing is kept of blocks that
+  do not fit, and the second keeps them. The sum counts at most 64 bytes for
+  each row of history (one for each address of each transaction, inputs and
+  outputs), 112 for each new address, and the size of one record for each
+  coin that a block created or spent. A coin's changes are kept in one list
+  sorted by coin, with only the last change of each coin, and answered by a
+  binary search. The sum also counts the largest block once more, as it is
+  read, and half of what the logs keep in memory (`Logs::ram_bytes`, which
+  counts a writer's two copies). If that, beside what the tables have taken
+  so far, is more than `ram_bytes`, opening gives `Error::Ram`, which says the
+  limit and the memory needed. What is left for the filters of the tables is
+  `ram_bytes` less the indexes and these blocks.
 - **It notices a reorg.** Every answer that comes from the tables, the coins
   or the grouping looks at the cut counter of the list after it is read, and
   is `Error::Logs(Reorged)` if a reorg has cut the logs since the save the
@@ -896,11 +914,13 @@ grouping, until `refresh` is called.
 - **`refresh`.** It takes in the save the writer has made since, opening only
   the files it does not have open and sharing the ones both saves have, and
   the grouping too: it keeps the open files if the list names the same
-  grouping. The new block indexes are read into what the old save leaves free,
-  and the old filters are dropped first where the two do not fit, so that no
-  step takes more than `ram_bytes`. If the new indexes still do not fit
-  beside the old ones, it stays on the old save and gives
-  `sorted::Error::Share`: drop the reader and open another. If only a filter
+  grouping. The new block indexes and newest blocks are read into what the
+  old save leaves free (indexes, filters and newest blocks all count), and
+  the old filters are dropped first where the two do not fit, so that no
+  step takes more than `ram_bytes`. If the new save still does not fit
+  beside the old one, it stays on the old save and gives
+  `sorted::Error::Share` (the indexes) or `Error::Ram` (the newest blocks):
+  drop the reader and open another. If only a filter
   of the new save cannot be read, the save is taken in all the same and the
   error returned. After any other error it stays on the save it was on.
 - **The grouping.** `Reader::grouping()` gives the grouping the list names, as
@@ -1063,6 +1083,103 @@ reader, the pauses and the days of the join at `d90bb1b`):
 - The reader (`engine::Reader`, section 6.1) is built.
 - Open design points, from the issue: how a reader in another program gets the
   newest 101 blocks, and the version policy.
+
+### 9.1 The sync into the engine (`crates/ingest`)
+
+Read at `ac67833` (the commits `fe08b70`, `8666a30`, `481c6ba`, `17b18f3` and
+`ac67833`). The first three were reviewed, and the example `engine_sync`
+(`ac67833`) was still in review when this was written. The Scribe ran none of
+it. It moves with the rest of this section.
+
+- **A store behind the follower.** `follow` asked the LMDB index for the
+  indexed block hashes, for where a fork leaves the index, for a rollback and
+  for a syncer. Those are the trait `Store` now, and what writes the blocks of
+  one catch-up is the trait `Writer` (`crates/ingest/src/store.rs`,
+  `fe08b70`). The LMDB index and its syncer are one implementation, and
+  nothing changes in what the LMDB sync does. The engine is the other
+  (`engine_store.rs`).
+- **`follow_engine`.** `ingest::follow::follow_engine(config, dir, shutdown,
+  on_event)` follows the chain into the engine's folder at `dir`, made if it
+  is not there, with the same peers, headers and fork rules as `follow`. The
+  engine stays open for the whole run, since opening it replays the newest
+  blocks. A failure of the folder is `FollowError::Engine`, which is not a
+  connection failure: the run ends and does not retry. However a run ends,
+  what was appended is saved.
+- **The stages.** The same as into LMDB: one thread reads blocks, one hashes
+  and prepares them, one reads ahead what the writer will need, and the
+  writer, on the caller's thread, turns each block into one `Engine::append`.
+  The reading ahead goes through `Engine::lookahead()`, a handle on the
+  tables, and what it finds is thrown away: it only brings files into memory,
+  and the writer asks the engine for its answers. The handle is given anew
+  after each save, or after 64 blocks without one (`LOOKAHEAD_BLOCKS`), since
+  a file that was replaced is held until then.
+- **Saves.** The writer calls `start_save` after every `batch_txs`
+  transactions, which never waits for a save that runs (section 5.1). It asks
+  `take_saved` after each block, and every 200 ms when no block comes
+  (`IDLE`), since a save that was asked for while another ran begins only when
+  it is asked about. A catch-up ends with a `save` that is waited for. The
+  `Committed` event gets the save's tip, and the save times are the engine's:
+  its tables, its coins and its commit, in the places of `threads`, coins and
+  index commit. The coin cache's hits and misses are 0, since the engine has
+  no such cache.
+- **One split of the RAM leads.** The limit entered is split by
+  `engine::ram::split`, and the queues between the stages, the download and
+  the address cache take their sizes from `Engine::shares()`. Nothing of
+  ingest's `Memory` is used but the limit. `DECODED` (5) and `PREPARED` (6),
+  the floor and the queue ceilings have one copy, the engine's (`ram.rs`), at
+  the values measured on 2026-12-23 (`crates/ingest/tests/memory_use.rs`, as
+  reported in the comments of `ram.rs`). The smallest limit of the engine grew
+  by 112 MB with them (`SYNC_FLOOR`, from 112,000,000 to 224,000,000 bytes).
+  The peak of a whole sync into the engine at its smallest limit is still to
+  be measured, as `ram.rs` says.
+- **The shares change during a run.** The engine shares the limit again at
+  each save, so the writer looks at `shares()` after each block and resizes
+  what it queues (`8666a30`). A queue's budget is changed with
+  `budget::Limit::set`: a raised budget wakes a sender that waits for room,
+  and a lowered one keeps what is held and takes no more until that falls
+  below it. The download's budget is changed with `Handle::set_ahead_bytes`,
+  and workers that wait for room look again at once. The LMDB sync takes none
+  of this: its budgets stay as it set them. The address cache is made smaller
+  at once if its share fits a smaller generation, and larger only if a
+  generation fits in nine tenths of the share, so that a share that wavers
+  does not empty it each time.
+- **A reorg.** `fork` walks back from the tip and compares each stored hash
+  with the chain of the peer, adding up the work of the blocks that would go,
+  as far as the LMDB index can be rolled back (100 blocks, `UNDO_BLOCKS`) and
+  no further. A fork deeper than that is flagged as too deep, as with the LMDB
+  index. `roll_back` is `Engine::cut_to`, and the address cache is emptied
+  after it, since the ids of the addresses that went are handed out again.
+- **The end of a run.** A run that stopped before its last height saves what
+  was appended and ends. One that reached it also calls `finish_days` and
+  saves, then empties the address cache (the grouping borrows its memory), and
+  if `prepare_grouping` finds something to group, starts the grouping, waits
+  for it with `finish_grouping`, and saves again. The grouping uses
+  `DEFAULT_COINJOIN_MIN` (5) as its CoinJoin limit, as a constant
+  (`crates/engine/src/clusters.rs`); the engine does not store a limit in its
+  list yet (section 4.1 has the `rule` it stores). The limit as a setting is
+  not covered here until it is in the engine.
+- **The test** (`crates/ingest/tests/engine.rs`, `17b18f3`) serves one chain
+  from fake peers into the LMDB index and into the engine and compares the
+  answers: blocks, links, ids, balances, histories, coins, miners, and the
+  counts and links of every day, week, month and year, for everything either
+  branch names, and again after the engine is reopened. The chain has spends
+  in the same block, a repeated coinbase, `OP_RETURN` outputs and a reorg that
+  reuses an address id and then pays the removed address again, and the engine
+  run stops part way, with two peers and a 1 GB limit, and goes on. A second
+  test in the store asks for a save while another runs and checks that it is
+  made while no block comes, and that what a run did not save is indexed
+  again. The comparison passed on test blocks, as the coordinator reported; it
+  was not run against real peers, and the Scribe did not run it.
+- **`engine_sync`** (`crates/ingest/examples/engine_sync.rs`, in review).
+  `cargo run --release -p ingest --example engine_sync -- <folder>
+  <last-height> <memory-gb>` syncs mainnet from the peers of the DNS seeds
+  into the engine's folder, so that its speed can be compared with
+  `index_chain` without touching that build or its databases. The example's
+  own text says to raise the open files limit first (`ulimit -n 4096`). Ctrl+C
+  saves what is done and exits. It prints what the engine's appends are paused
+  for, which comes from `Writing::pausing` and `WritingNow::paused`, with the
+  reasons of section 5.1 (`PauseReason`). No speed of it has been measured:
+  the person runs every sync, and nobody else syncs from real peers.
 
 ## 10. Where the code and its comments disagree
 

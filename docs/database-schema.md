@@ -525,7 +525,7 @@ main environment (`MAX_DBS` is 13), and one key in `metadata`.
   likely CoinJoin joins nothing either, since its inputs belong to
   strangers (#28, the rule of #22): a transaction with at least N distinct
   input addresses and at least N outputs of the same amount, whatever the
-  amount (`crates/ingest/src/coinjoin.rs`). It is still indexed and counted
+  amount (`crates/codec/src/coinjoin.rs`). It is still indexed and counted
   like any other transaction: `links`, `threads`, the daily counts and the
   day edges are unchanged. #22 is decided, on 2026-12-23: N is configurable,
   5 by default (`DEFAULT_COINJOIN_MIN`) and refused under 2

@@ -215,7 +215,7 @@ document in the same change.
   - the likely CoinJoin rule, `FILTER_VERSION` = 1: a transaction with at
     least N distinct input addresses and at least N outputs of the same
     amount joins no addresses into a group, and is still indexed and counted
-    like any other (`crates/ingest/src/coinjoin.rs`,
+    like any other (`crates/codec/src/coinjoin.rs`,
     `crates/ingest/src/clusters.rs`). N is configurable, 5 by default
     (`DEFAULT_COINJOIN_MIN`), refused under 2 (`LEAST_COINJOIN_MIN`) and
     stored in `clusters_state`: decided on 2026-12-23 (#22), and built on

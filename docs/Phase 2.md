@@ -306,7 +306,8 @@ is built on `m3` and reviewed. It is a batch job, not part of the sync:
   and one), so no rollback reaches it. It reads `links` in read transactions
   of 1,000 blocks, so no read holds pages for long, joins the input
   addresses of each transaction except the one at `tx_index` 0 and the likely
-  CoinJoins in a union-find rooted at the smallest id, and writes the rows in commits of at
+  CoinJoins in a union-find rooted at the smallest id
+  (`crates/codec/src/union_find.rs`), and writes the rows in commits of at
   most a million. The old generation is deleted only after the new one is
   current.
 - **Memory.** The grouping of the addresses needs 13 bytes for each address
@@ -324,7 +325,7 @@ is built on `m3` and reviewed. It is a batch job, not part of the sync:
   it is done. At 100,000 blocks that hardly matters.
 - **The CoinJoin rule (#28).** A transaction joins no addresses if it is a
   likely CoinJoin: at least N distinct input addresses and at least N
-  outputs of the same amount (`crates/ingest/src/coinjoin.rs`,
+  outputs of the same amount (`crates/codec/src/coinjoin.rs`,
   `is_likely_coinjoin`). It is still indexed and counted like any other
   transaction, and `regroup` counts the ones it leaves out, which is the
   number on the printed line. The state records the filter version
