@@ -18,6 +18,7 @@ mod reader;
 mod tables;
 mod unspent;
 
+pub mod clusters;
 pub mod days;
 pub mod ram;
 pub use reader::Reader;
