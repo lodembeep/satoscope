@@ -233,7 +233,8 @@ document in the same change.
     `crates/ingest/src/sync.rs`),
   - the memory line of `index_chain` naming the split: the address cache,
     the blocks in flight and the most a save may take
-    (`crates/ingest/examples/index_chain.rs`).
+    (`impl Display for Memory` in `crates/ingest/src/memory.rs`, printed by
+    `crates/ingest/examples/index_chain.rs`).
 
   From #30 (the index is the same bytes however it is built), waiting for
   the person's yes: the code is built on `m3` and reviewed, but the person
