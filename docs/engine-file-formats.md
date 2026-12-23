@@ -1285,9 +1285,10 @@ it. It moves with the rest of this section.
   was not run against real peers, and the Scribe did not run it.
 - **`index_chain engine`** (`crates/ingest/examples/index_chain.rs`,
   `crates/ingest/src/command.rs`, `6e448f9`, reviewed and approved, and
-  waiting for the person's yes). `cargo run --release -p ingest --example index_chain -- engine
-  <addr> <window> <folder> <network> <last-height|tip> <memory-gb> [batch-txs]
-  [peers]` indexes into an engine folder. It replaced the example
+  waiting for the person's yes). The command is `cargo run --release -p
+  ingest --example index_chain -- engine <addr> <window> <folder> <network>
+  <last-height|tip> <memory-gb> [batch-txs] [peers]`, and it indexes into an
+  engine folder. It replaced the example
   `engine_sync` (`ac67833`, reviewed), whose arguments `489b486` (reviewed)
   had made those of `index_chain`, in its order, with one folder for its two
   folders. Any first argument but `engine` is the LMDB command, unchanged.
