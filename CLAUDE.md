@@ -290,9 +290,8 @@ document in the same change.
   - the display that the LMDB index and the engine share, from one module
     (`crates/ingest/examples/progress/mod.rs`).
 
-  From the engine (#59), built on `engine`. Reviews of the newest of these
-  had not been reported when this was written, and the person has not
-  confirmed these mechanics yet, so they are not approved. Do not treat
+  From the engine (#59), built on `engine` and reviewed, but the person has
+  not confirmed these mechanics yet, so they are not approved. Do not treat
   them as settled until they are:
   - `index_chain engine <addr> <window> <folder> <network> <last-height|tip>
     <memory-gb> [batch-txs] [peers]`, which indexes into an engine folder

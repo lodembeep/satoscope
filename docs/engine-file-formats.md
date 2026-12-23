@@ -1284,8 +1284,8 @@ it. It moves with the rest of this section.
   again. The comparison passed on test blocks, as the coordinator reported; it
   was not run against real peers, and the Scribe did not run it.
 - **`index_chain engine`** (`crates/ingest/examples/index_chain.rs`,
-  `crates/ingest/src/command.rs`, `6e448f9`, no review of it reported to the
-  Scribe yet). `cargo run --release -p ingest --example index_chain -- engine
+  `crates/ingest/src/command.rs`, `6e448f9`, reviewed and approved, and
+  waiting for the person's yes). `cargo run --release -p ingest --example index_chain -- engine
   <addr> <window> <folder> <network> <last-height|tip> <memory-gb> [batch-txs]
   [peers]` indexes into an engine folder. It replaced the example
   `engine_sync` (`ac67833`, reviewed), whose arguments `489b486` (reviewed)
@@ -1327,8 +1327,8 @@ it. It moves with the rest of this section.
   index on the same blocks has been measured, so nothing here says which is
   faster. The person runs every sync, and nobody else syncs from real peers.
 - **`hash_store`** (`crates/ingest/examples/hash_store.rs`,
-  `crates/ingest/src/store_digest.rs`, `63c23b4` and `29f3127`, no review of
-  them reported to the Scribe yet) prints a SHA-256 of every table of an LMDB
+  `crates/ingest/src/store_digest.rs`, `63c23b4` and `29f3127`, reviewed and
+  approved, and waiting for the person's yes) prints a SHA-256 of every table of an LMDB
   index or of an engine folder, or compares the two and names each table that
   differs, with the first key that does, so that one can tell whether both
   hold the same chain. Both are opened for reading only. It is run with the

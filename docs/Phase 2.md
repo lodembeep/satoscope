@@ -629,8 +629,8 @@ With several, `follow` downloads blocks from many at once. The code is in
   average of the size of recent blocks: up to 16 small blocks (16 is Bitcoin
   Core's limit per peer), or a single big one, so that a big block does not
   wait behind 15 others on one slow peer. Until a block has arrived and
-  said how large blocks are (`1795e00`), a chunk is one block. Each worker has one peer and one chunk at a time. Blocks are
-  handed out ahead of the next block the indexer needs up to a window of 250,
+  said how large blocks are (`1795e00`), a chunk is one block. Each worker
+  has one peer and one chunk at a time. Blocks are handed out ahead of the next block the indexer needs up to a window of 250,
   or two chunks of 16 for each peer if that is more (`BLOCKS_AHEAD`), so that
   every peer has work, and `follow` also gives the download a share of bytes
   from the split. A worker at work counts as its chunk at the size expected
@@ -681,10 +681,10 @@ With several, `follow` downloads blocks from many at once. The code is in
   which became at least 100 on 2026-12-23. How the number of peers is steered
   is the code's design, in `multi_fetch.rs`:
   - The download starts with the number of peers asked for, 100 by default
-    (`DEFAULT_PEERS`, an optional argument of `index_chain` and
-    `index_chain`'s engine form), never goes below it, and adds at most as many again, so
-    at most 200 with the default. It never uses more than the known peers or
-    chunks to fetch. The person asked for at least 100 on 2026-12-23. The
+    (`DEFAULT_PEERS`, an optional argument of `index_chain`, in both of its
+    forms), never goes below it, and adds at most as many again, so at most
+    200 with the default. It never uses more than the known peers or chunks
+    to fetch. The person asked for at least 100 on 2026-12-23. The
     cap of twice that number, and the argument, wait for their yes.
   - A peer's speed is judged once it has sent 8 MB in chunks of at least
     0.5 MB (`MEASURED_CHUNK`, smaller ones take mostly the round trip), and
@@ -976,7 +976,7 @@ stage.
 - **Headers**, until the target is reached. On mainnet this phase took
   about 75 seconds in the first run, and nothing is stored yet, so stopping
   with Ctrl+C then is safe.
-- Blocks**, from the first block to fetch up to the target. The speed is what
+- **Blocks**, from the first block to fetch up to the target. The speed is what
   arrived from all peers in the last 5 seconds (`SPEED_WINDOW`), in megabytes
   per second, and the blocks a second and the time left go by the last minute
   (`PACE_WINDOW`, as the headers a second does), so they follow the run and
