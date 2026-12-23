@@ -12,7 +12,7 @@ use bitcoin::{Block, BlockHash, OutPoint, ScriptBuf};
 use codec::primitives::{AddrId, Height};
 use codec::records::blocks::BlockKey;
 use codec::records::clusters::{AddrClusterKey, ClusterDayKey, ClusterId, ClustersState};
-use codec::records::rollups::{Day, DayRollupValue, Level};
+use codec::records::rollups::{Day, DayRollupValue, Level, RollupMark};
 use common::{block, coinbase, outpoint, script, tx, tx_paying};
 use heed::types::Bytes;
 use heed::{CommitOrAbort, Env};
@@ -25,6 +25,7 @@ use ingest::block_source::BlockSource;
 use ingest::clusters::{BYTES_PER_ADDRESS, ClusterError, FILTER_VERSION, Regrouped, regroup};
 use ingest::coinjoin::is_likely_coinjoin;
 use ingest::memory::Memory;
+use ingest::rollback::{self, RollbackError};
 use ingest::sync::Syncer;
 
 const LIMIT: u64 = 1 << 30;
@@ -112,25 +113,32 @@ type Rows = Vec<(Vec<u8>, Vec<u8>)>;
 
 /// Every row of the main environment's tables, by name.
 fn all_rows(main: &Env) -> Vec<(&'static str, Rows)> {
-    let names = [
-        "blocks",
-        "addr_dict",
-        "links",
-        "threads",
-        "undo",
-        "day_rollups",
-        "addr_flags",
-        "day_edges",
-        "big_edge_txs",
-        "addr_clusters",
-        "cluster_members",
-        "cluster_day_rollups",
-        "metadata",
-    ];
+    rows_of(
+        main,
+        &[
+            "blocks",
+            "addr_dict",
+            "links",
+            "threads",
+            "undo",
+            "day_rollups",
+            "addr_flags",
+            "day_edges",
+            "big_edge_txs",
+            "addr_clusters",
+            "cluster_members",
+            "cluster_day_rollups",
+            "metadata",
+        ],
+    )
+}
+
+/// Every row of the tables `names` of `env`.
+fn rows_of(env: &Env, names: &[&'static str]) -> Vec<(&'static str, Rows)> {
     let dbs: Vec<_> = names
         .iter()
         .map(|&name| {
-            main.create_databases_and_commit(main.write_txn().unwrap(), |opener, wtxn| {
+            env.create_databases_and_commit(env.write_txn().unwrap(), |opener, wtxn| {
                 opener
                     .create_database::<Bytes, Bytes>(wtxn, Some(name))
                     .map(CommitOrAbort::<_, ()>::Commit)
@@ -139,9 +147,10 @@ fn all_rows(main: &Env) -> Vec<(&'static str, Rows)> {
             .unwrap_commit()
         })
         .collect();
-    let rtxn = main.read_txn().unwrap();
+    let rtxn = env.read_txn().unwrap();
     names
-        .into_iter()
+        .iter()
+        .copied()
         .zip(&dbs)
         .map(|(name, db)| {
             let rows = db
@@ -414,6 +423,49 @@ fn a_chain_reorgs_can_reach_is_not_grouped() {
         Height(0),
         "the tip less the undo depth, less one"
     );
+}
+
+#[test]
+fn a_rollback_below_the_grouping_is_refused_and_changes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (main, utxo) = open(dir.path());
+    let blocks = chain(240, 6);
+    sync(&main, &utxo, &blocks, 50);
+    let Regrouped::New(state, _) = regroup(&main, LIMIT).unwrap() else {
+        panic!("no grouping");
+    };
+
+    // As if the grouping reached past the undo records' floor, and the
+    // rollups mark stayed below it.
+    let clusters = ClustersDb::open(&main).unwrap();
+    let rollups = RollupsDb::open(&main).unwrap();
+    let mark = {
+        let rtxn = main.read_txn().unwrap();
+        rollups.mark(&rtxn).unwrap().unwrap()
+    };
+    let mut wtxn = main.write_txn().unwrap();
+    let high = ClustersState {
+        through: Height(220),
+        ..state
+    };
+    clusters.set_state(&mut wtxn, &high).unwrap();
+    let low = RollupMark {
+        height: Height(150),
+        ..mark
+    };
+    rollups.set_mark(&mut wtxn, &low).unwrap();
+    wtxn.commit().unwrap();
+
+    let utxo_names = ["utxo", "state"];
+    let before = (all_rows(&main), rows_of(&utxo, &utxo_names));
+    for to in [200, 219] {
+        assert!(matches!(
+            rollback::roll_back(&main, &utxo, Height(to)),
+            Err(RollbackError::BelowGrouping { through: 220, .. })
+        ));
+        assert_eq!((all_rows(&main), rows_of(&utxo, &utxo_names)), before);
+    }
+    rollback::roll_back(&main, &utxo, Height(220)).unwrap();
 }
 
 #[test]

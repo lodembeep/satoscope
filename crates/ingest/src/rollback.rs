@@ -36,6 +36,7 @@ use heed::Env;
 use index::IndexError;
 use index::addr_dict::AddrDictDb;
 use index::blocks::BlocksDb;
+use index::clusters::ClustersDb;
 use index::links::LinksDb;
 use index::rollups::RollupsDb;
 use index::threads::ThreadsDb;
@@ -70,6 +71,19 @@ pub enum RollbackError {
         to: u32,
         /// The last block the rollups count.
         mark: u32,
+    },
+
+    /// The groups of addresses cover a block the rollback would remove.
+    /// The undo records reach one block less deep than the grouping, so
+    /// this only fires if the two limits stop matching.
+    #[error(
+        "cannot roll back to block {to}: the groups of addresses cover the blocks up to {through}"
+    )]
+    BelowGrouping {
+        /// The height the rollback goes to.
+        to: u32,
+        /// The last block the groups cover.
+        through: u32,
     },
 }
 
@@ -175,6 +189,8 @@ pub fn start(env: &Env, utxo_env: &Env, to: Height) -> Result<(), RollbackError>
     let blocks = BlocksDb::open(env)?;
     let undo = UndoDb::open(env)?;
     let utxo = UtxoDb::open(utxo_env)?;
+    let rollups = RollupsDb::open(env)?;
+    let clusters = ClustersDb::open(env)?;
 
     let rtxn = env.read_txn().map_err(IndexError::Lmdb)?;
     let tip = blocks.last(&rtxn)?.map_or(0, |(key, _)| key.height.0);
@@ -187,7 +203,15 @@ pub fn start(env: &Env, utxo_env: &Env, to: Height) -> Result<(), RollbackError>
             .ok_or(RollbackError::TooDeep { height })?;
         records.push((height, record));
     }
-    if let Some(mark) = RollupsDb::open(env)?.mark(&rtxn)?
+    if let Some(state) = clusters.state(&rtxn)?
+        && to < state.through
+    {
+        return Err(RollbackError::BelowGrouping {
+            to: to.0,
+            through: state.through.0,
+        });
+    }
+    if let Some(mark) = rollups.mark(&rtxn)?
         && to <= mark.height
     {
         return Err(RollbackError::BelowRollups {
