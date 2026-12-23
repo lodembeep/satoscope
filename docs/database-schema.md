@@ -597,6 +597,11 @@ main environment (`MAX_DBS` is 13), and one key in `metadata`.
   before it, so the days only grow with the height, and the covered day is a
   day whose blocks are all counted, also when time runs backwards between
   blocks.
+- **Rollback.** A rollback does not touch the clusters. One to a block below
+  `through` is refused (`RollbackError::BelowGrouping`) before anything is
+  written. It cannot be reached today: the undo records reach back 100 blocks
+  from the tip, and a grouping stops 101 blocks below it. See `docs/Phase 2.md`,
+  section 6, "Reorgs and rollback".
 - **Reading.** `ClustersDb::cluster_of` and `ClustersDb::bucket` are the
   readers. `bucket(level, day)` gives the bucket of that level that holds
   the day, as the sums for the addresses do (a week, month or year is summed

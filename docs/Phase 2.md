@@ -458,6 +458,17 @@ from the peer that leave the chain we know, so that is how it is noticed.
   it would let a new block fall into a day that is already written. The rollups written when the tip was higher stay
   after a rollback, so two indexes of the same chain can differ in
   `day_rollups` and in the mark until the chain grows past them again.
+
+  The clusters (#27) are not touched by a rollback either. A rollback to a
+  block below the last block they group (`through` in the `clusters_state`) is
+  refused with `RollbackError::BelowGrouping { to, through }`: `cannot roll
+  back to block <to>: the groups of addresses cover the blocks up to
+  <through>`. `rollback::start` reads the state in the same read transaction
+  as the rollups mark and refuses before anything is written, so nothing
+  changes. Today this cannot happen: the undo records reach back 100 blocks
+  from the tip and a grouping stops 101 blocks below it, so a rollback never
+  gets to a grouped block. The check is there for the day those two limits
+  stop matching.
 - **Ids are given back.** The address ids of the removed blocks are handed
   out again by the next blocks, so ids keep following chain order and the
   next id is again the number of `addr_dict` rows (see
