@@ -45,21 +45,24 @@ cargo run --release -p ingest --example index_chain -- seeds 128 ./satoscope-db 
 ```
 
 To give the sync more memory, add it in GB as the seventh argument. It is a
-target for the whole sync, not a hard limit: it sizes the address cache,
-and what the sync does not use is left to the system to cache the database
-files. Any value from 10 up to the machine's memory works, and 42 is only
-an example:
+target for the whole sync, not a hard limit: the sync divides it between
+its queues, the address cache and its saves, and what it does not use is
+left to the system to cache the database files. Any value from 1 up to the
+machine's memory works, and 42 is only an example:
 
 ```
 cargo run --release -p ingest --example index_chain -- seeds 128 ./satoscope-db ./satoscope-utxo-db bitcoin 100000 42
 ```
 
-Without it, the address cache takes about 1.2 GB. A target under 10 GB, or
+Without it, the address cache takes about 1.2 GB. A target under 1 GB, or
 over the machine's memory, is refused with a message.
 
 The eighth argument is how many transactions are saved at once, `200000`
-by default. Indexing stops during a save, so it sets how long the pauses
-are and how much a crash can lose. To save every 400,000 transactions,
+by default, or fewer when the memory is small. Indexing stops during a
+save, so it sets how long the pauses are and how much a crash can lose. A
+save also ends early when its memory would pass its share of the target. A
+number that does not fit the target is refused, and the message names the
+largest that does. To save every 400,000 transactions,
 with 42 as the memory target (an example):
 
 ```
@@ -151,9 +154,40 @@ it can be pasted into one. The database stores the raw digest, which is the
 same bytes reversed, and that is not changed. `dump_links` prints each
 address of a transaction with its amount in satoshis.
 
+To tell whether two indexes hold the same bytes (#30), print a SHA-256 of
+every table of both environments, and one over all of them. It takes the
+main db directory and the UTXO db directory, and works on a finished index of
+this version only:
+
+```
+cargo run --profile profiling -p index --example hash_index -- ./satoscope-db ./satoscope-utxo-db
+```
+
+It prints one line per table, `<main|utxo> <table> <n> rows <hash>`, then
+`all <hash>`. It opens both environments for reading only and takes no writer
+lock, so a running sync never waits for it, but LMDB still writes `lock.mdb`
+(its table of readers) in each folder, so it fails on a read-only copy. A long
+run next to a live sync keeps old pages from being reused and can make the
+sync's file grow: run it on finished indexes. A folder with no index is
+refused. The `profiling` profile builds into `target/profiling`, so nothing
+rebuilds `target/release` next to a running sync.
+
 A database from before schema v4 (layout 3) is refused with a message and
 left unchanged. There is no migration: sync again from block 0, with new
 index and UTXO map directories.
+
+## Time the rollups
+
+`profile_rollups` indexes a made-up chain (2,000 blocks of up to 20
+transactions by default), deletes the day rollups, tags and edges, and times
+the catch-up that writes them again, then the grouping of the addresses and
+the cluster rollups, one line each. It never reads or writes an index of a
+real chain. Without a folder it uses a temporary one and removes it at the
+end. A folder given must not exist or must be empty, and is never removed:
+
+```
+cargo run --profile profiling -p ingest --example profile_rollups -- [new-empty-dir] [blocks] [txs-per-block]
+```
 
 ## Other tools
 

@@ -35,6 +35,12 @@ pub enum IndexError {
         addr_id: u32,
     },
 
+    /// A count of a cluster's week, month or year does not fit in a u32.
+    ClusterRollupOverflow {
+        /// The cluster.
+        cluster: u32,
+    },
+
     /// A big transaction of `big_edge_txs` has no `links` row.
     MissingLinks {
         /// Height of its block.
@@ -69,6 +75,10 @@ impl std::fmt::Display for IndexError {
                 f,
                 "addr_id {addr_id} has more than 2^32 transactions in one bucket"
             ),
+            Self::ClusterRollupOverflow { cluster } => write!(
+                f,
+                "cluster {cluster} has more than 2^32 transactions in one bucket"
+            ),
             Self::MissingLinks { height, tx_index } => write!(
                 f,
                 "big transaction {tx_index} of block {height} has no links row"
@@ -91,8 +101,13 @@ const MAP_SIZE: usize = 2 * 1024 * 1024 * 1024 * 1024; // 2 TiB
 
 /// Number of named databases the environment holds: the metadata database,
 /// one database per record type, the undo records, the day rollups, the
-/// address flags, the day edges and the big transactions.
-const MAX_DBS: u32 = 10;
+/// address flags, the day edges, the big transactions and the three
+/// cluster tables.
+const MAX_DBS: u32 = 13;
+
+/// Tables of the main environment once every part of the index has opened
+/// its own.
+pub const TABLES: u32 = MAX_DBS;
 
 /// Opens an LMDB environment and validates its layout version.
 ///
@@ -161,15 +176,48 @@ pub fn open_env(path: impl AsRef<Path>) -> Result<heed::Env, IndexError> {
     Ok(env)
 }
 
+/// Opens an existing environment of either kind for reading only: it takes
+/// no writer lock, so a running sync never waits for it, and changes
+/// nothing. A folder with no environment in it is refused, where opening it
+/// to write would make an empty one.
+///
+/// # Errors
+///
+/// Returns an error if the folder holds no environment or LMDB fails.
+pub fn open_env_read_only(path: impl AsRef<Path>) -> Result<heed::Env, IndexError> {
+    let path = path.as_ref();
+    if !path.join("data.mdb").is_file() {
+        return Err(IndexError::Lmdb(heed::Error::Io(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("no index in {}", path.display()),
+        ))));
+    }
+    unsafe {
+        EnvOpenOptions::new()
+            .max_dbs(MAX_DBS)
+            .map_size(MAP_SIZE)
+            .flags(EnvFlags::READ_ONLY | EnvFlags::NO_READ_AHEAD)
+            .open(path)
+            .map_err(IndexError::Lmdb)
+    }
+}
+
 /// The `addr_dict` database: script hash maps to addr_id.
 pub mod addr_dict;
 
 /// The `blocks` database: block height to hash, time and first addr_id.
 pub mod blocks;
 
+/// A hash of every table of an environment.
+pub mod digest;
+
 /// The `addr_flags` database: the miner tag of each address a coinbase
 /// pays.
 pub mod flags;
+
+/// The `addr_clusters` and `cluster_members` databases: addresses spent
+/// together.
+pub mod clusters;
 
 /// The `day_edges` and `big_edge_txs` databases: the links between
 /// addresses per day.

@@ -73,7 +73,11 @@ index.
   number of `addr_dict` rows. The UTXO map must then hold no entry that
   points at an id given back: the coins the block created are removed from
   it.
-- Maximum ID: u32::MAX. Exhaustion must return an error.
+- Maximum ID: u32::MAX. Exhaustion must return an error. This is what the
+  LMDB index here allows. The storage engine (#59, on the local branch
+  `engine`) can hold ids only up to `u32::MAX - 1`, since it marks a deleted
+  row with all bits set, so `u32::MAX` is never an id there
+  (`docs/engine-file-formats.md` on that branch).
 
 Because IDs follow chain order, an address's first-seen block is found from
 `blocks` alone (see below); nothing is stored per address for it.
@@ -135,6 +139,10 @@ are the numbers of entries.
   "Sync state").
 - A transaction whose outputs are all `OP_RETURN` still has a row, with no
   outputs.
+- No number in this row is variable-length: the counts are `u32` and every
+  entry is 12 bytes. The storage engine's files (#59, branch `engine`) do
+  use variable-length integers, for the length of each row in `links.log`
+  and in the blocks of its history files, and say so in their own document.
 
 ### threads
 
@@ -297,9 +305,10 @@ Status: built on branch `m3` and reviewed. Counts only, no amounts. The version 
 derived, and it is rebuilt when an index that lacks it is opened.
 
 One row per address per day on which it appears in a transaction, in a
-database of its own in the main environment. With `addr_flags`, `day_edges` and
-`big_edge_txs` (below) the environment holds ten named databases (`MAX_DBS`
-is 10 in `crates/index/src/lib.rs`).
+database of its own in the main environment. With `addr_flags`, `day_edges`,
+`big_edge_txs`, `addr_clusters`, `cluster_members` and `cluster_day_rollups`
+(below) the environment
+holds thirteen named databases (`MAX_DBS` is 13 in `crates/index/src/lib.rs`).
 
 | Field | Size |
 |---|---:|
@@ -430,7 +439,7 @@ layout version stays 4.
 
 The links between addresses, per day. In every transaction each input
 address links to each output address, once. Two databases of their own in
-the main environment (`MAX_DBS` is 10), written by the same sweep as the
+the main environment (`MAX_DBS` was 10 with them, 12 with the cluster tables of #27 and is 13 since #29), written by the same sweep as the
 daily counts, with the same delay and the same mark.
 
 | Table | Key | Value |
@@ -462,11 +471,11 @@ own overhead (an estimate, not a measurement).
   from a given address on. It ends before the first input address that
   would take it over its size, so each input address is in one slice,
   whole. The size is a fiftieth of the entered memory target, at 64 B a
-  link (an estimate: 200 MB, about 3.1 million links, at the smallest
-  target of 10 GB). One input address alone is never cut, so a wallet that
-  pays millions of different outputs in a day can make a slice larger than
-  its share. Only the first slice, from address 0, keeps the big
-  transactions.
+  link (an estimate: 200 MB, about 3.1 million links, at 10 GB, which the
+  sync assumes without a target; 20 MB at the smallest target, 1 GB). One
+  input address alone is never cut, so a wallet that pays millions of
+  different outputs in a day can make a slice larger than its share. Only
+  the first slice, from address 0, keeps the big transactions.
 - **The sweep.** It runs after each save, in transactions of its own, one
   slice per commit. The last slice of a day commits with the day's rollups,
   tags, the mark and the derived version. Rows of days after the mark are
@@ -486,6 +495,131 @@ own overhead (an estimate, not a measurement).
   `m3` before #25. An index with no mark gets the sweep when it is opened.
   The next derived table that the sweep writes must raise `DERIVED_VERSION`.
   The layout version of the main tables stays 4.
+
+## addr_clusters, cluster_members and cluster_day_rollups (issues #27, #28 and #29)
+
+Status: built on branch `m3` and reviewed. No amounts are stored. The layout
+version stays 4.
+
+Groups of addresses that were spent together: the input addresses of one
+transaction likely belong to one owner. Three databases of their own in the
+main environment (`MAX_DBS` is 13), and one key in `metadata`.
+
+| Table | Key | Value |
+|---|---|---|
+| `addr_clusters` | generation (u8), `addr_id` (u32 BE): 5 B | the cluster id (u32 BE): 4 B |
+| `cluster_members` | generation (u8), cluster id (u32 BE), `addr_id` (u32 BE): 9 B | empty |
+| `cluster_day_rollups` (#29) | generation (u8), day (u32 BE), cluster id (u32 BE): 9 B | the group's transactions as input (u32 BE) and as output (u32 BE): 8 B |
+
+- **Rows only for groups of two or more.** An address that is in a group of
+  two or more has a row in `addr_clusters` and one in `cluster_members`,
+  the smallest address of the group included. An address with no row is a
+  group of its own, and its cluster is its own `addr_id`. Rows of single
+  addresses are never written.
+- **The cluster id** is the smallest `addr_id` in the group. It does not
+  depend on the order in which transactions are read.
+- **What joins addresses.** Every input address of a transaction is joined
+  to the others of that transaction, except in the transaction at
+  `tx_index` 0: a coinbase has no input of its own, and the input that a
+  repeated coinbase lists is the coin it made unspendable, not a spend. A
+  likely CoinJoin joins nothing either, since its inputs belong to
+  strangers (#28, the rule of #22): a transaction with at least
+  `MIN_EQUAL_OUTPUTS` (5) distinct input addresses and at least that many
+  outputs of the same amount, whatever the amount
+  (`crates/ingest/src/coinjoin.rs`). It is still indexed and counted like
+  any other transaction: `links`, `threads`, the daily counts and the day
+  edges are unchanged. #22 is decided, on 2026-12-23: the limit must be
+  configurable, with 5 as the default. That is not built yet, so today it is
+  the constant.
+  The rule has one known limit: `links` keeps one amount per address and
+  side, so several equal outputs to one address read as one output, and
+  count once. No CoinJoin tool pays one address twice, and where it happens
+  the transaction is missed and not skipped wrongly.
+- **The state.** The key `clusters_state` in `metadata` holds 13 bytes: the
+  current generation (u8), `through` (u32 BE), the last block whose
+  transactions are grouped, the filter version (u32 BE) (0 was no filter, 1
+  is the likely CoinJoin rule with five equal outputs, `FILTER_VERSION`,
+  raised with any change to the rule or its constant), and the covered day
+  (u32 BE, below), `u32::MAX` for none. There is no state until a grouping
+  has finished, and then `ClustersDb::cluster_of` returns nothing: the
+  cluster of an address is not known, as against known to be its own. Before
+  #29 the key was `clusters` and held 9 bytes, without the covered day. A
+  grouping that only has the old key has no state: it is never read, and the
+  next grouping deletes the rows of both generations first and removes the
+  old key when it writes its own state.
+- **Generations.** A grouping writes its rows under a generation byte, 0 for
+  the first and the other one of 0 and 1 for each one after. The old
+  grouping stays readable while the new one is written and after a crash.
+  The order is: delete the rows a stopped grouping left under the new
+  generation, write the new rows in commits of at most 1,000,000 rows, write
+  the state (the last write, which makes the new grouping current), then
+  delete the old generation, in commits of at most 1,000,000 rows of each of
+  the two tables. A crash
+  leaves either the old grouping current or the new one, and rows of the
+  other generation that the next grouping deletes first. The rollups of #29
+  are written after the member rows and before the state, under the same
+  generation, and deleted with it. The rows of two
+  groupings of the same chain are the same but for the generation byte, so a
+  check that two builds agree (#30) compares them without that byte.
+- **Height.** A grouping covers the blocks up to the tip of the index less
+  `UNDO_BLOCKS` (100) less one, so no rollback reaches it. If the tip is
+  lower than that, there is no block to group. A grouping that already
+  covers that height, made with the current filter version, is left as it
+  is, and only the rows of the other generation that a stopped grouping left
+  are deleted. A grouping made with another filter version, or with another
+  covered day (the day rollups moved on), is made again.
+- **Memory.** The grouping of the addresses needs 13 bytes for each address
+  up to that height (the parent of each address in the union-find, the pairs
+  to sort and a bit for each group's root, rounded up). Since #29 the check
+  also counts the pass that writes `cluster_day_rollups`, whose formula is
+  left out here until it settles. It is checked against the entered RAM limit
+  before anything on disk is changed. These are estimates from the code, not
+  measurements. They leave out LMDB's own pages, about 20 to 40 MB per table
+  during a write.
+- **Cluster rollups (#29).** `cluster_day_rollups` holds what each group of
+  two or more did on each day: how many transactions had the group among
+  their inputs, and how many among their outputs, as `day_rollups` does for an
+  address. The same function counts both (`count_tx`, which takes the
+  mapping from an address to what it is counted for: itself for the sweep,
+  its group for the clusters). A transaction counts once for a group on each
+  side, however many of its addresses are in the group. A transaction with
+  an input address and an output address in the same group counts once on
+  each side. The input side of `tx_index` 0 is skipped, as for an address. A
+  likely CoinJoin is counted like any other transaction: the rule only keeps
+  it from joining addresses. A lone address has no row here: its counts are
+  its own `day_rollups` rows, and a reader takes them from there.
+- **The covered day.** The rollups of the clusters and the daily counts of
+  the addresses must stop at the same day, so the groups and the lone
+  addresses add up. The covered day is the last day whose blocks are all at
+  or below both the height the grouping reaches (`through`) and the block of
+  the mark of `day_rollups`: it is the day of the block after the lower of
+  the two, minus one. There is none if no day is finished yet. A day is the
+  day of its block's header time, but never before the day of the block
+  before it, so the days only grow with the height, and the covered day is a
+  day whose blocks are all counted, also when time runs backwards between
+  blocks.
+- **Rollback.** A rollback does not touch the clusters. One to a block below
+  `through` is refused (`RollbackError::BelowGrouping`) before anything is
+  written. It cannot be reached today: the undo records reach back 100 blocks
+  from the tip, and a grouping stops 101 blocks below it. See `docs/Phase 2.md`,
+  section 6, "Reorgs and rollback".
+- **Reading.** `ClustersDb::cluster_of` and `ClustersDb::bucket` are the
+  readers. `bucket(level, day)` gives the bucket of that level that holds
+  the day, as the sums for the addresses do (a week, month or year is summed
+  from days on request, nothing more is stored): a group's counts come from
+  its own `cluster_day_rollups` rows, and an address with a `day_rollups` row
+  and no row in `addr_clusters` is a group of its own and counts from that
+  row. Both are cut at the covered day, and the bucket is complete only if
+  its last day is at or before it. It gives nothing if there is no grouping,
+  and an empty partial bucket if no day is covered. A sum that does not fit
+  in a u32 is `IndexError::RollupOverflow`, with the cluster id in the field
+  that is called `addr_id`. A reader that reads the `clusters_state` and the
+  rows itself must do both in one read transaction, or the state may name a
+  generation that is deleted by the time the rows are read. `bucket` does, and
+  a reader that opened its transaction before a new grouping went current
+  keeps reading the old grouping unchanged. The tables are not part of the
+  derived version that the sweep writes: an index without a state is not
+  refused, it has no grouping.
 
 ## Changes since the freeze
 
@@ -525,6 +659,17 @@ own overhead (an estimate, not a measurement).
   The sweep now runs after each save, in transactions of its own, and an
   index with another derived version is refused. See "day_edges and
   big_edge_txs".
+- 2026-12-22: `addr_clusters` and `cluster_members` (#27), the groups of
+  addresses spent together, and the `clusters` state in `metadata`. Built on
+  branch `m3` and reviewed. It adds two databases and a key, and no change to
+  the other tables, so the layout version stays 4. See "addr_clusters,
+  cluster_members and cluster_day_rollups".
+- 2026-12-23: `cluster_day_rollups` (#29), what each group did each day.
+  Built on branch `m3` and reviewed. It adds a database
+  (`MAX_DBS` 13) and moves the state to the key `clusters_state` with a
+  covered day (13 bytes, was 9). The other tables are unchanged, so the
+  layout version stays 4, and a grouping made before #29 is never read and is
+  deleted by the next one.
 
 ## Scope
 

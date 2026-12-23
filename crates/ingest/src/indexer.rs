@@ -21,7 +21,7 @@ use codec::records::blocks::{BlockKey, BlockValue};
 use codec::records::edges::{BigEdgeTxKey, DayEdges, EdgeKey};
 use codec::records::flags::AddrFlags;
 use codec::records::links::{LinksEntry, LinksKey, LinksValue};
-use codec::records::rollups::{Day, DayRollupKey, DayRollupValue, RollupMark};
+use codec::records::rollups::{Day, DayRollupKey, DayRollupValue, RollupMark, count_tx};
 use codec::records::threads::{ThreadsKey, ThreadsValue};
 use codec::records::undo::UndoValue;
 use codec::records::utxo::{UtxoKey, UtxoValue};
@@ -541,6 +541,7 @@ impl<'env, 'utxo> Indexer<'env, 'utxo> {
             let mut edges = DayEdges::new(self.edge_bound, start, self.edge_slice_pairs);
             let mut counts: BTreeMap<AddrId, DayRollupValue> = BTreeMap::new();
             let mut miners = BTreeSet::new();
+            let mut ids = Vec::new();
             let mut txs = 0;
             let overflow = |addr_id: AddrId| IndexerError::RollupOverflow {
                 day: day.0,
@@ -557,22 +558,11 @@ impl<'env, 'utxo> Indexer<'env, 'utxo> {
                             to: to.0,
                         }
                     })?;
-                    // A coinbase has no input of its own. The input of one
-                    // that repeats an earlier coinbase is the coin it made
-                    // unspendable, not a spend.
-                    if key.tx_index.0 != 0 {
-                        for entry in &value.inputs {
-                            let count = &mut counts.entry(entry.addr_id).or_default().as_input;
-                            *count = count.checked_add(1).ok_or(overflow(entry.addr_id))?;
-                        }
-                    }
-                    for entry in &value.outputs {
-                        let count = &mut counts.entry(entry.addr_id).or_default().as_output;
-                        *count = count.checked_add(1).ok_or(overflow(entry.addr_id))?;
-                        // Every address a coinbase pays is a miner.
-                        if key.tx_index.0 == 0 {
-                            miners.insert(entry.addr_id);
-                        }
+                    count_tx(&mut counts, &mut ids, &key, &value, |addr_id| addr_id)
+                        .map_err(overflow)?;
+                    // Every address a coinbase pays is a miner.
+                    if key.tx_index.0 == 0 {
+                        miners.extend(value.outputs.iter().map(|entry| entry.addr_id));
                     }
                 }
             }

@@ -22,7 +22,7 @@ use index::utxo::UtxoDb;
 use index::utxo_cache::UtxoCache;
 use ingest::block_source::BlockSource;
 use ingest::indexer::{Indexer, IndexerError};
-use ingest::memory::Memory;
+use ingest::memory::{Memory, save_price};
 use ingest::prepare::PreparedBlock;
 use ingest::rollback;
 use ingest::sync::{ResumeError, SyncError, Syncer};
@@ -1016,6 +1016,66 @@ fn the_edges_read_the_same_for_any_bound_and_any_slice() {
 }
 
 #[test]
+fn queues_of_one_block_give_the_same_index() {
+    let blocks = chain(300);
+    let stop = AtomicBool::new(false);
+    let index = |memory: Memory, batch_txs| {
+        let dir = tempfile::tempdir().unwrap();
+        sync_with(dir.path(), &blocks, batch_txs, &stop, memory, |_| {});
+        rows(dir.path())
+    };
+
+    let plain = index(Memory::default(), 50);
+    // Every queue lets in one block at a time, and saves are small.
+    assert_eq!(index(Memory::default().with_queue_bytes(1), 3), plain);
+    assert_eq!(index(Memory::default().with_queue_bytes(0), 50), plain);
+}
+
+#[test]
+fn a_save_ends_before_a_block_that_would_pass_its_bytes() {
+    let blocks = chain(300);
+    let stop = AtomicBool::new(false);
+    let index = |memory: Memory| {
+        let dir = tempfile::tempdir().unwrap();
+        let commits = sync_with(dir.path(), &blocks, usize::MAX, &stop, memory, |_| {});
+        (rows(dir.path()), commits)
+    };
+
+    let (plain, one_save) = index(Memory::default());
+    assert_eq!(one_save.len(), 1, "no target: the count alone ends a save");
+
+    // Too few bytes for any block: every block is a save of its own.
+    let (rows, commits) = index(Memory::default().with_save_bytes(1));
+    assert_eq!(rows, plain);
+    let every: Vec<u32> = (0..300).collect();
+    assert_eq!(commits, every);
+
+    // Room for a few blocks: a save holds more than one, none is skipped.
+    let (rows, commits) = index(Memory::default().with_save_bytes(20_000));
+    assert_eq!(rows, plain);
+    assert!(
+        commits.len() > 1 && commits.len() < 300,
+        "{} saves",
+        commits.len()
+    );
+    assert_eq!(commits.last(), Some(&299));
+    // None goes past its bytes.
+    let price = |block: &Block| -> u64 {
+        PreparedBlock::new(block)
+            .txs
+            .iter()
+            .map(|tx| save_price(tx.inputs.len() as u64, tx.outputs.len() as u64))
+            .sum()
+    };
+    let mut first = 0;
+    for &last in &commits {
+        let bytes: u64 = blocks[first..=last as usize].iter().map(price).sum();
+        assert!(bytes <= 20_000, "blocks {first} to {last}: {bytes}");
+        first = last as usize + 1;
+    }
+}
+
+#[test]
 fn a_sweep_stopped_between_two_slices_is_redone() {
     let blocks = chain(300);
     let dir = tempfile::tempdir().unwrap();
@@ -1149,5 +1209,81 @@ fn edges_of_weeks_months_and_years_are_the_sum_of_their_days() {
             days.len(),
             "every day row is in one bucket of {level:?}"
         );
+    }
+}
+
+/// How a run of [`a_run_ends_with_any_queue_budget`] ends.
+#[derive(Clone, Copy, Debug)]
+enum Ending {
+    SourceFails,
+    WriterFails,
+    StopAfterFirstSave,
+}
+
+/// Runs `blocks` to `ending` with queues of `queue_bytes` and saves of
+/// `batch_txs` transactions and of `save_bytes`.
+fn end_run(ending: Ending, memory: Memory, batch_txs: usize, blocks: &[Block]) {
+    let dir = tempfile::tempdir().unwrap();
+    let (main, utxo) = open(dir.path());
+    let syncer = Syncer::open(&main, &utxo, memory).unwrap();
+    let stop = AtomicBool::new(false);
+    match ending {
+        Ending::SourceFails => {
+            let mut source = FailingSource(blocks[..150].iter());
+            let result = syncer.run(&mut source, batch_txs, &stop, |_, _| {});
+            assert!(matches!(result, Err(SyncError::Source(_))), "{result:?}");
+        }
+        Ending::WriterFails => {
+            // A gap, with more blocks behind it than the queues hold.
+            let mut source = SliceSource(blocks[10..].iter());
+            let result = syncer.run(&mut source, batch_txs, &stop, |_, _| {});
+            assert!(
+                matches!(
+                    result,
+                    Err(SyncError::Indexer(IndexerError::MissingCoin { .. }))
+                ),
+                "{result:?}"
+            );
+        }
+        Ending::StopAfterFirstSave => {
+            let mut source = SliceSource(blocks.iter());
+            let mut saves = 0;
+            syncer
+                .run(&mut source, batch_txs, &stop, |_, _| {
+                    saves += 1;
+                    stop.store(true, Ordering::Relaxed);
+                })
+                .unwrap();
+            assert_eq!(saves, 1);
+        }
+    }
+}
+
+#[test]
+fn a_run_ends_with_any_queue_budget() {
+    let blocks = chain(300);
+    for ending in [
+        Ending::SourceFails,
+        Ending::WriterFails,
+        Ending::StopAfterFirstSave,
+    ] {
+        for queue_bytes in [0, 1, 20_000] {
+            for (batch_txs, save_bytes) in [(3, u64::MAX), (50, u64::MAX), (usize::MAX, 1)] {
+                let memory = Memory::default()
+                    .with_queue_bytes(queue_bytes)
+                    .with_save_bytes(save_bytes);
+                let (done, ended) = std::sync::mpsc::channel();
+                let blocks = blocks.clone();
+                std::thread::spawn(move || {
+                    end_run(ending, memory, batch_txs, &blocks);
+                    done.send(()).unwrap();
+                });
+                ended
+                    .recv_timeout(Duration::from_secs(60))
+                    .unwrap_or_else(|_| {
+                        panic!("{ending:?}, queues {queue_bytes}, saves {batch_txs}: stood still or failed")
+                    });
+            }
+        }
     }
 }

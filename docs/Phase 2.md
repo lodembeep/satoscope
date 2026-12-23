@@ -57,21 +57,82 @@ reserved up front. Without a memory target (section 7) the cache holds the
 last 15 to 29 million scripts, about 1.2 GB. With one, it is sized from the
 target:
 
-- The target is in GB, for satoscope as a whole. It is not a hard limit.
-- The sync's own buffers count as 6 GB (`BUFFERS_GB` in
-  `crates/ingest/src/memory.rs`): blocks downloaded ahead, the queues
-  between the stages, and the coins and rows of a batch.
-- A third of the rest goes to the address cache. The rest is left to the
-  system, which caches the database files in it, and may give it more or
-  less. A hash map has a power of two of slots, so the cache takes the
-  largest size that fits: for example, at a target of 42 GB it takes about
-  9.9 GB. 42 is only an example value for the command, not a limit of the
-  program: the target is whatever is entered.
-- A target under 10 GB (`MIN_GB`) is refused, since the cache would be
-  smaller than without a target. So is one over the machine's memory,
-  read from `/proc/meminfo`. The messages are `<n> GB of memory is too
-  little: the sync needs at least 10 GB` and `<n> GB of memory is more than
-  this machine's <m> GB`.
+- The target is in GB, for satoscope as a whole. It is not a hard limit: it
+  is what `memory::split` divides (#60), and the sync follows it as far as
+  the list at the end of this section says. 42 is only an example value for
+  the command, not a limit of the program: the target is whatever is
+  entered. The parts, in the order they are taken (every name is a constant
+  or function in `crates/ingest/src/memory.rs`, and the figures are the
+  measured ones of 2026-12-23, which may change):
+  1. **Base.** The process itself, `BASE`, 64 MB (35 MB measured).
+  2. **The least for blocks in flight,** `SYNC_FLOOR`: one largest block
+     (`MAX_BLOCK`, 4 MB) in each place of the line, decoded (`DECODED`
+     bytes of memory per serialized byte) or prepared for the writer
+     (`PREPARED`), and the bytes two peers are receiving.
+  3. **Headers.** `HEADERS`, a ceiling of a million, at `HEADER_BYTES`
+     each: the header and its hash three times, 176 bytes.
+  4. **The smallest address cache.**
+  5. **A save,** priced as below, at least one heaviest block
+     (`BLOCK_SAVE`).
+
+  Those five are `needed`. What is left is shared like this:
+  - **Queues.** Half of it goes to the queues of the sync, up to today's
+    lengths (`CEILING`, reached from 23 GB up with the default save size;
+    a larger one needs more). Each queue has a share of bytes besides its
+    length (section 5).
+  - **Address cache.** What it got before the split, a third of what a fixed
+    `BUFFERS_GB` of 6 GB left, wherever the rest still fits `needed` and the
+    queues, so the usual runs do not change: at 42 GB it takes about 9.9 GB.
+    Where that does not fit, a third of what is left after the queues. A hash
+    map has a power of two of slots, so the cache takes the largest size that
+    fits.
+  - **The save, which gets everything that is left.** `save + system`: what
+    the split reserved for a save, and all the rest, which the system would
+    otherwise use to cache the database files and where the slices of a day's
+    edges sit (a fiftieth of the limit). The count of transactions entered
+    decides when a save starts, and these bytes only when memory runs out.
+
+  The parts add up to the limit, and a test checks it from 0 to 64 GB.
+- **When a save starts.** At the transactions per save entered (the eighth
+  argument of `index_chain`, 200,000 by default, `SAVE_TXS`, or fewer when the
+  limit is small: a tenth of what the limit leaves after the first four
+  parts, over `TYPICAL_TX`), or earlier, before a block whose priced bytes
+  would take the save past its share of bytes. A save always holds at least
+  one block. Prices are per transaction, input and output: `save_price` is
+  `SAVE_TX` + inputs \* `SAVE_INPUT` + outputs \* `SAVE_OUTPUT`, 200, 300 and
+  500 bytes (about 436 bytes an output and 258 an input were measured, each
+  figure in a process of its own by `tests/memory_use.rs`, which runs on
+  request and which the Scribe did not run, so the prices keep a margin of
+  15 to 45 %). A count entered is judged at `TYPICAL_TX`, two inputs and
+  three outputs. Without a target there is no limit on bytes, and a count
+  entered is used as it is. The day rollups' catch-up in `Syncer::open`
+  commits a tenth of what the limit leaves after the first four parts, over
+  `TYPICAL_TX`, between 1 and a million transactions.
+- **Refusals,** approved by the person on 2026-12-23, like the early save
+  above and the memory line of section 7: the smallest limit is
+  `smallest_limit()`, the first four parts and a save of one heaviest block,
+  under 0.7 GB (the message prints the exact bytes), so `MIN_GB` is 1. A
+  target below it is refused with
+  `<n> GB of memory is too little: the sync needs at least <m> MB, so 1 GB or
+  more` (`MemoryError::TooSmall`). A count of transactions per save that does
+  not fit the target is refused at the start, before any work, with
+  `<t> transactions per save do not fit in <n> GB of memory: the largest that
+  fits is <k>` (`MemoryError::SaveTooLarge`). A target over the machine's
+  memory, read from `/proc/meminfo`, is refused with `<n> GB of memory is
+  more than this machine's <m> GB`. Without a target, the sync assumes
+  `DEFAULT_GB`, 10 GB, for the jobs sized from it.
+- **What does not follow the limit yet,** all small by height 100,000
+  (sizes by reading the code, not measured on a real day): the maps of
+  `write_day` (the counts and the miner set of a day, one entry per address
+  active in it), the peak at the `threads` flush, and the key lists of
+  `Clusters::delete_generation` (up to the rows of one commit, freed after
+  each database).
+- **One known gap for a much larger index.** LMDB can hold up to 4 KB of
+  changed page per row written (a review measured 4,160 bytes a put for
+  spread updates of a table of a million rows), capped by the size of the
+  table. The save price was measured on fresh, dense tables, where a put took
+  56 bytes, and does not cover that: on a much larger index a save of a
+  million transactions could hold far more than it is priced at.
 
 Ids start at 0 (the genesis address) and have no gaps, so the next id is
 the number of `addr_dict` rows. No counter is stored. Nothing removes an
@@ -220,6 +281,96 @@ big_edge_txs". Built, and reviewed. What changes in how the sweep runs:
   a day), and `IndexError::EdgeOverflow` and `IndexError::MissingLinks` when
   reading.
 
+**Clusters (#27).** `ingest::clusters::regroup` groups the addresses that
+were spent together into `addr_clusters` and `cluster_members`
+(`crates/ingest/src/clusters.rs`, `crates/index/src/clusters.rs`,
+`crates/codec/src/records/clusters.rs`). The layout and the rules are in
+`docs/database-schema.md`, section "addr_clusters and cluster_members". It
+is built on `m3` and reviewed. It is a batch job, not part of the sync:
+
+- **When it runs.** `index_chain` runs it once, at the end of a run that
+  reached its last height (the sixth argument), after the sync has freed its
+  caches (`crates/ingest/examples/index_chain.rs`). A run stopped before
+  that height, such as with Ctrl+C, does not run it and keeps the clusters it
+  had. `follow` with no last height never runs it.
+- **What it prints.** `Clusters: grouped up to block <h>, <n> likely
+  CoinJoins left out` after a new grouping, `Clusters: already grouped up to
+  block <h>` when the grouping was already current, or `Clusters: the chain is
+  too short to group` when no block is 101 below the tip. An error ends the
+  run with the message `grouping the clusters` and leaves the old clusters
+  as they were. An error midway can also leave rows of a half-written
+  generation, which are never read and which the next run deletes first.
+- **How far it goes.** Up to the tip of the index less 101 (`UNDO_BLOCKS`
+  and one), so no rollback reaches it. It reads `links` in read transactions
+  of 1,000 blocks, so no read holds pages for long, joins the input
+  addresses of each transaction except the one at `tx_index` 0 and the likely
+  CoinJoins in a union-find rooted at the smallest id, and writes the rows in commits of at
+  most a million. The old generation is deleted only after the new one is
+  current.
+- **Memory.** The grouping of the addresses needs 13 bytes for each address
+  up to that height (`BYTES_PER_ADDRESS`). Since #29 the check also counts the
+  second pass below, and its formula is left out here until it settles. It is
+  checked against the whole memory entered when the
+  program starts (the memory argument of `index_chain`, `Memory::target_bytes`,
+  or `DEFAULT_GB`, 10 GB, without one) before anything on disk changes. If it
+  does not fit, `ClusterError::TooLittleMemory` says how many bytes are
+  missing, and the clusters are left as they were. 13 bytes is an upper
+  figure from the code, not a measurement, and it leaves out LMDB's own
+  pages, about 20 to 40 MB per table during a write. For example, 100
+  million addresses would need 1.3 GB.
+- **While it runs.** It does not react to Ctrl+C and prints nothing until
+  it is done. At 100,000 blocks that hardly matters.
+- **The CoinJoin rule (#28).** A transaction joins no addresses if it is a
+  likely CoinJoin: at least `MIN_EQUAL_OUTPUTS` (5) distinct input addresses
+  and at least that many outputs of the same amount
+  (`crates/ingest/src/coinjoin.rs`, `is_likely_coinjoin`). It is still indexed
+  and counted like any other transaction, and `regroup` counts the ones it
+  leaves out, which is the number on the printed line. The state records the
+  filter version (`FILTER_VERSION`, 1; 0 was none), so a grouping made with
+  another version is made again, and it is raised with any change to the rule
+  or its constant. #22 is decided, on 2026-12-23: the limit must be
+  configurable, with 5 as the default. That is not built yet, so today it is
+  the constant. Known limit: `links` merges
+  several equal outputs to one address into one, so they count once, and
+  such a transaction is missed and not skipped wrongly.
+- **The second pass, what each group did each day (#29).** After the groups
+  are written, `regroup` reads `links` again and counts what each group of two
+  or more did on each day into `cluster_day_rollups` (`count_rollups` in
+  `crates/ingest/src/clusters.rs`). The layout and the rules (the covered day,
+  how a lone address is read) are in `docs/database-schema.md`, section
+  "addr_clusters, cluster_members and cluster_day_rollups". It is built on `m3`
+  and reviewed.
+  - **The plan comes first.** Before anything is written, `regroup` reads the
+    day of every block up to the one after `through` (a day never earlier than
+    the day of the block before it), the covered day (the last day both the
+    grouping and the day rollups reach), and the busiest counted day, as the
+    number of addresses with a `day_rollups` row on it. If the memory the
+    grouping would take is over the limit entered, it refuses with
+    `ClusterError::TooLittleMemory` and changes nothing. The formula is left
+    out here until it settles.
+  - **Day by day.** Only the days up to the covered day are counted. A day is
+    read in read transactions of at most 1,000 blocks (`BLOCKS_PER_READ`), and
+    its counts are held in memory as a map until its blocks are all read. The
+    sweep and this pass share one counting function (`count_tx`, with the sweep
+    using the address itself as the thing counted): a transaction counts once
+    per group and side. The addresses that are in no group count as one
+    stand-in, which is dropped before anything is written, since their counts
+    are their own `day_rollups` rows.
+  - **A CoinJoin still counts.** The rule of #28 only keeps a transaction from
+    joining addresses. Its inputs and outputs count for the groups they are in
+    like those of any transaction.
+  - **Writing.** The rows go out in day order, in commits of at least a million
+    rows, after the rows of the groups and before the state is written, under
+    the same generation. A count that does not fit in a u32 is
+    `ClusterError::RollupOverflow`, with the day and the cluster.
+  - **Unchanged.** A grouping that has the same `through`, filter version and
+    covered day as the new plan is left as it is. If the day rollups moved on,
+    the covered day differs and the grouping is made again.
+  - **The state.** It moved to the key `clusters_state` and gained the covered
+    day (13 bytes). A grouping from before #29 has no state under that key, is
+    never read, and is deleted by the next one, with its old key.
+  - The printed lines are the same as before.
+
 ## 5. Checkpoints and resume
 
 `ingest::sync::Syncer` commits each time enough transactions are pending.
@@ -262,7 +413,11 @@ the error this causes is ignored. Without Ctrl+C, 30 seconds of silence
 from the peer is an error.
 
 `Syncer::run` has four stages, joined by bounded queues (64 blocks, and
-24 for the third):
+24 for the third). Each of the three also has a budget of bytes from the
+split (`budget::channel`, #60): a block enters while it fits, and always when
+nothing is held, so one block of any size still moves. Its bytes come back
+when the block is passed on or, for the writer's, indexed, so a batch of
+prepare or of the lookups stays counted until it is let go:
 
 1. One thread reads blocks from the source.
 2. One thread prepares them on every core with rayon, which keeps their
@@ -369,6 +524,17 @@ from the peer that leave the chain we know, so that is how it is noticed.
   it would let a new block fall into a day that is already written. The rollups written when the tip was higher stay
   after a rollback, so two indexes of the same chain can differ in
   `day_rollups` and in the mark until the chain grows past them again.
+
+  The clusters (#27) are not touched by a rollback either. A rollback to a
+  block below the last block they group (`through` in the `clusters_state`) is
+  refused with `RollbackError::BelowGrouping { to, through }`: `cannot roll
+  back to block <to>: the groups of addresses cover the blocks up to
+  <through>`. `rollback::start` reads the state in the same read transaction
+  as the rollups mark and refuses before anything is written, so nothing
+  changes. Today this cannot happen: the undo records reach back 100 blocks
+  from the tip and a grouping stops 101 blocks below it, so a rollback never
+  gets to a grouped block. The check is there for the day those two limits
+  stop matching.
 - **Ids are given back.** The address ids of the removed blocks are handed
   out again by the next blocks, so ids keep following chain order and the
   next id is again the number of `addr_dict` rows (see
@@ -443,7 +609,14 @@ With several, `follow` downloads blocks from many at once. The code is in
   wait behind 15 others on one slow peer. Before any block was seen, a
   chunk has 16. Each worker has one peer and one chunk at a time. Only 250
   blocks (under 1 GB of the largest ones, 4 MB each) are handed out ahead of
-  the next block the indexer needs, so memory stays bounded. The source
+  the next block the indexer needs, and `follow` also gives the download a
+  share of bytes from the split: a block on its way counts as the largest a
+  peer may send, decoded (a peer can send 4 MB for any header, the merkle
+  root being unchecked), and an arrived one at its decoded size (`DECODED`
+  times its size). A chunk is cut to the
+  room left, and none is handed out once it is full, besides one block when
+  nothing is held. An abandoned chunk and a helper's copy of the one the
+  reader waits for are always handed out. So memory stays bounded. The source
   returns the blocks in order, so the indexer does not change.
 - **A peer is replaced when:**
   - it fails in any way: it does not connect, the handshake or a read
@@ -620,40 +793,73 @@ kind is approved.
 
 `crates/ingest/examples/index_chain.rs` indexes a chain from public peers
 (`seeds`), then follows the tip. A single address is for debugging only. Ctrl+C commits and exits, and running it
-again resumes. `crates/index/examples/dump_blocks.rs` and `dump_links.rs`
+again resumes. When a run reaches its last height it also groups the clusters
+(section 4, "Clusters (#27)"). `crates/index/examples/dump_blocks.rs` and `dump_links.rs`
 print the `blocks` and `links` rows. `dump_links` prints each address with
 its amount, as `<addr_id>: <n> sat`. The commands, and how to run a test
 sync on mainnet, are in `README.md`.
 
-**Commit size.** `index_chain` commits every 200,000 transactions by
-default (`BATCH_TXS` in `crates/ingest/examples/index_chain.rs`), or when it
-stops. It is the optional eighth argument, so that save sizes can be
-compared without a rebuild. It prints `Saving every <n> transactions.` at
-the start, and 0 is refused. Indexing stops during a save, so a bigger batch
-means fewer and longer pauses, and a crash loses at most one batch of work.
-A smaller batch is not necessarily faster: in a trial on mainnet at 50,000,
-each save still took 8 to 10 seconds, for only 21 to 28 blocks, so the saves
-cost more in all. No size above 200,000 has been measured yet, so none is
-recommended. A fresh sync that is killed before its first commit starts over
-from block 0. Every block has at least its coinbase transaction, so with
-the default the first commit comes at most about 200,000 blocks in, and in
-practice much sooner since later blocks hold many transactions.
+**Checking and timing (#30).**
+- `crates/index/examples/hash_index.rs` prints a SHA-256 of every table of
+  both environments, and one over all of them, to tell whether two indexes
+  hold the same bytes (`index::digest`). A table's hash covers its name and
+  every row in key order, each key and value after its 8 byte length, so
+  moving bytes between rows changes it. The tables are read from the
+  environments themselves. It opens both with `index::open_env_read_only`:
+  no writer lock, so a saving sync never waits for it, and a folder with no
+  `data.mdb` is refused instead of getting an empty index. It changes none
+  of the data files, but LMDB writes `lock.mdb` (the readers' table), so it
+  fails on a read-only copy. A long hash next to a live sync keeps old
+  pages from being reused and can make the sync's file grow, so it is for
+  finished indexes of this version: it refuses one without all the tables
+  (`index::TABLES` and `index::utxo::TABLES`). It is built with the
+  `profiling` profile.
+- `crates/ingest/examples/profile_rollups.rs` indexes a made-up chain into a
+  folder of its own (a temporary one removed at the end, or a new or empty
+  one it never removes), deletes what the sweep wrote (`day_rollups`,
+  `addr_flags`, `day_edges`, `big_edge_txs`) and times the catch-up that
+  writes it again, then the grouping and the cluster rollups
+  (`ingest::clusters::regroup_timed`, `regroup` with the time of its two
+  parts). It prints one line for each. It never opens an index of a real
+  chain. The first run on 2026-12-23, next to a running sync, took 0.708 s,
+  0.031 s and 0.019 s for 21,955 transactions (reported by the commit, so
+  the numbers mean little).
+- **The `profiling` profile** in the workspace `Cargo.toml` (release with
+  debug info, built into `target/profiling`, so `target/release` is never
+  rebuilt next to a running sync) is approved, on 2026-12-23. See
+  `CLAUDE.md`.
+
+**Commit size.** `index_chain` commits every 200,000 transactions by default
+(`SAVE_TXS` in `crates/ingest/src/memory.rs`, fewer when the memory is small),
+or earlier when the priced bytes of a save would pass its share of the limit
+(section 3), or when it stops. It is the optional eighth argument, so that
+save sizes can be compared without a rebuild. It prints `Saving every <n>
+transactions.` at the start, and 0 is refused. Indexing stops during a save,
+so a bigger batch means fewer and longer pauses, and a crash loses at most one
+batch of work. A smaller batch is not necessarily faster: in a trial on
+mainnet at 50,000, each save still took 8 to 10 seconds, for only 21 to 28
+blocks, so the saves cost more in all. No size above 200,000 has been measured
+yet, so none is recommended. A fresh sync that is killed before its first
+commit starts over from block 0. Every block has at least its coinbase
+transaction, so with the default the first commit comes at most about 200,000
+blocks in, and in practice much sooner since later blocks hold many
+transactions.
 
 **Arguments of `index_chain`,** in order, each optional: peer address
 (`seeds`) or one address for debugging, window (`16`), main db directory
 (`./satoscope-db`), UTXO db directory (`./satoscope-utxo-db`), network
-(`bitcoin`), last height (none), memory in GB (none) and transactions per
-save (`200000`). A later argument
-needs the ones before it. The last height maps to `Config::last_height`
-(section 6). The memory maps to `Config::memory` and sizes the address cache
-(section 3). It prints one line at the start: `Memory: <n> GB in all, as a
-target, not a hard limit. address cache <x> GB, the rest is left to the
+(`bitcoin`), last height (none), memory in GB (none) and transactions per save
+(`200000`, or fewer when the memory is small). A later argument needs the ones
+before it. The last height maps to `Config::last_height` (section 6). The
+memory maps to `Config::memory` and sizes the address cache (section 3). It
+prints one line at the start: `Memory: <n> GB in all, as a target, not a hard
+limit. address cache <x> GB, blocks in flight up to <y> GB, a save up to <z>
+GB (a size under 1 GB is shown in MB). What a save does not use is left to the
 system's file cache.`, or `Memory: no target given, address cache <x> GB.`
-without it. A target that does not fit is refused with the messages of
-section 3. With no
-argument at all it starts a full mainnet sync in the current folder, and
-follows the tip. The regtest fixture needs its address and `regtest` spelled
-out.
+without it. A target or a save size that does not fit is refused with the
+messages of section 3. With no argument at all it starts a full mainnet sync
+in the current folder, and follows the tip. The regtest fixture needs its
+address and `regtest` spelled out.
 
 `seeds` as the address finds public peers through the DNS seeds and
 downloads from many of them (section 6, "Several peers"). It works on
@@ -852,8 +1058,49 @@ no tags is refused and left byte-identical. The regtest test checks the tags
 too. A unit test in `crates/codec/src/records/flags.rs` checks the byte.
 
 Unit tests in `crates/ingest/src/memory.rs` check that the default is the
-old cache, that a third of what the buffers leave goes to the addresses,
-and that targets that do not fit are refused.
+old cache, that 42 GB with a million transactions per save gets today's
+queues, save and cache, that every limit from 23 GB up gets today's
+lengths, that the parts add up to the limit and never pass it, that one
+byte under the smallest limit is refused, that the catch-up follows the
+limit, and that a save size that does not fit names the largest that does.
+Two more tests (#60): the same made-up chain is indexed and grouped with one
+block in each queue and saves of 3 transactions, and with every queue and
+save as large as any limit gives, and every table of both environments is
+the same. A sync of blocks of about 1 MB under the smallest limit, 1 GB,
+stays under it as the process's own memory: about 680 MB at `DECODED` 5
+(reported by a review on 2026-12-23, not run by the Scribe). The test feeds
+the blocks from a slice, so it leaves out the download stage and the headers.
+A run of the same sync through four fake peers gave the same peak, and the
+headers of 100,000 blocks add about 18 MB (both reported, the second an
+estimate from reading the code), so a real run to that height is expected
+near 700 MB. It runs on request, with the measuring test.
+
+`crates/ingest/tests/determinism.rs` checks that the index is the same bytes
+however it is built (#30), by hashing every table of both environments
+(`index::digest`) and comparing. A made-up chain of 600 blocks, with spends
+of random coins, block times that go back every seventh block and a spread of
+weeks, is indexed twice:
+- once in this process, in one go, with the defaults on every core. The
+  rollups are checked against the links and the coins against the balances,
+  and the chain is grouped once. Every table must have rows, so none is left
+  unchecked (transactions of more than 4 links are kept as big ones).
+- once in pieces, in child processes with one thread for the parallel work
+  (`RAYON_NUM_THREADS=1`), one block in each queue, saves of a few
+  transactions and an address cache of 4 scripts. One child dies between the
+  index and UTXO commits of the save that reaches block 150. Another stops at
+  four heights, takes a branch of 40 blocks that spends coins from before the
+  fork and pays new scripts, rolls it back, and indexes the real blocks.
+  Then the rollups, tags and edges are deleted and caught up 5 transactions
+  per commit, with the catch-up stopped after 1, 3 and 8 rounds and resumed
+  each time (at least one stop must leave some days counted and not all),
+  and the chain is grouped once at the same tip.
+
+The two builds must give the same hash for every table, metadata included.
+The hooks it needs are hidden from the docs: `Memory::with_cache_generation`,
+`Memory::with_catch_up_txs`, `Memory::abort_after_catch_up` and
+`Syncer::abort_after_index_commit`. Reported by a review, not run by the
+Scribe: skipping, in a rollback, the removal of `addr_dict` rows, the removal
+of `threads` rows or the putting back of spent coins makes it fail.
 
 On mainnet, the kill test (#18) ran a sync to last height 100000, killed
 several times and restarted each time. It matched an uninterrupted run

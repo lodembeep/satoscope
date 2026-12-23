@@ -25,6 +25,9 @@ const LAYOUT_VERSION_KEY: &[u8] = b"layout_version";
 const MAP_SIZE: usize = 2 * 1024 * 1024 * 1024 * 1024; // 2 TiB, virtual and sparse.
 const MAX_DBS: u32 = 2;
 
+/// Tables of the UTXO environment.
+pub const TABLES: u32 = MAX_DBS;
+
 /// Opens the UTXO map's own LMDB environment.
 ///
 /// # Errors

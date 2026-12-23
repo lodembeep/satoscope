@@ -607,6 +607,7 @@ name = "index"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "bitcoin_hashes",
  "codec",
  "heed",
  "tempfile",

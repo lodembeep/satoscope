@@ -4,9 +4,73 @@
 //! A block's day is the UTC day of its header time, never earlier than the
 //! day of the block before it, since block times can go back a little.
 
+use std::collections::BTreeMap;
+
 use crate::error::CodecError;
 use crate::primitives::{AddrId, Height};
+use crate::records::clusters::ClusterId;
+use crate::records::links::{LinksKey, LinksValue};
 use crate::traits::{Decode, Encode};
+
+/// What rollups can be counted for: an address or a cluster. Each has its
+/// own table, and the two types cannot be mixed up.
+pub trait RollupId: Copy + Ord {
+    /// The id as stored, 4 bytes big endian.
+    fn raw(self) -> u32;
+}
+
+impl RollupId for AddrId {
+    fn raw(self) -> u32 {
+        self.0
+    }
+}
+
+impl RollupId for ClusterId {
+    fn raw(self) -> u32 {
+        self.0
+    }
+}
+
+/// Counts one transaction into `counts`: once for each id among its
+/// inputs, and once for each among its outputs, however many of its
+/// addresses `id_of` maps to that id. A coinbase has no input of its own:
+/// the input of one that repeats an earlier coinbase is the coin it made
+/// unspendable, not a spend. `ids` is scratch space, kept by the caller
+/// so that it is not allocated for each transaction.
+///
+/// # Errors
+///
+/// Returns the id whose count does not fit in a u32.
+pub fn count_tx<Id: RollupId>(
+    counts: &mut BTreeMap<Id, DayRollupValue>,
+    ids: &mut Vec<Id>,
+    key: &LinksKey,
+    value: &LinksValue,
+    mut id_of: impl FnMut(AddrId) -> Id,
+) -> Result<(), Id> {
+    let inputs: &[_] = if key.tx_index.0 == 0 {
+        &[]
+    } else {
+        &value.inputs
+    };
+    for (side, entries) in [(true, inputs), (false, &value.outputs[..])] {
+        ids.clear();
+        ids.extend(entries.iter().map(|entry| id_of(entry.addr_id)));
+        ids.sort_unstable();
+        ids.dedup();
+        for &id in ids.iter() {
+            let value = counts.entry(id).or_default();
+            let count = if side {
+                &mut value.as_input
+            } else {
+                &mut value.as_output
+            };
+            *count = count.checked_add(1).ok_or(id)?;
+        }
+    }
+
+    Ok(())
+}
 
 const SECONDS_PER_DAY: u32 = 86_400;
 

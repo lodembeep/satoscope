@@ -60,6 +60,18 @@ const BLOCKS_AHEAD: usize = 250;
 /// Peers used at once, at most.
 const WORKERS: usize = 50;
 
+/// Memory a block handed out takes until it arrives: the largest a peer
+/// may send, decoded.
+const BLOCK_CHARGE: u64 = crate::memory::MAX_BLOCK * crate::memory::DECODED;
+
+/// Memory the blocks of a chunk take, decoded.
+fn chunk_bytes(blocks: &[Block]) -> u64 {
+    blocks
+        .iter()
+        .map(|block| block.total_size() as u64 * crate::memory::DECODED)
+        .sum()
+}
+
 /// Peers used at first.
 const START_WORKERS: usize = 16;
 
@@ -146,6 +158,12 @@ struct State {
     /// Finished chunks the reader has not reached.
     done: HashMap<usize, Vec<Block>>,
 
+    /// Bytes the blocks of `done` take in memory.
+    done_bytes: u64,
+
+    /// Bytes the blocks handed out may take, on their way or done (#60).
+    ahead_budget: u64,
+
     /// Moving average of the time a chunk takes. It follows the size of the
     /// blocks, which grows a lot along the chain.
     average: Option<Duration>,
@@ -228,14 +246,28 @@ enum Outcome {
 }
 
 impl MultiPeerSource {
-    /// Starts to download `hashes`, in order, from `peers`.
+    /// Starts to download `hashes`, in order, from `peers`, with today's
+    /// ceiling of memory for the blocks ahead.
     #[must_use]
     pub fn new(peers: Vec<SocketAddr>, magic: Magic, hashes: &[BlockHash]) -> Self {
+        Self::within(peers, magic, hashes, crate::memory::CEILING.ahead)
+    }
+
+    /// The same, with the blocks handed out ahead taking at most
+    /// `ahead_bytes` of memory, besides the one the reader needs next.
+    #[must_use]
+    pub fn within(
+        peers: Vec<SocketAddr>,
+        magic: Magic,
+        hashes: &[BlockHash],
+        ahead_bytes: u64,
+    ) -> Self {
         let shared = Arc::new(Shared {
             magic,
             hashes: hashes.to_vec(),
             state: Mutex::new(State {
                 peers: peers.into(),
+                ahead_budget: ahead_bytes,
                 ..State::default()
             }),
             changed: Condvar::new(),
@@ -344,6 +376,7 @@ impl Shared {
             }
 
             if let Some(chunk) = state.done.remove(&next) {
+                state.done_bytes -= chunk_bytes(&chunk);
                 state.next_read += 1;
                 self.changed.notify_all();
                 return Ok(Some(chunk));
@@ -462,6 +495,7 @@ impl Shared {
                     let size: usize = blocks.iter().map(Block::total_size).sum();
                     state.add_size(size, blocks.len());
                     state.running.remove(&index);
+                    state.done_bytes += chunk_bytes(&blocks);
                     state.done.insert(index, blocks);
                     state.add_time(took);
 
@@ -568,7 +602,18 @@ impl State {
             && self.chunks.last().map_or(0, |last| last.end) == blocks
     }
 
-    /// Hands out the next chunk of `blocks`, if it is not too far ahead.
+    /// Hands out the next chunk of `blocks`, if it is not too far ahead and
+    /// its blocks fit the budget.
+    ///
+    /// Each block handed out and not arrived counts as the largest a peer
+    /// may send, and an arrived one at its size. Without a merkle check, a
+    /// peer can send a block of 4 MB for any header, so only that charge
+    /// keeps the download within its budget. The cost is fewer blocks on
+    /// their way at a small limit. The budget is checked here only: an
+    /// abandoned chunk and a helper's copy of the chunk the reader waits
+    /// for are always handed out, or a full budget of later chunks could
+    /// keep the reader from the one it needs. With nothing held, one block
+    /// is always handed out.
     fn new_chunk(&mut self, blocks: usize) -> Option<usize> {
         let start = self.chunks.last().map_or(0, |last| last.end);
         let reading = self
@@ -589,6 +634,17 @@ impl State {
             .map_or(CHUNK_BLOCKS, |size| (CHUNK_BYTES / size) as usize)
             .clamp(1, CHUNK_BLOCKS)
             .min(blocks - start);
+        let held = self.held_bytes();
+        let room = usize::try_from(self.ahead_budget.saturating_sub(held) / BLOCK_CHARGE)
+            .unwrap_or(usize::MAX);
+        let len = if held == 0 {
+            len.min(room.max(1))
+        } else {
+            len.min(room)
+        };
+        if len == 0 {
+            return None;
+        }
         self.chunks.push(start..start + len);
         Some(self.chunks.len() - 1)
     }
@@ -741,6 +797,17 @@ impl State {
         let waited = self.reader_waited.is_some_and(|at| at >= since);
         (waited && speed < MIN_SPEED && !self.peers.is_empty())
             .then(|| format!("{speed_mb:.2} MB/s, under {min_mb:.1} MB/s"))
+    }
+
+    /// Bytes the blocks handed out take: the arrived ones at their size,
+    /// the others at the largest.
+    fn held_bytes(&self) -> u64 {
+        let on_their_way: u64 = self
+            .running
+            .keys()
+            .map(|&index| self.chunks[index].len() as u64 * BLOCK_CHARGE)
+            .sum();
+        self.done_bytes + on_their_way
     }
 
     /// The oldest unfinished chunk that no worker is on any more.
@@ -1040,6 +1107,60 @@ mod tests {
         }
     }
 
+    fn budgeted(blocks: usize, budget: u64, block_size: f64) -> Shared {
+        use bitcoin::hashes::Hash;
+        Shared {
+            magic: Magic::REGTEST,
+            hashes: vec![BlockHash::all_zeros(); blocks],
+            state: Mutex::new(State {
+                ahead_budget: budget,
+                block_size: Some(block_size),
+                ..State::default()
+            }),
+            changed: Condvar::new(),
+        }
+    }
+
+    #[test]
+    fn a_chunk_is_cut_to_the_budget_and_one_block_always_goes() {
+        // Small blocks would make chunks of 16.
+        let shared = budgeted(100, 5 * BLOCK_CHARGE, 1_000.0);
+        assert_eq!(shared.take_chunk(), Some((0, false)));
+        assert_eq!(shared.lock().chunks[0], 0..5);
+        assert_eq!(shared.lock().new_chunk(100), None, "the budget is full");
+
+        let shared = budgeted(100, 0, 1_000.0);
+        assert_eq!(shared.take_chunk(), Some((0, false)));
+        assert_eq!(shared.lock().chunks[0], 0..1, "nothing held: one block");
+        assert_eq!(shared.lock().new_chunk(100), None);
+    }
+
+    #[test]
+    fn an_abandoned_chunk_is_taken_again_when_the_budget_is_full() {
+        // Chunks of one block, three of which fill the budget.
+        let shared = budgeted(10, 3 * BLOCK_CHARGE, CHUNK_BYTES);
+        for index in 0..3 {
+            assert_eq!(shared.take_chunk(), Some((index, false)));
+        }
+        assert_eq!(
+            shared.lock().new_chunk(10),
+            None,
+            "the later chunks fill it"
+        );
+
+        // The worker on the chunk the reader needs fails.
+        shared.lock().running.get_mut(&0).unwrap().workers = 0;
+        assert_eq!(shared.take_chunk(), Some((0, false)), "taken again");
+
+        // Its blocks arrive and the reader takes them: room again.
+        let mut state = shared.lock();
+        state.running.remove(&0);
+        state.done.insert(0, Vec::new());
+        state.next_read = 1;
+        state.done.remove(&0);
+        assert_eq!(state.new_chunk(10), Some(3));
+    }
+
     #[test]
     fn a_fast_indexer_with_regular_saves_still_gets_more_peers() {
         // Peers of 0.1 to 1 MB/s on a free link: the queue fills during each
@@ -1156,7 +1277,10 @@ mod tests {
 
     #[test]
     fn chunks_hold_about_a_megabyte() {
-        let mut state = State::default();
+        let mut state = State {
+            ahead_budget: crate::memory::CEILING.ahead,
+            ..State::default()
+        };
         assert_eq!(state.new_chunk(1000), Some(0), "unknown size: 16 blocks");
         assert_eq!(state.chunks[0], 0..16);
 

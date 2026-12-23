@@ -8,6 +8,7 @@ license.workspace = true
 
 [dependencies]
 codec = { version = "0.0.0", path = "../codec" }
+bitcoin_hashes = "0.14.101"
 heed = "0.23.1"
 
 [dev-dependencies]
