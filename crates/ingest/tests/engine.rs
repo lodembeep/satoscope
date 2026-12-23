@@ -268,12 +268,12 @@ struct Both {
 fn compare(lmdb: &Path, engine: &Path, chains: &[&[Block]]) {
     let (main, utxo) = open_lmdb(lmdb);
     let reader = Reader::open(engine, 1 << 30).unwrap();
-    let both = Both { main, utxo, reader };
+    let mut both = Both { main, utxo, reader };
     let blocks: Vec<&Block> = chains.iter().flat_map(|chain| chain.iter()).collect();
 
     compare_blocks(&both, &blocks);
     compare_addresses(&both, &blocks);
-    compare_buckets(&both, &blocks);
+    compare_buckets(&mut both, &blocks);
 }
 
 /// Blocks, and each of their transactions.
@@ -376,8 +376,8 @@ fn compare_addresses(both: &Both, all: &[&Block]) {
 }
 
 /// The counts and links of every bucket around the chain.
-fn compare_buckets(both: &Both, all: &[&Block]) {
-    let reader = &both.reader;
+fn compare_buckets(both: &mut Both, all: &[&Block]) {
+    let reader = &mut both.reader;
     let rollups = index::rollups::RollupsDb::open(&both.main).unwrap();
     let edges = index::edges::EdgesDb::open(&both.main).unwrap();
     let rtxn = both.main.read_txn().unwrap();
@@ -388,9 +388,13 @@ fn compare_buckets(both: &Both, all: &[&Block]) {
     for level in [Level::Day, Level::Week, Level::Month, Level::Year] {
         for day in (first - 2..=last + 2).map(Day) {
             let want = rollups.bucket(&rtxn, level, day).unwrap();
-            let got = reader.bucket(level, day).unwrap();
+            let got = {
+                let mut found = reader.bucket(level, day).unwrap();
+                let rows: Vec<_> = found.by_ref().map(Result::unwrap).collect();
+                (found.start, found.next, rows, found.complete)
+            };
             assert_eq!(
-                (got.start, got.next, got.rows, got.complete),
+                got,
                 (want.start, want.next, want.rows, want.complete),
                 "counts of {level:?} {}",
                 day.0

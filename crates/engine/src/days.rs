@@ -36,8 +36,8 @@ use std::time::{Duration, Instant};
 use codec::primitives::{AddrId, Height, TxIndex};
 use codec::records::edges::{DayEdges, MAX_EDGE_PAIRS, pairs};
 use codec::records::links::{LinksEntry, LinksKey, LinksValue};
+use codec::records::rollups::bucket_is_complete;
 pub use codec::records::rollups::{Day, DayRollupValue, Level};
-use codec::records::rollups::{bucket_is_complete, sum_by_id};
 use codec::records::undo::UNDO_BLOCKS;
 use logs::{DayLinks, DayWriter, LogError, Logs, Snapshot, WrittenDay};
 
@@ -638,26 +638,219 @@ fn is_complete(logs: &Snapshot, level: Level, day: Day) -> Result<bool, LogError
     Ok(bucket_is_complete(level, day, mark, horizon))
 }
 
-/// Adds up the written days of the bucket of `level` that holds `day`.
+/// The rows of one pass over a bucket: of the ids from `from` on, the
+/// smallest `most`.
+pub(crate) struct Smallest {
+    /// Added up only now and then. At most twice `most`.
+    rows: Vec<(AddrId, DayRollupValue)>,
+    most: usize,
+    from: AddrId,
+    /// The smallest id left for a later pass.
+    left: Option<AddrId>,
+}
+
+impl Smallest {
+    /// Whether a count of `id` is taken in this pass.
+    pub(crate) fn wants(&self, id: AddrId) -> bool {
+        id >= self.from && self.left.is_none_or(|left| id < left)
+    }
+
+    /// Takes a count, if this pass wants it. An error is the id whose sum
+    /// does not fit in a u32.
+    pub(crate) fn add(&mut self, id: AddrId, value: DayRollupValue) -> Result<(), AddrId> {
+        if !self.wants(id) {
+            return Ok(());
+        }
+        let full = self.most.saturating_mul(2);
+        if self.rows.len() == self.rows.capacity() {
+            // Never past `full`, as growing by itself would.
+            let more = self.rows.len().max(16).min(full - self.rows.len());
+            self.rows.reserve_exact(more);
+        }
+        self.rows.push((id, value));
+        if self.rows.len() >= full {
+            self.sum()?;
+        }
+
+        Ok(())
+    }
+
+    /// Adds up the rows of each id, and leaves all but the smallest `most`.
+    fn sum(&mut self) -> Result<(), AddrId> {
+        self.rows.sort_unstable_by_key(|row| row.0);
+        let mut overflow = None;
+        self.rows.dedup_by(|row, kept| {
+            if row.0 != kept.0 {
+                return false;
+            }
+            let as_input = kept.1.as_input.checked_add(row.1.as_input);
+            let as_output = kept.1.as_output.checked_add(row.1.as_output);
+            if let (Some(as_input), Some(as_output)) = (as_input, as_output) {
+                kept.1 = DayRollupValue {
+                    as_input,
+                    as_output,
+                };
+            } else {
+                overflow = Some(kept.0);
+            }
+            true
+        });
+        if let Some(id) = overflow {
+            return Err(id);
+        }
+        if let Some(&(id, _)) = self.rows.get(self.most) {
+            self.left = Some(id);
+            self.rows.truncate(self.most);
+        }
+
+        Ok(())
+    }
+}
+
+/// Gives a pass every count of a bucket.
+type Pass<'a, E> = Box<dyn FnMut(&mut Smallest) -> Result<(), E> + 'a>;
+
+/// The counts of one bucket by id, in id order, made in passes over its
+/// days, so that a bucket of any size takes the same memory. Each pass reads
+/// every day again and adds up the next ids it has room for. Beside that
+/// room, it holds one day as it is read.
+///
+/// It ends early only after giving an error: what came before is then a part
+/// of the bucket, not an answer. A reorg between two passes is such an
+/// error.
+///
+/// A pass over a large bucket is not cheap. Estimates, not measured: the
+/// busiest year of the whole chain has some 250 to 350 million rows to read,
+/// 3 to 4 GB. With some 200 million ids in it, that year takes 5 passes with
+/// 1 GB and about 50 with 100 MB. Up to block 100,000 a year is under a
+/// million rows, one pass. To do it in one pass at any size, the logs would
+/// have to keep a day in small frames, and the days be merged.
+pub struct Rows<'a, E = BucketError> {
+    /// The first day of the bucket.
+    pub start: Day,
+
+    /// The first day of the next bucket.
+    pub next: Day,
+
+    /// Whether every day of the bucket is written, or has no block.
+    pub complete: bool,
+
+    pass: Pass<'a, E>,
+    overflow: fn(AddrId) -> E,
+    held: Smallest,
+    /// Rows of `held` given out.
+    at: usize,
+    /// No pass is left to make.
+    last: bool,
+}
+
+impl<'a, E> Rows<'a, E> {
+    /// The rows `pass` gives, added up with at most about `bytes` of memory,
+    /// and never fewer than one id a pass.
+    pub(crate) fn new(
+        (start, next, complete): (Day, Day, bool),
+        bytes: u64,
+        overflow: fn(AddrId) -> E,
+        pass: impl FnMut(&mut Smallest) -> Result<(), E> + 'a,
+    ) -> Self {
+        // Twice `most` rows are held at most.
+        let row = 2 * size_of::<(AddrId, DayRollupValue)>() as u64;
+        let most = usize::try_from(bytes / row).unwrap_or(usize::MAX).max(1);
+
+        Self {
+            start,
+            next,
+            complete,
+            pass: Box::new(pass),
+            overflow,
+            held: Smallest {
+                rows: Vec::new(),
+                most,
+                from: AddrId(0),
+                left: None,
+            },
+            at: 0,
+            last: false,
+        }
+    }
+}
+
+impl<E> Iterator for Rows<'_, E> {
+    type Item = Result<(AddrId, DayRollupValue), E>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            if let Some(&row) = self.held.rows.get(self.at) {
+                self.at += 1;
+                return Some(Ok(row));
+            }
+            if self.last {
+                return None;
+            }
+            if let Some(left) = self.held.left.take() {
+                self.held.from = left;
+            }
+            self.held.rows.clear();
+            self.at = 0;
+            let passed =
+                (self.pass)(&mut self.held).and_then(|()| self.held.sum().map_err(self.overflow));
+            if let Err(error) = passed {
+                self.held.rows.clear();
+                self.last = true;
+                return Some(Err(error));
+            }
+            self.last = self.held.left.is_none();
+        }
+    }
+}
+
+fn overflow(addr_id: AddrId) -> BucketError {
+    BucketError::Overflow { addr_id: addr_id.0 }
+}
+
+/// The counts of [`bucket`] a few at a time, with at most about `bytes` of
+/// memory beside one day.
+///
+/// # Errors
+///
+/// Returns [`BucketError::Logs`] if the logs cannot be read, are damaged or
+/// had a reorg. What the iterator returns can fail the same way, and with
+/// [`BucketError::Overflow`] if a sum is too large.
+pub fn rows(logs: &Snapshot, level: Level, day: Day, bytes: u64) -> Result<Rows<'_>, BucketError> {
+    let (start, next) = (level.start(day), level.next(day));
+    let complete = is_complete(logs, level, day)?;
+
+    Ok(Rows::new(
+        (start, next, complete),
+        bytes,
+        overflow,
+        move |held| {
+            for record in logs.days(start..next) {
+                for (id, value) in record?.rows {
+                    held.add(id, value).map_err(overflow)?;
+                }
+            }
+            Ok(())
+        },
+    ))
+}
+
+/// Adds up the written days of the bucket of `level` that holds `day`, all
+/// at once: [`rows`] is for a bucket too large for that.
 ///
 /// # Errors
 ///
 /// Returns [`BucketError::Logs`] if the logs cannot be read, are damaged or
 /// had a reorg, and [`BucketError::Overflow`] if a sum is too large.
 pub fn bucket(logs: &Snapshot, level: Level, day: Day) -> Result<Bucket, BucketError> {
-    let (start, next) = (level.start(day), level.next(day));
-
-    let mut rows = Vec::new();
-    for record in logs.days(start..next) {
-        rows.extend(record?.rows);
-    }
-    let rows = sum_by_id(rows).map_err(|addr_id| BucketError::Overflow { addr_id: addr_id.0 })?;
+    let mut found = rows(logs, level, day, u64::MAX)?;
+    let all = found.by_ref().collect::<Result<_, _>>()?;
 
     Ok(Bucket {
-        start,
-        next,
-        rows,
-        complete: is_complete(logs, level, day)?,
+        start: found.start,
+        next: found.next,
+        rows: all,
+        complete: found.complete,
     })
 }
 
@@ -941,5 +1134,110 @@ mod tests {
         }
         days.finish(&mut logs).unwrap();
         assert_eq!([10, 11, 12].map(|day| counted(&logs, day)), [1, 101, 101]);
+    }
+
+    /// Appends a block of `day` that pays `ids`.
+    fn pay(logs: &mut Logs, days: &mut Days, day: u32, ids: &[u32]) {
+        let mut hash = [0; 32];
+        hash[..4].copy_from_slice(&logs.blocks().to_be_bytes());
+        let outputs = ids.iter().map(|&id| LinksEntry {
+            addr_id: AddrId(id),
+            amount: 1,
+        });
+        let links = [LinksValue {
+            inputs: Vec::new(),
+            outputs: outputs.collect(),
+        }];
+        logs.append(logs::Block {
+            hash,
+            header_time: day * 86_400,
+            bits: 0,
+            links: &links,
+            new_addresses: &[],
+            created: &[],
+            spent: &[],
+        })
+        .unwrap();
+        days.follow(logs, day * 86_400, &links).unwrap();
+    }
+
+    /// Three written days of one month, saved.
+    fn three_days(dir: &Path) -> Logs {
+        let (mut logs, mut days) = open(dir);
+        pay(&mut logs, &mut days, 10, &[1, 2, 3, 4, 5]);
+        pay(&mut logs, &mut days, 11, &[3, 4]);
+        pay(&mut logs, &mut days, 12, &[1, 3, 5]);
+        for _ in 0..101 {
+            pay(&mut logs, &mut days, 13, &[9]);
+        }
+        days.finish(&mut logs).unwrap();
+        save(&mut logs);
+
+        logs
+    }
+
+    /// The bytes that give a pass room for `ids`.
+    fn room(ids: u64) -> u64 {
+        ids * 2 * size_of::<(AddrId, DayRollupValue)>() as u64
+    }
+
+    #[test]
+    fn a_bucket_read_in_passes_is_the_same_rows_in_the_same_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let logs = three_days(dir.path()).snapshot();
+        let whole = bucket(&logs, Level::Month, Day(10)).unwrap();
+        let counts: Vec<_> = whole
+            .rows
+            .iter()
+            .map(|(id, value)| (id.0, value.as_output))
+            .collect();
+        assert_eq!(counts, [(1, 2), (2, 1), (3, 3), (4, 2), (5, 2)]);
+
+        // With room for 2, id 3 is the first left out of the first pass.
+        for ids in 0..=6 {
+            let found = rows(&logs, Level::Month, Day(10), room(ids)).unwrap();
+            assert_eq!(
+                (found.start, found.next, found.complete),
+                (whole.start, whole.next, whole.complete)
+            );
+            let found: Vec<_> = found.map(Result::unwrap).collect();
+            assert_eq!(found, whole.rows, "room for {ids}");
+        }
+    }
+
+    #[test]
+    fn a_reorg_between_two_passes_is_an_error_and_not_a_shorter_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut logs = three_days(dir.path());
+        let snapshot = logs.snapshot();
+        let mut found = rows(&snapshot, Level::Month, Day(10), room(1)).unwrap();
+        assert_eq!(found.next().unwrap().unwrap().0, AddrId(1));
+
+        logs.cut_to(Height(logs.blocks() - 2), &[]).unwrap();
+        assert!(matches!(
+            found.next(),
+            Some(Err(BucketError::Logs(LogError::Reorged)))
+        ));
+        assert!(found.next().is_none());
+    }
+
+    #[test]
+    fn a_sum_past_32_bits_is_told_wherever_it_is_added_up() {
+        let big = DayRollupValue {
+            as_input: u32::MAX,
+            as_output: 0,
+        };
+        // Added up in the middle of a pass, and at its end.
+        for ids in [1, 8] {
+            let mut found = Rows::new((Day(0), Day(1), true), room(ids), overflow, |held| {
+                held.add(AddrId(7), big).map_err(overflow)?;
+                held.add(AddrId(7), big).map_err(overflow)
+            });
+            assert!(matches!(
+                found.next(),
+                Some(Err(BucketError::Overflow { addr_id: 7 }))
+            ));
+            assert!(found.next().is_none());
+        }
     }
 }

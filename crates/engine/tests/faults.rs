@@ -365,7 +365,7 @@ fn check_all(engine: &impl Reads, chain: &[Block], ever: &Ever) {
 /// every day that has closed is there; without, the last ones may be missing.
 /// A reorg may have left a day that closed on the longer chain before it.
 fn check_days(dir: &Path, chain: &[Block], all: bool) {
-    let reader = Reader::open(dir, AMPLE).unwrap();
+    let mut reader = Reader::open(dir, AMPLE).unwrap();
     let chain = Expected::of(chain);
     let tip = u32::try_from(chain.blocks.len() - 1).unwrap();
     let rows = chain.rollups(tip);
@@ -384,9 +384,8 @@ fn check_days(dir: &Path, chain: &[Block], all: bool) {
         let got: Vec<_> = reader
             .bucket(Level::Day, Day(day))
             .unwrap()
-            .rows
-            .iter()
-            .map(|&(id, row)| (id.0, (row.as_input, row.as_output)))
+            .map(Result::unwrap)
+            .map(|(id, row)| (id.0, (row.as_input, row.as_output)))
             .collect();
         let wanted: Vec<_> = rows
             .range((day, 0)..(day + 1, 0))
@@ -1034,7 +1033,7 @@ fn model_groups(chain: &Expected, through: usize) -> Vec<u32> {
 /// Panics unless the folder lists one grouping, whole and as `chain` has it,
 /// and holds no other. Returns its number and the last block it takes.
 fn check_grouping(dir: &Path, chain: &Expected) -> (u64, u32) {
-    let reader = Reader::open(dir, AMPLE).unwrap();
+    let mut reader = Reader::open(dir, AMPLE).unwrap();
     let (listed, groups) = reader.grouping().unwrap().expect("no grouping is listed");
     let (through, files) = (listed.through.0, listed.files);
     assert_eq!(listed.rule, FILTER_VERSION);
@@ -1088,9 +1087,8 @@ fn check_grouping(dir: &Path, chain: &Expected) -> (u64, u32) {
         }
         let got = reader.group_bucket(Level::Day, Day(day)).unwrap().unwrap();
         let got: Vec<_> = got
-            .rows
-            .iter()
-            .map(|&(id, row)| (id.0, (row.as_input, row.as_output)))
+            .map(Result::unwrap)
+            .map(|(id, row)| (id.0, (row.as_input, row.as_output)))
             .collect();
         let wanted: Vec<_> = wanted.into_iter().collect();
         assert_eq!(got, wanted, "day {day}, counted up to {covered}");

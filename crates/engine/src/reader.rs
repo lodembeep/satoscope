@@ -13,7 +13,7 @@ use codec::traits::{Decode, Encode};
 use logs::{BlockRecord, LogError, Snapshot};
 use sorted::{AddrDict, Fixed, History, Options, Table};
 
-use crate::days::{self, Bucket, BucketError, Day, EdgeBucket, Level};
+use crate::days::{self, BucketError, Day, EdgeBucket, Level, Rows};
 use crate::ram::TooLittle;
 use crate::tables::{ADDRESSES, HISTORY, Tables};
 use crate::unspent::COINS;
@@ -22,6 +22,9 @@ use crate::{Error, rows_in};
 /// How often it starts over when the writer changes the files while they are
 /// opened.
 const TRIES: u32 = 100;
+
+/// The least a bucket's passes get, beside the day they read.
+const PASS_MIN: u64 = 1 << 20;
 
 /// The names of the four tables' folders.
 const TABLES: [&str; 4] = ["history", "addresses", "coins", "balances"];
@@ -55,6 +58,11 @@ struct Newer {
 /// those, and while it takes in a save it holds them twice. The grouping of
 /// addresses keeps nothing in memory: each question reads the pages it
 /// needs.
+///
+/// A part of the limit, an eighth of it or what the busiest day takes and
+/// 1 MiB more, is set aside to read one bucket at a time
+/// ([`Reader::bucket`]). [`Reader::edges`] does not keep to it: it loads its
+/// whole bucket, which is still to be done.
 pub struct Reader {
     dir: PathBuf,
     ram_bytes: u64,
@@ -68,6 +76,8 @@ pub struct Reader {
     /// The bytes the newest blocks and the logs' day index and miners take,
     /// at most.
     newest_bytes: u64,
+    /// What the busiest day takes as it is read, zero if no day is written.
+    day_bytes: u64,
     /// The grouping of addresses the list names, its files held open.
     grouping: Option<(Listed, Arc<Groups>)>,
 }
@@ -212,10 +222,17 @@ impl Reader {
             balances: balances_table,
             newer: Vec::new(),
             newest_bytes: 0,
+            day_bytes: 0,
             grouping,
         };
+        // A day is held three times over as it is read: its bytes, the rows
+        // of a frame, and the record.
+        reader.day_bytes = reader.logs.largest_day()?.saturating_mul(3);
         let taken = held + first_room - room;
-        reader.replay(coins.replay_from.0, taken)?;
+        reader.replay(
+            coins.replay_from.0,
+            taken.saturating_add(reader.least_aside()),
+        )?;
         count(taken + reader.newest_bytes);
 
         Ok(reader)
@@ -259,6 +276,7 @@ impl Reader {
             self.balances.index_bytes(),
         ];
         let taken = indexes.iter().sum::<u64>() + self.newest_bytes;
+        let taken = taken + self.aside(taken);
         let rest = self.ram_bytes.saturating_sub(taken);
         let folder = self.dir.join("tables");
         let sizes = TABLES.map(|table| rows_in(&folder.join(table), 1) + 1);
@@ -407,20 +425,58 @@ impl Reader {
     }
 
     /// The counts of the bucket of `level` that holds `day`, by group, with
-    /// the addresses that are alone: [`Groups::bucket`] on what this reads.
-    /// `None` if no grouping was saved.
+    /// the addresses that are alone: [`Groups::rows`] on what this reads,
+    /// read as [`Reader::bucket`] is. `None` if no grouping was saved.
     ///
     /// # Errors
     ///
     /// Returns an error if a read fails or what is read is damaged, or after
-    /// a reorg.
-    pub fn group_bucket(&self, level: Level, day: Day) -> Result<Option<Bucket>, Error> {
+    /// a reorg, as the iterator can too.
+    pub fn group_bucket(
+        &mut self,
+        level: Level,
+        day: Day,
+    ) -> Result<Option<Rows<'_, GroupsError>>, Error> {
         let Some((_, groups)) = &self.grouping else {
             return Ok(None);
         };
-        let bucket = groups.bucket(&self.logs, level, day)?;
+        let rows = groups.rows(&self.logs, level, day, self.pass_bytes())?;
 
-        self.checked(Some(bucket))
+        self.checked(Some(rows))
+    }
+
+    /// The least to set aside of the RAM limit for reading a bucket.
+    fn least_aside(&self) -> u64 {
+        match self.day_bytes {
+            // Nothing to read.
+            0 => 0,
+            day => day.saturating_add(PASS_MIN),
+        }
+    }
+
+    /// What is set aside for reading a bucket, with `taken` in use: an
+    /// eighth of the limit, or the least if that is more, as far as there
+    /// is room.
+    fn aside(&self, taken: u64) -> u64 {
+        let least = self.least_aside();
+        if least == 0 {
+            return 0;
+        }
+
+        (self.ram_bytes / 8)
+            .max(least)
+            .min(self.ram_bytes.saturating_sub(taken))
+    }
+
+    /// What the passes over a bucket may take beside the day they read.
+    fn pass_bytes(&self) -> u64 {
+        let indexes = self.tables.history_view().index_bytes()
+            + self.tables.addresses_view().index_bytes()
+            + self.coins.index_bytes()
+            + self.balances.index_bytes();
+
+        self.aside(indexes + self.newest_bytes)
+            .saturating_sub(self.day_bytes)
     }
 
     /// The `addr_id` the next new address gets: all below it are taken.
@@ -512,13 +568,18 @@ impl Reader {
     }
 
     /// The counts of the bucket of `level` that holds `day`, of the days
-    /// written.
+    /// written, in `addr_id` order. They are read as the iterator is, in as
+    /// many passes as the part of the RAM limit set aside for it takes
+    /// ([`Rows`] has what that costs). That part is one bucket's, so the
+    /// reader answers nothing else until this is let go.
     ///
     /// # Errors
     ///
-    /// As [`days::bucket`].
-    pub fn bucket(&self, level: Level, day: Day) -> Result<Bucket, BucketError> {
-        days::bucket(&self.logs, level, day)
+    /// As [`days::rows`].
+    pub fn bucket(&mut self, level: Level, day: Day) -> Result<Rows<'_>, BucketError> {
+        let bytes = self.pass_bytes();
+
+        days::rows(&self.logs, level, day, bytes)
     }
 
     /// The links between addresses of the bucket of `level` that holds

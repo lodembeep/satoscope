@@ -39,12 +39,12 @@ use codec::checksum::crc32c;
 use codec::coinjoin::{DEFAULT_COINJOIN_MIN, is_likely_coinjoin};
 use codec::primitives::{AddrId, Height};
 use codec::records::links::{LinksEntry, LinksValue};
-use codec::records::rollups::{Day, DayRollupValue, Level, sum_by_id};
+use codec::records::rollups::{Day, DayRollupValue, Level};
 use codec::records::undo::UNDO_BLOCKS;
 use codec::union_find::UnionFind;
 use logs::{LogError, Logs, Snapshot};
 
-use crate::days::Bucket;
+use crate::days::{Bucket, Rows, Smallest};
 
 /// A file of a grouping.
 #[derive(Debug, Clone, Copy)]
@@ -889,101 +889,127 @@ impl Groups {
     /// group of two or more from this grouping, and an address that is alone,
     /// named by itself, from `logs`. Both stop at
     /// [`GroupFiles::covered`], so the bucket is complete only up to there.
+    /// All at once: [`Groups::rows`] is for a bucket too large for that.
     ///
     /// # Errors
     ///
     /// Returns an error if a read fails or what is read is damaged, after a
     /// reorg, or if a sum does not fit in a u32.
     pub fn bucket(&self, logs: &Snapshot, level: Level, day: Day) -> Result<Bucket, GroupsError> {
+        let mut found = self.rows(logs, level, day, u64::MAX)?;
+        let rows = found.by_ref().collect::<Result<_, _>>()?;
+
+        Ok(Bucket {
+            start: found.start,
+            next: found.next,
+            rows,
+            complete: found.complete,
+        })
+    }
+
+    /// The counts of [`Groups::bucket`] a few at a time, in passes, with at
+    /// most about `bytes` of memory beside one day and a page of each file
+    /// ([`Rows`] has what that costs).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a read fails or what is read is damaged. What the
+    /// iterator returns can fail the same way, after a reorg, or if a sum
+    /// does not fit in a u32.
+    pub fn rows<'a>(
+        &'a self,
+        logs: &'a Snapshot,
+        level: Level,
+        day: Day,
+        bytes: u64,
+    ) -> Result<Rows<'a, GroupsError>, GroupsError> {
         let (start, next) = (level.start(day), level.next(day));
         let covered = self.files.covered;
         // The first day of the bucket that is not counted.
         let end = covered.map_or(start, |covered| next.min(Day(covered.0.saturating_add(1))));
+        let complete = covered.is_some_and(|covered| next.0 - 1 <= covered.0);
+        let first = if start < end {
+            self.first_day_page(start)?
+        } else {
+            0
+        };
 
-        let mut rows = Vec::new();
-        if start < end {
-            let grouped = self.day_rows(start..end)?;
-            let mut held: Option<(u32, Vec<u8>)> = None;
-            for record in logs.days(start..end) {
-                let record = record?;
-                for (id, value) in record.rows {
-                    // The rows come by address, so a page is read once.
-                    let alone = if id.0 >= self.files.addresses {
-                        true
-                    } else {
-                        let at = id.0 / ROOTS.per_page;
-                        let page = match held.take() {
-                            Some((held, page)) if held == at => page,
-                            _ => self.roots_page(at)?,
-                        };
-                        let root = word(&page, (id.0 % ROOTS.per_page) as usize * 4);
-                        held = Some((at, page));
+        Ok(Rows::new(
+            (start, next, complete),
+            bytes,
+            overflow,
+            move |held| {
+                if start >= end {
+                    return Ok(());
+                }
+                let mut grouped = DayCursor {
+                    groups: self,
+                    days: start..end,
+                    next: first,
+                    page: Vec::new(),
+                    at: 0,
+                };
+                let mut roots = None;
+                for record in logs.days(start..end) {
+                    let record = record?;
+                    // The addresses of a day and its groups both come in
+                    // order.
+                    for (id, value) in record.rows {
+                        if !held.wants(id) {
+                            continue;
+                        }
+                        grouped.add_before((record.day, id), held)?;
                         // A group's own address is in its counts if it was
                         // active.
-                        root == id.0
-                            && grouped
-                                .binary_search_by_key(&(record.day, id), |row| (row.0, row.1))
-                                .is_err()
-                    };
-                    if alone {
-                        rows.push((id, value));
+                        let counted = grouped
+                            .peek()?
+                            .is_some_and(|row| (row.0, row.1) == (record.day, id));
+                        if !counted && self.root_of(id, &mut roots)? == id {
+                            held.add(id, value).map_err(overflow)?;
+                        }
                     }
                 }
-            }
-            rows.extend(grouped.into_iter().map(|(_, group, value)| (group, value)));
-        }
-        let rows = sum_by_id(rows).map_err(|group| GroupsError::Overflow { group: group.0 })?;
-
-        Ok(Bucket {
-            start,
-            next,
-            rows,
-            complete: covered.is_some_and(|covered| next.0 - 1 <= covered.0),
-        })
+                grouped.add_before((end, AddrId(0)), held)
+            },
+        ))
     }
 
-    /// The rows of `days` in the days file, in order.
-    fn day_rows(
+    /// [`Groups::group_of`], keeping the page read for the next one, which
+    /// spares reading it again when the addresses come in order.
+    fn root_of(
         &self,
-        days: Range<Day>,
-    ) -> Result<Vec<(Day, AddrId, DayRollupValue)>, GroupsError> {
-        let count = self.files.day_rows;
-        let pages = count.div_ceil(u64::from(DAYS.per_page));
-        let entry = DAYS.entry as usize;
+        addr_id: AddrId,
+        held: &mut Option<(u32, Vec<u8>)>,
+    ) -> Result<AddrId, GroupsError> {
+        if addr_id.0 >= self.files.addresses {
+            return Ok(addr_id);
+        }
+        let at = addr_id.0 / ROOTS.per_page;
+        let page = match held.take() {
+            Some((held, page)) if held == at => page,
+            _ => self.roots_page(at)?,
+        };
+        let root = AddrId(word(&page, (addr_id.0 % ROOTS.per_page) as usize * 4));
+        *held = Some((at, page));
 
-        // The first page whose last row is not before the days.
-        let (mut low, mut high) = (0, pages);
+        Ok(root)
+    }
+
+    /// The first page of the days file whose last row is not before `day`.
+    fn first_day_page(&self, day: Day) -> Result<u64, GroupsError> {
+        let count = self.files.day_rows;
+        let (mut low, mut high) = (0, count.div_ceil(u64::from(DAYS.per_page)));
         while low < high {
             let middle = low + (high - low) / 2;
             let page = self.page(&self.days, DAYS, count, middle)?;
-            if word(&page, page.len() - entry) < days.start.0 {
+            if word(&page, page.len() - DAYS.entry as usize) < day.0 {
                 low = middle + 1;
             } else {
                 high = middle;
             }
         }
 
-        let mut rows = Vec::new();
-        for page in low..pages {
-            for row in self
-                .page(&self.days, DAYS, count, page)?
-                .chunks_exact(entry)
-            {
-                let day = Day(word(row, 0));
-                if day >= days.end {
-                    return Ok(rows);
-                }
-                if day >= days.start {
-                    let value = DayRollupValue {
-                        as_input: word(row, 8),
-                        as_output: word(row, 12),
-                    };
-                    rows.push((day, AddrId(word(row, 4)), value));
-                }
-            }
-        }
-
-        Ok(rows)
+        Ok(low)
     }
 
     /// The entries of page `page` of a file of `entries`, checked.
@@ -1014,6 +1040,69 @@ impl Groups {
         bytes.truncate(held);
 
         Ok(bytes)
+    }
+}
+
+fn overflow(group: AddrId) -> GroupsError {
+    GroupsError::Overflow { group: group.0 }
+}
+
+/// Reads the rows of some days of the days file, a page at a time.
+struct DayCursor<'a> {
+    groups: &'a Groups,
+    days: Range<Day>,
+    /// The next page to read.
+    next: u64,
+    page: Vec<u8>,
+    /// Where the next row starts in `page`.
+    at: usize,
+}
+
+impl DayCursor<'_> {
+    /// The next row of the days, (day, group, counts), if there is one.
+    fn peek(&mut self) -> Result<Option<(Day, AddrId, DayRollupValue)>, GroupsError> {
+        let count = self.groups.files.day_rows;
+        loop {
+            if self.at == self.page.len() {
+                if self.next >= count.div_ceil(u64::from(DAYS.per_page)) {
+                    return Ok(None);
+                }
+                self.page = self
+                    .groups
+                    .page(&self.groups.days, DAYS, count, self.next)?;
+                (self.next, self.at) = (self.next + 1, 0);
+            }
+            let row = &self.page[self.at..];
+            let day = Day(word(row, 0));
+            if day >= self.days.end {
+                return Ok(None);
+            }
+            if day >= self.days.start {
+                let value = DayRollupValue {
+                    as_input: word(row, 8),
+                    as_output: word(row, 12),
+                };
+                return Ok(Some((day, AddrId(word(row, 4)), value)));
+            }
+            self.at += DAYS.entry as usize;
+        }
+    }
+
+    /// Gives `held` the rows before `(day, group)`.
+    fn add_before(
+        &mut self,
+        before: (Day, AddrId),
+        held: &mut Smallest,
+    ) -> Result<(), GroupsError> {
+        while let Some((day, group, value)) = self.peek()? {
+            if (day, group) >= before {
+                break;
+            }
+            held.add(group, value).map_err(overflow)?;
+            self.at += DAYS.entry as usize;
+        }
+
+        Ok(())
     }
 }
 
@@ -1667,6 +1756,11 @@ mod tests {
                         .collect();
                     let wanted = counted(&expected.blocks, &group, covered, start..next);
                     assert_eq!(rows, wanted, "seed {seed}, {level:?} of {start}");
+                    // In many passes: room for seven, or one for a day.
+                    let room = if level == Level::Day { 1 } else { 7 * 24 };
+                    let found = groups.rows(&saved, level, Day(start), room).unwrap();
+                    let found: Vec<_> = found.map(Result::unwrap).collect();
+                    assert_eq!(found, bucket.rows, "seed {seed}, {level:?} of {start}");
                     assert_eq!((bucket.start.0, bucket.next.0), (start, next));
                     assert_eq!(bucket.complete, next - 1 <= covered);
                     buckets += 1;

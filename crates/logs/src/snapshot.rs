@@ -420,6 +420,37 @@ impl Snapshot {
         self.day_index.get(at).map(|at| at.day)
     }
 
+    /// The bytes of the counts and miners of the largest day written, which
+    /// is what reading one day takes, about, or a part of it. Only the
+    /// headers of the frames are read.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a read fails or a header is damaged, or after a
+    /// reorg.
+    pub fn largest_day(&self) -> Result<u64, LogError> {
+        self.read(|| {
+            let mut largest = 0;
+            for at in self.day_index.iter() {
+                let mut offset = at.offset;
+                let mut bytes = 0;
+                loop {
+                    let header = self.day_header(offset)?;
+                    if matches!(header.kind, DayKind::Rows | DayKind::Miners) {
+                        bytes += header.body_len();
+                    }
+                    if header.last {
+                        break;
+                    }
+                    offset += DAY_HEADER_LEN as u64 + header.body_len();
+                }
+                largest = largest.max(bytes);
+            }
+
+            Ok(largest)
+        })
+    }
+
     /// What is written for `day`, or `None` if nothing is.
     ///
     /// # Errors
