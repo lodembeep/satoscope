@@ -317,6 +317,12 @@ impl Merger {
         self.installed || self.running.iter().any(|(job, _)| job.is_done())
     }
 
+    /// Whether the merges that run hold `bytes` of disk between them, which
+    /// they give back once they are done and a save deletes what they read.
+    pub(crate) fn holds(&self, bytes: u64) -> bool {
+        !self.is_idle() && self.taken() >= bytes
+    }
+
     /// Takes the merges, to go to another thread.
     pub(crate) fn take(&mut self) -> Self {
         Self {

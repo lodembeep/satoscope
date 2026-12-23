@@ -612,9 +612,15 @@ impl Engine {
             let paused = self.pause.begin(Reason::Save);
             self.save()?;
             let mut short = self.short_of_disk()?;
-            // A merge that finished after the save took its lists frees its
-            // old files with the next one.
-            if short.is_some() && self.merger.owes_space() {
+            // A merge holds the disk it writes, and frees the files it read
+            // with the save after it. The disk is not full while what the
+            // merges hold would be enough.
+            while let Some((free, needed)) = short {
+                if self.merger.holds(needed.saturating_sub(free)) {
+                    self.write(Self::wait_for_a_merge)?;
+                } else if !self.merger.owes_space() {
+                    break;
+                }
                 self.save()?;
                 short = self.short_of_disk()?;
             }
@@ -1065,6 +1071,7 @@ impl Engine {
             self.merger.late = false;
             // The old files of a merge go once a save has installed it.
             if let Some(free) = self.freed_by_save
+                && self.merger.is_idle()
                 && !self.merger.owes_space()
             {
                 self.merger.free_disk = Some(free);
@@ -1790,6 +1797,41 @@ mod tests {
 
         engine.merger.late = true;
         engine.merger.free_disk = Some(0);
+        engine.freed_by_save = Some(1 << 30);
+        assert_eq!(pay(&mut engine).unwrap(), Height(158));
+    }
+
+    #[test]
+    fn a_merge_still_running_is_waited_for_before_the_disk_is_called_full() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut engine = Engine::open(dir.path(), 1 << 30).unwrap();
+        engine.merger.hold = true;
+        for _ in 0..150 {
+            pay(&mut engine).unwrap();
+        }
+        // A run a save, until merges are due.
+        for _ in 0..8 {
+            pay(&mut engine).unwrap();
+            engine.save().unwrap();
+        }
+        let gate = background::Gate::default();
+        engine.merger.merge_gate = Some(gate.clone());
+        let stores = engine.tables.stores().unwrap();
+        engine
+            .merger
+            .start(stores, &mut engine.unspent.store)
+            .unwrap();
+        assert!(!engine.merger.is_idle());
+
+        // Far more is missing than the merge holds: the disk is full, and
+        // the merge is not waited for.
+        engine.merger.free_disk = Some(0);
+        assert!(matches!(pay(&mut engine), Err(Error::DiskLow { .. })));
+        assert!(!gate.load(std::sync::atomic::Ordering::Acquire));
+
+        // What the merge has written so far took the disk just below what
+        // is needed. It gives back what it reads once it is done and saved.
+        engine.merger.free_disk = Some(DISK_MARGIN - 1);
         engine.freed_by_save = Some(1 << 30);
         assert_eq!(pay(&mut engine).unwrap(), Height(158));
     }
