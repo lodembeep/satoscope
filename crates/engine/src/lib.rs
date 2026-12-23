@@ -1120,6 +1120,17 @@ impl Engine {
         (load, sizes)
     }
 
+    /// The least share of the coins: their buffers, which stay as they were
+    /// made, and what the tables need now. Never more than the share the
+    /// buffers were made for, which was generous while the other parts held
+    /// next to nothing.
+    fn coin_floor(&self, sizes: &ram::Sizes) -> u64 {
+        let buffers = 2 * self.unspent.store.buffer_room();
+
+        self.coins_floor
+            .min(buffers.saturating_add(ram::coins_minimum(sizes)))
+    }
+
     /// Shares the RAM limit again, as large as everything is now.
     fn share(&mut self) -> Result<(), Error> {
         // If the limit cannot be shared, the days that wait to be written
@@ -1131,7 +1142,7 @@ impl Engine {
             let days = self.days.ram_bytes();
             let split = ram::split(self.ram_bytes, &sizes)
                 .map_err(Error::from)
-                .and_then(|shares| keep_coins(shares, self.coins_floor, self.ram_bytes));
+                .and_then(|shares| keep_coins(shares, self.coin_floor(&sizes), self.ram_bytes));
             match split {
                 Ok(shares) => {
                     self.days_sized = days;
@@ -1547,6 +1558,29 @@ mod tests {
             engine.save().unwrap();
         }
         assert_eq!(engine.waits().memory.count, 0);
+    }
+
+    /// What was generous while the engine was empty is given back: the coin
+    /// share at open does not stay reserved when other parts have grown, as
+    /// the newest blocks do when they are full ones.
+    #[test]
+    fn the_coins_give_back_room_they_were_given_while_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut engine = Engine::open(dir.path(), 1_000_000_000).unwrap();
+        // Takes 400 MB, so little is left beside the minimums.
+        engine.set_chain_headers(2_300_000).unwrap();
+        engine
+            .append(Block {
+                hash: [1; 32],
+                header_time: 1,
+                bits: 0,
+                links: &[],
+                new_addresses: &[],
+                created: &[],
+                spent: &[],
+            })
+            .unwrap();
+        engine.save().unwrap();
     }
 
     #[test]

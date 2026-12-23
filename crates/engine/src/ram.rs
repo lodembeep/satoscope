@@ -322,7 +322,7 @@ pub fn split(limit: u64, sizes: &Sizes) -> Result<Shares, TooLittle> {
 }
 
 /// The coins and balances with a save beside a merge of all of them.
-fn coins_minimum(sizes: &Sizes) -> u64 {
+pub(crate) fn coins_minimum(sizes: &Sizes) -> u64 {
     let changes = usize::try_from(sizes.coin_changes).unwrap_or(usize::MAX);
     let rows = sizes.coin_changes.max(BLOCK_CHANGES);
 
