@@ -194,8 +194,9 @@ fn a_run_that_changes_nothing_fails() {
     run(dir.path(), Fault::None, &mut command);
 }
 
-/// Calls through which the shell and its tools make files and folders, each
-/// of which has to be seen: `open`, `open64`, `openat` and `mkdir`.
+/// Calls through which the shell and its tools make and delete files and
+/// folders, each of which has to be seen: `open`, `open64`, `openat`,
+/// `mkdir`, `unlinkat` and `rmdir`.
 #[test]
 fn files_and_folders_made_and_emptied_are_seen() {
     let dir = tempfile::tempdir().unwrap();
@@ -205,7 +206,8 @@ fn files_and_folders_made_and_emptied_are_seen() {
     command.current_dir(dir.path()).args([
         "-c",
         "mkdir sub && : > sub/redirected && touch sub/touched && cp old sub/copied \
-         && : > old && : >> kept",
+         && : > old && : >> kept && mkdir gone gone/inner && : > gone/file \
+         && rmdir gone/inner && rm -r gone",
     ]);
 
     let run = run(dir.path(), Fault::None, &mut command);
@@ -217,6 +219,9 @@ fn files_and_folders_made_and_emptied_are_seen() {
         Change::Create(path(dir.path(), "sub/touched")),
         Change::Create(path(dir.path(), "sub/copied")),
         Change::Truncate(path(dir.path(), "old")),
+        Change::Delete(path(dir.path(), "gone/inner")),
+        Change::Delete(path(dir.path(), "gone/file")),
+        Change::Delete(path(dir.path(), "gone")),
     ] {
         assert!(
             run.changes.contains(&change),

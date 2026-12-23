@@ -376,6 +376,62 @@ pub unsafe extern "C" fn unlink(path: *const c_char) -> c_int {
     }
 }
 
+/// The path a call names with `dirfd` and `path`, if it can be told.
+///
+/// # Safety
+///
+/// `path` must point to a string that ends with a zero byte.
+unsafe fn path_at(dirfd: c_int, path: *const c_char) -> Option<PathBuf> {
+    // SAFETY: the caller passes on what the C function was given.
+    let name = unsafe { CStr::from_ptr(path) }.to_bytes();
+    let name = PathBuf::from(OsStr::from_bytes(name));
+    if name.is_absolute() || dirfd == AT_FDCWD {
+        std::path::absolute(&name).ok()
+    } else {
+        std::fs::read_link(format!("/proc/self/fd/{dirfd}"))
+            .ok()
+            .map(|folder| folder.join(&name))
+    }
+}
+
+/// # Safety
+///
+/// As `unlinkat(2)`, which `std::fs::remove_dir_all` deletes through.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn unlinkat(dirfd: c_int, path: *const c_char, flags: c_int) -> c_int {
+    type Real = unsafe extern "C" fn(c_int, *const c_char, c_int) -> c_int;
+    let real = real!(c"unlinkat", Real);
+    // SAFETY: the caller's arguments.
+    let pass = || unsafe { real(dirfd, path, flags) };
+
+    let watched = plan().and_then(|plan| {
+        // SAFETY: it is a string, as `unlinkat` asks.
+        let full = unsafe { path_at(dirfd, path) }?;
+        full.starts_with(&plan.dir).then_some((plan, full))
+    });
+    match watched {
+        Some((plan, path)) => change(plan, &format!("delete\t{}", path.display()), pass),
+        None => pass(),
+    }
+}
+
+/// # Safety
+///
+/// As `rmdir(2)`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rmdir(path: *const c_char) -> c_int {
+    type Real = unsafe extern "C" fn(*const c_char) -> c_int;
+    let real = real!(c"rmdir", Real);
+    // SAFETY: the caller's argument.
+    let pass = || unsafe { real(path) };
+
+    // SAFETY: it is a string, as `rmdir` asks.
+    match unsafe { watched_path(path) } {
+        Some((plan, path)) => change(plan, &format!("delete\t{}", path.display()), pass),
+        None => pass(),
+    }
+}
+
 /// The change an `open` with these flags makes to the file of this name, if
 /// any: it creates it, or empties it.
 fn opening(path: &std::path::Path, flags: c_int) -> Option<String> {
@@ -404,16 +460,7 @@ unsafe fn open_from(
         return pass();
     };
     // SAFETY: the caller passes on what the C function was given.
-    let name = unsafe { CStr::from_ptr(path) }.to_bytes();
-    let name = PathBuf::from(OsStr::from_bytes(name));
-    let full = if name.is_absolute() || dirfd == AT_FDCWD {
-        std::path::absolute(&name).ok()
-    } else {
-        std::fs::read_link(format!("/proc/self/fd/{dirfd}"))
-            .ok()
-            .map(|folder| folder.join(&name))
-    };
-    let line = full
+    let line = unsafe { path_at(dirfd, path) }
         .filter(|full| full.starts_with(&plan.dir))
         .and_then(|full| opening(&full, flags));
     let Some(line) = line else {
