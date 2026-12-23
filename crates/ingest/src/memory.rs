@@ -278,18 +278,31 @@ impl Memory {
 
 impl fmt::Display for Memory {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        #[expect(clippy::cast_precision_loss, reason = "shown rounded")]
-        let gb = |bytes: u64| bytes as f64 / 1e9;
-        write!(f, "address cache {:.1} GB", gb(self.address_cache_bytes()))?;
+        write!(f, "address cache {}", Size(self.address_cache_bytes()))?;
         if self.save_bytes != u64::MAX {
             write!(
                 f,
-                ", blocks in flight up to {:.1} GB, a save up to {:.1} GB",
-                gb(SYNC_FLOOR + self.queues.total()),
-                gb(self.save_bytes)
+                ", blocks in flight up to {}, a save up to {}",
+                Size(SYNC_FLOOR + self.queues.total()),
+                Size(self.save_bytes)
             )?;
         }
         Ok(())
+    }
+}
+
+/// Bytes shown in GB, or in MB under 1 GB.
+struct Size(u64);
+
+impl fmt::Display for Size {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        #[expect(clippy::cast_precision_loss, reason = "shown rounded")]
+        let bytes = self.0 as f64;
+        if self.0 < GB {
+            write!(f, "{:.0} MB", bytes / 1e6)
+        } else {
+            write!(f, "{:.1} GB", bytes / 1e9)
+        }
     }
 }
 
@@ -299,8 +312,9 @@ pub const MAX_BLOCK: u64 = 4_000_000;
 /// Bytes of memory per serialized byte of a decoded block, at most. Measured
 /// on 2026-12-23 (`tests/memory_use.rs`, each shape in a fresh process):
 /// 1.94 to 2.12 for transactions of 215 to 811 bytes, 3.12 for the smallest
-/// valid ones, 3.73 in the review's run.
-pub const DECODED: u64 = 4;
+/// valid ones, 3.73 in the review's run, and up to 4.64 for blocks made only
+/// of transactions of 61 to 64 bytes, which only a lying peer would send.
+pub const DECODED: u64 = 5;
 
 /// Bytes of memory per serialized byte of a block prepared for the writer,
 /// at most. Measured as [`DECODED`]: 1.06 to 2.12 for transactions of 215
@@ -584,7 +598,9 @@ mod tests {
         assert_eq!(memory.generation, ScriptCache::generation_for(12 * GB));
         let line = memory.to_string();
         assert!(
-            line.starts_with("address cache 9.9 GB, blocks in flight up to 9.3 GB, a save up to 2"),
+            line.starts_with(
+                "address cache 9.9 GB, blocks in flight up to 10.9 GB, a save up to 1"
+            ),
             "{line}"
         );
         assert!(memory.address_cache_bytes() <= 12 * GB);
@@ -622,7 +638,7 @@ mod tests {
     }
 
     /// The smallest limit whose queues get today's lengths.
-    const USUAL_FROM_GB: u64 = 20;
+    const USUAL_FROM_GB: u64 = 23;
 
     #[test]
     fn every_usual_limit_gets_todays_lengths() {
@@ -713,6 +729,16 @@ mod tests {
                 .to_string()
                 .contains(&format!("the largest that fits is {largest}"))
         );
+    }
+
+    #[test]
+    fn a_small_limit_is_shown_in_megabytes() {
+        let line = Memory::new(MIN_GB, None, None).unwrap().to_string();
+        assert!(
+            line.starts_with("address cache ") && line.contains(" MB,"),
+            "{line}"
+        );
+        assert!(!line.contains("0.0 GB"), "{line}");
     }
 
     #[test]

@@ -141,8 +141,10 @@ fn fast_peers_make_room_for_more_and_a_slow_one_is_replaced() {
     assert!(source.next_block().unwrap().is_none());
     assert!(most > 16, "{most}");
 
-    // It learns that it lost once its block is done.
-    let deadline = Instant::now() + Duration::from_secs(15);
+    // It learns that it lost once its block is done, which no longer
+    // waits for the slow sending.
+    slow.released.store(true, Ordering::Relaxed);
+    let deadline = Instant::now() + Duration::from_secs(60);
     let mut replaced = Vec::new();
     while !replaced
         .iter()

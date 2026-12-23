@@ -2,7 +2,7 @@
 
 use std::io::Write;
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -84,6 +84,9 @@ pub struct FakeNode {
     pub headers_sent: Arc<AtomicUsize>,
     pub blocks: Arc<Mutex<Vec<Block>>>,
     connections: Arc<Mutex<Vec<TcpStream>>>,
+    /// Once set, a throttled node sends at full speed: a test that has
+    /// seen what it wanted from the slow sending need not wait for it.
+    pub released: Arc<AtomicBool>,
 }
 
 impl FakeNode {
@@ -97,6 +100,7 @@ impl FakeNode {
             headers_sent: Arc::default(),
             blocks: Arc::default(),
             connections: Arc::default(),
+            released: Arc::default(),
         }
     }
 
@@ -221,7 +225,9 @@ impl FakeNode {
                             thread::sleep(Duration::from_millis(millis));
                         }
                         let message = NetworkMessage::Block(block);
-                        if self.behavior == Behavior::Throttled {
+                        if self.behavior == Behavior::Throttled
+                            && !self.released.load(Ordering::Relaxed)
+                        {
                             send_slowly(&mut stream, message);
                         } else {
                             send(&mut stream, message);
