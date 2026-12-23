@@ -342,6 +342,13 @@ impl Grouping {
         }
     }
 
+    /// Whether a rebuild's thread is not done.
+    pub(crate) fn runs(&self) -> bool {
+        self.running
+            .as_ref()
+            .is_some_and(|running| !running.job.is_done())
+    }
+
     /// Takes in the rebuild if it is done, or waits for it if `wait`.
     pub(crate) fn collect(&mut self, wait: bool) {
         let Some(running) = self

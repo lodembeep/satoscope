@@ -9,9 +9,9 @@ use std::time::{Duration, Instant};
 /// What the appends are paused for. [`crate::Waits`] counts the same.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reason {
-    /// Merges hold memory that the RAM limit has to give to a save.
+    /// The RAM limit is full, and what holds it has to finish first.
     Memory,
-    /// A save is due and the one before is not done: the disk is behind.
+    /// The disk is low: a save is made before more is taken.
     Save,
     /// A table has too many runs: the merges are behind.
     Merges,
@@ -58,17 +58,19 @@ impl Pause {
         Some((reason, self.0.origin + since))
     }
 
-    /// Says the appends are paused until what this returns is dropped. One
-    /// pause at a time.
+    /// Says the appends are paused until what this returns is dropped. Then
+    /// what was said before counts again, for a wait within another. Only
+    /// the writer calls it.
     pub(crate) fn begin(&self, reason: Reason) -> Paused {
         let from = Instant::now();
         let since = from.saturating_duration_since(self.0.origin).as_micros();
         let since = u64::try_from(since).unwrap_or(u64::MAX >> 3);
         let now = ((since + 1) << 2) | reason as u64;
-        self.0.now.store(now, Ordering::Relaxed);
+        let before = self.0.now.swap(now, Ordering::Relaxed);
 
         Paused {
             state: Arc::clone(&self.0),
+            before,
             from,
         }
     }
@@ -77,12 +79,13 @@ impl Pause {
 /// A pause under way. However the wait is left, dropping it ends the pause.
 pub(crate) struct Paused {
     state: Arc<State>,
+    before: u64,
     pub(crate) from: Instant,
 }
 
 impl Drop for Paused {
     fn drop(&mut self) {
-        self.state.now.store(0, Ordering::Relaxed);
+        self.state.now.store(self.before, Ordering::Relaxed);
     }
 }
 
@@ -110,5 +113,11 @@ mod tests {
             assert!(failed.is_err());
             assert_eq!(other.now(), None);
         }
+
+        let outer = pause.begin(Reason::Save);
+        drop(pause.begin(Reason::Memory));
+        assert_eq!(other.now().map(|(reason, _)| reason), Some(Reason::Save));
+        drop(outer);
+        assert_eq!(other.now(), None);
     }
 }

@@ -33,6 +33,8 @@ fn save(
     named: Option<Named>,
     tip: Option<Height>,
 ) -> Result<Saving, Error> {
+    #[cfg(test)]
+    thread::sleep(merger.slow_save);
     let mut start = Instant::now();
     let mut lap = || {
         let part = start.elapsed();
@@ -227,6 +229,9 @@ pub(crate) struct Merger {
     /// Makes each merge started take this much longer.
     #[cfg(test)]
     pub(crate) slow: std::time::Duration,
+    /// Makes each save take this much longer.
+    #[cfg(test)]
+    pub(crate) slow_save: std::time::Duration,
     /// Starts no merge unless asked to.
     #[cfg(test)]
     pub(crate) hold: bool,
@@ -249,6 +254,8 @@ impl Merger {
             late: false,
             #[cfg(test)]
             slow: std::time::Duration::ZERO,
+            #[cfg(test)]
+            slow_save: std::time::Duration::ZERO,
             #[cfg(test)]
             hold: false,
             #[cfg(test)]

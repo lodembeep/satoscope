@@ -322,8 +322,11 @@ fn every_answer_stays_right_through_saves_and_reopening() {
             append(&mut engine, &chain, height).unwrap();
             height += 1;
             if height % every == 0 {
-                // On another thread, while the next blocks come.
-                engine.start_save().unwrap();
+                // On another thread, while the next blocks come. One that
+                // is only asked for would be lost by a drop.
+                if !engine.start_save().unwrap() {
+                    engine.wait().unwrap();
+                }
                 saved = height;
                 if height % (every * 7) == 0 {
                     check(&engine, &chain);
