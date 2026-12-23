@@ -32,7 +32,7 @@ use rayon::prelude::*;
 
 use crate::block_source::BlockSource;
 use crate::budget::{self, BudgetReceiver, BudgetSender};
-use crate::follow::FollowError;
+use crate::follow::{FollowError, Grouped};
 use crate::indexer::{IndexerError, summed};
 use crate::prepare::{PreparedBlock, PreparedTx};
 use crate::rollback::{Fork, RollbackError, work_of};
@@ -79,21 +79,27 @@ impl EngineStore {
 
     /// Ends a run: what was appended is saved. A run that reached its last
     /// block also gets the days that have closed written, and its addresses
-    /// grouped, both saved.
-    pub(crate) fn end(mut self, reached: bool) -> Result<(), FollowError> {
+    /// grouped, both saved. It says what the grouping did.
+    pub(crate) fn end(mut self, reached: bool) -> Result<Option<Grouped>, FollowError> {
         if reached {
             self.engine.finish_days()?;
         }
         self.engine.save()?;
         if !reached {
-            return Ok(());
+            return Ok(None);
         }
+        // A grouping stops where no reorg can reach.
+        let tip = self.engine.tip()?;
+        let Some(through) = tip.and_then(|tip| tip.0.checked_sub(UNDO_BLOCKS + 1)) else {
+            return Ok(Some(Grouped::TooShort));
+        };
         // The grouping borrows from the address cache, which is done with.
         self.cache = ScriptCache::new(0);
         // With the CoinJoin limit last chosen: that of a regroup still to be
         // saved, else that of the groups.
         let pending = self.engine.pending_coinjoin_min();
         let coinjoin_min = pending.unwrap_or_else(|| self.engine.coinjoin_min());
+        let mut left_out = None;
         loop {
             match self.engine.prepare_grouping(coinjoin_min)? {
                 Preparation::Prepared(_) => {
@@ -101,9 +107,20 @@ impl EngineStore {
                 }
                 // Ask again once the one under way is saved.
                 Preparation::Busy => {}
-                Preparation::UpToDate => return Ok(()),
+                Preparation::UpToDate => {
+                    return Ok(Some(match left_out {
+                        None => Grouped::Unchanged(through),
+                        Some(coinjoins) => Grouped::New {
+                            through,
+                            coinjoins,
+                            coinjoin_min,
+                        },
+                    }));
+                }
             }
-            self.engine.finish_grouping()?;
+            if let Some(built) = self.engine.finish_grouping()? {
+                left_out = Some(built.coinjoins);
+            }
             self.engine.save()?;
         }
     }

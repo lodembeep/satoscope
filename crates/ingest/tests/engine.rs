@@ -20,7 +20,7 @@ use codec::records::utxo::UtxoKey;
 use common::node::FakeNode;
 use common::{Random, block, coinbase, op_return, outpoint, script, tx_paying};
 use engine::Reader;
-use ingest::follow::{Config, Event, FollowError, follow, follow_engine};
+use ingest::follow::{Config, Event, FollowError, Grouped, follow, follow_engine};
 use ingest::memory::Memory;
 use tokio::sync::{mpsc, oneshot};
 
@@ -174,7 +174,8 @@ enum Index<'a> {
 struct Running {
     up_to_date: mpsc::UnboundedReceiver<usize>,
     shutdown: oneshot::Sender<()>,
-    task: tokio::task::JoinHandle<Result<(), FollowError>>,
+    /// What the run ends with: the engine's also says what it grouped.
+    task: tokio::task::JoinHandle<Result<Option<Grouped>, FollowError>>,
 }
 
 impl Running {
@@ -208,7 +209,10 @@ impl Running {
         let task = match index {
             Index::Lmdb(dir) => {
                 let (main, utxo) = open_lmdb(dir);
-                tokio::spawn(follow(config, main, utxo, stopped, on_event))
+                tokio::spawn(async move {
+                    let run = follow(config, main, utxo, stopped, on_event).await;
+                    run.map(|()| None)
+                })
             }
             Index::Engine(dir) => {
                 let dir = dir.to_path_buf();
@@ -237,12 +241,12 @@ impl Running {
     }
 
     /// Waits for a run that has a last height to end by itself.
-    async fn end(self) {
+    async fn end(self) -> Option<Grouped> {
         tokio::time::timeout(Duration::from_secs(60), self.task)
             .await
             .expect("the run ends")
             .unwrap()
-            .unwrap();
+            .unwrap()
     }
 }
 
@@ -463,8 +467,10 @@ async fn the_engine_answers_as_the_lmdb_index_does() {
     // A run that reaches its last block also writes the days that have
     // closed, and groups the addresses.
     let node = FakeNode::start(&taken);
-    for _ in 0..2 {
-        Running::start(
+    // The last block of a grouping is 101 below the tip.
+    let through = u32::try_from(taken.len() - 1 - 101).unwrap();
+    for again in [false, true] {
+        let grouped = Running::start(
             engine,
             vec![node.addr],
             genesis,
@@ -473,6 +479,15 @@ async fn the_engine_answers_as_the_lmdb_index_does() {
         )
         .end()
         .await;
+        match grouped.unwrap() {
+            Grouped::New {
+                through: to,
+                coinjoin_min,
+                ..
+            } if !again => assert_eq!((to, coinjoin_min), (through, 5)),
+            Grouped::Unchanged(to) if again => assert_eq!(to, through),
+            other => panic!("{other:?}"),
+        }
         compare(lmdb.path(), dir.path(), &[&left, &taken]);
     }
     let reader = Reader::open(dir.path(), 1 << 30).unwrap();

@@ -241,6 +241,26 @@ pub async fn follow(
         .map(drop)
 }
 
+/// What the end of a run into the engine did with the clusters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Grouped {
+    /// The chain is too short to group.
+    TooShort,
+
+    /// The groups already went through this block.
+    Unchanged(u32),
+
+    /// New groups.
+    New {
+        /// The block they go through.
+        through: u32,
+        /// The likely `CoinJoin`s they leave out.
+        coinjoins: u64,
+        /// The limit that made a transaction one.
+        coinjoin_min: u32,
+    },
+}
+
 /// [`follow`] into the engine's folder at `dir`, made if it is not there,
 /// instead of the LMDB index. The limit entered, of [`Config::memory`], is
 /// shared by the engine ([`engine::ram::split`]), and nothing else of
@@ -248,7 +268,7 @@ pub async fn follow(
 ///
 /// However it ends, what was appended is saved. A run that reached its
 /// last height also waits for the days that have closed and groups the
-/// addresses.
+/// addresses, and says what that did: `None` for a run that stopped before.
 ///
 /// # Errors
 ///
@@ -263,7 +283,7 @@ pub async fn follow_engine(
     dir: &Path,
     shutdown: impl Future<Output = ()>,
     on_event: impl FnMut(Event<'_>) + Send + 'static,
-) -> Result<(), FollowError> {
+) -> Result<Option<Grouped>, FollowError> {
     let store = EngineStore::open(dir, config.memory.target_bytes())?;
     let (store, result) = follow_in(config, store, shutdown, on_event).await;
     match result {
