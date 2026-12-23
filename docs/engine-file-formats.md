@@ -1,19 +1,23 @@
 # The storage engine: file formats and rules (issue #59)
 
-Status: describes the code on the local branch `engine` up to commit
-`d90bb1b` (crates `sorted`, `logs`, `coins` and the part of `engine` that is
-committed). The formats were read at `bef70d2` and the changes up to
-`0c86a5c` were read after that. After it, only the files of the grouping of
-addresses (section 4.1, with `days`), the engine's reader (section 6.1), the
-pauses of the join and `start_save` (section 5.1) and the few lines of the join
-that these touch were read. Since then, the commits `bee7528` (what a reader's
-memory counts, section 6.1) and, in `crates/ingest`, `fe08b70`, `8666a30`,
-`481c6ba`, `17b18f3` and `ac67833` (the sync into the engine, section 9.1)
-were read, the last of them still in review. Not covered: work that is not
-committed. Nothing here is on `m3` or `main`, and the
-person has not merged the engine. Where this document and the code differ, the code wins,
-and the document is wrong. The joining layer (`crates/engine`) is still
+Status: describes the code on the local branch `engine` up to commit `d90bb1b`
+(crates `sorted`, `logs`, `coins` and the part of `engine` that is committed).
+The formats were read at `bef70d2` and the changes up to `0c86a5c` were read
+after that. After it, only the files of the grouping of addresses (section
+4.1, with `days`), the engine's reader (section 6.1), the pauses of the join
+and `start_save` (section 5.1) and the few lines of the join that these touch
+were read. Since then, the commits `bee7528` (what a reader's memory counts,
+section 6.1) and, in `crates/ingest`, `fe08b70`, `8666a30`, `481c6ba`,
+`17b18f3` and `ac67833` (the sync into the engine, section 9.1) were read, the
+last of them still in review. After those, `1952e91` (the mark of the engine's
+folder, section 1), `ae6e589` (buckets read in passes, section 6.1) and
+`ac8cbc4` (the CoinJoin limit in the list, which is format 2, sections 2.1 and
+4.1) were read, with no review of them reported to the Scribe. Not covered:
+work that is not committed. Nothing here is on `m3` or `main`, and the person
+has not merged the engine. Where this document and the code differ, the code
+wins, and the document is wrong. The joining layer (`crates/engine`) is still
 changing: see section 9.
+
 
 The examples are worked out from the code by hand (a script that follows
 the encoders). Tests write them with the real code and compare them with
@@ -38,6 +42,7 @@ The folder holds the logs, which say what is valid, and the tables:
 
 ```text
 <folder>/
+  satoscope-engine      the mark of a folder the engine made (below)
   list                  what is valid. Replaced by a rename: the one commit point
   list.tmp              the next list, only while it is being written
   lock                  held by the one writer
@@ -54,6 +59,16 @@ The folder holds the logs, which say what is valid, and the tables:
   tables/coins/         sorted files of the unspent coins (Fixed<36,12>)
   tables/balances/      sorted files of the balances (Fixed<4,8>)
 ```
+
+**The mark.** A new folder gets the file `satoscope-engine` before anything
+else is made in it. It holds the 24 bytes of `satoscope engine folder` and a
+line feed, and is synced, and so is the folder (`crates/engine/src/folder.rs`,
+`1952e91`). `Engine::open` takes a folder only if it is not there, is empty,
+holds this mark, or has a list that reads as the logs' (a folder from before
+the mark). Anything else is refused as `Error::NotEngineFolder` before a file
+in it is made, changed or deleted, so that a wrong path typed in touches no
+data. A run that stopped while it wrote the mark, with nothing else in the
+folder, writes it again.
 
 `tables/coins/` and `tables/balances/` belong to the `coins` crate. The
 four table folders are under `tables/`, and the engine passes that folder to
@@ -85,7 +100,7 @@ the folder is synced.
 ```text
 offset  bytes  what
 0       8      magic "SATOLIST"
-8       4      format, 1
+8       4      format, 2
 12      8      cuts: how many times the logs were cut by a reorg
 20      4      blocks: the number of blocks
 24      8      links_len: bytes of links.log
@@ -119,7 +134,7 @@ Example: logs of 8 blocks, cut once, with one section for the history table
 (its bytes are the example of 3.2):
 
 ```text
-0000  53 41 54 4f 4c 49 53 54  00 00 00 01  00 00 00 00 00 00 00 01
+0000  53 41 54 4f 4c 49 53 54  00 00 00 02  00 00 00 00 00 00 00 01
 0014  00 00 00 08                                   8 blocks
 0018  00 00 00 00 00 00 00 3e                       links_len 62
 0020  00 00 00 00 00 00 00 00                       coins_start 0
@@ -129,11 +144,16 @@ Example: logs of 8 blocks, cut once, with one section for the history table
 0040  00 00 00 01                                   1 section
 0044  01  00 00 00 03  00  00 00 00 00  00 00 00 35   part 1, replay_from 3, no keep_id, 53 bytes
 0052  (the 53 bytes)
-0087  9e 10 c9 5b                                   checksum
+0087  02 29 f6 1a                                   checksum
 ```
 
 The list of empty logs, made by `Logs::create`, is 72 bytes: the magic, format
-1, and zeros up to the section count, then the checksum `f2 88 2e 8c`.
+2, and zeros up to the section count, then the checksum `79 f3 a9 25`.
+
+The format was 1 until 2026-12-23 (`ac8cbc4`): the section of part 4 grew by
+the CoinJoin limit (section 4.1), so a list of format 1 is refused by its
+format, as "a list of another format", and nothing is changed. There is no
+migration (section 7, rule 10).
 
 ### 2.2 blocks.log
 
@@ -488,10 +508,12 @@ it. A reader opens each table with `sorted::Snapshot::open` and the section.
 
 A grouping says which addresses were spent together (#27): the input
 addresses of a transaction are joined, except those of a coinbase
-(`tx_index` 0) and those of a likely CoinJoin (the rule of #28 on `m3`:
-at least 5 distinct input addresses and 5 outputs of one amount,
-`codec::coinjoin`, copied from there; the 5 is not decided by the person,
-#22). A group is named by its smallest `addr_id`. The grouping is made from
+(`tx_index` 0) and those of a likely CoinJoin (the rule of #28:
+at least N distinct input addresses and N outputs of one amount, in
+`codec::coinjoin`, which `ingest` uses too). N is a setting (#22, decided by
+the person on 2026-12-23): `DEFAULT_COINJOIN_MIN`, 5, unless another is
+given, and under `LEAST_COINJOIN_MIN`, 2, it is refused. A group is named by
+its smallest `addr_id`. The grouping is made from
 the blocks that are **saved**, up to the block 101 below the last saved one
 (`blocks - 102`), never from blocks only in memory, so no reorg after a crash
 can reach it.
@@ -558,32 +580,35 @@ days     00 00 00 0c  00 00 00 01  00 00 00 01  00 00 00 01
 ```
 
 The list names the grouping with a section of part 4 (section 2.1), whose
-own bytes are 36:
+own bytes are 40 (they were 36 until `ac8cbc4`):
 
 ```text
 8   number
 4   through: the last block grouped
 4   rule: the version of the likely CoinJoin rule that made it (1, `FILTER_VERSION`)
+4   coinjoin_min: the limit N it was made with (`ac8cbc4`)
 4   addresses: how many addresses it covers
 4   members: how many entries `members` has
 4   covered: the last day counted (u32), ffffffff if no day is
 8   day_rows: how many entries `days` has (u64)
 ```
 
-A section of the old size, 24 bytes, is refused as `GroupsError::Entry` when
-the folder is opened, and nothing is deleted: the check comes before the
-folders of `clusters/` are looked at.
+A section of any other size, such as the old 24 bytes, is refused as
+`GroupsError::Entry` when the folder is opened, and nothing is deleted: the
+check comes before the folders of `clusters/` are looked at. A list with the
+36-byte sections is of format 1 and is refused before that (section 2.1).
 
 The section's `replay_from` is the coins' one and there is no `keep_id`: it
-needs no log of its own. In the same example, with `through` 700, the rule
-1, no day counted and a `replay_from` of 5, the whole section as the list
-holds it is 50 bytes (the test `format_examples.rs` writes it with the engine
-and compares it with these bytes, but for `replay_from`, which the engine
-takes from the coins):
+needs no log of its own. In the same example, with `through` 700, the rule 1,
+a limit of 5, no day counted and a `replay_from` of 5, the whole section as
+the list holds it is 54 bytes (the test `format_examples.rs` writes it with
+the engine and compares it with these bytes, but for `replay_from`, which the
+engine takes from the coins):
 
 ```text
-04 | 00 00 00 05 | 00 | 00 00 00 00 | 00 00 00 24
-00 00 00 00 00 00 00 03  00 00 02 bc  00 00 00 01  00 00 00 06  00 00 00 05
+04 | 00 00 00 05 | 00 | 00 00 00 00 | 00 00 00 28
+00 00 00 00 00 00 00 03  00 00 02 bc  00 00 00 01  00 00 00 05  00 00 00 06
+00 00 00 05
 ff ff ff ff  00 00 00 00 00 00 00 00
 ```
 
@@ -615,12 +640,26 @@ the Scribe did not run) and 1,000,000 for the smallest slice (the same figure wi
 `03e3d70`; the days add none). Less is refused
 (`TooLittle`) before anything is read or written.
 
+**The CoinJoin limit (#22).** `Engine::prepare_grouping(limit)` takes N, and a
+limit under 2 is refused with `GroupsError::CoinJoinMinTooSmall` before
+anything changes. `Engine::coinjoin_min()` gives the limit of the groups made
+last, those that wait for a save included, or 5 if there are none, and the end
+of a sync passes it, so a run keeps it. A grouping made with another limit
+does not count as done: the saved blocks are grouped again, with no sync, and
+readers see the old groups until a save names the new ones. A rebuild that
+stops before a save names it changes nothing: the old limit and groups stay,
+also after the folder is opened again. Asking again with another limit while a
+rebuild is prepared and not started changes its limit. The test
+`another_limit_groups_the_same_blocks_again` (`crates/engine/src/grouping.rs`)
+groups at 5, at 3 and at 5 again, which the Scribe did not run.
+
 **The switch.** A grouping is rebuilt on a thread of its own, and is not
 named until a save does it:
 
 1. The engine builds grouping `n` in `clusters/n/`. It does so when the saved
    blocks reach further than the listed grouping (`through`), when the rule
-   changed, or when more days have been written since (`covered`). It is in no list, so for
+   or the CoinJoin limit changed, or when more days have been written since
+   (`covered`). It is in no list, so for
    anyone reading it does not exist.
 2. The next save that begins after it is done puts a section of part 4 in the
    sections it gives (`Commit::run`), and every later save does too, with the
@@ -898,7 +937,8 @@ grouping, until `refresh` is called.
   counts a writer's two copies). If that, beside what the tables have taken
   so far, is more than `ram_bytes`, opening gives `Error::Ram`, which says the
   limit and the memory needed. What is left for the filters of the tables is
-  `ram_bytes` less the indexes and these blocks.
+  `ram_bytes` less the indexes, these blocks and the part set aside for a
+  bucket (below).
 - **It notices a reorg.** Every answer that comes from the tables, the coins
   or the grouping looks at the cut counter of the list after it is read, and
   is `Error::Logs(Reorged)` if a reorg has cut the logs since the save the
@@ -923,11 +963,30 @@ grouping, until `refresh` is called.
   drop the reader and open another. If only a filter
   of the new save cannot be read, the save is taken in all the same and the
   error returned. After any other error it stays on the save it was on.
+- **Buckets of counts (`ae6e589`).** `Reader::bucket(level, day)` gives the
+  counts of the day, week, month or year that holds `day`, by `addr_id` and in
+  that order, as an iterator that takes `&mut self`, so one bucket is read at
+  a time. It reads them in as many passes over the bucket's days as the memory
+  set aside takes: each pass reads every day again and adds up the next ids it
+  has room for, beside one day as it is read. That part is an eighth of
+  `ram_bytes`, or what the busiest day takes (three times its bytes, which
+  `Snapshot::largest_day` finds from the frame headers) and 1 MiB more, if
+  that is more, as far as there is room; it is set aside when the reader
+  opens, and is not given to the filters. An iterator that fails ends after
+  the error, so a part of a bucket never passes for the whole of it, and a
+  reorg between two passes is such an error. `days::bucket` still loads a
+  whole bucket at once. The cost, as estimates the code gives and nobody
+  measured: the busiest year of the whole chain has some 250 to 350 million
+  rows, 3 to 4 GB, so with some 200 million ids that year takes about 5 passes
+  with 1 GB and about 50 with 100 MB; up to block 100,000 a year is under a
+  million rows, one pass. `Reader::edges` does not keep to the part set aside:
+  it loads its whole bucket, which is still to be done.
 - **The grouping.** `Reader::grouping()` gives the grouping the list names, as
   `(Listed, &Groups)`, or nothing if none was saved: `Listed` has `through`,
-  `rule` and the files' numbers, and `Groups` answers `group_of`, `members` and `bucket`
-  from the pages of its three files. `Reader::group_bucket(level, day)` gives
-  the bucket of a day, week, month or year as `Groups::bucket` does: the
+  `rule`, `coinjoin_min` and the files' numbers, and `Groups` answers
+  `group_of`, `members`, `rows` and `bucket` from the pages of its three
+  files. `Reader::group_bucket(level, day)` gives the bucket of a day, week,
+  month or year as `Groups::rows` does, read as `Reader::bucket` is: the
   groups of two or more from `days`, and each address that is alone, named by
   itself, from the engine's own days, both cut at the covered day, so a bucket
   is complete (`complete`) only if its last day is not after it. An address
@@ -983,7 +1042,7 @@ grouping, until `refresh` is called.
    another thread. After a write that failed, the writer takes no more writes
    and answers no reads: open the folder again, and it is as last saved.
 10. **Versions.** The sorted file is version 1, the section version 1, the
-    list format 1. A program that finds another refuses it. There is no
+    list format 2. A program that finds another refuses it. There is no
     migration, and no policy for one yet.
 11. **Free disk space.** The engine takes no block when the free disk space
     is under what the next save and its margin need, and starts no merge that
@@ -1069,17 +1128,18 @@ reader, the pauses and the days of the join at `d90bb1b`):
   above).
 - The grouping of the addresses (section 4.1) is rebuilt on a thread of its
   own. It takes its memory from the sync's address cache alone, in two calls:
-  `prepare_grouping` lowers the cache's share (half of it, or what the
-  grouping needs if that is more) and says how far the cache may grow, and
-  `start_grouping` starts it once the cache holds that little, or says
-  `CacheNotShrunk` and leaves it prepared. A new split that no longer holds its
-  memory stops a rebuild, which keeps its memory counted until its thread has
-  ended, and if the cache and the system's part do not hold it, the blocks
-  wait for it. It looks at its stop flag at least every 2^20 entries, so a
-  stop is noticed within a second or so (0.3 to 0.75 s was the longest
-  stretch measured by the commit, which the Scribe did not repeat).
-  `finish_grouping` waits for it at the end of a run, and the next save names
-  it. Dropping the writer stops a rebuild and removes its folder.
+  `prepare_grouping(limit)` (the CoinJoin limit, section 4.1) lowers the
+  cache's share (half of it, or what the grouping needs if that is more) and
+  says how far the cache may grow, and `start_grouping` starts it once the
+  cache holds that little, or says `CacheNotShrunk` and leaves it prepared. A
+  new split that no longer holds its memory stops a rebuild, which keeps its
+  memory counted until its thread has ended, and if the cache and the system's
+  part do not hold it, the blocks wait for it. It looks at its stop flag at
+  least every 2^20 entries, so a stop is noticed within a second or so (0.3 to
+  0.75 s was the longest stretch measured by the commit, which the Scribe did
+  not repeat). `finish_grouping` waits for it at the end of a run, and the
+  next save names it. Dropping the writer stops a rebuild and removes its
+  folder.
 - The reader (`engine::Reader`, section 6.1) is built.
 - Open design points, from the issue: how a reader in another program gets the
   newest 101 blocks, and the version policy.
@@ -1153,11 +1213,10 @@ it. It moves with the rest of this section.
   was appended and ends. One that reached it also calls `finish_days` and
   saves, then empties the address cache (the grouping borrows its memory), and
   if `prepare_grouping` finds something to group, starts the grouping, waits
-  for it with `finish_grouping`, and saves again. The grouping uses
-  `DEFAULT_COINJOIN_MIN` (5) as its CoinJoin limit, as a constant
-  (`crates/engine/src/clusters.rs`); the engine does not store a limit in its
-  list yet (section 4.1 has the `rule` it stores). The limit as a setting is
-  not covered here until it is in the engine.
+  for it with `finish_grouping`, and saves again. It passes
+  `Engine::coinjoin_min()` as the CoinJoin limit, so a run keeps the limit
+  last chosen, which is 5 for a folder with no grouping yet (`ac8cbc4`,
+  section 4.1).
 - **The test** (`crates/ingest/tests/engine.rs`, `17b18f3`) serves one chain
   from fake peers into the LMDB index and into the engine and compares the
   answers: blocks, links, ids, balances, histories, coins, miners, and the
