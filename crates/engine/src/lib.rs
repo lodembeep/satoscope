@@ -614,7 +614,7 @@ impl Engine {
             // Saved while there is still room for it, which also deletes
             // what was replaced, often enough to go on.
             let paused = self.pause.begin(Reason::Save);
-            self.save()?;
+            self.save_for_room()?;
             let mut short = self.short_of_disk()?;
             // A merge holds the disk it writes, and frees the files it read
             // with the save after it. The disk is not full while what the
@@ -625,7 +625,7 @@ impl Engine {
                 } else if !self.merger.owes_space() {
                     break;
                 }
-                self.save()?;
+                self.save_for_room()?;
                 short = self.short_of_disk()?;
             }
             self.waits.save.add(paused.from);
@@ -634,6 +634,15 @@ impl Engine {
             }
         }
         self.write(|engine| engine.add(block))
+    }
+
+    /// Saves to make room on the disk. Merges, too, then leave room only for
+    /// what waits now, and not for what the save has just written.
+    fn save_for_room(&mut self) -> Result<(), Error> {
+        self.save()?;
+        self.merger.keep_free = self.needed_now();
+
+        Ok(())
     }
 
     /// What is free on the disk and what is needed, if too little is free to
@@ -1962,6 +1971,8 @@ mod tests {
         // to nothing is all that waits to be written.
         engine.merger.free_disk = Some(DISK_MARGIN + 1);
         assert_eq!(pay(&mut engine).unwrap(), Height(160));
+        // Nor do the merges keep it free.
+        assert_eq!(engine.merger.keep_free, DISK_MARGIN);
     }
 
     #[test]
