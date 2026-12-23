@@ -306,6 +306,17 @@ impl Tables {
         Ok(())
     }
 
+    /// The smallest shares the files of the two tables run in as they are
+    /// now, unless a save has the tables.
+    pub(crate) fn held(&self) -> (u64, u64) {
+        self.stores.as_ref().map_or((0, 0), |stores| {
+            (
+                stores.history.minimum_bytes(0),
+                stores.addresses.minimum_bytes(0),
+            )
+        })
+    }
+
     /// Whether the tables, with what their merges hold, can live in these
     /// shares.
     pub(crate) fn fits(&self, history: u64, addresses: u64) -> bool {

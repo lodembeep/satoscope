@@ -190,6 +190,13 @@ pub struct Sizes {
     pub layers: u64,
     /// Bytes the logs keep (`Logs::ram_bytes`).
     pub logs: u64,
+    /// The smallest share the history table's files run in as they are now,
+    /// with the merges of them under way and the merge that is due
+    /// (`Store::minimum_bytes`). Files that wait for merges take more than
+    /// their rows would as one.
+    pub history_held: u64,
+    /// The same for the address table.
+    pub addresses_held: u64,
 }
 
 /// A share of the limit for each part. Together they are at most the limit.
@@ -245,8 +252,18 @@ pub struct TooLittle {
 /// not fit.
 pub fn split(limit: u64, sizes: &Sizes) -> Result<Shares, TooLittle> {
     let coins = coins_minimum(sizes);
-    let history = table_minimum::<History>(&Options::ids(), sizes.history_rows, sizes);
-    let addresses = table_minimum::<AddrDict>(&Options::hashes(), sizes.addresses, sizes);
+    let history = table_minimum::<History>(
+        &Options::ids(),
+        sizes.history_rows,
+        sizes.history_held,
+        sizes,
+    );
+    let addresses = table_minimum::<AddrDict>(
+        &Options::hashes(),
+        sizes.addresses,
+        sizes.addresses_held,
+        sizes,
+    );
     let buffers = 2 * sizes.rows_per_save.clamp(1, BLOCK_CHANGES) * ROW_BYTES;
 
     let headers = sizes.chain_blocks.saturating_mul(HEADER_BYTES);
@@ -315,12 +332,14 @@ fn coins_minimum(sizes: &Sizes) -> u64 {
         .saturating_add(BalancesOnDisk::needs(&Options::ids(), rows).minimum)
 }
 
-/// A table with a save beside a merge of all of it.
-fn table_minimum<T: sorted::Table>(options: &Options, rows: u64, sizes: &Sizes) -> u64 {
+/// A table with a save beside a merge of all of it, or beside what its files
+/// hold now, if that is more.
+fn table_minimum<T: sorted::Table>(options: &Options, rows: u64, held: u64, sizes: &Sizes) -> u64 {
     let saved = sizes.rows_per_save.max(BLOCK_CHANGES);
 
     Store::<T>::needs(options, rows)
         .minimum
+        .max(held)
         .saturating_add(Store::<T>::needs(options, saved).minimum)
 }
 
@@ -352,6 +371,8 @@ mod tests {
             rows_per_save: 600_000,
             layers: 50 << 20,
             logs: 1 << 20,
+            history_held: 0,
+            addresses_held: 0,
         }
     }
 
@@ -367,6 +388,8 @@ mod tests {
             rows_per_save: 600_000,
             layers: 200 << 20,
             logs: 100 << 20,
+            history_held: 0,
+            addresses_held: 0,
         }
     }
 

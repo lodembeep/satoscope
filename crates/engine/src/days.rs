@@ -116,8 +116,9 @@ struct Open {
 }
 
 impl Open {
+    /// What it takes: the room the map has made, not only what is in it.
     fn ram_bytes(&self) -> u64 {
-        self.rows.len() as u64 * ADDRESS_BYTES + self.bytes
+        self.rows.capacity() as u64 * ADDRESS_BYTES + self.bytes
     }
 
     fn add(&mut self, sides: Sides) {
@@ -567,9 +568,12 @@ impl Days {
     /// Queues the open day, whose last block is the one before `next`, and
     /// starts writing it if no day is being written.
     fn close(&mut self, logs: &mut Logs) -> Result<(), LogError> {
-        if let Some(open) = self.open.take() {
+        if let Some(mut open) = self.open.take() {
             self.most = self.most.max(open.ram_bytes());
             self.most_addresses = self.most_addresses.max(open.rows.len());
+            // It may wait long, and a quiet day has the room of the busiest.
+            open.rows.shrink_to_fit();
+            open.miners.shrink_to_fit();
             self.queued.push_back((open, Height(self.next - 1)));
         }
         self.collect(logs)?;
@@ -1225,6 +1229,27 @@ mod tests {
         assert!(days.queued.is_empty());
         let counts = [10, 11, 12, 13].map(|day| counted(&logs, day));
         assert_eq!(counts, [1, 101, 101, 101]);
+    }
+
+    #[test]
+    fn a_quiet_day_in_the_queue_keeps_no_room_of_a_busy_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut logs, mut days) = open(dir.path());
+        // As after a day of 200,000 addresses.
+        days.most_addresses = 200_000;
+        let go = hold(&mut days);
+        close_a_day(&mut logs, &mut days);
+        for day in 12..15 {
+            for _ in 0..101 {
+                mine(&mut logs, &mut days, day).unwrap();
+            }
+        }
+        assert!(!days.queued.is_empty());
+        for (open, _) in &days.queued {
+            assert!(open.ram_bytes() < 100_000, "{}", open.ram_bytes());
+        }
+        go.send(()).unwrap();
+        days.finish(&mut logs).unwrap();
     }
 
     #[test]

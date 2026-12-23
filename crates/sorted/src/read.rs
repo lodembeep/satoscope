@@ -211,26 +211,27 @@ impl Snapshot<History> {
 
     /// The last row of an address, which holds its balance.
     ///
+    /// The runs must be written in chain order: none holds a row of a block
+    /// before those in the runs written earlier, except a row stored again.
+    ///
     /// # Errors
     ///
     /// Returns an error if a file cannot be read or is damaged.
     pub fn last(&self, addr_id: AddrId) -> Result<Option<(ThreadsKey, ThreadsValue)>, Error> {
         let (first, key) = (first_key_of(addr_id), last_key_of(addr_id));
-        let mut best: Option<(ThreadsKey, ThreadsValue)> = None;
-        // Oldest first: of a key stored twice, the newer row wins, as in
-        // every other read.
-        for run in self.runs(&key) {
+        // Newest first, so the first run with a row of the address has its
+        // last one, and the newer row of a key stored twice.
+        for run in self.runs(&key).iter().rev() {
             // So that an address with no row, such as a new one, costs no
             // read of a run that cannot have it.
             if run.reaches(&first, &key)
                 && let Some(row) = run.at_or_before(&key)?
                 && row.0.addr_id == addr_id
-                && best.is_none_or(|(best, _)| row.0 >= best)
             {
-                best = Some(row);
+                return Ok(Some(row));
             }
         }
-        Ok(best)
+        Ok(None)
     }
 }
 

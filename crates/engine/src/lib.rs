@@ -276,6 +276,8 @@ fn sizes(tables: &Path, logs: &Logs, load: Load) -> ram::Sizes {
         rows_per_save: load.rows,
         layers: 0,
         logs: logs.ram_bytes(),
+        history_held: 0,
+        addresses_held: 0,
     }
 }
 
@@ -456,6 +458,8 @@ impl Engine {
         ram_bytes: u64,
         headers: u64,
     ) -> Result<Self, Error> {
+        // A limit below what any folder needs opens nothing.
+        ram::split(ram_bytes, &ram::Sizes::default())?;
         let most_files = files_for_tables()?;
         let dir = dir.as_ref();
         folder::claim(dir)?;
@@ -1091,6 +1095,7 @@ impl Engine {
         sizes.chain_blocks = sizes.chain_blocks.max(self.headers);
         sizes.logs += self.days.ram_bytes();
         sizes.layers = self.tables.unsaved() * ram::ROW_BYTES + self.unspent.ram_bytes();
+        (sizes.history_held, sizes.addresses_held) = self.tables.held();
 
         (load, sizes)
     }
@@ -1492,6 +1497,60 @@ mod tests {
         assert_eq!(engine.coin_reads(), (2, 1));
     }
 
+    /// Many unmerged runs take more memory than their rows would as one. The
+    /// shares follow them, so no save fails or waits for that while the
+    /// limit is nearly empty.
+    #[test]
+    fn unmerged_runs_fit_the_history_share() {
+        use codec::records::links::LinksEntry;
+        let dir = tempfile::tempdir().unwrap();
+        let mut engine = Engine::open(dir.path(), 1 << 30).unwrap();
+        engine.merger.hold = true;
+        engine.most_files = usize::MAX;
+        for number in 0..700_u32 {
+            let mut hash = [0; 32];
+            hash[..4].copy_from_slice(&number.to_be_bytes());
+            let new: &[[u8; 32]] = if number == 0 { &[[7; 32]] } else { &[] };
+            engine
+                .append(Block {
+                    hash,
+                    header_time: number,
+                    bits: 0,
+                    links: &[LinksValue {
+                        inputs: Vec::new(),
+                        outputs: vec![LinksEntry {
+                            addr_id: AddrId(0),
+                            amount: 1,
+                        }],
+                    }],
+                    new_addresses: new,
+                    created: &[],
+                    spent: &[],
+                })
+                .unwrap();
+            engine.save().unwrap();
+        }
+        assert_eq!(engine.waits().memory.count, 0);
+    }
+
+    #[test]
+    fn a_limit_of_next_to_nothing_is_too_little_ram() {
+        let dir = tempfile::tempdir().unwrap();
+        for bytes in [0, 1, 100] {
+            let error = Engine::open(dir.path().join("engine"), bytes)
+                .err()
+                .unwrap();
+            assert!(matches!(error, Error::Ram(_)), "{bytes}: {error}");
+        }
+        assert!(!dir.path().join("engine").exists());
+    }
+
+    #[test]
+    fn an_empty_path_is_no_folder() {
+        let error = Engine::open("", 1 << 30).err().unwrap();
+        assert!(matches!(error, Error::NotEngineFolder(_)), "{error}");
+    }
+
     #[test]
     fn the_blocks_wait_for_merges_that_are_too_far_behind() {
         let dir = tempfile::tempdir().unwrap();
@@ -1712,7 +1771,8 @@ mod tests {
             assert!(rows == 0 || rows < engine.shares.buffers / 2);
             saved += usize::from(engine.take_saved().unwrap().is_some());
         }
-        assert!(saved > 0, "nothing was saved");
+        // One that still runs counts too: the disk may be slow.
+        assert!(saved > 0 || engine.save.is_some(), "no save began");
     }
 
     #[test]

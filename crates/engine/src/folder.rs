@@ -25,6 +25,10 @@ const TEXT: &[u8] = b"satoscope engine folder\n";
 /// the engine did not make, which is left as it is, or an error if the folder
 /// cannot be read or marked.
 pub(crate) fn claim(dir: &Path) -> Result<(), Error> {
+    // Not a folder: the files would be made in the current one.
+    if dir.as_os_str().is_empty() {
+        return Err(Error::NotEngineFolder(dir.to_path_buf()));
+    }
     let entries = match fs::read_dir(dir) {
         // Two entries are enough to tell the cases apart.
         Ok(entries) => entries
