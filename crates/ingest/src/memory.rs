@@ -16,18 +16,30 @@ use crate::script_cache::ScriptCache;
 /// the queues between the stages, the coins and rows of a batch.
 pub const BUFFERS_GB: u64 = 6;
 
-/// Smallest target, in GB: below it, the address cache would be smaller
-/// than without a target.
-pub const MIN_GB: u64 = 10;
+/// Smallest target, in GB: the least that holds what the sync needs,
+/// [`smallest_limit`], about 0.66 GB, rounded up to a whole GB.
+pub const MIN_GB: u64 = 1;
+
+/// What the sync assumes without a target, in GB: the edge slices and the
+/// jobs that run once the caches are freed are sized from it, as before.
+pub const DEFAULT_GB: u64 = 10;
 
 const GB: u64 = 1_000_000_000;
 
 /// Error for a memory target that does not fit.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum MemoryError {
-    /// The target is under [`MIN_GB`].
-    #[error("{0} GB of memory is too little: the sync needs at least {MIN_GB} GB")]
-    TooSmall(u64),
+    /// The target does not hold what the sync needs.
+    #[error(
+        "{gb} GB of memory is too little: the sync needs at least {} MB, so {MIN_GB} GB or more",
+        needed / 1_000_000
+    )]
+    TooSmall {
+        /// The target, in GB.
+        gb: u64,
+        /// Bytes the sync needs.
+        needed: u64,
+    },
 
     /// The transactions per save entered do not fit the target with what
     /// else the sync needs.
@@ -107,9 +119,9 @@ impl Default for Memory {
     fn default() -> Self {
         Self {
             generation: ScriptCache::generation_for(13 * GB / 10),
-            edge_slice_pairs: edge_slice_pairs(MIN_GB * GB),
+            edge_slice_pairs: edge_slice_pairs(DEFAULT_GB * GB),
             edge_bound: MAX_EDGE_PAIRS,
-            target: MIN_GB * GB,
+            target: DEFAULT_GB * GB,
             queues: CEILING,
             save_txs: SAVE_TXS,
             // Without a target, saves end by their count only.
@@ -126,12 +138,9 @@ impl Memory {
     ///
     /// # Errors
     ///
-    /// Returns an error if the target is under [`MIN_GB`] or over the
-    /// machine's memory, or the save entered does not fit.
+    /// Returns an error if the target does not hold what the sync needs or
+    /// is over the machine's memory, or the save entered does not fit.
     pub fn new(gb: u64, machine: Option<u64>, save_txs: Option<u64>) -> Result<Self, MemoryError> {
-        if gb < MIN_GB {
-            return Err(MemoryError::TooSmall(gb));
-        }
         if let Some(machine) = machine
             && gb.saturating_mul(GB) > machine
         {
@@ -141,19 +150,19 @@ impl Memory {
             });
         }
 
-        let shares = match split(gb * GB, save_txs) {
-            Ok(shares) => shares,
-            Err(error) => {
-                let fits = largest_save(gb * GB);
-                return Err(match save_txs {
-                    Some(txs) if fits > 0 => MemoryError::SaveTooLarge {
-                        txs,
-                        gb,
-                        largest: fits,
-                    },
-                    _ => MemoryError::TooSmall(error.limit / GB),
-                });
-            }
+        let Ok(shares) = split(gb * GB, save_txs) else {
+            let fits = largest_save(gb * GB);
+            return Err(match save_txs {
+                Some(txs) if fits > 0 => MemoryError::SaveTooLarge {
+                    txs,
+                    gb,
+                    largest: fits,
+                },
+                _ => MemoryError::TooSmall {
+                    gb,
+                    needed: smallest_limit(),
+                },
+            });
         };
 
         Ok(Self {
@@ -170,7 +179,7 @@ impl Memory {
         })
     }
 
-    /// The whole target, in bytes, or [`MIN_GB`] without one. A job that
+    /// The whole target, in bytes, or [`DEFAULT_GB`] without one. A job that
     /// runs once the caches are freed, such as the clusters, may use it.
     #[must_use]
     pub fn target_bytes(&self) -> u64 {
@@ -246,8 +255,17 @@ impl Memory {
 impl fmt::Display for Memory {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         #[expect(clippy::cast_precision_loss, reason = "shown rounded")]
-        let gb = self.address_cache_bytes() as f64 / 1e9;
-        write!(f, "address cache {gb:.1} GB")
+        let gb = |bytes: u64| bytes as f64 / 1e9;
+        write!(f, "address cache {:.1} GB", gb(self.address_cache_bytes()))?;
+        if self.save_bytes != u64::MAX {
+            write!(
+                f,
+                ", blocks in flight up to {:.1} GB, a save up to {:.1} GB",
+                gb(SYNC_FLOOR + self.queues.total()),
+                gb(self.save_bytes)
+            )?;
+        }
+        Ok(())
     }
 }
 
@@ -430,6 +448,13 @@ fn largest_save(limit: u64) -> u64 {
     limit.saturating_sub(fixed()) / TYPICAL_TX
 }
 
+/// The least the sync works in: what it needs besides a save, and a save
+/// of one heaviest block.
+#[must_use]
+pub fn smallest_limit() -> u64 {
+    fixed() + BLOCK_SAVE
+}
+
 /// What the sync needs besides a save: the process, [`SYNC_FLOOR`], the
 /// headers and the smallest address cache.
 fn fixed() -> u64 {
@@ -513,8 +538,10 @@ mod tests {
         assert!(memory.address_cache_bytes() <= 12 * GB);
         assert!(memory.address_cache_bytes() > 6 * GB);
 
-        let smallest = Memory::new(MIN_GB, None, None).unwrap();
-        assert!(smallest.address_cache_bytes() >= Memory::default().address_cache_bytes());
+        // A target as large as the one assumed without one gets at least
+        // its cache; a smaller one may get less.
+        let assumed = Memory::new(DEFAULT_GB, None, None).unwrap();
+        assert!(assumed.address_cache_bytes() >= Memory::default().address_cache_bytes());
     }
 
     #[test]
@@ -531,6 +558,11 @@ mod tests {
         assert_eq!(split.address_cache, 12 * GB);
         let memory = Memory::new(42, None, Some(1_000_000)).unwrap();
         assert_eq!(memory.generation, ScriptCache::generation_for(12 * GB));
+        let line = memory.to_string();
+        assert!(
+            line.starts_with("address cache 9.9 GB, blocks in flight up to 9.3 GB, a save up to 2"),
+            "{line}"
+        );
         assert!(memory.address_cache_bytes() <= 12 * GB);
         assert_eq!(memory.save_txs(), 1_000_000);
         assert_eq!(memory.queues, CEILING);
@@ -547,7 +579,11 @@ mod tests {
         for gb in MIN_GB..=64 {
             let largest = largest_save(gb * GB);
             for save in [None, Some(1), Some(1_000_000), Some(largest)] {
-                let memory = Memory::new(gb, None, save).unwrap();
+                let memory = match Memory::new(gb, None, save) {
+                    Ok(memory) => memory,
+                    Err(MemoryError::SaveTooLarge { .. }) => continue,
+                    Err(error) => panic!("{gb} GB: {error}"),
+                };
                 let split = split(gb * GB, save).unwrap();
                 // The smallest cache in what the sync needs is the cache.
                 let smallest = ScriptCache::bytes(ScriptCache::generation_for(0));
@@ -607,8 +643,9 @@ mod tests {
 
     #[test]
     fn the_smallest_limit_is_what_the_sync_needs() {
-        let needed = fixed() + BLOCK_SAVE;
+        let needed = smallest_limit();
         assert!(needed < 700_000_000, "{needed}");
+        assert!(needed <= MIN_GB * GB && needed > (MIN_GB - 1) * GB);
         let error = split(needed - 1, None).unwrap_err();
         assert_eq!((error.needed, error.limit), (needed, needed - 1));
         assert!(error.to_string().contains(", 1 more"), "{error}");
@@ -656,7 +693,17 @@ mod tests {
 
     #[test]
     fn targets_that_do_not_fit_are_refused() {
-        assert_eq!(Memory::new(4, None, None), Err(MemoryError::TooSmall(4)));
+        let error = Memory::new(0, None, None).unwrap_err();
+        assert_eq!(
+            error,
+            MemoryError::TooSmall {
+                gb: 0,
+                needed: smallest_limit()
+            }
+        );
+        assert!(error.to_string().ends_with("so 1 GB or more"), "{error}");
+        assert!(Memory::new(1, None, None).is_ok());
+        assert!(Memory::new(4, None, None).is_ok());
         assert_eq!(
             Memory::new(42, Some(32 * GB + 5), None),
             Err(MemoryError::TooLarge {

@@ -79,7 +79,7 @@ fn memory_and_batch(
             .with_context(|| format!("invalid memory in GB: {arg}"))?;
         let memory = Memory::new(gb, memory::machine(), entered_batch)?;
         eprintln!(
-            "Memory: {gb} GB in all, as a target, not a hard limit. {memory}, the rest is left to the system's file cache."
+            "Memory: {gb} GB in all, as a target, not a hard limit. {memory}. What a save does not use is left to the system's file cache."
         );
         memory
     } else {
