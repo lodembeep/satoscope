@@ -74,6 +74,10 @@ pub struct Memory {
     /// Transactions per save.
     save_txs: u64,
 
+    /// Bytes a save may take, priced by [`save_price`]: a save ends before
+    /// a block that would take it past them.
+    pub(crate) save_bytes: u64,
+
     /// Transactions counted into day rollups per commit when an index
     /// catches up on them.
     pub(crate) catch_up_txs: u64,
@@ -105,6 +109,8 @@ impl Default for Memory {
             target: MIN_GB * GB,
             queues: CEILING,
             save_txs: SAVE_TXS,
+            // Without a target, saves end by their count only.
+            save_bytes: u64::MAX,
             catch_up_txs: CATCH_UP_TXS,
         }
     }
@@ -137,7 +143,7 @@ impl Memory {
             Err(error) => {
                 let fits = largest_save(gb * GB);
                 return Err(match save_txs {
-                    Some(txs) if fits >= BLOCK_TXS => MemoryError::SaveTooLarge {
+                    Some(txs) if fits > 0 => MemoryError::SaveTooLarge {
                         txs,
                         gb,
                         largest: fits,
@@ -148,12 +154,13 @@ impl Memory {
         };
 
         Ok(Self {
-            generation: ScriptCache::generation_for((gb - BUFFERS_GB) * GB / 3),
+            generation: ScriptCache::generation_for(shares.address_cache),
             edge_slice_pairs: edge_slice_pairs(gb * GB),
             edge_bound: MAX_EDGE_PAIRS,
             target: gb * GB,
             queues: shares.queues,
             save_txs: shares.save_txs,
+            save_bytes: shares.save,
             catch_up_txs: shares.catch_up_txs,
         })
     }
@@ -206,6 +213,18 @@ impl Memory {
         }
     }
 
+    /// The same, with saves of at most `bytes`, priced by [`save_price`].
+    /// For tests, whose blocks are too small to reach the share of any
+    /// limit.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_save_bytes(self, bytes: u64) -> Self {
+        Self {
+            save_bytes: bytes,
+            ..self
+        }
+    }
+
     /// The same, with transactions of more than `bound` links kept as big
     /// ones. For tests: the fixtures have no transaction near
     /// [`MAX_EDGE_PAIRS`], and the edges must read the same for any bound.
@@ -230,22 +249,48 @@ impl fmt::Display for Memory {
 /// The largest serialized block the protocol allows.
 pub const MAX_BLOCK: u64 = 4_000_000;
 
-/// Bytes of memory per serialized byte of a decoded block, at most: 1.95
-/// measured (`tests/memory_use.rs`).
-pub const DECODED: u64 = 3;
+/// Bytes of memory per serialized byte of a decoded block, at most. Measured
+/// on 2026-12-23 (`tests/memory_use.rs`, each shape in a fresh process):
+/// 1.94 to 2.12 for transactions of 215 to 811 bytes, 3.12 for the smallest
+/// valid ones, 3.73 in the review's run.
+pub const DECODED: u64 = 4;
 
 /// Bytes of memory per serialized byte of a block prepared for the writer,
-/// at most: 0.45 measured.
-pub const PREPARED: u64 = 2;
+/// at most. Measured as [`DECODED`]: 1.06 to 2.12 for transactions of 215
+/// to 811 bytes, 4.21 for the smallest valid ones, 5.59 in the review's run.
+pub const PREPARED: u64 = 6;
 
-/// Bytes of memory a save takes per transaction, at most: 1,133 to 1,147
-/// measured as the process's own memory, LMDB's changed pages and what
-/// the allocator keeps included.
-pub const SAVE_TX_BYTES: u64 = 1_536;
+/// Bytes of memory a save takes per transaction, besides its inputs and
+/// outputs. Measured on 2026-12-23 (`tests/memory_use.rs`, the process's
+/// own memory with LMDB's changed pages and what the allocator keeps): 1,235
+/// bytes per transaction of 2 inputs and 2 outputs, 9,076 of 2 and 20,
+/// 3,300 of 10 and 2. So about 436 bytes an output and 258 an input, and
+/// nothing left for the transaction itself. The prices below keep a margin
+/// of 15 to 45 % on all three.
+pub const SAVE_TX: u64 = 200;
 
-/// The most transactions one block can hold: none is under 60 bytes. A
-/// save ends at a block's end, so it holds at least one block.
-const BLOCK_TXS: u64 = MAX_BLOCK / 60;
+/// Bytes of memory a save takes per input.
+pub const SAVE_INPUT: u64 = 300;
+
+/// Bytes of memory a save takes per output.
+pub const SAVE_OUTPUT: u64 = 500;
+
+/// Bytes of memory a save takes for a transaction of `inputs` inputs and
+/// `outputs` outputs, at most.
+#[must_use]
+pub const fn save_price(inputs: u64, outputs: u64) -> u64 {
+    SAVE_TX + inputs * SAVE_INPUT + outputs * SAVE_OUTPUT
+}
+
+/// What a save is priced at per transaction when sized by a count of
+/// transactions: two inputs and three outputs, more than the average of
+/// the early chain. A save of heavier transactions ends sooner, by its
+/// bytes.
+pub const TYPICAL_TX: u64 = save_price(2, 3);
+
+/// The most a save of one block can take: outputs are what a save pays
+/// most for per byte of block, and one takes at least 9 bytes.
+const BLOCK_SAVE: u64 = MAX_BLOCK / 9 * SAVE_OUTPUT + SAVE_TX;
 
 /// The process with nothing queued and nothing cached: 35 MB measured.
 const BASE: u64 = 64_000_000;
@@ -263,6 +308,12 @@ const HEADER_BYTES: u64 = 80 + 3 * 32;
 /// writer), and the bytes two peers are receiving. Each stage waits only
 /// for the one before or for room in the one after, so one block in each
 /// place keeps the line moving.
+///
+/// The helper's copy and the chunk being read are chunks, not blocks: a
+/// chunk is cut to about 1 MB by the average size of the blocks before it,
+/// so on the chain it holds less than one largest block. A peer that sends
+/// a block of 4 MB for every header, which the missing merkle check lets
+/// through, can make each of them up to 16 such blocks, 192 MB more.
 pub const SYNC_FLOOR: u64 = (6 * DECODED + 4 * PREPARED + 2) * MAX_BLOCK;
 
 /// The most each queue holds beyond [`SYNC_FLOOR`], from the lengths today:
@@ -335,6 +386,8 @@ pub struct Split {
     pub needed: u64,
     /// Transactions per save.
     pub save_txs: u64,
+    /// Bytes a save may take, priced by [`save_price`].
+    pub save: u64,
     /// What each queue may hold beyond the floor.
     pub queues: Queues,
     /// Transactions per commit when the day rollups catch up.
@@ -369,7 +422,13 @@ pub struct TooLittle {
 /// The most transactions per save that fit in `limit` bytes with what else
 /// the sync needs.
 fn largest_save(limit: u64) -> u64 {
-    limit.saturating_sub(BASE + SYNC_FLOOR + HEADERS * HEADER_BYTES) / SAVE_TX_BYTES
+    limit.saturating_sub(fixed()) / TYPICAL_TX
+}
+
+/// What the sync needs besides a save: the process, [`SYNC_FLOOR`], the
+/// headers and the smallest address cache.
+fn fixed() -> u64 {
+    BASE + SYNC_FLOOR + HEADERS * HEADER_BYTES + ScriptCache::bytes(ScriptCache::generation_for(0))
 }
 
 /// Shares `limit` bytes, with `save_txs` transactions per save if entered.
@@ -384,14 +443,14 @@ fn largest_save(limit: u64) -> u64 {
 /// Returns [`TooLittle`] if what the sync needs does not fit.
 pub fn split(limit: u64, save_txs: Option<u64>) -> Result<Split, TooLittle> {
     let headers = HEADERS * HEADER_BYTES;
-    let fixed = BASE + SYNC_FLOOR + headers;
+    let fixed = fixed();
     let save_txs = save_txs.unwrap_or_else(|| {
-        // A save at least one block, at most the default, and a tenth of
-        // what is left.
-        let fits = limit.saturating_sub(fixed) / 10 / SAVE_TX_BYTES;
-        fits.clamp(BLOCK_TXS, SAVE_TXS.max(BLOCK_TXS))
+        // A tenth of what is left, at most the default.
+        let fits = limit.saturating_sub(fixed) / 10 / TYPICAL_TX;
+        fits.clamp(1, SAVE_TXS)
     });
-    let save = save_txs.max(BLOCK_TXS).saturating_mul(SAVE_TX_BYTES);
+    // At least one block of the heaviest kind, which a save always holds.
+    let save = save_txs.saturating_mul(TYPICAL_TX).max(BLOCK_SAVE);
     let needed = fixed.saturating_add(save);
     let rest = limit.checked_sub(needed).ok_or(TooLittle {
         limit,
@@ -410,11 +469,12 @@ pub fn split(limit: u64, save_txs: Option<u64>) -> Result<Split, TooLittle> {
         left / 3
     };
     // Catching up runs before the queues and the cache fill.
-    let catch_up_txs = (limit - fixed) / 10 / SAVE_TX_BYTES;
+    let catch_up_txs = (limit - fixed) / 10 / TYPICAL_TX;
 
     Ok(Split {
         needed,
         save_txs,
+        save,
         queues,
         catch_up_txs: catch_up_txs.clamp(1, CATCH_UP_TXS),
         address_cache,
@@ -459,22 +519,53 @@ mod tests {
         assert_eq!(split.queues, CEILING);
         assert_eq!(split.save_txs, 1_000_000);
         assert_eq!(split.catch_up_txs, CATCH_UP_TXS);
-        assert_eq!(
-            ScriptCache::generation_for(split.address_cache),
-            Memory::new(42, None, None).unwrap().generation
-        );
+        assert_eq!(split.address_cache, cache_before(42 * GB));
+
+        // Through the memory the sync is given: the cache of before, and
+        // every share within the limit.
+        assert_eq!(split.address_cache, 12 * GB);
+        let memory = Memory::new(42, None, Some(1_000_000)).unwrap();
+        assert_eq!(memory.generation, ScriptCache::generation_for(12 * GB));
+        assert!(memory.address_cache_bytes() <= 12 * GB);
+        assert_eq!(memory.save_txs(), 1_000_000);
+        assert_eq!(memory.queues, CEILING);
+        assert!(split.needed + memory.queues.total() + memory.address_cache_bytes() <= 42 * GB);
     }
 
     #[test]
+    fn the_memory_given_never_exceeds_the_limit() {
+        for gb in MIN_GB..=64 {
+            let largest = largest_save(gb * GB);
+            for save in [None, Some(1), Some(1_000_000), Some(largest)] {
+                let memory = Memory::new(gb, None, save).unwrap();
+                let split = split(gb * GB, save).unwrap();
+                // The smallest cache in what the sync needs is the cache.
+                let smallest = ScriptCache::bytes(ScriptCache::generation_for(0));
+                let used =
+                    split.needed - smallest + memory.queues.total() + memory.address_cache_bytes();
+                assert!(used <= gb * GB, "{gb} GB, save {save:?}: {used}");
+            }
+        }
+    }
+
+    /// The smallest limit whose queues get today's lengths.
+    const USUAL_FROM_GB: u64 = 20;
+
+    #[test]
     fn every_usual_limit_gets_todays_lengths() {
-        for gb in 13..=512 {
+        // Below, the queues get less than today's lengths, by design.
+        assert_ne!(
+            split(USUAL_FROM_GB * GB - GB, None).unwrap().queues,
+            CEILING
+        );
+        for gb in USUAL_FROM_GB..=512 {
             let split = split(gb * GB, None).unwrap();
             assert_eq!(split.queues, CEILING, "{gb} GB");
             assert_eq!(split.save_txs, SAVE_TXS, "{gb} GB");
             assert_eq!(
-                ScriptCache::generation_for(split.address_cache),
                 Memory::new(gb, None, None).unwrap().generation,
-                "{gb} GB"
+                ScriptCache::generation_for((gb - BUFFERS_GB) * GB / 3),
+                "{gb} GB: the cache of before"
             );
         }
     }
@@ -503,13 +594,13 @@ mod tests {
 
     #[test]
     fn the_smallest_limit_is_what_the_sync_needs() {
-        let needed = BASE + SYNC_FLOOR + HEADERS * HEADER_BYTES + BLOCK_TXS * SAVE_TX_BYTES;
-        assert!(needed < 500_000_000, "{needed}");
+        let needed = fixed() + BLOCK_SAVE;
+        assert!(needed < 700_000_000, "{needed}");
         let error = split(needed - 1, None).unwrap_err();
         assert_eq!((error.needed, error.limit), (needed, needed - 1));
         assert!(error.to_string().contains(", 1 more"), "{error}");
         let split = split(needed, None).unwrap();
-        assert_eq!((split.queues.total(), split.save_txs), (0, BLOCK_TXS));
+        assert_eq!(split.queues.total(), 0);
     }
 
     #[test]

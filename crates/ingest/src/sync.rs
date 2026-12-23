@@ -38,7 +38,7 @@ use rayon::prelude::*;
 use crate::block_source::BlockSource;
 use crate::budget::{self, BudgetReceiver, BudgetSender};
 use crate::indexer::{Indexer, IndexerError};
-use crate::memory::{DECODED, Memory, PREPARED, Queues};
+use crate::memory::{DECODED, Memory, PREPARED, Queues, save_price};
 use crate::prepare::PreparedBlock;
 use crate::rollback::{self, RollbackError};
 
@@ -218,6 +218,7 @@ pub struct Syncer<'env, 'utxo> {
     indexer: Indexer<'env, 'utxo>,
     writing: Arc<Writing>,
     queues: Queues,
+    save_bytes: u64,
 
     /// Height and hash of the last block in the index.
     tip: Option<(u32, BlockHash)>,
@@ -269,6 +270,7 @@ impl<'env, 'utxo> Syncer<'env, 'utxo> {
 
         Ok(Self {
             queues: memory.queues,
+            save_bytes: memory.save_bytes,
             env,
             utxo_env,
             utxo,
@@ -361,24 +363,39 @@ impl<'env, 'utxo> Syncer<'env, 'utxo> {
         stop: &AtomicBool,
         mut on_commit: impl FnMut(Height, &UtxoCache<'utxo>),
     ) -> Result<(), SyncError<E>> {
+        // A block that would have taken the last save past its bytes.
+        let mut held = None;
+
         loop {
             let mut wtxn = self.env.write_txn().map_err(IndexError::Lmdb)?;
             let mut utxo_wtxn = self.utxo_env.write_txn().map_err(IndexError::Lmdb)?;
 
             let mut last = None;
             let mut txs = 0;
+            let mut priced = 0;
 
             while txs < batch_txs && !stop.load(Ordering::Relaxed) {
                 // Its bytes are given back once it is indexed.
-                let Ok((block, _ticket)) = blocks.recv() else {
+                let (block, ticket) = if let Some(held) = held.take() {
+                    held
+                } else {
+                    let Ok((block, ticket)) = blocks.recv() else {
+                        break;
+                    };
+                    match block {
+                        Ok(block) => (block, ticket),
+                        // The caller may cut the connection to stop at once.
+                        Err(_) if stop.load(Ordering::Relaxed) => break,
+                        Err(error) => return Err(SyncError::Source(error)),
+                    }
+                };
+                let price = save_bytes(&block);
+                if txs > 0 && priced + price > self.save_bytes {
+                    held = Some((block, ticket));
                     break;
-                };
-                let block = match block {
-                    Ok(block) => block,
-                    // The caller may cut the connection to stop at once.
-                    Err(_) if stop.load(Ordering::Relaxed) => break,
-                    Err(error) => return Err(SyncError::Source(error)),
-                };
+                }
+                priced += price;
+                let _ticket = ticket;
                 let height = Height(self.next_height);
                 self.writing.start_block(height.0, block.txs.len());
 
@@ -433,6 +450,15 @@ impl<'env, 'utxo> Syncer<'env, 'utxo> {
             on_commit(height, self.indexer.utxo());
         }
     }
+}
+
+/// Bytes a block takes in a save, at most.
+fn save_bytes(block: &PreparedBlock) -> u64 {
+    block
+        .txs
+        .iter()
+        .map(|tx| save_price(tx.inputs.len() as u64, tx.outputs.len() as u64))
+        .sum()
 }
 
 /// Bytes a decoded block takes in memory, at most.

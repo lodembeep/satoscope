@@ -1,7 +1,7 @@
-//! Measures what the RAM split of #60 assumes, with a counting allocator:
-//! the memory of a decoded and of a prepared block per serialized byte,
-//! and of a save per transaction. One test, so nothing else allocates
-//! meanwhile.
+//! Measures what the RAM split of #60 assumes, as the anonymous memory of
+//! the process: the memory of a decoded and of a prepared block per
+//! serialized byte, for several shapes of transactions, and of a save per
+//! input and per output. Each figure is taken in a process of its own.
 
 use std::convert::Infallible;
 use std::fs;
@@ -18,7 +18,7 @@ use bitcoin::{
     TxMerkleNode, TxOut, Witness,
 };
 use ingest::block_source::BlockSource;
-use ingest::memory::Memory;
+use ingest::memory::{DECODED, Memory, PREPARED, save_price};
 use ingest::prepare::PreparedBlock;
 use ingest::sync::Syncer;
 
@@ -52,18 +52,72 @@ fn script(n: u64) -> ScriptBuf {
     ScriptBuf::from_bytes(bytes)
 }
 
-/// Blocks of `txs` ordinary transactions each, of two inputs with a
-/// signature and a key, and two outputs to new addresses: the usual shape
-/// on the chain today.
-fn chain(len: u32, txs: usize) -> Vec<Block> {
+/// The shape of the transactions of a block.
+#[derive(Clone, Copy, Debug)]
+struct Shape {
+    name: &'static str,
+    inputs: usize,
+    outputs: usize,
+    /// A signature and a key in each input's witness.
+    witness: bool,
+    /// A signature in each input's script, the old way.
+    script_sig: bool,
+    /// Outputs of an empty script instead of a new address.
+    empty_outputs: bool,
+}
+
+const fn shape(name: &'static str, inputs: usize, outputs: usize) -> Shape {
+    Shape {
+        name,
+        inputs,
+        outputs,
+        witness: true,
+        script_sig: false,
+        empty_outputs: false,
+    }
+}
+
+/// The shapes whose decoded and prepared memory is measured, the review's
+/// table among them.
+const BLOCK_SHAPES: [Shape; 5] = [
+    shape("2 in 2 out, witness", 2, 2),
+    Shape {
+        script_sig: true,
+        witness: false,
+        ..shape("1 in 2 out, old style", 1, 2)
+    },
+    shape("1 in 1 out, witness", 1, 1),
+    shape("1 in 20 out", 1, 20),
+    Shape {
+        witness: false,
+        empty_outputs: true,
+        ..shape("1 in 1 out, empty scripts", 1, 1)
+    },
+];
+
+/// The shapes whose saves are measured: the price of an input and of an
+/// output are their differences with the first.
+const SAVE_SHAPES: [Shape; 3] = [
+    shape("2 in 2 out", 2, 2),
+    shape("2 in 20 out", 2, 20),
+    shape("10 in 2 out", 10, 2),
+];
+
+/// Blocks of `txs` transactions of `shape` each, every input spending a
+/// coin of an earlier block.
+fn chain(len: u32, txs: usize, shape: Shape) -> Vec<Block> {
     let mut next = 0;
     let mut coins: Vec<OutPoint> = Vec::new();
     let mut blocks = Vec::new();
-    let output = |next: &mut u64| {
+    let output = |next: &mut u64, empty: bool| {
         *next += 1;
         TxOut {
             value: Amount::from_sat(1_000 + *next),
-            script_pubkey: script(*next),
+            script_pubkey: if empty {
+                ScriptBuf::new()
+            } else {
+                script(*next)
+            },
         }
     };
 
@@ -79,35 +133,49 @@ fn chain(len: u32, txs: usize) -> Vec<Block> {
             }],
             output: Vec::new(),
         };
-        coinbase.output = (0..2 * txs).map(|_| output(&mut next)).collect();
+        let coinbase_outputs = shape.inputs * txs;
+        coinbase.output = (0..coinbase_outputs)
+            .map(|_| output(&mut next, false))
+            .collect();
         let mut block_txs = vec![coinbase];
 
         let mut made = Vec::new();
         for _ in 0..txs {
-            if coins.len() < 2 {
+            if coins.len() < shape.inputs {
                 break;
             }
-            let input = (0..2)
+            let input = (0..shape.inputs)
                 .map(|_| TxIn {
                     previous_output: coins.pop().unwrap(),
-                    script_sig: ScriptBuf::new(),
+                    script_sig: if shape.script_sig {
+                        ScriptBuf::from_bytes(vec![3; 72])
+                    } else {
+                        ScriptBuf::new()
+                    },
                     sequence: Sequence::MAX,
-                    witness: Witness::from_slice(&[vec![1_u8; 72], vec![2_u8; 33]]),
+                    witness: if shape.witness {
+                        Witness::from_slice(&[vec![1_u8; 72], vec![2_u8; 33]])
+                    } else {
+                        Witness::new()
+                    },
                 })
                 .collect();
             let tx = Transaction {
                 version: TxVersion::TWO,
                 lock_time: LockTime::ZERO,
                 input,
-                output: (0..2).map(|_| output(&mut next)).collect(),
+                output: (0..shape.outputs)
+                    .map(|_| output(&mut next, shape.empty_outputs))
+                    .collect(),
             };
-            made.extend((0..2).map(|vout| OutPoint::new(tx.compute_txid(), vout)));
+            let (outputs, txid) = (u32::try_from(shape.outputs).unwrap(), tx.compute_txid());
+            made.extend((0..outputs).map(|vout| OutPoint::new(txid, vout)));
             block_txs.push(tx);
         }
-        let base = &block_txs[0];
+        // Once: a coinbase of many outputs is long to hash.
+        let base = block_txs[0].compute_txid();
         made.extend(
-            (0..u32::try_from(2 * txs).unwrap())
-                .map(|vout| OutPoint::new(base.compute_txid(), vout)),
+            (0..u32::try_from(coinbase_outputs).unwrap()).map(|vout| OutPoint::new(base, vout)),
         );
         coins.extend(made);
 
@@ -129,6 +197,12 @@ fn chain(len: u32, txs: usize) -> Vec<Block> {
     }
 
     blocks
+}
+
+/// A block of the shape, its transactions spending made up coins.
+fn block_of(shape: Shape) -> Block {
+    let mut blocks = chain(2, 4_000, shape);
+    blocks.pop().unwrap()
 }
 
 /// Anonymous bytes per hundred serialized bytes that `copies` copies of a
@@ -175,70 +249,117 @@ fn sync_peak(blocks: &[Block], batch_txs: usize) -> u64 {
     peak.load(Ordering::Relaxed) - before
 }
 
-const CHILD: &str = "SATOSCOPE_TEST_MEASURE_BATCH";
-const PEAK_LINE: &str = "PEAK ";
+const CHILD: &str = "SATOSCOPE_TEST_MEASURE";
+const RESULT_LINE: &str = "RESULT ";
 
-/// The peak of a sync with saves of `batch_txs`, in a process of its own,
-/// so memory the allocator kept from another run does not hide it.
-fn peak_in_child(batch_txs: u64) -> u64 {
+/// Runs the test again in a process of its own with `task`, so memory the
+/// allocator kept from another measurement does not hide this one, and
+/// returns the number it prints.
+fn in_child(task: &str) -> u64 {
     let output = std::process::Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
             "memory_per_block_byte_and_per_transaction",
+            "--ignored",
             "--nocapture",
         ])
-        .env(CHILD, batch_txs.to_string())
+        .env(CHILD, task)
         .output()
         .unwrap();
     let text = String::from_utf8_lossy(&output.stdout).into_owned()
         + &String::from_utf8_lossy(&output.stderr);
     text.lines()
-        .find_map(|line| line.strip_prefix(PEAK_LINE))
-        .unwrap_or_else(|| panic!("no peak in: {text}"))
+        .find_map(|line| line.strip_prefix(RESULT_LINE))
+        .unwrap_or_else(|| panic!("no result for {task} in: {text}"))
         .parse()
         .unwrap()
 }
 
-/// Bytes of memory per serialized byte of a decoded block, at most.
-const DECODED: u64 = 3;
+/// Does a task the parent asked for: `decoded <shape>`, `prepared <shape>`
+/// or `save <shape> <transactions per save>`, shapes by index.
+fn child(task: &str) -> u64 {
+    let words: Vec<&str> = task.split(' ').collect();
+    let index: usize = words[1].parse().unwrap();
+    match words[0] {
+        "decoded" => {
+            let block = block_of(BLOCK_SHAPES[index]);
+            let bytes = bitcoin::consensus::serialize(&block);
+            per_hundred(bytes.len(), 40, || {
+                bitcoin::consensus::deserialize::<Block>(&bytes).unwrap()
+            })
+        }
+        "prepared" => {
+            let block = block_of(BLOCK_SHAPES[index]);
+            let size = block.total_size();
+            per_hundred(size, 40, || PreparedBlock::new(&block))
+        }
+        "save" => {
+            let blocks = chain(110, SAVE_BLOCK_TXS, SAVE_SHAPES[index]);
+            sync_peak(&blocks, words[2].parse().unwrap())
+        }
+        other => panic!("unknown task {other}"),
+    }
+}
 
-/// Bytes of memory per serialized byte of a prepared block, at most.
-const PREPARED: u64 = 2;
+/// Transactions in each block of a save measurement.
+const SAVE_BLOCK_TXS: usize = 2_000;
 
-/// Bytes of memory a save takes per transaction, at most.
-const SAVE_TX_BYTES: u64 = 1_536;
+/// Bytes a save takes per transaction of `shape`: the difference of the
+/// peaks of two save sizes over the same blocks.
+fn save_per_tx(index: usize) -> u64 {
+    let (small, large) = (20_000, 200_000);
+    let peak_small = in_child(&format!("save {index} {small}"));
+    let peak_large = in_child(&format!("save {index} {large}"));
+    peak_large.saturating_sub(peak_small) / (large - small)
+}
 
-/// Measured on 2026-12-22 (release build): a decoded block 1.95 times its
-/// size, a prepared one 0.45 times, a save 1,133 to 1,147 bytes per
-/// transaction. It takes minutes, so it runs on request:
+/// Measured on 2026-12-23 (release build), each figure in a fresh process:
+/// see `ingest::memory` for the results and the prices kept. It takes
+/// minutes, so it runs on request:
 /// `cargo test -p ingest --release --test memory_use -- --ignored --nocapture`.
 #[test]
 #[ignore = "takes minutes in a release build"]
 fn memory_per_block_byte_and_per_transaction() {
-    let blocks = chain(110, 2_000);
-    if let Ok(batch_txs) = std::env::var(CHILD) {
-        let peak = sync_peak(&blocks, batch_txs.parse().unwrap());
-        eprintln!("{PEAK_LINE}{peak}");
+    if let Ok(task) = std::env::var(CHILD) {
+        eprintln!("{RESULT_LINE}{}", child(&task));
         return;
     }
 
-    let block = &blocks[5];
-    let bytes = bitcoin::consensus::serialize(block);
-    let decoded = per_hundred(bytes.len(), 40, || {
-        bitcoin::consensus::deserialize::<Block>(&bytes).unwrap()
-    });
-    let prepared = per_hundred(bytes.len(), 40, || PreparedBlock::new(block));
+    for (index, shape) in BLOCK_SHAPES.iter().enumerate() {
+        let block = block_of(*shape);
+        let per_tx = block.total_size() / block.txdata.len();
+        let decoded = in_child(&format!("decoded {index}"));
+        let prepared = in_child(&format!("prepared {index}"));
+        eprintln!(
+            "MEASURED {}: {per_tx} B per tx, decoded {decoded}%, prepared {prepared}%",
+            shape.name
+        );
+        assert!(
+            decoded <= DECODED * 100,
+            "{}: decoded {decoded}%",
+            shape.name
+        );
+        assert!(
+            prepared <= PREPARED * 100,
+            "{}: prepared {prepared}%",
+            shape.name
+        );
+    }
 
-    // Two save sizes over the same blocks: what differs is the save.
-    let (small, large) = (20_000, 200_000);
-    let (peak_small, peak_large) = (peak_in_child(small), peak_in_child(large));
-    let per_tx = peak_large.saturating_sub(peak_small) / (large - small);
-
-    eprintln!(
-        "MEASURED block {} B, decoded {decoded}%, prepared {prepared}%, save {per_tx} B per tx (peaks {peak_small} and {peak_large})",
-        bytes.len()
-    );
-    assert!(decoded <= DECODED * 100, "decoded {decoded}%");
-    assert!(prepared <= PREPARED * 100, "prepared {prepared}%");
-    assert!(per_tx <= SAVE_TX_BYTES, "save {per_tx} B per transaction");
+    let costs: Vec<u64> = (0..SAVE_SHAPES.len()).map(save_per_tx).collect();
+    for (shape, cost) in SAVE_SHAPES.iter().zip(&costs) {
+        let priced = save_price(shape.inputs as u64, shape.outputs as u64);
+        eprintln!(
+            "MEASURED save, {}: {cost} B per tx, priced {priced}",
+            shape.name
+        );
+        assert!(
+            *cost <= priced,
+            "{}: save {cost} B per tx over {priced}",
+            shape.name
+        );
+    }
+    let output = (costs[1] - costs[0]) / 18;
+    let input = costs[2].saturating_sub(costs[0]) / 8;
+    eprintln!("MEASURED an output {output} B, an input {input} B in a save");
 }
