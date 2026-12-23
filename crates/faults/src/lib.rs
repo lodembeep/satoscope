@@ -96,6 +96,133 @@ pub struct Run {
     existed: BTreeMap<PathBuf, u64>,
 }
 
+/// What the disk holds as the order check goes through the changes.
+struct Disk {
+    /// The length of each file as it stands.
+    length: BTreeMap<PathBuf, u64>,
+    known: BTreeSet<PathBuf>,
+    /// How much of each file a power cut would keep.
+    durable: BTreeMap<PathBuf, u64>,
+    /// How far each file has been written.
+    written: BTreeMap<PathBuf, u64>,
+    unsynced: BTreeSet<PathBuf>,
+    /// Files whose folder has yet to be synced for them to be found.
+    unlisted: BTreeSet<PathBuf>,
+}
+
+impl Disk {
+    fn new(existed: &BTreeMap<PathBuf, u64>) -> Self {
+        Self {
+            length: existed.clone(),
+            known: existed.keys().cloned().collect(),
+            durable: existed.clone(),
+            written: BTreeMap::new(),
+            unsynced: BTreeSet::new(),
+            unlisted: BTreeSet::new(),
+        }
+    }
+
+    /// Whether a write starts past everything the file has.
+    fn appends(&self, path: &Path, detail: &Detail) -> bool {
+        detail.start >= self.length.get(path).copied().unwrap_or(0)
+    }
+
+    /// Notes a file that may be new.
+    fn name(&mut self, path: &Path) {
+        if self.known.insert(path.to_path_buf()) {
+            self.unlisted.insert(path.to_path_buf());
+        }
+    }
+
+    fn apply(&mut self, change: &Change, detail: &Detail) {
+        match change {
+            Change::Create(path) | Change::Mkdir(path) => self.name(path),
+            Change::Write(path) => {
+                let kept = self.durable.entry(path.clone()).or_default();
+                *kept = (*kept).min(detail.start);
+                let end = self.written.entry(path.clone()).or_default();
+                *end = (*end).max(detail.end);
+                let length = self.length.entry(path.clone()).or_default();
+                *length = (*length).max(detail.end);
+                self.unsynced.insert(path.clone());
+                self.name(path);
+            }
+            Change::Truncate(path) => {
+                let kept = self.durable.entry(path.clone()).or_default();
+                *kept = (*kept).min(detail.start);
+                self.written.insert(path.clone(), detail.start);
+                self.length.insert(path.clone(), detail.start);
+                self.unsynced.insert(path.clone());
+                self.name(path);
+            }
+            Change::Sync(path) => {
+                self.durable.insert(path.clone(), detail.start);
+                if self
+                    .written
+                    .get(path)
+                    .is_none_or(|&end| end <= detail.start)
+                {
+                    self.unsynced.remove(path);
+                }
+                self.unlisted.retain(|file| file.parent() != Some(path));
+            }
+            Change::Delete(path) => {
+                self.known.remove(path);
+                self.durable.remove(path);
+                self.written.remove(path);
+                self.length.remove(path);
+                self.unsynced.remove(path);
+                self.unlisted.remove(path);
+            }
+            Change::Rename(from, to) => {
+                self.known.remove(from);
+                self.known.insert(to.clone());
+                self.unlisted.remove(from);
+                // The new name is found only once its folder is synced.
+                self.unlisted.insert(to.clone());
+                if self.unsynced.remove(from) {
+                    self.unsynced.insert(to.clone());
+                }
+                for lengths in [&mut self.durable, &mut self.written, &mut self.length] {
+                    let length = lengths.remove(from).unwrap_or(0);
+                    lengths.insert(to.clone(), length);
+                }
+            }
+            Change::Stopped | Change::Full | Change::Refused => {}
+        }
+    }
+
+    /// Panics unless a power cut keeps all that a commit holds: `from` is
+    /// the file that commits, and `held` how much it holds of another, or
+    /// `None` if all of it.
+    fn assert_held(&self, from: &Path, held: impl Fn(&Path) -> Option<u64>) {
+        assert!(
+            !self.unsynced.contains(from),
+            "not synced at a commit: {}",
+            from.display()
+        );
+        let lost: Vec<_> = self
+            .unsynced
+            .iter()
+            .filter(|&file| held(file).is_none_or(|n| n > *self.durable.get(file).unwrap_or(&0)))
+            .collect();
+        assert!(lost.is_empty(), "not synced at a commit: {lost:?}");
+        let lost: Vec<_> = self
+            .unlisted
+            .iter()
+            // The rename itself is what lists the file renamed.
+            .filter(|&file| file != from && held(file) != Some(0))
+            .collect();
+        assert!(
+            lost.is_empty(),
+            "new files whose folder is not synced at a commit: {lost:?}"
+        );
+    }
+}
+
+/// How many bytes of a file a commit holds, from its bytes.
+type Listed<'a> = &'a dyn Fn(&[u8], &Path) -> Option<u64>;
+
 /// What the order check needs of a change beside which file it is.
 #[derive(Debug, Default)]
 struct Detail {
@@ -252,11 +379,13 @@ impl Run {
     /// or name was not synced, or if anything changes after one before its
     /// folder is synced.
     pub fn assert_synced_around(&self, name: &str) {
-        self.assert_synced_around_listed(name, |_, _| None);
+        self.synced_around(name, None);
     }
 
     /// As [`Run::assert_synced_around`], for a commit that lists how long
-    /// each file is good, so that more may be written while it is made.
+    /// each file is good, so that more may be written while it is made: a
+    /// file may also be appended to before the folder of the rename is
+    /// synced.
     /// `listed` takes the bytes of the file renamed onto `name` and the path
     /// of a file, and says how many of its bytes the commit holds, or `None`
     /// if all of it has to be synced.
@@ -270,14 +399,11 @@ impl Run {
         name: &str,
         listed: impl Fn(&[u8], &Path) -> Option<u64>,
     ) {
-        let mut known: BTreeSet<PathBuf> = self.existed.keys().cloned().collect();
-        // How much of each file a power cut would keep.
-        let mut durable = self.existed.clone();
-        // How far each file has been written.
-        let mut written: BTreeMap<PathBuf, u64> = BTreeMap::new();
-        let mut unsynced = BTreeSet::new();
-        // Files whose folder has yet to be synced for them to be found.
-        let mut unlisted: BTreeSet<PathBuf> = BTreeSet::new();
+        self.synced_around(name, Some(&listed));
+    }
+
+    fn synced_around(&self, name: &str, listed: Option<Listed<'_>>) {
+        let mut disk = Disk::new(&self.existed);
         let mut renamed_in: Option<PathBuf> = None;
         let mut renames = 0;
 
@@ -285,95 +411,25 @@ impl Run {
             if let Some(folder) = &renamed_in {
                 match change {
                     Change::Sync(path) if path == folder => renamed_in = None,
-                    // Another thread may write on while the folder is not
-                    // synced, but nothing may take a name away.
-                    Change::Sync(_) | Change::Write(_) => {}
+                    Change::Sync(_) => {}
+                    // Another thread may append while the folder is not
+                    // synced, past what the previous commit holds too.
+                    Change::Write(path) if listed.is_some() && disk.appends(path, detail) => {}
                     _ => panic!("{change:?} before {} is synced", folder.display()),
                 }
             }
-            match change {
-                Change::Create(path) | Change::Mkdir(path) => {
-                    if known.insert(path.clone()) {
-                        unlisted.insert(path.clone());
-                    }
-                }
-                Change::Write(path) => {
-                    let kept = durable.entry(path.clone()).or_default();
-                    *kept = (*kept).min(detail.start);
-                    let end = written.entry(path.clone()).or_default();
-                    *end = (*end).max(detail.end);
-                    unsynced.insert(path.clone());
-                    if known.insert(path.clone()) {
-                        unlisted.insert(path.clone());
-                    }
-                }
-                Change::Truncate(path) => {
-                    let kept = durable.entry(path.clone()).or_default();
-                    *kept = (*kept).min(detail.start);
-                    written.insert(path.clone(), detail.start);
-                    unsynced.insert(path.clone());
-                    if known.insert(path.clone()) {
-                        unlisted.insert(path.clone());
-                    }
-                }
-                Change::Sync(path) => {
-                    durable.insert(path.clone(), detail.start);
-                    if written.get(path).is_none_or(|&end| end <= detail.start) {
-                        unsynced.remove(path);
-                    }
-                    unlisted.retain(|file| file.parent() != Some(path));
-                }
-                Change::Delete(path) => {
-                    known.remove(path);
-                    durable.remove(path);
-                    written.remove(path);
-                    unsynced.remove(path);
-                    unlisted.remove(path);
-                }
-                Change::Rename(from, to) => {
-                    known.remove(from);
-                    known.insert(to.clone());
-                    // The rename itself is what lists the file renamed.
-                    unlisted.remove(from);
-                    let kept = durable.remove(from).unwrap_or(0);
-                    let end = written.remove(from).unwrap_or(0);
-                    if to.file_name().is_some_and(|file| file == name) {
-                        let held = |file: &PathBuf| listed(&detail.bytes, file);
-                        assert!(
-                            !unsynced.contains(from),
-                            "not synced at a commit: {}",
-                            from.display()
-                        );
-                        let lost: Vec<_> = unsynced
-                            .iter()
-                            .filter(|&file| {
-                                held(file).is_none_or(|n| n > *durable.get(file).unwrap_or(&0))
-                            })
-                            .collect();
-                        assert!(lost.is_empty(), "not synced at a commit: {lost:?}");
-                        let lost: Vec<_> = unlisted
-                            .iter()
-                            .filter(|&file| held(file) != Some(0))
-                            .collect();
-                        assert!(
-                            lost.is_empty(),
-                            "new files whose folder is not synced at a commit: {lost:?}"
-                        );
-                        renamed_in = to.parent().map(Path::to_path_buf);
-                        renames += 1;
-                    } else {
-                        // The new name is found only once its folder is
-                        // synced.
-                        unlisted.insert(to.clone());
-                        if unsynced.remove(from) {
-                            unsynced.insert(to.clone());
-                        }
-                    }
-                    durable.insert(to.clone(), kept);
-                    written.insert(to.clone(), end);
-                }
-                Change::Stopped | Change::Full | Change::Refused => {}
+            if let Change::Rename(from, to) = change
+                && to.file_name().is_some_and(|file| file == name)
+            {
+                disk.assert_held(from, |file| listed?(&detail.bytes, file));
+                renamed_in = to.parent().map(Path::to_path_buf);
+                renames += 1;
+                disk.apply(change, detail);
+                // The rename itself is the commit.
+                disk.unlisted.remove(to);
+                continue;
             }
+            disk.apply(change, detail);
         }
 
         assert!(renames > 0, "nothing was renamed onto {name}");

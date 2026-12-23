@@ -25,11 +25,13 @@ const O_CREAT: c_int = 0o100;
 const O_TRUNC: c_int = 0o1000;
 const AT_FDCWD: c_int = -100;
 const EIO: c_int = 5;
+const SEEK_CUR: c_int = 1;
 
 unsafe extern "C" {
     fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
     fn _exit(status: c_int) -> !;
     fn __errno_location() -> *mut c_int;
+    fn lseek64(fd: c_int, offset: i64, whence: c_int) -> i64;
 }
 
 /// The C library's own function of this name.
@@ -162,10 +164,11 @@ fn change(plan: &Plan, line: &str, make: impl FnOnce() -> c_int) -> c_int {
 }
 
 /// Writes through `write`, as far as the disk has room, and notes where the
-/// bytes start and end. `at` is where, if the call says; without it the whole
-/// file counts as written.
+/// bytes start and end. `at` is where, if the call says; without it they end
+/// where `fd` then stands.
 fn fill(
     plan: &Plan,
+    fd: c_int,
     path: &std::path::Path,
     at: Option<u64>,
     count: usize,
@@ -190,10 +193,13 @@ fn fill(
 
     let written = write(granted);
     if let Ok(bytes) = u64::try_from(written) {
-        let (start, end) = match at {
-            Some(at) => (at, at + bytes),
-            None => (0, length(path)),
-        };
+        let start = at.unwrap_or_else(|| {
+            // SAFETY: a seek by nothing from where it is moves nothing.
+            let end = unsafe { lseek64(fd, 0, SEEK_CUR) };
+            // An unknown place counts as the start of the file.
+            u64::try_from(end).map_or(0, |end| end.saturating_sub(bytes))
+        });
+        let end = start + bytes;
         plan.note(&format!("write\t{}\t{start}\t{end}", path.display()));
     }
 
@@ -210,7 +216,7 @@ pub unsafe extern "C" fn write(fd: c_int, buf: *const c_void, count: usize) -> i
     let pass = |count| unsafe { real(fd, buf, count) };
 
     match watched_fd(fd).filter(|_| count > 0) {
-        Some((plan, path)) => fill(plan, &path, None, count, pass),
+        Some((plan, path)) => fill(plan, fd, &path, None, count, pass),
         None => pass(count),
     }
 }
@@ -231,7 +237,7 @@ pub unsafe extern "C" fn pwrite64(
     let pass = |count| unsafe { real(fd, buf, count, offset) };
 
     match watched_fd(fd).filter(|_| count > 0) {
-        Some((plan, path)) => fill(plan, &path, u64::try_from(offset).ok(), count, pass),
+        Some((plan, path)) => fill(plan, fd, &path, u64::try_from(offset).ok(), count, pass),
         None => pass(count),
     }
 }

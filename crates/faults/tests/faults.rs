@@ -10,6 +10,9 @@ use faults::{Change, Fault, Run, run};
 
 const DIR: &str = "SATOSCOPE_FAULTS_DIR";
 const UNSYNCED: &str = "SATOSCOPE_FAULTS_UNSYNCED";
+/// Writes to `old` between the rename and the folder's sync: `append` or
+/// `overwrite`.
+const GAP: &str = "SATOSCOPE_FAULTS_GAP";
 
 /// Run by the tests below, under the library.
 #[test]
@@ -30,6 +33,14 @@ fn child() {
             file.sync_data()?;
         }
         fs::rename(new, dir.join("list"))?;
+        if let Ok(gap) = std::env::var(GAP) {
+            let append = gap == "append";
+            let mut old = File::options()
+                .write(true)
+                .append(append)
+                .open(dir.join("old"))?;
+            old.write_all(b"new")?;
+        }
         File::open(&dir)?.sync_all()?;
         fs::remove_file(dir.join("old"))
     };
@@ -132,6 +143,44 @@ fn a_full_disk_takes_the_bytes_it_has_room_for() {
 #[should_panic(expected = "not synced at a commit")]
 fn a_rename_of_unsynced_bytes_is_caught() {
     under(Fault::None, true).1.assert_synced_around("list");
+}
+
+/// Runs the child with a write between the rename and the folder's sync.
+fn with_a_write_in_the_gap(gap: &str) -> (tempfile::TempDir, Run) {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("old"), b"old").unwrap();
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
+        .args(["--exact", "child"])
+        .env(DIR, dir.path())
+        .env(GAP, gap);
+    let run = run(dir.path(), Fault::None, &mut command);
+    assert!(run.status.success(), "{}", run.output);
+
+    (dir, run)
+}
+
+#[test]
+fn an_append_before_the_folder_is_synced_is_taken_with_a_list() {
+    let (_dir, run) = with_a_write_in_the_gap("append");
+
+    run.assert_synced_around_listed("list", |_, _| None);
+}
+
+#[test]
+#[should_panic(expected = "before")]
+fn an_append_before_the_folder_is_synced_is_caught_without_a_list() {
+    with_a_write_in_the_gap("append")
+        .1
+        .assert_synced_around("list");
+}
+
+#[test]
+#[should_panic(expected = "before")]
+fn an_overwrite_before_the_folder_is_synced_is_caught() {
+    with_a_write_in_the_gap("overwrite")
+        .1
+        .assert_synced_around_listed("list", |_, _| None);
 }
 
 #[test]
