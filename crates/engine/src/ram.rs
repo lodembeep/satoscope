@@ -2,8 +2,9 @@
 //! that keeps memory, from how large each part is now. The sync works it out
 //! again at each save, since the parts grow.
 //!
-//! The order: the sync's own buffers, then what each part cannot work
-//! without, saves and merges included, then the rest by weight. Before the
+//! The order: the process itself and the sync's own buffers, then what each
+//! part cannot work without, saves and merges included, then the rest by
+//! weight. Before the
 //! weights, a part of the rest up to a cap is set aside for the old files
 //! that readers' views hold, so readers never make the limit too small and
 //! never pause the sync.
@@ -29,7 +30,8 @@
 //! - [`Queues::downloaded`] counts the batch prepare holds while its queue
 //!   refills, so the queue itself gets half of it.
 //!
-//! `ingest` does not do this yet (issue #60).
+//! `ingest` does this with its own split (issue #60). It does not take these
+//! shares until it feeds the engine.
 //!
 //! # Assumptions
 //!
@@ -37,13 +39,14 @@
 //!   prepared for the writer [`PREPARED`] times. Ordinary blocks, not ones
 //!   built to be as large in memory as they can.
 //! - A save of a table runs beside a merge of all of it.
-//! - The history and address write buffers, not built yet, take
-//!   [`ROW_BYTES`] per change and hold one block of the largest size, twice.
-//! - Not counted: program code, thread stacks, the sockets' buffers and the
-//!   few blocks of a file in use.
-//! - Not measured: [`DECODED`], [`PREPARED`], and the memory the allocator
-//!   keeps after blocks are freed. Once `ingest` obeys the queues, the peak
-//!   is to be measured at the smallest limit, and what is over reserved.
+//! - The history and address rows that wait for a save take [`ROW_BYTES`]
+//!   each, and each buffer has room for one block of the largest size, twice.
+//! - The process with nothing queued and nothing cached takes [`PROCESS`].
+//!   The sockets' buffers and the few blocks of a file in use are not
+//!   counted.
+//! - [`DECODED`] and [`PREPARED`] were measured under them, at 1.95 and 0.45
+//!   (`ingest`, `tests/memory_use.rs`). The peak of a whole sync into the
+//!   engine is still to be measured at the smallest limit.
 
 use codec::records::edges::MAX_EDGE_PAIRS;
 use coins::{BalancesOnDisk, CoinStore, CoinsOnDisk};
@@ -65,10 +68,14 @@ pub const MAX_BLOCK: u64 = 4_000_000;
 /// 4,000,000, and none weighs less than 36.
 const BLOCK_CHANGES: u64 = 4_000_000 / 36;
 
-/// Bytes `ingest` takes for each header of the chain: its hash in the list it
-/// follows, in the list of blocks it lacks and, with several peers, in the
-/// download's own, and the 4 bytes of its `bits`.
-const HEADER_BYTES: u64 = 3 * 32 + 4;
+/// Bytes `ingest` takes for each header of the chain: the header, and its
+/// hash in the list it follows, in the list of blocks it lacks and, with
+/// several peers, in the download's own.
+const HEADER_BYTES: u64 = 80 + 3 * 32;
+
+/// The process with nothing queued and nothing cached, program and thread
+/// stacks included: 35 MB measured, with room.
+pub const PROCESS: u64 = 64_000_000;
 
 /// Bytes a link takes while a slice of a day's links is counted and
 /// written.
@@ -179,8 +186,8 @@ pub struct Sizes {
 /// A share of the limit for each part. Together they are at most the limit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Shares {
-    /// The sync's own memory: [`SYNC_FLOOR`], what it keeps of each header and
-    /// the queues.
+    /// The process and the sync's own memory: [`PROCESS`], [`SYNC_FLOOR`],
+    /// what the sync keeps of each header, and the queues.
     pub sync: u64,
     /// What each queue of the sync may hold beyond the floor.
     pub queues: Queues,
@@ -233,7 +240,8 @@ pub fn split(limit: u64, sizes: &Sizes) -> Result<Shares, TooLittle> {
     let addresses = table_minimum::<AddrDict>(&Options::hashes(), sizes.addresses, sizes);
     let buffers = 2 * sizes.rows_per_save.clamp(1, BLOCK_CHANGES) * ROW_BYTES;
 
-    let sync = SYNC_FLOOR.saturating_add(sizes.chain_blocks.saturating_mul(HEADER_BYTES));
+    let headers = sizes.chain_blocks.saturating_mul(HEADER_BYTES);
+    let sync = (PROCESS + SYNC_FLOOR).saturating_add(headers);
 
     let needed = [
         sync,
@@ -413,7 +421,10 @@ mod tests {
                 assert!(shares.day_slice <= DAY_SLICE_MIN.max(limit / DAY_SLICE_PART));
                 assert_eq!(
                     shares.sync,
-                    SYNC_FLOOR + HEADER_BYTES * sizes.chain_blocks + shares.queues.total()
+                    PROCESS
+                        + SYNC_FLOOR
+                        + HEADER_BYTES * sizes.chain_blocks
+                        + shares.queues.total()
                 );
                 assert!(shares.queues.total() <= CEILING.total());
             }
@@ -455,7 +466,7 @@ mod tests {
         assert_eq!(
             (least.sync, least.queues),
             (
-                SYNC_FLOOR + HEADER_BYTES * sizes.chain_blocks,
+                PROCESS + SYNC_FLOOR + HEADER_BYTES * sizes.chain_blocks,
                 Queues::default()
             )
         );
