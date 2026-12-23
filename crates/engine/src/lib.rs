@@ -640,12 +640,32 @@ impl Engine {
     /// go on.
     fn short_of_disk(&mut self) -> Result<Option<(u64, u64)>, Error> {
         let free = self.free_disk_bytes()?;
-        if free < self.disk_needed {
-            return Ok(Some((free, self.disk_needed)));
+        let needed = self.needed_now();
+        if free < needed {
+            return Ok(Some((free, needed)));
         }
         let merge = self.write(Self::stuck_merge)?;
 
-        Ok(merge.map(|merge| (free, self.disk_needed.saturating_add(merge))))
+        Ok(merge.map(|merge| (free, needed.saturating_add(merge))))
+    }
+
+    /// What has to be free on the disk to take a block: room for what waits
+    /// to be written. While a save runs it is what that save began with,
+    /// since it is still writing it. Once it is done, what it wrote is on
+    /// the disk and no room is asked for it again.
+    fn needed_now(&self) -> u64 {
+        if self.save.is_some() {
+            self.disk_needed
+        } else {
+            disk_needed(self.unwritten())
+        }
+    }
+
+    /// The bytes of the changes that the next save writes.
+    fn unwritten(&self) -> u64 {
+        let rows = self.load.rows.saturating_mul(ram::ROW_BYTES);
+
+        self.unspent.store.buffer_bytes().saturating_add(rows)
     }
 
     /// The disk space of a merge that the sync cannot go on without, if a
@@ -1157,11 +1177,7 @@ impl Engine {
         self.days.set_slice_bytes(shares.day_slice);
         self.split = shares;
         self.refit();
-        let store = &self.unspent.store;
-        let waiting = store
-            .buffer_bytes()
-            .saturating_add(self.load.rows.saturating_mul(ram::ROW_BYTES));
-        self.disk_needed = disk_needed(waiting);
+        self.disk_needed = disk_needed(self.unwritten());
         self.merger.keep_free = self.disk_needed;
         self.merger.save_rows = load.rows;
 
@@ -1894,6 +1910,24 @@ mod tests {
         engine.merger.free_disk = Some(DISK_MARGIN - 1);
         engine.freed_by_save = Some(1 << 30);
         assert_eq!(pay(&mut engine).unwrap(), Height(158));
+    }
+
+    #[test]
+    fn room_for_what_a_save_has_written_is_not_asked_for_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut engine = Engine::open(dir.path(), 1 << 30).unwrap();
+        for _ in 0..150 {
+            pay(&mut engine).unwrap();
+        }
+        engine.save().unwrap();
+        for _ in 0..10 {
+            pay(&mut engine).unwrap();
+        }
+
+        // Room beyond the margin for next to nothing, and after a save next
+        // to nothing is all that waits to be written.
+        engine.merger.free_disk = Some(DISK_MARGIN + 1);
+        assert_eq!(pay(&mut engine).unwrap(), Height(160));
     }
 
     #[test]
