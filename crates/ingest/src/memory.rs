@@ -73,6 +73,10 @@ pub struct Memory {
 
     /// Transactions per save.
     save_txs: u64,
+
+    /// Transactions counted into day rollups per commit when an index
+    /// catches up on them.
+    pub(crate) catch_up_txs: u64,
 }
 
 /// The share of the memory target that one slice of a day's edges takes:
@@ -101,6 +105,7 @@ impl Default for Memory {
             target: MIN_GB * GB,
             queues: CEILING,
             save_txs: SAVE_TXS,
+            catch_up_txs: CATCH_UP_TXS,
         }
     }
 }
@@ -149,6 +154,7 @@ impl Memory {
             target: gb * GB,
             queues: shares.queues,
             save_txs: shares.save_txs,
+            catch_up_txs: shares.catch_up_txs,
         })
     }
 
@@ -504,6 +510,20 @@ mod tests {
         assert!(error.to_string().contains(", 1 more"), "{error}");
         let split = split(needed, None).unwrap();
         assert_eq!((split.queues.total(), split.save_txs), (0, BLOCK_TXS));
+    }
+
+    #[test]
+    fn the_catch_up_follows_the_limit() {
+        assert_eq!(Memory::default().catch_up_txs, CATCH_UP_TXS);
+        assert_eq!(
+            Memory::new(42, None, None).unwrap().catch_up_txs,
+            CATCH_UP_TXS
+        );
+        let small = Memory::new(MIN_GB, None, None).unwrap();
+        assert_eq!(
+            small.catch_up_txs,
+            split(MIN_GB * GB, None).unwrap().catch_up_txs
+        );
     }
 
     #[test]

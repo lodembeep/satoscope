@@ -208,10 +208,6 @@ pub enum SyncError<E: std::error::Error> {
     Db(#[from] IndexError),
 }
 
-/// Transactions counted into day rollups per commit when an index catches
-/// up on them.
-const CATCH_UP_TXS: usize = 1_000_000;
-
 /// Indexes blocks into the main index env and the UTXO map.
 pub struct Syncer<'env, 'utxo> {
     env: &'env Env,
@@ -253,7 +249,8 @@ impl<'env, 'utxo> Syncer<'env, 'utxo> {
 
         // An index made before the day rollups, or stopped during a sweep,
         // gets them here, a few days at a time.
-        while indexer.sweep(CATCH_UP_TXS)? {}
+        let catch_up = usize::try_from(memory.catch_up_txs).unwrap_or(usize::MAX);
+        while indexer.sweep(catch_up)? {}
 
         let tip = {
             let rtxn = env.read_txn().map_err(IndexError::Lmdb)?;
