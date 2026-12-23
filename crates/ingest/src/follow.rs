@@ -16,7 +16,6 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use bitcoin::consensus::encode::{deserialize_partial, serialize};
-use bitcoin::hashes::Hash;
 use bitcoin::p2p::Magic;
 use bitcoin::p2p::message::{NetworkMessage, RawNetworkMessage};
 use bitcoin::p2p::message_blockdata::Inventory;
@@ -24,8 +23,6 @@ use bitcoin::pow::Work;
 use bitcoin::{Block, BlockHash};
 use codec::primitives::Height;
 use heed::Env;
-use index::IndexError;
-use index::blocks::BlocksDb;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Notify;
 use tokio::task::{JoinSet, spawn_blocking};
@@ -37,8 +34,9 @@ use crate::handshake::{self, HandshakeError};
 use crate::header_sync::{HeaderSyncError, sync_headers};
 use crate::memory::Memory;
 use crate::multi_fetch::{Handle, MultiPeerSource, Replaced};
-use crate::rollback::{self, RollbackError, work_of};
-use crate::sync::{ResumeError, SaveTimes, SyncError, Syncer, WritingNow};
+use crate::rollback::{RollbackError, work_of};
+use crate::store::{Lmdb, Store, Writer};
+use crate::sync::{ResumeError, SaveTimes, SyncError, WritingNow};
 
 /// Longest time a peer may take to answer a `getheaders` when there are other
 /// peers. A good one answers with 2,000 headers in well under a second.
@@ -226,6 +224,21 @@ pub async fn follow(
     shutdown: impl Future<Output = ()>,
     on_event: impl FnMut(Event<'_>) + Send + 'static,
 ) -> Result<(), FollowError> {
+    let store = Lmdb {
+        env,
+        utxo_env,
+        memory: config.memory,
+    };
+    follow_in(config, store, shutdown, on_event).await
+}
+
+/// [`follow`], whatever holds the index.
+async fn follow_in<S: Store>(
+    config: Config,
+    mut store: S,
+    shutdown: impl Future<Output = ()>,
+    on_event: impl FnMut(Event<'_>) + Send + 'static,
+) -> Result<(), FollowError> {
     assert!(!config.peers.is_empty(), "there is no peer to follow");
 
     let stop = Arc::new(Stop::default());
@@ -234,14 +247,9 @@ pub async fn follow(
     let mut peers = peers.iter().copied().cycle();
     let mut peer = config.peers[0];
     let several = config.peers.len() > 1;
-    // Refused before anything is written, a pending rollback included.
-    if index::rollups::outdated(&env).map_err(ResumeError::Db)? {
-        return Err(ResumeError::Outdated.into());
-    }
-    let hashes = indexed_chain(&env, &utxo_env, config.genesis)?;
+    let hashes = store.indexed_chain(config.genesis)?;
     let mut follower = Follower {
-        env,
-        utxo_env,
+        store,
         bits: vec![0; hashes.len()],
         hashes,
         config,
@@ -309,39 +317,14 @@ pub async fn follow(
     }
 }
 
-/// The indexed block hashes, from genesis up, so that headers are asked
-/// for from the last indexed block on. Just `genesis` if nothing is
-/// indexed.
-///
-/// A rollback that a crash interrupted is finished first, or its blocks
-/// would be taken for the known chain.
-fn indexed_chain(
-    env: &Env,
-    utxo_env: &Env,
-    genesis: BlockHash,
-) -> Result<Vec<BlockHash>, RollbackError> {
-    rollback::finish(env, utxo_env)?;
-    let blocks = BlocksDb::open(env)?;
-    let rtxn = env.read_txn().map_err(IndexError::Lmdb)?;
-    let mut hashes = blocks
-        .entries(&rtxn)?
-        .map(|entry| entry.map(|(_, row)| BlockHash::from_byte_array(row.hash)))
-        .collect::<Result<Vec<_>, _>>()?;
-    if hashes.is_empty() {
-        hashes.push(genesis);
-    }
-    Ok(hashes)
-}
-
 fn no_work() -> Work {
     Work::from_be_bytes([0; 32])
 }
 
 /// The blocking side: everything that touches the databases.
-struct Follower<F> {
+struct Follower<S, F> {
     config: Config,
-    env: Env,
-    utxo_env: Env,
+    store: S,
 
     /// The chain as last seen, from genesis up.
     hashes: Vec<BlockHash>,
@@ -355,7 +338,7 @@ struct Follower<F> {
     on_event: F,
 }
 
-impl<F: FnMut(Event<'_>) + Send> Follower<F> {
+impl<S: Store, F: FnMut(Event<'_>) + Send> Follower<S, F> {
     /// Work of the known chain above the block at `at`.
     fn work_above(&self, at: usize) -> Work {
         self.bits[at + 1..]
@@ -416,9 +399,7 @@ impl<F: FnMut(Event<'_>) + Send> Follower<F> {
     /// Rolls back the indexed blocks that left the known chain, if it has
     /// more work.
     fn drop_left_blocks(&mut self) -> Result<(), FollowError> {
-        // They may have left it during this run or before it.
-        rollback::finish(&self.env, &self.utxo_env)?;
-        if let Some(fork) = rollback::fork(&self.env, &self.hashes)? {
+        if let Some(fork) = self.store.fork(&self.hashes)? {
             let at = usize::try_from(fork.height).expect("a height fits in usize");
             if self.work_above(at) <= fork.work {
                 return Err(FollowError::LessWork);
@@ -426,7 +407,7 @@ impl<F: FnMut(Event<'_>) + Send> Follower<F> {
             if let Some(height) = fork.too_deep {
                 return Err(RollbackError::TooDeep { height }.into());
             }
-            rollback::roll_back(&self.env, &self.utxo_env, Height(fork.height))?;
+            self.store.roll_back(Height(fork.height))?;
             (self.on_event)(Event::RolledBack {
                 height: fork.height,
                 blocks: fork.blocks,
@@ -456,12 +437,12 @@ impl<F: FnMut(Event<'_>) + Send> Follower<F> {
         stream.set_read_timeout(Some(handshake::READ_TIMEOUT))?;
 
         self.drop_left_blocks()?;
-        let syncer = Syncer::open(&self.env, &self.utxo_env, self.config.memory)?;
+        let writer = self.store.writer()?;
 
         let tip = self.hashes.len() - 1;
         let last = self.config.last_height.map_or(tip, |last| last.min(tip));
 
-        let mut missing = syncer.missing(&self.hashes)?.to_vec();
+        let mut missing = writer.missing(&self.hashes)?.to_vec();
         missing.truncate(missing.len().saturating_sub(tip - last));
         let first_height = last + 1 - missing.len();
         let mut handle = None;
@@ -471,7 +452,7 @@ impl<F: FnMut(Event<'_>) + Send> Follower<F> {
                 self.config.peers.clone(),
                 magic,
                 &missing,
-                self.config.memory.queues.ahead,
+                writer.ahead_bytes(),
             );
             let stop_handle = source.handle();
             self.stop.cut_on_stop(move || stop_handle.close());
@@ -501,7 +482,7 @@ impl<F: FnMut(Event<'_>) + Send> Follower<F> {
             on_event: send,
         };
 
-        let writing = syncer.writing();
+        let writing = writer.writing();
         let done = AtomicBool::new(false);
         std::thread::scope(|scope| {
             // Reports the writer even while nothing arrives, during a save.
@@ -518,15 +499,15 @@ impl<F: FnMut(Event<'_>) + Send> Follower<F> {
             // Set even if `run` panics, since the scope waits for the
             // reporter before passing the panic on.
             let _done = SetOnDrop(&done);
-            syncer.run(
+            writer.run(
                 &mut source,
                 self.config.batch_txs,
                 &self.stop.flag,
-                |height, utxo| {
+                |saved| {
                     send(Event::Committed {
-                        height,
-                        hits: utxo.hits(),
-                        misses: utxo.misses(),
+                        height: saved.height,
+                        hits: saved.hits,
+                        misses: saved.misses,
                         took: writing.now().last_save,
                     });
                 },

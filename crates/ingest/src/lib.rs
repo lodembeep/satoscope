@@ -42,5 +42,8 @@ pub mod rollback;
 
 mod script_cache;
 
+/// The index the follower writes to.
+mod store;
+
 /// Checkpointed, resumable indexing of a block source.
 pub mod sync;
