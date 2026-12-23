@@ -239,6 +239,30 @@ impl Memory {
         }
     }
 
+    /// The same, with generations of `scripts` scripts in the address
+    /// cache. For tests, whose chains are too short to fill the cache of
+    /// any limit.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_cache_generation(self, scripts: usize) -> Self {
+        Self {
+            generation: scripts,
+            ..self
+        }
+    }
+
+    /// The same, with `txs` transactions per commit when the day rollups
+    /// catch up. For tests, whose chains are too short to need more than
+    /// one commit at any limit.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_catch_up_txs(self, txs: u64) -> Self {
+        Self {
+            catch_up_txs: txs,
+            ..self
+        }
+    }
+
     /// The same, with transactions of more than `bound` links kept as big
     /// ones. For tests: the fixtures have no transaction near
     /// [`MAX_EDGE_PAIRS`], and the edges must read the same for any bound.

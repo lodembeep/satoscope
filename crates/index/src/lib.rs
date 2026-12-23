@@ -105,6 +105,10 @@ const MAP_SIZE: usize = 2 * 1024 * 1024 * 1024 * 1024; // 2 TiB
 /// cluster tables.
 const MAX_DBS: u32 = 13;
 
+/// Tables of the main environment once every part of the index has opened
+/// its own.
+pub const TABLES: u32 = MAX_DBS;
+
 /// Opens an LMDB environment and validates its layout version.
 ///
 /// A new environment receives the current layout version.
@@ -177,6 +181,9 @@ pub mod addr_dict;
 
 /// The `blocks` database: block height to hash, time and first addr_id.
 pub mod blocks;
+
+/// A hash of every table of an environment.
+pub mod digest;
 
 /// The `addr_flags` database: the miner tag of each address a coinbase
 /// pays.

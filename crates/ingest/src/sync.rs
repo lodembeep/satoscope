@@ -220,6 +220,10 @@ pub struct Syncer<'env, 'utxo> {
     queues: Queues,
     save_bytes: u64,
 
+    /// For tests: the process aborts after the index commit of the first
+    /// save that reaches this height, before the UTXO map's commit.
+    abort_after_index_commit: Option<u32>,
+
     /// Height and hash of the last block in the index.
     tip: Option<(u32, BlockHash)>,
 
@@ -271,6 +275,7 @@ impl<'env, 'utxo> Syncer<'env, 'utxo> {
         Ok(Self {
             queues: memory.queues,
             save_bytes: memory.save_bytes,
+            abort_after_index_commit: None,
             env,
             utxo_env,
             utxo,
@@ -355,6 +360,18 @@ impl<'env, 'utxo> Syncer<'env, 'utxo> {
         })
     }
 
+    /// The same, aborting the process once the first save that reaches
+    /// `height` has committed the index and before it commits the UTXO map. For
+    /// tests of a crash between the two commits.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn abort_after_index_commit(self, height: u32) -> Self {
+        Self {
+            abort_after_index_commit: Some(height),
+            ..self
+        }
+    }
+
     /// The writing stage of [`Syncer::run`].
     fn write_blocks<E: std::error::Error>(
         mut self,
@@ -437,6 +454,12 @@ impl<'env, 'utxo> Syncer<'env, 'utxo> {
 
             // The index first: see the module documentation.
             wtxn.commit().map_err(IndexError::Lmdb)?;
+            if self
+                .abort_after_index_commit
+                .is_some_and(|at| height.0 >= at)
+            {
+                std::process::abort();
+            }
             lap(&mut times.index_commit);
             utxo_wtxn.commit().map_err(IndexError::Lmdb)?;
             lap(&mut times.coin_commit);
