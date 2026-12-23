@@ -27,7 +27,7 @@ use codec::records::links::LinksValue;
 use codec::records::undo::UNDO_BLOCKS;
 use codec::records::utxo::{UtxoKey, UtxoValue};
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, bounded};
-use engine::{Block, Engine, Lookahead};
+use engine::{Block, Engine, Lookahead, Preparation};
 use rayon::prelude::*;
 
 use crate::block_source::BlockSource;
@@ -90,15 +90,22 @@ impl EngineStore {
         }
         // The grouping borrows from the address cache, which is done with.
         self.cache = ScriptCache::new(0);
-        // With the CoinJoin limit the groups have, or the default.
-        let coinjoin_min = self.engine.coinjoin_min();
-        if self.engine.prepare_grouping(coinjoin_min)?.is_some() {
-            self.engine.start_grouping(0)?;
+        // With the CoinJoin limit last chosen: that of a regroup still to be
+        // saved, else that of the groups.
+        let pending = self.engine.pending_coinjoin_min();
+        let coinjoin_min = pending.unwrap_or_else(|| self.engine.coinjoin_min());
+        loop {
+            match self.engine.prepare_grouping(coinjoin_min)? {
+                Preparation::Prepared(_) => {
+                    self.engine.start_grouping(0)?;
+                }
+                // Ask again once the one under way is saved.
+                Preparation::Busy => {}
+                Preparation::UpToDate => return Ok(()),
+            }
             self.engine.finish_grouping()?;
             self.engine.save()?;
         }
-
-        Ok(())
     }
 
     /// Makes the address cache fit its share, which changes with each save.

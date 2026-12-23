@@ -146,6 +146,10 @@ impl Stop {
     fn set(&self) {
         self.0.store(true, Ordering::Relaxed);
     }
+
+    fn told(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
 }
 
 impl Drop for Stop {
@@ -245,18 +249,37 @@ impl Grouping {
         self.planned.is_some()
     }
 
-    /// The `CoinJoin` limit of the groups made last, those waiting for a
-    /// save included, or the default if there are none.
+    /// The `CoinJoin` limit of the groups the last save named, or the
+    /// default if there are none.
     pub(crate) fn coinjoin_min(&self) -> u32 {
-        self.ready
-            .or(self.listed)
+        self.listed
             .map_or(DEFAULT_COINJOIN_MIN, |listed| listed.coinjoin_min)
+    }
+
+    /// The `CoinJoin` limit of the grouping prepared, under way or waiting
+    /// for a save, if there is one. One told to stop is not.
+    pub(crate) fn pending_coinjoin_min(&self) -> Option<u32> {
+        let planned = self.planned.as_ref().map(|plan| plan.target.coinjoin_min);
+        let running = self
+            .running
+            .as_ref()
+            .filter(|running| !running.stop.told())
+            .map(|running| running.target.coinjoin_min);
+        let ready = self.ready.map(|ready| ready.coinjoin_min);
+
+        planned.or(running).or(ready)
+    }
+
+    /// Whether a grouping is under way or waits for a save to name it, so
+    /// that no other can be prepared.
+    pub(crate) fn busy(&self) -> bool {
+        self.running.is_some() || self.ready.is_some()
     }
 
     /// Prepares to group what is `saved`, taking half of the `cache` bytes
     /// there are, or what it needs if that is more. Says whether one is
-    /// prepared: not if there is nothing to do, or one is under way or not
-    /// yet named by a save.
+    /// prepared: not if there is nothing to do. Not to be called while
+    /// [`Grouping::busy`].
     pub(crate) fn plan(
         &mut self,
         saved: Snapshot,
@@ -266,9 +289,6 @@ impl Grouping {
         if let Some(plan) = &mut self.planned {
             plan.target.coinjoin_min = coinjoin_min;
             return Ok(true);
-        }
-        if self.running.is_some() || self.ready.is_some() {
-            return Ok(false);
         }
         let Some(through) = clusters::highest(saved.blocks()) else {
             return Ok(false);
@@ -489,7 +509,7 @@ mod tests {
     use codec::records::links::{LinksEntry, LinksValue};
 
     use crate::clusters::Groups;
-    use crate::{AddrId, Block, Engine, Reader};
+    use crate::{AddrId, Block, Engine, Preparation, Reader};
 
     use super::*;
 
@@ -593,9 +613,17 @@ mod tests {
         names
     }
 
+    /// The first call: what the cache may hold, if a grouping is prepared.
+    fn prepare(engine: &mut Engine, limit: u32) -> Option<u64> {
+        match engine.prepare_grouping(limit).unwrap() {
+            Preparation::Prepared(most) => Some(most),
+            Preparation::UpToDate | Preparation::Busy => None,
+        }
+    }
+
     /// Both calls, the cache shrunk as asked.
     fn start(engine: &mut Engine) -> Option<Height> {
-        let most = engine.prepare_grouping(engine.coinjoin_min()).unwrap()?;
+        let most = prepare(engine, engine.coinjoin_min())?;
         engine.start_grouping(most).unwrap()
     }
 
@@ -743,10 +771,7 @@ mod tests {
         engine.save().unwrap();
         let before = *engine.shares();
 
-        let most = engine
-            .prepare_grouping(DEFAULT_COINJOIN_MIN)
-            .unwrap()
-            .unwrap();
+        let most = prepare(&mut engine, DEFAULT_COINJOIN_MIN).unwrap();
         assert_eq!(engine.shares().address_cache, most);
         assert!(most < before.address_cache);
         // What a day being written may grow into is left alone.
@@ -1017,17 +1042,28 @@ mod tests {
         group(&mut engine).unwrap();
         assert_eq!(first_three(dir.path()), [0, 0, 0]);
 
-        // Nothing new is saved: the limit alone makes it group again. It is
-        // the one to keep from the moment the groups are made.
-        let most = engine.prepare_grouping(3).unwrap().unwrap();
+        // Nothing new is saved: the limit alone makes it group again. While
+        // it does, the groups one can read keep theirs, and asking for that
+        // one again is told apart from having nothing to do.
+        assert_eq!(engine.pending_coinjoin_min(), None);
+        let most = prepare(&mut engine, 3).unwrap();
         engine.start_grouping(most).unwrap().unwrap();
+        let again = engine.prepare_grouping(DEFAULT_COINJOIN_MIN).unwrap();
+        assert_eq!(again, Preparation::Busy);
+        assert_eq!(engine.coinjoin_min(), DEFAULT_COINJOIN_MIN);
+        assert_eq!(engine.pending_coinjoin_min(), Some(3));
         engine.finish_grouping().unwrap().unwrap();
-        assert_eq!(engine.coinjoin_min(), 3);
+        let again = engine.prepare_grouping(DEFAULT_COINJOIN_MIN).unwrap();
+        assert_eq!(again, Preparation::Busy);
+        assert_eq!(engine.coinjoin_min(), DEFAULT_COINJOIN_MIN);
+        assert_eq!(engine.pending_coinjoin_min(), Some(3));
         assert_eq!(first_three(dir.path()), [0, 0, 0]);
         engine.save().unwrap();
+        assert_eq!(engine.coinjoin_min(), 3);
+        assert_eq!(engine.pending_coinjoin_min(), None);
         assert_eq!(first_three(dir.path()), [0, 1, 2]);
         assert_eq!(named(dir.path()).unwrap().0.coinjoin_min, 3);
-        assert_eq!(engine.prepare_grouping(3).unwrap(), None);
+        assert_eq!(engine.prepare_grouping(3).unwrap(), Preparation::UpToDate);
 
         for limit in [0, 1] {
             assert!(matches!(
@@ -1040,7 +1076,7 @@ mod tests {
         assert_eq!(folders(dir.path()), ["2"]);
 
         // A rebuild that stops before a save names it changes nothing.
-        let most = engine.prepare_grouping(5).unwrap().unwrap();
+        let most = prepare(&mut engine, 5).unwrap();
         engine.start_grouping(most).unwrap().unwrap();
         drop(engine);
         let mut engine = Engine::open(dir.path(), 1 << 30).unwrap();
@@ -1048,8 +1084,8 @@ mod tests {
         assert_eq!(folders(dir.path()), ["2"]);
         assert_eq!(first_three(dir.path()), [0, 1, 2]);
 
-        // And back.
-        let most = engine.prepare_grouping(5).unwrap().unwrap();
+        // Asked again after that, it ends at 5.
+        let most = prepare(&mut engine, 5).unwrap();
         engine.start_grouping(most).unwrap().unwrap();
         engine.finish_grouping().unwrap().unwrap();
         engine.save().unwrap();

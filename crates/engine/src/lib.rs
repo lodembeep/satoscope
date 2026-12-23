@@ -345,6 +345,22 @@ impl Waits {
     }
 }
 
+/// What [`Engine::prepare_grouping`] found to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Preparation {
+    /// A grouping is prepared. The sync's address cache may hold this many
+    /// bytes from now on.
+    Prepared(u64),
+
+    /// Nothing: the chain is too short, or what is saved is grouped already
+    /// at this limit.
+    UpToDate,
+
+    /// A grouping is under way or waits for a save to name it, so this one
+    /// was not taken: ask again after that save.
+    Busy,
+}
+
 /// The one writer of a folder.
 ///
 /// It holds the folder until it is dropped, so a second writer is refused at
@@ -751,12 +767,20 @@ impl Engine {
         self.write(|engine| Ok(engine.days.finish(&mut engine.logs)?))
     }
 
-    /// The `CoinJoin` limit of the groups made last, or the default if there
-    /// are none: what to pass to [`Engine::prepare_grouping`] to keep the
-    /// limit last chosen.
+    /// The `CoinJoin` limit of the groups one can read: those the last save
+    /// named, or the default if there are none.
     #[must_use]
     pub fn coinjoin_min(&self) -> u32 {
         self.grouping.coinjoin_min()
+    }
+
+    /// The `CoinJoin` limit of the grouping prepared, under way or waiting
+    /// for the save that names it, if there is one. To keep the limit last
+    /// chosen, pass it to [`Engine::prepare_grouping`], and
+    /// [`Engine::coinjoin_min`] if there is none.
+    #[must_use]
+    pub fn pending_coinjoin_min(&self) -> Option<u32> {
+        self.grouping.pending_coinjoin_min()
     }
 
     /// The first of the two calls that group the addresses spent together
@@ -765,13 +789,8 @@ impl Engine {
     /// nothing. Another limit than the groups have makes them again from
     /// what is saved, and readers see the old ones until a save names the
     /// new ones. It sets aside a part of the sync's address cache
-    /// and returns the most the cache may hold from now on: shrink it to
-    /// that, then call [`Engine::start_grouping`]. It never waits.
-    ///
-    /// `None` if there is nothing to do: the chain is too short, what is
-    /// saved is grouped already at this limit, or a grouping is under way or
-    /// waits for a save to name it. In the last two cases another limit is
-    /// not kept: ask again once that one is saved.
+    /// and says the most the cache may hold from now on: shrink it to that,
+    /// then call [`Engine::start_grouping`]. It never waits.
     ///
     /// It takes half of the address cache's share, or what it needs if that
     /// is more, until it is done.
@@ -782,18 +801,25 @@ impl Engine {
     /// changed, if the share does not hold it, or the error of the grouping
     /// before if it was not asked about. Blocks are taken all the same.
     #[must_use = "the grouping waits for start_grouping"]
-    pub fn prepare_grouping(&mut self, coinjoin_min: u32) -> Result<Option<u64>, Error> {
+    pub fn prepare_grouping(&mut self, coinjoin_min: u32) -> Result<Preparation, Error> {
         self.usable()?;
         clusters::check_limit(coinjoin_min)?;
         self.grouping.collect(false);
         self.grouping.take_failure()?;
+        if self.grouping.busy() {
+            return Ok(Preparation::Busy);
+        }
         self.lend();
         let cache = self.split.address_cache;
         let saved = self.logs.snapshot();
         let planned = self.grouping.plan(saved, cache, coinjoin_min)?;
         self.lend();
 
-        Ok(planned.then_some(self.shares.address_cache))
+        Ok(if planned {
+            Preparation::Prepared(self.shares.address_cache)
+        } else {
+            Preparation::UpToDate
+        })
     }
 
     /// The second call: starts the grouping that was prepared, on a thread
