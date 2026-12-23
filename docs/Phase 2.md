@@ -77,8 +77,9 @@ target:
 
   Those five are `needed`. What is left is shared like this:
   - **Queues.** Half of it goes to the queues of the sync, up to today's
-    lengths (`CEILING`, reached from 23 GB up). Each queue has a share of
-    bytes besides its length (section 5).
+    lengths (`CEILING`, reached from 23 GB up with the default save size;
+    a larger one needs more). Each queue has a share of bytes besides its
+    length (section 5).
   - **Address cache.** What it got before the split, a third of what a fixed
     `BUFFERS_GB` of 6 GB left, wherever the rest still fits `needed` and the
     queues, so the usual runs do not change: at 42 GB it takes about 9.9 GB.
@@ -110,7 +111,8 @@ target:
 - **Refusals,** waiting for the person's yes (the code is built and
   reviewed, the person has not confirmed them): the smallest limit is
   `smallest_limit()`, the first four parts and a save of one heaviest block,
-  under 0.7 GB (the message prints the exact bytes), so `MIN_GB` is 1. A target below it is refused with
+  under 0.7 GB (the message prints the exact bytes), so `MIN_GB` is 1. A
+  target below it is refused with
   `<n> GB of memory is too little: the sync needs at least <m> MB, so 1 GB or
   more` (`MemoryError::TooSmall`). A count of transactions per save that does
   not fit the target is refused at the start, before any work, with
@@ -126,7 +128,7 @@ target:
   `Clusters::delete_generation` (up to the rows of one commit, freed after
   each database).
 - **One known gap for a much larger index.** LMDB can hold up to 4 KB of
-  changed page per row written (the Tech Priest measured 4,160 bytes a put for
+  changed page per row written (a review measured 4,160 bytes a put for
   spread updates of a table of a million rows), capped by the size of the
   table. The save price was measured on fresh, dense tables, where a put took
   56 bytes, and does not cover that: on a much larger index a save of a
@@ -609,7 +611,8 @@ With several, `follow` downloads blocks from many at once. The code is in
   the next block the indexer needs, and `follow` also gives the download a
   share of bytes from the split: a block on its way counts as the largest a
   peer may send, decoded (a peer can send 4 MB for any header, the merkle
-  root being unchecked), and an arrived one at its size. A chunk is cut to the
+  root being unchecked), and an arrived one at its decoded size (`DECODED`
+  times its size). A chunk is cut to the
   room left, and none is handed out once it is full, besides one block when
   nothing is held. An abandoned chunk and a helper's copy of the one the
   reader waits for are always handed out. So memory stays bounded. The source
@@ -795,37 +798,37 @@ print the `blocks` and `links` rows. `dump_links` prints each address with
 its amount, as `<addr_id>: <n> sat`. The commands, and how to run a test
 sync on mainnet, are in `README.md`.
 
-**Commit size.** `index_chain` commits every 200,000 transactions by
-default (`SAVE_TXS` in `crates/ingest/src/memory.rs`, fewer when the memory
-is small), or earlier when the priced bytes of a save would pass its share of
-the limit (section 3), or when it stops. It is the optional eighth argument, so that save sizes can be
-compared without a rebuild. It prints `Saving every <n> transactions.` at
-the start, and 0 is refused. Indexing stops during a save, so a bigger batch
-means fewer and longer pauses, and a crash loses at most one batch of work.
-A smaller batch is not necessarily faster: in a trial on mainnet at 50,000,
-each save still took 8 to 10 seconds, for only 21 to 28 blocks, so the saves
-cost more in all. No size above 200,000 has been measured yet, so none is
-recommended. A fresh sync that is killed before its first commit starts over
-from block 0. Every block has at least its coinbase transaction, so with
-the default the first commit comes at most about 200,000 blocks in, and in
-practice much sooner since later blocks hold many transactions.
+**Commit size.** `index_chain` commits every 200,000 transactions by default
+(`SAVE_TXS` in `crates/ingest/src/memory.rs`, fewer when the memory is small),
+or earlier when the priced bytes of a save would pass its share of the limit
+(section 3), or when it stops. It is the optional eighth argument, so that
+save sizes can be compared without a rebuild. It prints `Saving every <n>
+transactions.` at the start, and 0 is refused. Indexing stops during a save,
+so a bigger batch means fewer and longer pauses, and a crash loses at most one
+batch of work. A smaller batch is not necessarily faster: in a trial on
+mainnet at 50,000, each save still took 8 to 10 seconds, for only 21 to 28
+blocks, so the saves cost more in all. No size above 200,000 has been measured
+yet, so none is recommended. A fresh sync that is killed before its first
+commit starts over from block 0. Every block has at least its coinbase
+transaction, so with the default the first commit comes at most about 200,000
+blocks in, and in practice much sooner since later blocks hold many
+transactions.
 
 **Arguments of `index_chain`,** in order, each optional: peer address
 (`seeds`) or one address for debugging, window (`16`), main db directory
 (`./satoscope-db`), UTXO db directory (`./satoscope-utxo-db`), network
-(`bitcoin`), last height (none), memory in GB (none) and transactions per
-save (`200000`, or fewer when the memory is small). A later argument
-needs the ones before it. The last height maps to `Config::last_height`
-(section 6). The memory maps to `Config::memory` and sizes the address cache
-(section 3). It prints one line at the start: `Memory: <n> GB in all, as a
-target, not a hard limit. address cache <x> GB, blocks in flight up to <y>
-GB, a save up to <z> GB (a size under 1 GB is shown in MB). What a save does not use is left to the system's
-file cache.`, or `Memory: no target given, address cache <x> GB.` without it.
-A target or a save size that does not fit is refused with the messages of
-section 3. With no
-argument at all it starts a full mainnet sync in the current folder, and
-follows the tip. The regtest fixture needs its address and `regtest` spelled
-out.
+(`bitcoin`), last height (none), memory in GB (none) and transactions per save
+(`200000`, or fewer when the memory is small). A later argument needs the ones
+before it. The last height maps to `Config::last_height` (section 6). The
+memory maps to `Config::memory` and sizes the address cache (section 3). It
+prints one line at the start: `Memory: <n> GB in all, as a target, not a hard
+limit. address cache <x> GB, blocks in flight up to <y> GB, a save up to <z>
+GB (a size under 1 GB is shown in MB). What a save does not use is left to the
+system's file cache.`, or `Memory: no target given, address cache <x> GB.`
+without it. A target or a save size that does not fit is refused with the
+messages of section 3. With no argument at all it starts a full mainnet sync
+in the current folder, and follows the tip. The regtest fixture needs its
+address and `regtest` spelled out.
 
 `seeds` as the address finds public peers through the DNS seeds and
 downloads from many of them (section 6, "Several peers"). It works on
@@ -1033,11 +1036,13 @@ Two more tests (#60): the same made-up chain is indexed and grouped with one
 block in each queue and saves of 3 transactions, and with every queue and
 save as large as any limit gives, and every table of both environments is
 the same. A sync of blocks of about 1 MB under the smallest limit, 1 GB,
-stays under it as the process's own memory (689 MB reported by the
-Meeseeks, 728 MB in the Tech Priest's run, neither run by the Scribe). That
-test leaves out the download stage and the headers, so it is not the peak of
-a real run (the Tech Priest estimated one near 810 MB, from a run through
-fake peers and from reading). It runs on request, with the measuring test.
+stays under it as the process's own memory: about 680 MB at `DECODED` 5
+(reported by a review on 2026-12-23, not run by the Scribe). The test feeds
+the blocks from a slice, so it leaves out the download stage and the headers.
+A run of the same sync through four fake peers gave the same peak, and the
+headers of 100,000 blocks add about 18 MB (both reported, the second an
+estimate from reading the code), so a real run to that height is expected
+near 700 MB. It runs on request, with the measuring test.
 
 On mainnet, the kill test (#18) ran a sync to last height 100000, killed
 several times and restarted each time. It matched an uninterrupted run
