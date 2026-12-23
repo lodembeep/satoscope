@@ -55,6 +55,8 @@ pub(crate) const LOOKUP_BATCH: usize = 8;
 /// reader still sees cannot be reused, which makes the files grow.
 pub(crate) const LOOKUP_KEYS: usize = 256;
 
+pub use engine::Reason as PauseReason;
+
 /// What the writer is doing, updated as it goes, for others to read at
 /// any time.
 #[derive(Debug, Default)]
@@ -65,6 +67,9 @@ pub struct Writing {
     saving: AtomicBool,
     /// [`SaveTimes`], in milliseconds.
     last_save_ms: [AtomicU64; 4],
+    /// Says what the engine's appends are paused for. Never paused with the
+    /// LMDB index.
+    pause: engine::Pause,
 }
 
 /// What the writer was doing at one moment.
@@ -80,6 +85,8 @@ pub struct WritingNow {
     pub saving: bool,
     /// How long the parts of the last save took.
     pub last_save: SaveTimes,
+    /// What the engine's writer is waiting for, if it is.
+    pub paused: Option<PauseReason>,
 }
 
 /// How long each part of a save took.
@@ -104,6 +111,14 @@ impl SaveTimes {
 }
 
 impl Writing {
+    /// For a writer that tells its pauses through `pause`.
+    pub(crate) fn pausing(pause: engine::Pause) -> Self {
+        Self {
+            pause,
+            ..Self::default()
+        }
+    }
+
     /// What the writer is doing now.
     #[must_use]
     pub fn now(&self) -> WritingNow {
@@ -123,6 +138,7 @@ impl Writing {
                     coin_commit: ms(3),
                 }
             },
+            paused: self.pause.now().map(|(reason, _)| reason),
         }
     }
 

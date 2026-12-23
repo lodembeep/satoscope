@@ -177,9 +177,11 @@ impl Store for EngineStore {
         self.engine.set_chain_headers(headers as u64)?;
         self.fit_cache();
 
+        let writing = Writing::pausing(self.engine.pause());
+
         Ok(EngineWriter {
             store: self,
-            writing: Arc::default(),
+            writing: Arc::new(writing),
         })
     }
 }
