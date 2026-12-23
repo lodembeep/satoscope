@@ -38,7 +38,6 @@ fn send(stream: &mut TcpStream, message: NetworkMessage) {
     let _ = RawNetworkMessage::new(MAGIC, message).consensus_encode(stream);
 }
 
-/// Sends at 200 kB/s.
 /// Sends 20,000 bytes every 100 ms, the rest at once when `released`.
 fn send_slowly(stream: &mut TcpStream, message: NetworkMessage, released: &AtomicBool) {
     let mut bytes = Vec::new();
