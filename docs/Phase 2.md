@@ -630,24 +630,30 @@ With several, `follow` downloads blocks from many at once. The code is in
   Core's limit per peer), or a single big one, so that a big block does not
   wait behind 15 others on one slow peer. Until a block has arrived and
   said how large blocks are (`1795e00`), a chunk is one block. Each worker
-  has one peer and one chunk at a time. Blocks are handed out ahead of the next block the indexer needs up to a window of 250,
-  or two chunks of 16 for each peer if that is more (`BLOCKS_AHEAD`), so that
-  every peer has work, and `follow` also gives the download a share of bytes
-  from the split. A worker at work counts as its chunk at the size expected
-  from the recent blocks (a moving average), decoded (`DECODED` times its
-  size), so with more peers, or a smaller share, the chunks get shorter. A
-  peer says how large a block is before it sends it, and that block then
-  counts at its own size: if it does not fit the share, the chunk is dropped
-  before the block is read (`FetchError::NoRoom`, which ends that
-  connection) and fetched again when there is room. The chunk the indexer
-  needs next is never dropped or refused, or the download could stop, and
-  the share is also checked for an abandoned chunk. So memory stays bounded,
-  though a peer can send 4 MB for any header, the merkle root being
-  unchecked. The source returns the blocks in order, so the indexer does not
-  change. The 100 peers, the window, the counting by recent sizes and the drop
-  on `NoRoom` are built on `engine` and reviewed. Only the 100 peers at least
-  are the person's words (2026-12-23). The rest waits for their yes (see
-  `CLAUDE.md`).
+  has one peer and one chunk at a time. Blocks are handed out ahead of the
+  next block the indexer needs up to a window of 250, or two chunks of 16 for
+  each peer if that is more (`BLOCKS_AHEAD`), so that every peer has work, and
+  `follow` also gives the download a share of bytes from the split. A worker
+  at work counts as its chunk at the size expected from the recent blocks (a
+  moving average), decoded (`DECODED` times its size), so with more peers, or
+  a smaller share, the chunks get shorter. A peer says how large a block is
+  before it sends it, and that block then counts at its own size. If it does
+  not fit the share, the peer keeps its connection and waits, before the block
+  is read, until the indexer has taken blocks and it fits (it looks again at
+  least every second, `ROOM_WAIT`, `fa37078`). Before `fa37078` the peer was
+  dropped (`FetchError::NoRoom`) and asked again half a second later: 1,923
+  requests for 192 blocks, with 100 peers and a share of 500 MB, in a test.
+  The time waited counts neither against the peer's speed nor against the
+  slowness of the chunk, and a wait counts as a full queue for the rule that
+  steers the number of peers (see "Peer speed"). The connection is closed only
+  if the download is closed or another worker has the chunk. The chunk the
+  indexer needs next always fits, or the download could stop, and the share is
+  also checked for an abandoned chunk. So memory stays bounded, though a peer
+  can send 4 MB for any header, the merkle root being unchecked. The source
+  returns the blocks in order, so the indexer does not change. The 100 peers,
+  the window, the counting by recent sizes and the wait for room are built on
+  `engine` and reviewed. Only the 100 peers at least are the person's words
+  (2026-12-23). The rest waits for their yes (see `CLAUDE.md`).
 - **A peer is replaced when:**
   - it fails in any way: it does not connect, the handshake or a read
     fails, or it sends something wrong. Connecting gives up after 5 seconds
@@ -723,11 +729,11 @@ With several, `follow` downloads blocks from many at once. The code is in
       After that it counts as room, since dead addresses say nothing about
       the connection.
     - If a worker had nothing to fetch because the queue of downloaded
-      blocks was full, the indexer sets the pace and the connection is not
-      the limit, so the number is held: no more peers are added and none
-      are taken away, and its measure starts again, as after a change that
-      added none. This holds only while the reader has not had to wait for
-      a block since the last change. If it did wait, the peers were slow
+      blocks was full, or a block waited for room (`fa37078`), the indexer
+      sets the pace and the connection is not the limit, so the number is
+      held: no more peers are added and none are taken away, and its measure
+      starts again, as after a change that added none. This holds only while
+      the reader has not had to wait for a block since the last change. If it did wait, the peers were slow
       too: a full queue then counts as room, and the number may grow, up
       to the cap. Nothing left to fetch at all counts as room as well.
     - With no change yet, or after the hold, there is room.

@@ -280,10 +280,10 @@ document in the same change.
   - the blocks handed out ahead following the number of peers (250 or two
     chunks a peer, whichever is more), a block on its way counted at the
     size of the recent ones and at its own size once the peer says it,
-    before it is read, and a connection dropped when a block does not fit
-    the memory (`FetchError::NoRoom`), and a helper for a slow next chunk
-    while there is still new work (`crates/ingest/src/multi_fetch.rs` and
-    `fetch.rs`),
+    before it is read, and a peer whose block does not fit the memory
+    keeping its connection and waiting until it does (`FetchError::NoRoom`,
+    `fa37078`), and a helper for a slow next chunk while there is still new
+    work (`crates/ingest/src/multi_fetch.rs` and `fetch.rs`),
   - the `FewerPeers` event and the `Memory:` line that says the limit holds
     fewer downloads of large blocks than the peers asked for
     (`crates/ingest/src/follow.rs`, `crates/ingest/examples/progress/mod.rs`),
