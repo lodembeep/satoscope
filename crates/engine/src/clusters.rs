@@ -227,6 +227,13 @@ pub enum GroupsError {
     },
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Runs on this thread each time a grouping is about to count its days.
+    pub(crate) static BEFORE_DAYS: std::cell::RefCell<Option<Box<dyn Fn()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// The ids or pairs a long loop takes between two looks at the stop flag.
 const STEP: u32 = 1 << 20;
 
@@ -521,6 +528,9 @@ fn join(groups: &mut UnionFind, rows: &[LinksValue], coinjoin_min: u32) -> u64 {
 /// Returns [`GroupsError::Io`] if the folder of the grouping is there
 /// already, which is left as it is, or a write or a sync fails. What was
 /// written stays, for the caller to delete.
+///
+/// Returns [`GroupsError::Logs`] if the logs cannot be read. After a reorg,
+/// the folder made here is deleted.
 fn write(
     dir: &Path,
     number: u64,
@@ -562,7 +572,16 @@ fn write(
     };
     let members = write_members(&folder, number, &grouping, slice_bytes, stop)?;
     let covered = counted.as_ref().map(|counted| counted.covered);
-    let day_rows = write_days(&folder, number, &grouping, counted, slice_bytes, stop)?;
+    #[cfg(test)]
+    BEFORE_DAYS.with_borrow(|hook| hook.iter().for_each(|hook| hook()));
+    let day_rows = write_days(&folder, number, &grouping, counted, slice_bytes, stop);
+    // Only the counting reads the logs from here on. After a reorg the
+    // grouping starts over under the same number, so the folder made above
+    // has to go.
+    if matches!(day_rows, Err(GroupsError::Logs(LogError::Reorged))) {
+        fs::remove_dir_all(&folder)?;
+    }
+    let day_rows = day_rows?;
 
     sync_dir(&folder)?;
     sync_dir(dir)?;

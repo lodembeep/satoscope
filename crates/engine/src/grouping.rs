@@ -196,6 +196,11 @@ pub(crate) struct Grouping {
     /// told: it says it is there, and waits.
     #[cfg(test)]
     pub(crate) end: Option<EndGate>,
+
+    /// Holds the next rebuild each time it is about to count days, the same
+    /// way, until the other end is dropped.
+    #[cfg(test)]
+    pub(crate) days: Option<EndGate>,
 }
 
 /// The two ends of [`Grouping::end`].
@@ -234,6 +239,8 @@ impl Grouping {
             gate: None,
             #[cfg(test)]
             end: None,
+            #[cfg(test)]
+            days: None,
         })
     }
 
@@ -341,7 +348,17 @@ impl Grouping {
         let gate = self.gate.take();
         #[cfg(test)]
         let end = self.end.take();
+        #[cfg(test)]
+        let days = self.days.take();
         let job = Job::start(move || {
+            #[cfg(test)]
+            if let Some((there, go)) = days {
+                clusters::BEFORE_DAYS.set(Some(Box::new(move || {
+                    if there.send(()).is_ok() {
+                        let _ = go.recv();
+                    }
+                })));
+            }
             #[cfg(test)]
             if let Some(gate) = gate {
                 use std::sync::mpsc::TryRecvError;
@@ -711,6 +728,44 @@ mod tests {
 
         engine.save().unwrap();
         check(&named(dir.path()).unwrap(), 148);
+    }
+
+    #[test]
+    fn a_reorg_while_days_are_counted_makes_it_start_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut engine = Engine::open(dir.path(), RAM).unwrap();
+        grow(&mut engine, 350);
+        engine.save().unwrap();
+        // What a power cut between two tries leaves, under the number the
+        // next grouping takes.
+        drop(engine);
+        let left = dir.path().join(FOLDER).join("1");
+        fs::create_dir_all(&left).unwrap();
+        fs::write(left.join("roots"), [0; 100]).unwrap();
+        let mut engine = Engine::open(dir.path(), RAM).unwrap();
+
+        let (there, arrived) = mpsc::channel();
+        let (go, wait) = mpsc::channel();
+        engine.grouping.days = Some((there, wait));
+        assert_eq!(start(&mut engine), Some(Height(248)));
+        // A reorg while it counts, and another while the one that started
+        // over counts. Both find the files of the grouping half written.
+        for last in [300, 248] {
+            if arrived.recv().is_ok() {
+                engine.cut_to(Height(last)).unwrap();
+                go.send(()).unwrap();
+            }
+        }
+        drop(go);
+        let built = engine.finish_grouping().unwrap().unwrap();
+        // The third try counted, and finished.
+        assert_eq!(arrived.try_iter().count(), 1);
+        assert_eq!(built.files.covered, Some(Day(0)));
+        assert!(built.files.day_rows > 0);
+
+        engine.save().unwrap();
+        check(&named(dir.path()).unwrap(), 248);
+        assert_eq!(folders(dir.path()), ["1"]);
     }
 
     #[test]
