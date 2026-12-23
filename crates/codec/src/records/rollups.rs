@@ -35,18 +35,19 @@ impl RollupId for ClusterId {
 /// inputs, and once for each among its outputs, however many of its
 /// addresses `id_of` maps to that id. A coinbase has no input of its own:
 /// the input of one that repeats an earlier coinbase is the coin it made
-/// unspendable, not a spend.
+/// unspendable, not a spend. `ids` is scratch space, kept by the caller
+/// so that it is not allocated for each transaction.
 ///
 /// # Errors
 ///
 /// Returns the id whose count does not fit in a u32.
 pub fn count_tx<Id: RollupId>(
     counts: &mut BTreeMap<Id, DayRollupValue>,
+    ids: &mut Vec<Id>,
     key: &LinksKey,
     value: &LinksValue,
     mut id_of: impl FnMut(AddrId) -> Id,
 ) -> Result<(), Id> {
-    let mut ids = Vec::new();
     let inputs: &[_] = if key.tx_index.0 == 0 {
         &[]
     } else {
@@ -57,7 +58,7 @@ pub fn count_tx<Id: RollupId>(
         ids.extend(entries.iter().map(|entry| id_of(entry.addr_id)));
         ids.sort_unstable();
         ids.dedup();
-        for &id in &ids {
+        for &id in ids.iter() {
             let value = counts.entry(id).or_default();
             let count = if side {
                 &mut value.as_input

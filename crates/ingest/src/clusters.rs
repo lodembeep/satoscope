@@ -41,9 +41,14 @@ pub const FILTER_VERSION: u32 = 1;
 /// LMDB's own changed pages, tens of MB per commit, are not counted.
 pub const BYTES_PER_ADDRESS: u64 = 13;
 
-/// Bytes an entry of one day's counts takes, in a `BTreeMap` filled in
-/// random order: about 23, measured with 1,000,000 entries.
-pub const DAY_ENTRY_BYTES: u64 = 32;
+/// Bytes an entry of one day's counts takes: about 23 in the `BTreeMap`,
+/// measured with 1,000,000 entries filled in random order, and 12 more
+/// once it moves to the rows waiting to be written, so 33.5 at the peak.
+pub const DAY_ENTRY_BYTES: u64 = 40;
+
+/// Bytes the rows of earlier days waiting to be written can keep, at most:
+/// [`ROWS_PER_COMMIT`] rows of about 21 bytes.
+const PENDING_BYTES: u64 = 24_000_000;
 
 /// The stand-in for every lone address while a day is counted.
 const LONE: ClusterId = ClusterId(u32::MAX);
@@ -178,7 +183,7 @@ impl Plan {
         let addresses = u64::from(self.addresses);
         let days = self.days.len() as u64 * 4;
         let clusters = addresses * BYTES_PER_ADDRESS + days;
-        let rollups = addresses * 5 + days + self.busiest * DAY_ENTRY_BYTES;
+        let rollups = addresses * 5 + days + self.busiest * DAY_ENTRY_BYTES + PENDING_BYTES;
         clusters.max(rollups)
     }
 }
@@ -482,6 +487,7 @@ fn count_rollups(
             break;
         }
         let mut counts: BTreeMap<ClusterId, DayRollupValue> = BTreeMap::new();
+        let mut ids = Vec::new();
         let mut from = first;
         while from < end {
             let to = from.saturating_add(BLOCKS_PER_READ).min(end);
@@ -490,7 +496,7 @@ fn count_rollups(
                 for (key, value) in links.block(&rtxn, Height(height))? {
                     // Every lone address counts as one stand-in, dropped
                     // below: its rollups are its own `day_rollups` rows.
-                    count_tx(&mut counts, &key, &value, |addr_id| {
+                    count_tx(&mut counts, &mut ids, &key, &value, |addr_id| {
                         grouped.root(groups, addr_id.0).unwrap_or(LONE)
                     })
                     .map_err(|cluster| ClusterError::RollupOverflow {

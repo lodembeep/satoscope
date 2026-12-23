@@ -264,8 +264,8 @@ impl<'env> ClustersDb<'env> {
             }
         }
 
-        bucket.rows =
-            sum_by_id(days).map_err(|cluster| IndexError::RollupOverflow { addr_id: cluster.0 })?;
+        bucket.rows = sum_by_id(days)
+            .map_err(|cluster| IndexError::ClusterRollupOverflow { cluster: cluster.0 })?;
         Ok(Some(bucket))
     }
 

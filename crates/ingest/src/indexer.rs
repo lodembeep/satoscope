@@ -541,6 +541,7 @@ impl<'env, 'utxo> Indexer<'env, 'utxo> {
             let mut edges = DayEdges::new(self.edge_bound, start, self.edge_slice_pairs);
             let mut counts: BTreeMap<AddrId, DayRollupValue> = BTreeMap::new();
             let mut miners = BTreeSet::new();
+            let mut ids = Vec::new();
             let mut txs = 0;
             let overflow = |addr_id: AddrId| IndexerError::RollupOverflow {
                 day: day.0,
@@ -557,7 +558,8 @@ impl<'env, 'utxo> Indexer<'env, 'utxo> {
                             to: to.0,
                         }
                     })?;
-                    count_tx(&mut counts, &key, &value, |addr_id| addr_id).map_err(overflow)?;
+                    count_tx(&mut counts, &mut ids, &key, &value, |addr_id| addr_id)
+                        .map_err(overflow)?;
                     // Every address a coinbase pays is a miner.
                     if key.tx_index.0 == 0 {
                         miners.extend(value.outputs.iter().map(|entry| entry.addr_id));

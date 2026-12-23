@@ -35,6 +35,12 @@ pub enum IndexError {
         addr_id: u32,
     },
 
+    /// A count of a cluster's week, month or year does not fit in a u32.
+    ClusterRollupOverflow {
+        /// The cluster.
+        cluster: u32,
+    },
+
     /// A big transaction of `big_edge_txs` has no `links` row.
     MissingLinks {
         /// Height of its block.
@@ -68,6 +74,10 @@ impl std::fmt::Display for IndexError {
             Self::RollupOverflow { addr_id } => write!(
                 f,
                 "addr_id {addr_id} has more than 2^32 transactions in one bucket"
+            ),
+            Self::ClusterRollupOverflow { cluster } => write!(
+                f,
+                "cluster {cluster} has more than 2^32 transactions in one bucket"
             ),
             Self::MissingLinks { height, tx_index } => write!(
                 f,

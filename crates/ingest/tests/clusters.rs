@@ -721,3 +721,37 @@ fn a_day_longer_than_one_read_is_counted_whole() {
     assert_eq!(state.covered, Some(Day(1_231_027_200 / 86_400)));
     check(&main, state);
 }
+
+#[test]
+fn block_times_that_run_backwards_keep_their_days() {
+    let base = 1_231_027_200;
+    let mut blocks = chain(400, 11);
+    for (height, block) in (0_u32..).zip(&mut blocks) {
+        let mut time = base + height * 600;
+        if height % 7 == 0 {
+            time -= 7_200;
+        }
+        if height % 11 == 0 {
+            time -= 43_000;
+        }
+        block.header.time = time;
+    }
+    // A block's day never goes back: a running maximum.
+    let mut latest = 0;
+    let days: Vec<Day> = blocks
+        .iter()
+        .map(|block| {
+            latest = latest.max(block.header.time / 86_400);
+            Day(latest)
+        })
+        .collect();
+
+    let dir = tempfile::tempdir().unwrap();
+    let (main, utxo) = open(dir.path());
+    sync(&main, &utxo, &blocks, 50);
+    assert_eq!(block_days(&main), days);
+    let Regrouped::New(state, _) = regroup(&main, LIMIT).unwrap() else {
+        panic!("no grouping");
+    };
+    check(&main, state);
+}
