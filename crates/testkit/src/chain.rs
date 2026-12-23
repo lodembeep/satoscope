@@ -17,6 +17,7 @@ use bitcoin::{
 };
 use codec::primitives::AddrId;
 use codec::records::links::{LinksEntry, LinksValue};
+use codec::records::utxo::{UtxoKey, UtxoValue};
 
 /// The deepest reorg.
 const DEPTH: usize = 100;
@@ -451,6 +452,15 @@ pub struct Expected {
     pub balances: BTreeMap<u32, u64>,
     /// (txid, vout) to (`addr_id`, value).
     pub coins: BTreeMap<([u8; 32], u32), (u32, u64)>,
+    /// The coins each block makes and spends.
+    pub block_coins: Vec<BlockCoins>,
+}
+
+/// The coins one block makes and spends.
+#[derive(Debug, Default, Clone)]
+pub struct BlockCoins {
+    pub created: Vec<(UtxoKey, UtxoValue)>,
+    pub spent: Vec<(UtxoKey, UtxoValue)>,
 }
 
 /// Each address once, in order of first appearance, with its coins summed.
@@ -467,6 +477,15 @@ fn summed(coins: &[(u32, u64)]) -> Vec<LinksEntry> {
     }
 
     entries
+}
+
+fn utxo((txid, vout): ([u8; 32], u32), (addr_id, amount): (u32, u64)) -> (UtxoKey, UtxoValue) {
+    let value = UtxoValue {
+        addr_id: AddrId(addr_id),
+        amount,
+    };
+
+    (UtxoKey { txid, vout }, value)
 }
 
 fn amount_of(side: &[LinksEntry], addr_id: u32) -> u64 {
@@ -490,6 +509,7 @@ impl Expected {
         for (height, block) in (0..).zip(chain) {
             let first_addr_id = u32::try_from(expected.addresses.len()).unwrap();
             let mut links = Vec::new();
+            let mut block_coins = BlockCoins::default();
 
             for (tx_index, tx) in (0..).zip(&block.txdata) {
                 let txid = tx.compute_txid().to_byte_array();
@@ -498,7 +518,9 @@ impl Expected {
                     for input in &tx.input {
                         let outpoint = input.previous_output;
                         let key = (outpoint.txid.to_byte_array(), outpoint.vout);
-                        spent.push(expected.coins.remove(&key).unwrap());
+                        let coin = expected.coins.remove(&key).unwrap();
+                        spent.push(coin);
+                        block_coins.spent.push(utxo(key, coin));
                     }
                 }
 
@@ -523,6 +545,8 @@ impl Expected {
                     if let Some(earlier) = expected.coins.insert((txid, vout), coin) {
                         assert_eq!(tx_index, 0, "only a coinbase repeats");
                         lost.push(earlier);
+                    } else {
+                        block_coins.created.push(utxo((txid, vout), coin));
                     }
                 }
                 if !lost.is_empty() {
@@ -549,6 +573,7 @@ impl Expected {
                 links.push(row);
             }
 
+            expected.block_coins.push(block_coins);
             day = day.max(block.header.time / 86_400);
             expected.blocks.push(ExpectedBlock {
                 hash: block.block_hash().to_byte_array(),
