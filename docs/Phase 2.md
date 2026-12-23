@@ -77,7 +77,7 @@ target:
 
   Those five are `needed`. What is left is shared like this:
   - **Queues.** Half of it goes to the queues of the sync, up to today's
-    lengths (`CEILING`, reached from 20 GB up). Each queue has a share of
+    lengths (`CEILING`, reached from 23 GB up). Each queue has a share of
     bytes besides its length (section 5).
   - **Address cache.** What it got before the split, a third of what a fixed
     `BUFFERS_GB` of 6 GB left, wherever the rest still fits `needed` and the
@@ -110,7 +110,7 @@ target:
 - **Refusals,** waiting for the person's yes (the code is built and
   reviewed, the person has not confirmed them): the smallest limit is
   `smallest_limit()`, the first four parts and a save of one heaviest block,
-  about 0.66 GB, so `MIN_GB` is 1. A target below it is refused with
+  under 0.7 GB (the message prints the exact bytes), so `MIN_GB` is 1. A target below it is refused with
   `<n> GB of memory is too little: the sync needs at least <m> MB, so 1 GB or
   more` (`MemoryError::TooSmall`). A count of transactions per save that does
   not fit the target is refused at the start, before any work, with
@@ -819,7 +819,7 @@ needs the ones before it. The last height maps to `Config::last_height`
 (section 6). The memory maps to `Config::memory` and sizes the address cache
 (section 3). It prints one line at the start: `Memory: <n> GB in all, as a
 target, not a hard limit. address cache <x> GB, blocks in flight up to <y>
-GB, a save up to <z> GB. What a save does not use is left to the system's
+GB, a save up to <z> GB (a size under 1 GB is shown in MB). What a save does not use is left to the system's
 file cache.`, or `Memory: no target given, address cache <x> GB.` without it.
 A target or a save size that does not fit is refused with the messages of
 section 3. With no
@@ -1025,7 +1025,7 @@ too. A unit test in `crates/codec/src/records/flags.rs` checks the byte.
 
 Unit tests in `crates/ingest/src/memory.rs` check that the default is the
 old cache, that 42 GB with a million transactions per save gets today's
-queues, save and cache, that every limit from 20 GB up gets today's
+queues, save and cache, that every limit from 23 GB up gets today's
 lengths, that the parts add up to the limit and never pass it, that one
 byte under the smallest limit is refused, that the catch-up follows the
 limit, and that a save size that does not fit names the largest that does.
