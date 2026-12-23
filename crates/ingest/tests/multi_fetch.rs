@@ -176,3 +176,16 @@ fn nothing_to_download_is_the_end() {
     let node = FakeNode::start(&linked_chain(1));
     assert!(source(&[&node], &[]).next_block().unwrap().is_none());
 }
+
+#[test]
+fn a_download_with_room_for_one_block_still_gets_every_block() {
+    let blocks = linked_chain(300);
+    let nodes = [(); 4].map(|()| FakeNode::start(&blocks));
+    let peers: Vec<SocketAddr> = nodes.iter().map(|node| node.addr).collect();
+    let hashes: Vec<BlockHash> = blocks.iter().map(Block::block_hash).collect();
+
+    for budget in [0, 12_000_000, 40_000_000] {
+        let mut source = MultiPeerSource::within(peers.clone(), Magic::REGTEST, &hashes, budget);
+        assert_eq!(read_all(&mut source), blocks, "budget {budget}");
+    }
+}

@@ -467,7 +467,12 @@ impl<F: FnMut(Event<'_>) + Send> Follower<F> {
         let mut handle = None;
         let source: Box<dyn BlockSource<Error = FetchError> + Send> = if self.config.peers.len() > 1
         {
-            let source = MultiPeerSource::new(self.config.peers.clone(), magic, &missing);
+            let source = MultiPeerSource::within(
+                self.config.peers.clone(),
+                magic,
+                &missing,
+                self.config.memory.queues.ahead,
+            );
             let stop_handle = source.handle();
             self.stop.cut_on_stop(move || stop_handle.close());
             handle = Some(source.handle());
