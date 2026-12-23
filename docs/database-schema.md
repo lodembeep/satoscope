@@ -523,30 +523,33 @@ main environment (`MAX_DBS` is 13), and one key in `metadata`.
   `tx_index` 0: a coinbase has no input of its own, and the input that a
   repeated coinbase lists is the coin it made unspendable, not a spend. A
   likely CoinJoin joins nothing either, since its inputs belong to
-  strangers (#28, the rule of #22): a transaction with at least
-  `MIN_EQUAL_OUTPUTS` (5) distinct input addresses and at least that many
-  outputs of the same amount, whatever the amount
-  (`crates/ingest/src/coinjoin.rs`). It is still indexed and counted like
-  any other transaction: `links`, `threads`, the daily counts and the day
-  edges are unchanged. #22 is decided, on 2026-12-23: the limit must be
-  configurable, with 5 as the default. That is not built yet, so today it is
-  the constant.
+  strangers (#28, the rule of #22): a transaction with at least N distinct
+  input addresses and at least N outputs of the same amount, whatever the
+  amount (`crates/ingest/src/coinjoin.rs`). It is still indexed and counted
+  like any other transaction: `links`, `threads`, the daily counts and the
+  day edges are unchanged. #22 is decided, on 2026-12-23: N is configurable,
+  5 by default (`DEFAULT_COINJOIN_MIN`) and refused under 2
+  (`LEAST_COINJOIN_MIN`). It is stored in the state, and a different N
+  makes the next grouping replace the old one, from `links` and
+  `day_rollups`, with no new sync.
   The rule has one known limit: `links` keeps one amount per address and
   side, so several equal outputs to one address read as one output, and
   count once. No CoinJoin tool pays one address twice, and where it happens
   the transaction is missed and not skipped wrongly.
-- **The state.** The key `clusters_state` in `metadata` holds 13 bytes: the
+- **The state.** The key `clusters_state` in `metadata` holds 17 bytes: the
   current generation (u8), `through` (u32 BE), the last block whose
-  transactions are grouped, the filter version (u32 BE) (0 was no filter, 1
-  is the likely CoinJoin rule with five equal outputs, `FILTER_VERSION`,
-  raised with any change to the rule or its constant), and the covered day
-  (u32 BE, below), `u32::MAX` for none. There is no state until a grouping
-  has finished, and then `ClustersDb::cluster_of` returns nothing: the
-  cluster of an address is not known, as against known to be its own. Before
-  #29 the key was `clusters` and held 9 bytes, without the covered day. A
-  grouping that only has the old key has no state: it is never read, and the
-  next grouping deletes the rows of both generations first and removes the
-  old key when it writes its own state.
+  transactions are grouped, the filter version (u32 BE) (0 was no filter, 1 is
+  the likely CoinJoin rule, `FILTER_VERSION`, raised with any change to the
+  rule), the covered day (u32 BE, below), `u32::MAX` for none, and the
+  CoinJoin limit N (u32 BE, #22) the grouping was made with. A state of 13
+  bytes, from before the limit was stored, reads as no grouping: the next
+  grouping starts over and deletes the rows of both generations first. There
+  is no state until a grouping has finished, and then `ClustersDb::cluster_of`
+  returns nothing: the cluster of an address is not known, as against known to
+  be its own. Before #29 the key was `clusters` and held 9 bytes, without the
+  covered day. A grouping that only has the old key has no state: it is never
+  read, and the next grouping deletes the rows of both generations first and
+  removes the old key when it writes its own state.
 - **Generations.** A grouping writes its rows under a generation byte, 0 for
   the first and the other one of 0 and 1 for each one after. The old
   grouping stays readable while the new one is written and after a crash.
@@ -564,10 +567,11 @@ main environment (`MAX_DBS` is 13), and one key in `metadata`.
 - **Height.** A grouping covers the blocks up to the tip of the index less
   `UNDO_BLOCKS` (100) less one, so no rollback reaches it. If the tip is
   lower than that, there is no block to group. A grouping that already
-  covers that height, made with the current filter version, is left as it
-  is, and only the rows of the other generation that a stopped grouping left
-  are deleted. A grouping made with another filter version, or with another
-  covered day (the day rollups moved on), is made again.
+  covers that height, made with the current filter version and the same
+  CoinJoin limit, is left as it is, and only the rows of the other
+  generation that a stopped grouping left are deleted. A grouping made with
+  another filter version or limit, or with another covered day (the day
+  rollups moved on), is made again.
 - **Memory.** The grouping of the addresses needs 13 bytes for each address
   up to that height (the parent of each address in the union-find, the pairs
   to sort and a bit for each group's root, rounded up). Since #29 the check
@@ -670,6 +674,10 @@ main environment (`MAX_DBS` is 13), and one key in `metadata`.
   covered day (13 bytes, was 9). The other tables are unchanged, so the
   layout version stays 4, and a grouping made before #29 is never read and is
   deleted by the next one.
+- 2026-12-23: the CoinJoin limit of #22 is stored with the groups. The state
+  grows from 13 to 17 bytes (the limit N, u32 BE, at the end), and a state of
+  13 bytes reads as no grouping. The other tables are unchanged, so the
+  layout version stays 4. Built on branch `m3` and in review.
 
 ## Scope
 

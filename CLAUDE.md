@@ -203,21 +203,24 @@ document in the same change.
   are not approved. Do not treat them as settled until they are:
   - `addr_clusters`, the generation byte in the keys of it and of
     `cluster_members`, and the `clusters_state` value in `metadata`
-    (generation, through height, filter version, covered day)
-    (`crates/index/src/clusters.rs`, `crates/codec/src/records/clusters.rs`),
+    (generation, through height, filter version, covered day, CoinJoin
+    limit; 17 bytes) (`crates/index/src/clusters.rs`,
+    `crates/codec/src/records/clusters.rs`),
   - the grouping run once at the end of an `index_chain` run that reached
     its last height, with the line `Clusters: grouped up to block <h>, <n>
     likely CoinJoins left out` (or `Clusters: already grouped up to block
     <h>` when nothing changed) and a memory check of 13 bytes per address
     against the entered RAM limit (`crates/ingest/src/clusters.rs`,
     `crates/ingest/src/memory.rs`, `crates/ingest/examples/index_chain.rs`),
-  - the likely CoinJoin rule, `MIN_EQUAL_OUTPUTS` = 5 and `FILTER_VERSION` =
-    1: a transaction with at least 5 distinct input addresses and at least 5
-    outputs of the same amount joins no addresses into a group, and is still
-    indexed and counted like any other (`crates/ingest/src/coinjoin.rs`,
-    `crates/ingest/src/clusters.rs`). #22 is decided, on 2026-12-23: the
-    limit must be configurable, with 5 as the default. That is not built
-    yet, so today the code holds 5 as a constant,
+  - the likely CoinJoin rule, `FILTER_VERSION` = 1: a transaction with at
+    least N distinct input addresses and at least N outputs of the same
+    amount joins no addresses into a group, and is still indexed and counted
+    like any other (`crates/ingest/src/coinjoin.rs`,
+    `crates/ingest/src/clusters.rs`). N is configurable, 5 by default
+    (`DEFAULT_COINJOIN_MIN`), refused under 2 (`LEAST_COINJOIN_MIN`) and
+    stored in `clusters_state`: decided on 2026-12-23 (#22), and built on
+    `m3`. A different N regroups from the existing data, never a new sync,
+    and a run keeps the stored N,
   - `cluster_day_rollups` (#29), a database of what each group of two or
     more did each day, counted in a second pass over `links` after the groups
     are written, with the covered day in the state and a transaction counted
