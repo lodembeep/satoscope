@@ -628,7 +628,12 @@ With several, `follow` downloads blocks from many at once. The code is in
   chunks of consecutive ones. A chunk aims at about 1 MB, going by a moving
   average of the size of recent blocks: up to 16 small blocks (16 is Bitcoin
   Core's limit per peer), or a single big one, so that a big block does not
-  wait behind 15 others on one slow peer. Until a block has arrived and
+  wait behind 15 others on one slow peer. A peer that has no speed yet gets
+  just enough blocks to reach 100 kB, which measures it (see "Peer
+  speed"), and one with a speed gets what it sends in about 5 seconds
+  (`CHUNK_TIME`), from 1 to 16 blocks, so a slow peer holds one block and
+  never a minute of them (`3e09660`, built on `engine`, waiting for the
+  person's yes). Until a block has arrived and
   said how large blocks are (`1795e00`), a chunk is one block. Each worker
   has one peer and one chunk at a time. Blocks are handed out ahead of the
   next block the indexer needs up to a window of 250, or two chunks of 16 for
@@ -662,51 +667,91 @@ With several, `follow` downloads blocks from many at once. The code is in
   - it lacks old blocks: right after the handshake, a peer that does not
     announce `NODE_NETWORK` (a pruned peer) is dropped;
   - it is the slow one in a race: see "Slow chunks" below;
-  - it is under the minimum speed: see "Peer speed" below.
+  - it is far under the speed of the other peers: see "Peer speed" below.
 
   A peer that was connected and is replaced for failing or being slow is
   reported, with the reason (see section 7). A peer that never connected,
   or is dropped as pruned, is skipped without a report. A replaced peer
   goes to the back of the list and is tried again once all the others were. A worker waits half a second between peers.
-- **Slow chunks.** A chunk can still take a long time even from a good
-  peer, so slow has to be measured against what is usual.
-  - The code keeps a moving average of the time recent finished chunks took
-    (new average = 7/8 of the old one plus 1/8 of the new time), because
-    the blocks grow a lot along the chain.
-  - The chunk the indexer is waiting for is slow once it has taken twice
-    that average, and never before 3 seconds.
-  - Then one free worker, the helper, downloads it as well. A chunk has at
-    most one helper.
-  - The first to finish wins. If the helper wins, the first worker's peer
-    is replaced. If the first worker wins, the helper keeps its peer and
-    connects to it again, since the rest of the chunk is still on its way
-    on the old connection, then takes another chunk.
-- **Peer speed.** Each peer should send at least 0.5 MB/s (`MIN_SPEED`). The
-  person asked for each peer at 0.5 MB/s or more (2026-12-22, first set at
-  1 MB/s and lowered the same day), and on 2026-12-22 for at most 50 peers,
-  which became at least 100 on 2026-12-23. How the number of peers is steered
-  is the code's design, in `multi_fetch.rs`:
+- **Slow chunks.** A chunk can still take a long time even from a good peer,
+  so slow has to be measured against what is usual. Since `3e09660` (built on
+  `engine`, in review, and waiting for the person's yes, see "Peer speed"):
+  - The chunk the indexer is waiting for is late once it has taken twice what
+    the median peer needs for it, going by the recent block sizes and the
+    median speed, and never under 3 seconds (`MIN_SLOW_AFTER`). While no peer
+    has a speed, it is twice the moving average of the time recent finished
+    chunks took (new average = 7/8 of the old one plus 1/8 of the new time),
+    because the blocks grow a lot along the chain.
+  - Then a fast peer downloads it as well, the helper. Only a peer at or above
+    the median speed may help, and when no peer has a speed any may. One copy
+    runs at a time: another helper starts only once the helper failed or was
+    late too, and a chunk has at most three workers in all, the first
+    included.
+  - The first to finish wins. If the helper wins, the first worker's peer is
+    replaced. If the first worker wins, the helper keeps its peer and connects
+    to it again, since the rest of the chunk is still on its way on the old
+    connection, then takes another chunk.
+- **Peer speed.** The person asked for each peer at 0.5 MB/s or more
+  (2026-12-22, first set at 1 MB/s and lowered the same day), and on
+  2026-12-22 for at most 50 peers, which became at least 100 on 2026-12-23.
+  How the number of peers is steered is the code's design, in
+  `multi_fetch.rs`. On 2026-12-23 the person chose, on a card, to fix the slow
+  peers after the merge: a peer is judged after its first blocks, and very
+  slow ones are replaced much sooner than before. That ends the fixed 0.5 MB/s
+  rule (`MIN_SPEED`, gone in `3e09660`). The card was a tap, and the
+  coordinator reported it. The finer mechanics below were not on it, and wait
+  for the person's yes (see `CLAUDE.md`):
   - The download starts with the number of peers asked for, 100 by default
     (`DEFAULT_PEERS`, an optional argument of `index_chain`, in both of its
     forms), never goes below it, and adds at most as many again, so at most
     200 with the default. It never uses more than the known peers or chunks
     to fetch. The person asked for at least 100 on 2026-12-23. The
     cap of twice that number, and the argument, wait for their yes.
-  - A peer's speed is judged once it has sent 8 MB in chunks of at least
-    0.5 MB (`MEASURED_CHUNK`, smaller ones take mostly the round trip), and
-    again after each further 8 MB.
-  - **A slow peer is replaced, but only while the reader waits.** A peer
-    under 0.5 MB/s leaves, and another address takes its place, as long as
-    another address is available, but only if the reader (the indexer) had
-    to wait for a block since that peer's measure began, that is since its
-    start or its last judgment. While the indexer sets the pace, the
-    download buffer is full and the peers wait. They then share the
-    connection in bursts whenever the indexer takes blocks, so their speed
-    says nothing about them, and good peers would be replaced. The person
-    approved this rule on 2026-12-22. The line says
-    `<x> MB/s, under 0.5 MB/s`. This does not change the number of peers.
-    The cap, the climb and the helper on the oldest chunk are not
-    affected.
+  - **A peer's speed** comes from its chunks of at least 100 kB
+    (`RANKED_CHUNK`, smaller ones take mostly the round trip), taken from the
+    request to the last byte with the time it waited for room left out. It is
+    a moving average (7/8 of the old speed plus 1/8 of the new), and starts
+    again when the peer connects again. A peer is fast at or above the median
+    speed of the peers that have one, so when all are slow the best still
+    count as fast. While no peer has a speed, every peer counts as fast.
+  - **A slow peer is replaced, but only while the reader waits.** A peer under
+    a quarter of the median speed (`TOO_SLOW`) leaves once it has sent 2
+    ranked chunks or been connected 10 seconds (`JUDGED_CHUNKS`,
+    `JUDGED_TIME`), whichever comes first, as long as an address that is not
+    resting is ready to take its place. It leaves only if the reader (the
+    indexer) had to wait for a block since that peer connected. While the
+    indexer sets the pace, the download buffer is full and the peers wait.
+    They then share the connection in bursts whenever the indexer takes
+    blocks, so their speed says nothing about them, and good peers would be
+    replaced. The person approved the rule "only while the reader waits" on
+    2026-12-22. The line says `<x> MB/s, under a quarter of the median <y>
+    MB/s`. When all the peers are slow the median is slow too, so none is
+    replaced for being slow among equals.
+  - **When the number of peers is cut,** a peer that is not fast leaves after
+    its chunk, the slow ones first. The 0.5 MB/s rule used to do that
+    shedding.
+  - **Resting addresses.** An address that failed, closed the connection or
+    was replaced rests 30 seconds (`FIRST_REST`), twice as long each time it
+    does so again, up to 10 minutes (`LONGEST_REST`), until one of its chunks
+    arrives. A worker never takes a resting address: it takes the next one
+    that is ready, or waits until the first rest ends, and a worker without an
+    address is not counted as slow. The first connection to each address is
+    made at once, and the later ones at most one every 100 ms over all
+    workers, so 10 a second (`RECONNECT_GAP`).
+  - **What is measured.** With the same fake peers, 60% at 10 to 50 kB/s, a
+    few fast and some that stop sending, the commit reports that 150 peers
+    went from 0.5 MB/s to 24 to 29 MB/s once settled (16 to 18 over the whole
+    run, with a start of 10 to 16 seconds), 200 from 1.4 to 23 MB/s, and slow
+    peers alone from 1.1 to 2.1 of their 2.7 MB/s. At 1 GB the budget sets the
+    pace, 0.99 to 1.2 MB/s. The copies take under 1% more bytes, and
+    reconnections run at 0.8 to 1.6 a second once settled. These are the
+    commit's figures on fake peers, which the Scribe did not run, and not a
+    measure on real peers. The tests are in
+    `crates/ingest/tests/multi_fetch_mixed.rs` (three long ones, ignored, run
+    with `--include-ignored`, and one normal) and unit tests in
+    `multi_fetch.rs`.
+  - **The number of peers** is judged each time the peers have sent 8 MB in
+    chunks of at least 0.5 MB (`JUDGE_AFTER`, `MEASURED_CHUNK`), see below.
   - **The number of peers** is steered by the bytes received from all peers
     together over the last 10 seconds (`RATE_WINDOW`). Each judgment of any
     peer is also a chance to change the number, once the last change has
@@ -997,9 +1042,9 @@ stage.
   connected and gave up its place. The reason is `too slow`, which is the
   slow chunk rule (section 6), or the error that made it fail, such as
   `the peer closed the connection` or `the peer stopped sending`. A peer
-  that leaves for being under 0.5 MB/s has the reason `<x> MB/s, under 0.5
-  MB/s` (the
-  wording is in `docs/Phase 1.md`, section 4). The lines come with the
+  that leaves for being under a quarter of the median speed has the reason
+  `<x> MB/s, under a quarter of the median <y> MB/s`, as of `3e09660`. The
+  lines come with the
   progress events and are printed above the bar.
 - What the writer is doing, under the blocks bar, as a second line. The bar
   only counts the blocks received, and they are only taken when the writer

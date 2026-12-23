@@ -260,14 +260,39 @@ document in the same change.
 
   From the peer count rule, approved on 2026-12-22 and changed on
   2026-12-23:
-  - each peer is expected to send at least 0.5 MB/s (first set at 1 MB/s,
-    lowered by the person on 2026-12-22), with the peer count steered by
-    their speed (`crates/ingest/src/multi_fetch.rs`). A slow peer is
-    replaced only while the reader has to wait for blocks (approved by the
-    person on 2026-12-22),
+  - the peer count is steered by the speed of the peers
+    (`crates/ingest/src/multi_fetch.rs`). A slow peer is replaced only while
+    the reader has to wait for blocks (approved by the person on
+    2026-12-22). Each peer was expected to send at least 0.5 MB/s (first set
+    at 1 MB/s, lowered by the person on 2026-12-22). That rule is replaced:
+    the person chose on 2026-12-23, on a card, to fix the slow peers after
+    the merge, so that a peer is judged after its first blocks and very slow
+    ones are replaced much sooner (the card was a tap, reported by the
+    coordinator, and its finer mechanics are listed below as waiting for the
+    person's yes),
   - at least 100 peers download at once, where the limit was at most 50. The
     person said on 2026-12-23: "a new test with proper progress and 100
     peers minimum" (`crates/ingest/src/multi_fetch.rs`).
+
+  From the slow peer fix (`3e09660`), built on `engine`, still in review, and
+  waiting for the person's yes. The person chose the fix on 2026-12-23 (see
+  above), and not these mechanics. Do not treat them as settled until they
+  are:
+  - a peer's speed taken from its chunks of 100 kB or more, and fast meaning
+    at or above the median of the measured peers, so that when all are slow
+    the best still count as fast,
+  - a chunk of the length a peer sends in about 5 seconds (1 to 16 blocks),
+    and one block or just enough to measure a peer with no speed yet,
+  - a slow peer, under a quarter of the median, replaced after 2 ranked
+    chunks or 10 seconds, only if the reader waited since it connected and an
+    address is ready, and a peer that is not fast leaving first when the peer
+    count is cut,
+  - a late next chunk (twice what the median peer needs, at least 3 seconds)
+    given to one fast helper at a time, three workers on a chunk at most,
+  - an address that failed, closed or was replaced resting 30 seconds,
+    doubled each time up to 10 minutes, until a good chunk, and the first
+    connection to each address made at once, the others at most 10 a second
+    (`crates/ingest/src/multi_fetch.rs`).
 
   From the 100 peers, built on `engine` and reviewed, but the person has not
   confirmed these mechanics yet, so they are not approved. Do not treat
