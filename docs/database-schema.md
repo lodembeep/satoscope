@@ -677,7 +677,7 @@ main environment (`MAX_DBS` is 13), and one key in `metadata`.
 - 2026-12-23: the CoinJoin limit of #22 is stored with the groups. The state
   grows from 13 to 17 bytes (the limit N, u32 BE, at the end), and a state of
   13 bytes reads as no grouping. The other tables are unchanged, so the
-  layout version stays 4. Built on branch `m3` and in review.
+  layout version stays 4. Built on branch `m3`.
 
 ## Scope
 

@@ -342,11 +342,11 @@ is built on `m3` and reviewed. It is a batch job, not part of the sync:
   through the other generation, as any new grouping is, so readers keep the
   old groups until the new ones are complete and the two never mix. Nothing
   is synced again: it reads `links` and `day_rollups`, which do not depend
-  on N. Built on `m3`, and not reviewed yet when this was written. For the
-  step that will let a UI change it: a regroup next to a running sync
-  holds LMDB's writer lock for about a second or more for each million rows
-  it writes (an estimate, which the Scribe did not measure), and its RAM
-  limit comes on top of the sync's. Known limit: `links` merges several
+  on N. Built on `m3`. For the step that will let a UI change it: a regroup
+  next to a running sync holds LMDB's writer lock for about 0.6 s for each
+  million rows it writes when the pages are cached, and more on a cold or
+  slow disk (measured by a review in a scratch LMDB on the development
+  machine, not by the Scribe), and its RAM limit comes on top of the sync's. Known limit: `links` merges several
   equal outputs to one address into one, so they count once, and such a
   transaction is missed and not skipped wrongly.
 - **The second pass, what each group did each day (#29).** After the groups
