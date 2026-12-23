@@ -1,8 +1,9 @@
 //! History, addresses, balances and coins through saves and reopening,
 //! against the expected answers of random chains.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use bitcoin::Block;
 use bitcoin::hashes::{Hash, sha256};
@@ -142,6 +143,47 @@ fn check(engine: &Engine, chain: &Chain) {
     }
 }
 
+/// Saves until the days written are those the chain has closed, then panics
+/// unless their counts and miners are the chain's. A save does not wait for
+/// a day that is still being written.
+fn check_days(engine: &mut Engine, dir: &Path, chain: &Chain) {
+    let expected = &chain.expected;
+    let closed = expected.closed();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let logs = loop {
+        engine.save().unwrap();
+        let logs = logs::Snapshot::open(dir).unwrap();
+        let written = logs.rollup_mark().map(|mark| mark.height.0);
+        if written == closed {
+            break logs;
+        }
+        assert!(written < closed && Instant::now() < deadline, "{written:?}");
+        std::thread::sleep(Duration::from_millis(5));
+    };
+
+    let mut rows = BTreeMap::new();
+    for record in logs.days(engine::days::Day(0)..engine::days::Day(u32::MAX)) {
+        let record = record.unwrap();
+        for (addr_id, row) in record.rows {
+            let counts = (row.as_input, row.as_output);
+            assert_eq!(rows.insert((record.day.0, addr_id.0), counts), None);
+        }
+    }
+    assert_eq!(
+        rows,
+        closed.map_or_else(BTreeMap::new, |last| expected.rollups(last))
+    );
+
+    let addresses = engine.next_addr_id().0;
+    let miners: BTreeSet<u32> = (0..addresses)
+        .filter(|&addr_id| logs.is_miner(AddrId(addr_id)))
+        .collect();
+    assert_eq!(
+        miners,
+        closed.map_or_else(BTreeSet::new, |last| expected.miners(last))
+    );
+}
+
 /// The chain of a seed once its reorgs are over.
 fn chain_of(seed: u64) -> Vec<Block> {
     let mut chain = Vec::new();
@@ -224,7 +266,10 @@ fn reorgs_and_restarts_keep_every_answer_right() {
         assert!(reorgs > 0, "seed {seed} had no reorg");
 
         drop(engine);
-        check(&Engine::open(dir.path(), AMPLE).unwrap(), &chain);
+        let mut engine = Engine::open(dir.path(), AMPLE).unwrap();
+        check(&engine, &chain);
+        check_days(&mut engine, dir.path(), &chain);
+        assert!(chain.expected.closed().is_some(), "no day was closed");
     }
 }
 
@@ -254,6 +299,7 @@ fn a_reorg_goes_100_blocks_deep_once() {
     catch_up(&mut engine, &chain, 7);
     engine.save().unwrap();
     check(&engine, &chain);
+    check_days(&mut engine, dir.path(), &chain);
 }
 
 fn files(dir: &Path) -> usize {

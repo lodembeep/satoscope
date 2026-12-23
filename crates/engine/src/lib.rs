@@ -22,6 +22,7 @@ pub mod days;
 pub mod ram;
 pub use reader::Reader;
 
+use days::Days;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -260,6 +261,7 @@ pub struct Engine {
     /// The merges that run, or nothing while a save has them.
     merger: Merger,
     logs: Logs,
+    days: Days,
     tables: Tables,
     unspent: Unspent,
     /// The folder of the tables.
@@ -322,10 +324,11 @@ impl Engine {
     ) -> Result<Self, Error> {
         check_open_files()?;
         let dir = dir.as_ref();
-        let logs = match Logs::create(dir) {
+        let mut logs = match Logs::create(dir) {
             Err(LogError::AlreadyExists(_)) => Logs::open(dir)?,
             created => created?,
         };
+        let days = Days::open(&mut logs)?;
         let dir = dir.join("tables");
         let tables = Tables::open(&dir, logs.sections(), ram_bytes)?;
         let section = match logs.sections().iter().find(|section| section.part == COINS) {
@@ -336,6 +339,7 @@ impl Engine {
         };
         let mut first = sizes(&dir, &logs, Load::default());
         first.chain_blocks = first.chain_blocks.max(headers);
+        first.logs += days.ram_bytes();
         let shares = ram::split(ram_bytes, &first)?;
         // Each of the two buffers takes a quarter of the share.
         let store = unspent::Coins::open(&dir, &section, shares.coins, usize::MAX)?;
@@ -347,6 +351,7 @@ impl Engine {
             merger: Merger::new(dir.clone()),
             unspent: Unspent::new(store, section.replay_from.0),
             logs,
+            days,
             tables,
             dir,
             ram_bytes,
@@ -638,11 +643,13 @@ impl Engine {
             .check(block.created, block.spent, count, height.0)?;
 
         let new_addresses = block.new_addresses;
+        let (header_time, links) = (block.header_time, block.links);
         let coins = Coins {
             created: block.created.to_vec(),
             spent: block.spent.to_vec(),
         };
         self.logs.append(block)?;
+        self.days.follow(&mut self.logs, header_time, links)?;
         let made = (rows.len() + new_addresses.len()) as u64;
         self.tables.add_addresses(first, new_addresses);
         self.tables.add_rows(rows);
@@ -684,6 +691,9 @@ impl Engine {
         self.make_room(history_rows, addresses)?;
         let tables = self.tables.freeze(line, first_kept)?;
         let coins = self.unspent.store.freeze()?;
+        // A day whose thread is done goes into this save; one that is still
+        // being written is not waited for.
+        self.days.collect(&mut self.logs)?;
         let commit = self.logs.start_commit()?;
         #[cfg(test)]
         let coins = {
@@ -723,6 +733,7 @@ impl Engine {
         };
         let mut sizes = sizes(&self.dir, &self.logs, load);
         sizes.chain_blocks = sizes.chain_blocks.max(self.headers);
+        sizes.logs += self.days.ram_bytes();
         sizes.layers = self.tables.unsaved() * ram::ROW_BYTES + self.unspent.ram_bytes();
 
         let shares = ram::split(self.ram_bytes, &sizes)?;
@@ -743,6 +754,10 @@ impl Engine {
         self.tables.share(shares.history, shares.addresses, views)?;
         self.unspent.store.set_views_bytes(views);
         self.unspent.store.set_budget(shares.coins)?;
+        self.days.set_slice_bytes(shares.day_slice);
+        // A day being written may also take what the system was left.
+        let room = self.days.ram_bytes().saturating_add(shares.system);
+        self.days.set_room_bytes(room);
         self.shares = shares;
         let store = &self.unspent.store;
         let waiting = store
@@ -921,6 +936,11 @@ mod tests {
 
     /// Appends a block whose coinbase pays one new address.
     fn pay(engine: &mut Engine) -> Result<Height, Error> {
+        let time = engine.tip().map_or(0, |tip| tip.0 + 1);
+        pay_at(engine, time)
+    }
+
+    fn pay_at(engine: &mut Engine, header_time: u32) -> Result<Height, Error> {
         let number = engine.tip().map_or(0, |tip| tip.0 + 1);
         let addr_id = engine.next_addr_id();
         let mut hash = [0; 32];
@@ -936,7 +956,7 @@ mod tests {
 
         engine.append(Block {
             hash,
-            header_time: number,
+            header_time,
             bits: 0,
             links: &[LinksValue {
                 inputs: Vec::new(),
@@ -1051,7 +1071,11 @@ mod tests {
             coins.most_runs(),
             balances.most_runs(),
         ];
-        eprintln!("waits for a merge: {}, runs: {runs:?}", engine.merge_waits);
+        let days = engine.days.waits();
+        eprintln!(
+            "waits for a merge: {}, for a day: {days:?}, runs: {runs:?}",
+            engine.merge_waits
+        );
         assert_eq!(engine.merge_waits, 0);
         assert_eq!(engine.balance(AddrId(0)).unwrap(), 0);
         assert_eq!(engine.balance(AddrId(100)).unwrap(), 1);
@@ -1117,6 +1141,37 @@ mod tests {
         engine.save().unwrap();
         engine.catch_up().unwrap();
         assert!(!engine.too_many_runs());
+    }
+
+    #[test]
+    fn the_days_no_reorg_can_reach_are_written_and_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut engine = Engine::open(dir.path(), 1 << 30).unwrap();
+        // 24 blocks a day.
+        for block in 0..150 {
+            pay_at(&mut engine, block * 3600).unwrap();
+        }
+        engine.days.finish(&mut engine.logs).unwrap();
+        engine.save().unwrap();
+        drop(engine);
+
+        // Blocks 0 to 49 are out of reach: days 0 and 1 are closed.
+        let mut engine = Engine::open(dir.path(), 1 << 30).unwrap();
+        let logs = logs::Snapshot::open(dir.path()).unwrap();
+        let tags = |logs: &logs::Snapshot, id| logs.is_miner(AddrId(id));
+        assert!(logs.day(days::Day(1)).unwrap().is_some());
+        assert!(logs.day(days::Day(2)).unwrap().is_none());
+        assert!(tags(&logs, 47) && !tags(&logs, 48));
+
+        // The open day is read again from the logs.
+        for block in 150..180 {
+            pay_at(&mut engine, block * 3600).unwrap();
+        }
+        engine.days.finish(&mut engine.logs).unwrap();
+        engine.save().unwrap();
+        let logs = logs::Snapshot::open(dir.path()).unwrap();
+        assert!(logs.day(days::Day(2)).unwrap().is_some());
+        assert!(tags(&logs, 71) && !tags(&logs, 72));
     }
 
     #[test]
