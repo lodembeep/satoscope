@@ -100,8 +100,13 @@ fn open(dir: &Path) -> (Env, Env) {
 
 /// Syncs `blocks` into the environments, resuming from what is there.
 fn sync(main: &Env, utxo: &Env, blocks: &[Block], batch_txs: usize) {
+    sync_with(main, utxo, blocks, batch_txs, Memory::default());
+}
+
+/// [`sync`], with `memory`.
+fn sync_with(main: &Env, utxo: &Env, blocks: &[Block], batch_txs: usize, memory: Memory) {
     let hashes: Vec<BlockHash> = blocks.iter().map(Block::block_hash).collect();
-    let syncer = Syncer::open(main, utxo, Memory::default()).unwrap();
+    let syncer = Syncer::open(main, utxo, memory).unwrap();
     let start = blocks.len() - syncer.missing(&hashes).unwrap().len();
     let mut source = SliceSource(blocks[start..].iter());
     syncer
@@ -466,6 +471,31 @@ fn a_rollback_below_the_grouping_is_refused_and_changes_nothing() {
         assert_eq!((all_rows(&main), rows_of(&utxo, &utxo_names)), before);
     }
     rollback::roll_back(&main, &utxo, Height(220)).unwrap();
+}
+
+#[test]
+fn the_smallest_and_a_large_memory_give_the_same_index() {
+    let blocks = chain(400, 7);
+    let build = |memory: Memory, batch_txs: usize| {
+        let dir = tempfile::tempdir().unwrap();
+        let (main, utxo) = open(dir.path());
+        sync_with(&main, &utxo, &blocks, batch_txs, memory);
+        assert!(matches!(regroup(&main, LIMIT).unwrap(), Regrouped::New(..)));
+        (all_rows(&main), rows_of(&utxo, &["utxo", "state"]))
+    };
+
+    // One block in each queue and saves of a few blocks, as at the
+    // smallest limit with large blocks, and every queue and save as large
+    // as any limit gives.
+    let small = build(
+        Memory::default().with_queue_bytes(0).with_save_bytes(2_000),
+        3,
+    );
+    let large = build(Memory::default(), usize::MAX);
+    for ((name, small), (_, large)) in small.0.iter().zip(&large.0) {
+        assert_eq!(small, large, "table {name}");
+    }
+    assert_eq!(small.1, large.1, "the UTXO map");
 }
 
 #[test]

@@ -218,6 +218,11 @@ fn per_hundred<T>(bytes: usize, copies: usize, make: impl Fn() -> T) -> u64 {
 /// The most anonymous bytes held during a sync of `blocks` with saves of
 /// `batch_txs`, above what was held before.
 fn sync_peak(blocks: &[Block], batch_txs: usize) -> u64 {
+    sync_peak_with(blocks, batch_txs, Memory::default())
+}
+
+/// [`sync_peak`] with `memory`, counted from before the caches are made.
+fn sync_peak_with(blocks: &[Block], batch_txs: usize, memory: Memory) -> u64 {
     let dir = tempfile::tempdir().unwrap();
     let (main, utxo) = (dir.path().join("main"), dir.path().join("utxo"));
     fs::create_dir_all(&main).unwrap();
@@ -235,7 +240,7 @@ fn sync_peak(blocks: &[Block], batch_txs: usize) -> u64 {
                 thread::sleep(Duration::from_millis(2));
             }
         });
-        let syncer = Syncer::open(&main, &utxo, Memory::default()).unwrap();
+        let syncer = Syncer::open(&main, &utxo, memory).unwrap();
         syncer
             .run(
                 &mut SliceSource(blocks.iter()),
@@ -255,14 +260,9 @@ const RESULT_LINE: &str = "RESULT ";
 /// Runs the test again in a process of its own with `task`, so memory the
 /// allocator kept from another measurement does not hide this one, and
 /// returns the number it prints.
-fn in_child(task: &str) -> u64 {
+fn in_child(test_name: &str, task: &str) -> u64 {
     let output = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "memory_per_block_byte_and_per_transaction",
-            "--ignored",
-            "--nocapture",
-        ])
+        .args(["--exact", test_name, "--ignored", "--nocapture"])
         .env(CHILD, task)
         .output()
         .unwrap();
@@ -308,8 +308,8 @@ const SAVE_BLOCK_TXS: usize = 2_000;
 /// peaks of two save sizes over the same blocks.
 fn save_per_tx(index: usize) -> u64 {
     let (small, large) = (20_000, 200_000);
-    let peak_small = in_child(&format!("save {index} {small}"));
-    let peak_large = in_child(&format!("save {index} {large}"));
+    let peak_small = in_child(MEASURE_TEST, &format!("save {index} {small}"));
+    let peak_large = in_child(MEASURE_TEST, &format!("save {index} {large}"));
     peak_large.saturating_sub(peak_small) / (large - small)
 }
 
@@ -328,8 +328,8 @@ fn memory_per_block_byte_and_per_transaction() {
     for (index, shape) in BLOCK_SHAPES.iter().enumerate() {
         let block = block_of(*shape);
         let per_tx = block.total_size() / block.txdata.len();
-        let decoded = in_child(&format!("decoded {index}"));
-        let prepared = in_child(&format!("prepared {index}"));
+        let decoded = in_child(MEASURE_TEST, &format!("decoded {index}"));
+        let prepared = in_child(MEASURE_TEST, &format!("prepared {index}"));
         eprintln!(
             "MEASURED {}: {per_tx} B per tx, decoded {decoded}%, prepared {prepared}%",
             shape.name
@@ -362,4 +362,39 @@ fn memory_per_block_byte_and_per_transaction() {
     let output = (costs[1] - costs[0]) / 18;
     let input = costs[2].saturating_sub(costs[0]) / 8;
     eprintln!("MEASURED an output {output} B, an input {input} B in a save");
+}
+
+const MEASURE_TEST: &str = "memory_per_block_byte_and_per_transaction";
+const LIMIT_TEST: &str = "a_sync_stays_under_the_smallest_limit";
+
+/// Blocks of about a megabyte, of transactions with 20 outputs each, the
+/// kind a save pays most for: the queues and the saves of a 1 GB limit
+/// fill many times over.
+fn heavy_chain() -> Vec<Block> {
+    chain(150, 1_200, BLOCK_SHAPES[3])
+}
+
+/// The most memory a sync of [`heavy_chain`] given `gb` GB takes, from
+/// before its caches are made: it must stay under the limit. It takes
+/// minutes, so it runs on request:
+/// `cargo test -p ingest --release --test memory_use -- --ignored --nocapture`.
+#[test]
+#[ignore = "takes minutes in a release build"]
+fn a_sync_stays_under_the_smallest_limit() {
+    let gb = ingest::memory::MIN_GB;
+    if std::env::var(CHILD).is_ok() {
+        let memory = Memory::new(gb, None, None).unwrap();
+        let blocks = heavy_chain();
+        let peak = sync_peak_with(&blocks, usize::try_from(memory.save_txs()).unwrap(), memory);
+        eprintln!("{RESULT_LINE}{peak}");
+        return;
+    }
+
+    let peak = in_child(LIMIT_TEST, "limit");
+    let block = &heavy_chain()[100];
+    eprintln!(
+        "MEASURED a sync of {} B blocks at {gb} GB: peak {peak} B",
+        block.total_size()
+    );
+    assert!(peak <= gb * 1_000_000_000, "peak {peak} B over {gb} GB");
 }
