@@ -19,6 +19,8 @@ use crate::tables::{ADDRESSES, HISTORY, Tables};
 use crate::unspent::COINS;
 use crate::{Error, rows_in};
 
+mod scan;
+
 /// How often it starts over when the writer changes the files while they are
 /// opened.
 const TRIES: u32 = 100;

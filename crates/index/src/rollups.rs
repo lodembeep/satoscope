@@ -95,6 +95,21 @@ pub struct Bucket<Id> {
 }
 
 impl<'env> RollupsDb<'env> {
+    /// Opens the existing databases of an environment, as one opened read
+    /// only allows: nothing is created.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a database is missing or an LMDB operation fails.
+    pub fn open_read_only(env: &'env Env) -> Result<Self, IndexError> {
+        let [rows, metadata] = crate::existing(env, [DB_NAME, METADATA_DB])?;
+        Ok(Self {
+            rows,
+            metadata,
+            blocks: BlocksDb::open_read_only(env)?,
+        })
+    }
+
     /// Opens the database, creating it if it does not exist.
     ///
     /// # Errors

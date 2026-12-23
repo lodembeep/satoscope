@@ -430,3 +430,26 @@ impl Write {
         Ok(())
     }
 }
+
+impl Tables {
+    /// The history rows of the newest blocks, which no table holds, in key
+    /// order. A reader has no save running, so these are all of them.
+    pub(crate) fn unsaved_rows(&self) -> impl Iterator<Item = (&ThreadsKey, &ThreadsValue)> {
+        self.rows.iter()
+    }
+
+    /// The saved history rows, to read in place.
+    pub(crate) fn history_view_ref(&self) -> &Snapshot<History> {
+        &self.history
+    }
+
+    /// The saved addresses, to read in place.
+    pub(crate) fn addresses_view_ref(&self) -> &Snapshot<AddrDict> {
+        &self.addresses
+    }
+
+    /// The addresses first seen in the newest blocks, by script hash.
+    pub(crate) fn unsaved_ids(&self) -> impl Iterator<Item = (&[u8; 32], &AddrId)> {
+        self.ids.iter()
+    }
+}

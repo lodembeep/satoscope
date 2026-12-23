@@ -65,6 +65,32 @@ pub struct ClusterOf {
 }
 
 impl<'env> ClustersDb<'env> {
+    /// Opens the existing databases of an environment, as one opened read
+    /// only allows: nothing is created.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a database is missing or an LMDB operation fails.
+    pub fn open_read_only(env: &'env Env) -> Result<Self, IndexError> {
+        let [addrs, members, rollups, day_rollups, metadata] = crate::existing(
+            env,
+            [
+                DB_NAME,
+                MEMBERS_DB_NAME,
+                ROLLUPS_DB_NAME,
+                crate::rollups::DB_NAME,
+                METADATA_DB,
+            ],
+        )?;
+        Ok(Self {
+            addrs,
+            members,
+            rollups,
+            day_rollups,
+            metadata,
+        })
+    }
+
     /// Opens the databases, creating them if they do not exist.
     ///
     /// # Errors

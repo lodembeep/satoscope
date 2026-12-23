@@ -77,6 +77,22 @@ fn first_big_of(day: Day) -> [u8; 12] {
 }
 
 impl<'env> EdgesDb<'env> {
+    /// Opens the existing databases of an environment, as one opened read
+    /// only allows: nothing is created.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a database is missing or an LMDB operation fails.
+    pub fn open_read_only(env: &'env Env) -> Result<Self, IndexError> {
+        let [rows, big] = crate::existing(env, [DB_NAME, BIG_DB_NAME])?;
+        Ok(Self {
+            rows,
+            big,
+            links: LinksDb::open_read_only(env)?,
+            rollups: RollupsDb::open_read_only(env)?,
+        })
+    }
+
     /// Opens the databases, creating them if they do not exist.
     ///
     /// # Errors

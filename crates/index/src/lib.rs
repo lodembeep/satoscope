@@ -202,6 +202,43 @@ pub fn open_env_read_only(path: impl AsRef<Path>) -> Result<heed::Env, IndexErro
     }
 }
 
+/// The databases `names` of an environment opened with
+/// [`open_env_read_only`], or of any other: it opens, creates and changes
+/// nothing else. A missing one is an error.
+///
+/// # Errors
+///
+/// Returns an error if a database is missing or an LMDB operation fails.
+pub fn existing<'env, const N: usize>(
+    env: &'env heed::Env,
+    names: [&str; N],
+) -> Result<[heed::Database<'env, heed::types::Bytes, heed::types::Bytes>; N], IndexError> {
+    let rtxn = env.read_txn().map_err(IndexError::Lmdb)?;
+    let found = env
+        .open_databases_and_commit(rtxn, |opener, rtxn| {
+            let mut dbs = [None; N];
+            for (db, name) in dbs.iter_mut().zip(names) {
+                *db = opener
+                    .open_database::<heed::types::Bytes, heed::types::Bytes>(rtxn, Some(name))?;
+            }
+            Ok(heed::CommitOrAbort::<_, ()>::Commit(dbs))
+        })
+        .map_err(IndexError::Lmdb)?
+        .unwrap_commit();
+    let mut dbs = Vec::with_capacity(N);
+    for (db, name) in found.into_iter().zip(names) {
+        dbs.push(db.ok_or_else(|| {
+            IndexError::Lmdb(heed::Error::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("no {name} table"),
+            )))
+        })?);
+    }
+    Ok(dbs
+        .try_into()
+        .unwrap_or_else(|_| unreachable!("one per name")))
+}
+
 /// The `addr_dict` database: script hash maps to addr_id.
 pub mod addr_dict;
 

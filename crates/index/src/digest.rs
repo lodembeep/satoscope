@@ -48,20 +48,12 @@ pub fn tables(env: &Env) -> Result<Vec<TableDigest>, IndexError> {
                 let Some(db) = opener.open_database::<Bytes, Bytes>(rtxn, Some(&name))? else {
                     continue;
                 };
-                let mut engine = sha256::Hash::engine();
-                add(&mut engine, name.as_bytes());
-                let mut rows = 0;
+                let mut table = TableHasher::new(&name);
                 for row in db.iter(rtxn)? {
                     let (key, value) = row?;
-                    add(&mut engine, key);
-                    add(&mut engine, value);
-                    rows += 1;
+                    table.row(key, value);
                 }
-                digests.push(TableDigest {
-                    name,
-                    rows,
-                    hash: sha256::Hash::from_engine(engine).to_byte_array(),
-                });
+                digests.push(table.finish());
             }
             Ok::<_, heed::Error>(CommitOrAbort::Abort(digests))
         })
@@ -81,6 +73,45 @@ pub fn all(tables: &[TableDigest]) -> [u8; 32] {
         engine.input(&table.hash);
     }
     sha256::Hash::from_engine(engine).to_byte_array()
+}
+
+/// Hashes one table as [`tables`] does, for rows read from anywhere: an
+/// engine folder's, laid out as an LMDB index lays them out, hash alike.
+pub struct TableHasher {
+    name: String,
+    rows: u64,
+    engine: sha256::HashEngine,
+}
+
+impl TableHasher {
+    /// A table named `name`, with no row yet.
+    #[must_use]
+    pub fn new(name: &str) -> Self {
+        let mut engine = sha256::Hash::engine();
+        add(&mut engine, name.as_bytes());
+        Self {
+            name: name.to_owned(),
+            rows: 0,
+            engine,
+        }
+    }
+
+    /// Adds a row. Rows go in key order.
+    pub fn row(&mut self, key: &[u8], value: &[u8]) {
+        add(&mut self.engine, key);
+        add(&mut self.engine, value);
+        self.rows += 1;
+    }
+
+    /// The table's hash.
+    #[must_use]
+    pub fn finish(self) -> TableDigest {
+        TableDigest {
+            name: self.name,
+            rows: self.rows,
+            hash: sha256::Hash::from_engine(self.engine).to_byte_array(),
+        }
+    }
 }
 
 /// Adds `bytes` after their length.

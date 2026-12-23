@@ -18,6 +18,17 @@ pub const DB_NAME: &str = "links";
 pub struct LinksDb<'env>(Database<'env, Bytes, Bytes>);
 
 impl<'env> LinksDb<'env> {
+    /// Opens the existing databases of an environment, as one opened read
+    /// only allows: nothing is created.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a database is missing or an LMDB operation fails.
+    pub fn open_read_only(env: &'env Env) -> Result<Self, IndexError> {
+        let [db] = crate::existing(env, [DB_NAME])?;
+        Ok(Self(db))
+    }
+
     /// Opens the `links` database, creating it if it does not exist.
     ///
     /// # Errors

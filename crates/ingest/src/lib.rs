@@ -49,3 +49,6 @@ mod engine_store;
 
 /// Checkpointed, resumable indexing of a block source.
 pub mod sync;
+
+/// The same hash for the same data from an LMDB index or an engine folder.
+pub mod store_digest;
