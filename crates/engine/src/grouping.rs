@@ -464,9 +464,9 @@ mod tests {
     /// So the first addresses group in sevens, and the second ones stay
     /// alone.
     fn grow(engine: &mut Engine, blocks: u32) {
-        while engine.tip().map_or(0, |tip| tip.0 + 1) < blocks {
-            let height = engine.tip().map_or(0, |tip| tip.0 + 1);
-            let first = engine.next_addr_id().0;
+        while engine.tip().unwrap().map_or(0, |tip| tip.0 + 1) < blocks {
+            let height = engine.tip().unwrap().map_or(0, |tip| tip.0 + 1);
+            let first = engine.next_addr_id().unwrap().0;
             let mut links = vec![LinksValue {
                 inputs: Vec::new(),
                 outputs: vec![entry(first, 10), entry(first + 1, 10)],

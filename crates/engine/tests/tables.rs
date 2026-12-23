@@ -97,8 +97,8 @@ fn append(engine: &mut Engine, chain: &Chain, height: usize) -> Result<(), Error
 /// its blocks.
 fn check(engine: &Engine, chain: &Chain) {
     let expected = &chain.expected;
-    let blocks = engine.tip().map_or(0, |tip| tip.0 + 1);
-    let addresses = engine.next_addr_id().0;
+    let blocks = engine.tip().unwrap().map_or(0, |tip| tip.0 + 1);
+    let addresses = engine.next_addr_id().unwrap().0;
 
     let mut wanted = vec![Vec::new(); addresses as usize];
     for (&(addr_id, height, tx_index), &balance) in &expected.history {
@@ -174,7 +174,7 @@ fn check_days(engine: &mut Engine, dir: &Path, chain: &Chain) {
         closed.map_or_else(BTreeMap::new, |last| expected.rollups(last))
     );
 
-    let addresses = engine.next_addr_id().0;
+    let addresses = engine.next_addr_id().unwrap().0;
     let miners: BTreeSet<u32> = (0..addresses)
         .filter(|&addr_id| logs.is_miner(AddrId(addr_id)))
         .collect();
@@ -201,7 +201,7 @@ fn chain_of(seed: u64) -> Vec<Block> {
 /// Appends blocks of `chain` from the engine's tip on, saving every `every`
 /// on the way.
 fn catch_up(engine: &mut Engine, chain: &Chain, every: usize) {
-    let from = engine.tip().map_or(0, |tip| tip.0 as usize + 1);
+    let from = engine.tip().unwrap().map_or(0, |tip| tip.0 as usize + 1);
     for height in from..chain.expected.blocks.len() {
         append(engine, chain, height).unwrap();
         if height % every == 0 {
@@ -243,7 +243,7 @@ fn reorgs_and_restarts_keep_every_answer_right() {
                         engine = Engine::open(dir.path(), AMPLE).unwrap();
                         check(&engine, &Chain::of(&blocks));
                         assert_eq!(
-                            engine.tip().map_or(0, |tip| tip.0 as usize + 1),
+                            engine.tip().unwrap().map_or(0, |tip| tip.0 as usize + 1),
                             blocks.len()
                         );
                     }
@@ -337,7 +337,7 @@ fn every_answer_stays_right_through_saves_and_reopening() {
                 // What was not saved is gone, and comes again.
                 height = saved;
                 assert_eq!(
-                    engine.tip().map_or(0, |tip| tip.0 as usize + 1),
+                    engine.tip().unwrap().map_or(0, |tip| tip.0 as usize + 1),
                     saved,
                     "seed {seed}"
                 );
@@ -381,7 +381,7 @@ fn the_blocks_wait_for_a_save_when_memory_is_short() {
 
     drop(engine);
     let engine = Engine::open(dir.path(), limit).unwrap();
-    assert!(engine.tip().is_some());
+    assert!(engine.tip().unwrap().is_some());
     check(&engine, &chain);
 }
 
@@ -424,7 +424,8 @@ fn a_block_that_does_not_fit_is_refused_and_nothing_follows_it() {
         block(&pays(vec![], vec![]), &mut engine),
         Err(Error::Failed)
     ));
-    assert_eq!(engine.tip(), None);
+    assert!(matches!(engine.tip(), Err(Error::Failed)));
+    assert!(matches!(engine.next_addr_id(), Err(Error::Failed)));
 }
 
 #[test]
@@ -511,6 +512,8 @@ fn after_a_save_that_failed_no_read_answers() {
             engine
                 .links(engine::Height(0), engine::TxIndex(0))
                 .map(drop),
+            engine.tip().map(drop),
+            engine.next_addr_id().map(drop),
         ] {
             assert!(matches!(answer, Err(Error::Failed)), "{step}");
         }
@@ -519,7 +522,7 @@ fn after_a_save_that_failed_no_read_answers() {
         std::fs::remove_dir(dir.path().join(step)).unwrap();
         let mut engine = Engine::open(dir.path(), AMPLE).unwrap();
         // Nothing was saved, so it all comes again.
-        assert_eq!(engine.tip(), None, "{step}");
+        assert_eq!(engine.tip().unwrap(), None, "{step}");
         for height in 0..blocks {
             append(&mut engine, &chain, height).unwrap();
         }

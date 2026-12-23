@@ -830,7 +830,7 @@ impl Engine {
         self.merge()?;
 
         let height = Height(self.logs.blocks());
-        let first = self.next_addr_id();
+        let first = self.next_addr_id()?;
         let count = after(first.0, block.new_addresses.len())?;
         for row in block.links {
             for entry in row.inputs.iter().chain(&row.outputs) {
@@ -920,7 +920,7 @@ impl Engine {
             coins
         };
         let merger = self.merger.take();
-        let tip = self.tip();
+        let tip = self.tip()?;
         let named = self.grouping.name();
         let save = background::start_save(tables, coins, merger, commit, named, tip);
         self.save = Some(save);
@@ -1175,15 +1175,24 @@ impl Engine {
     }
 
     /// The last block, or `None` if there is none.
-    #[must_use]
-    pub fn tip(&self) -> Option<Height> {
-        self.logs.blocks().checked_sub(1).map(Height)
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Failed`] after a write that failed, which may have
+    /// counted half a block, like every read below.
+    pub fn tip(&self) -> Result<Option<Height>, Error> {
+        self.usable()?;
+        Ok(self.logs.blocks().checked_sub(1).map(Height))
     }
 
     /// The `addr_id` the next new address gets.
-    #[must_use]
-    pub fn next_addr_id(&self) -> AddrId {
-        AddrId(self.logs.addresses())
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Failed`], as [`Engine::tip`] does.
+    pub fn next_addr_id(&self) -> Result<AddrId, Error> {
+        self.usable()?;
+        Ok(AddrId(self.logs.addresses()))
     }
 
     /// The block at `height`, or `None` above the tip.
@@ -1223,13 +1232,13 @@ mod tests {
 
     /// Appends a block whose coinbase pays one new address.
     fn pay(engine: &mut Engine) -> Result<Height, Error> {
-        let time = engine.tip().map_or(0, |tip| tip.0 + 1);
+        let time = engine.tip().unwrap().map_or(0, |tip| tip.0 + 1);
         pay_at(engine, time)
     }
 
     fn pay_at(engine: &mut Engine, header_time: u32) -> Result<Height, Error> {
-        let number = engine.tip().map_or(0, |tip| tip.0 + 1);
-        let addr_id = engine.next_addr_id();
+        let number = engine.tip().unwrap().map_or(0, |tip| tip.0 + 1);
+        let addr_id = engine.next_addr_id().unwrap();
         let mut hash = [0; 32];
         hash[..4].copy_from_slice(&number.to_be_bytes());
         let key = UtxoKey {
@@ -1288,8 +1297,8 @@ mod tests {
     /// Appends a block that pays 200 new addresses and spends half the coins
     /// of the block before.
     fn busy(engine: &mut Engine) {
-        let number = engine.tip().map_or(0, |tip| tip.0 + 1);
-        let first = engine.next_addr_id().0;
+        let number = engine.tip().unwrap().map_or(0, |tip| tip.0 + 1);
+        let first = engine.next_addr_id().unwrap().0;
         let hash = |number: u32, output: u32| {
             let mut hash = [0; 32];
             hash[..4].copy_from_slice(&number.wrapping_mul(2_654_435_761).to_be_bytes());
@@ -1428,12 +1437,12 @@ mod tests {
 
         engine.merger.free_disk = Some(DISK_MARGIN - 1);
         assert!(matches!(pay(&mut engine), Err(Error::DiskLow { .. })));
-        assert_eq!(engine.tip(), Some(Height(2)));
+        assert_eq!(engine.tip().unwrap(), Some(Height(2)));
         assert_eq!(engine.balance(AddrId(2)).unwrap(), 50);
         drop(engine);
 
         let mut engine = Engine::open(dir.path(), 1 << 30).unwrap();
-        assert_eq!(engine.tip(), Some(Height(2)));
+        assert_eq!(engine.tip().unwrap(), Some(Height(2)));
         engine.merger.free_disk = Some(0);
         assert!(matches!(pay(&mut engine), Err(Error::DiskLow { .. })));
         engine.merger.free_disk = None;
@@ -1496,14 +1505,17 @@ mod tests {
             if let Err(error) = saved {
                 break error;
             }
-            assert!(engine.tip() < Some(Height(400)), "it never stopped");
+            assert!(
+                engine.tip().unwrap() < Some(Height(400)),
+                "it never stopped"
+            );
         };
         assert!(matches!(stopped, Error::DiskLow { .. }), "{stopped}");
 
-        let tip = engine.tip();
+        let tip = engine.tip().unwrap();
         engine.merger.free_disk = None;
         pay(&mut engine).unwrap();
-        assert!(engine.tip() > tip);
+        assert!(engine.tip().unwrap() > tip);
         engine.save().unwrap();
         engine.catch_up().unwrap();
         assert!(!engine.too_many_runs());

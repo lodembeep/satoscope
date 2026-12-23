@@ -1138,10 +1138,10 @@ mod tests {
 
     /// Appends a block whose coinbase pays one new address.
     fn append(engine: &mut Engine) {
-        let height = engine.tip().map_or(0, |tip| tip.0 + 1);
+        let height = engine.tip().unwrap().map_or(0, |tip| tip.0 + 1);
         let mut hash = [0; 32];
         hash[..4].copy_from_slice(&height.to_be_bytes());
-        let addr_id = engine.next_addr_id();
+        let addr_id = engine.next_addr_id().unwrap();
         engine
             .append(Block {
                 hash,
@@ -1193,6 +1193,6 @@ mod tests {
             engine.cut_to(Height(last.0 - 1)),
             Err(Error::Settled { floor, .. }) if floor == last.0 + 1
         ));
-        assert_eq!(engine.next_addr_id().0, built.files.addresses);
+        assert_eq!(engine.next_addr_id().unwrap().0, built.files.addresses);
     }
 }

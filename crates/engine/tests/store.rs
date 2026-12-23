@@ -8,8 +8,8 @@ use logs::LogError;
 
 /// Appends a block with one coinbase that pays one new address.
 fn append(engine: &mut Engine) -> Height {
-    let height = engine.tip().map_or(0, |tip| tip.0 + 1);
-    let addr_id = engine.next_addr_id();
+    let height = engine.tip().unwrap().map_or(0, |tip| tip.0 + 1);
+    let addr_id = engine.next_addr_id().unwrap();
     let byte = u8::try_from(height + 1).unwrap();
     let coin = UtxoValue {
         addr_id,
@@ -51,8 +51,8 @@ fn a_new_folder_is_empty() {
     let dir = tempfile::tempdir().unwrap();
     let engine = Engine::open(dir.path().join("engine"), 1 << 30).unwrap();
 
-    assert_eq!(engine.tip(), None);
-    assert_eq!(engine.next_addr_id(), AddrId(0));
+    assert_eq!(engine.tip().unwrap(), None);
+    assert_eq!(engine.next_addr_id().unwrap(), AddrId(0));
     assert_eq!(engine.block(Height(0)).unwrap(), None);
 }
 
@@ -64,12 +64,12 @@ fn saved_blocks_stay_and_unsaved_ones_are_cut() {
     assert_eq!(append(&mut engine), Height(1));
     engine.save().unwrap();
     assert_eq!(append(&mut engine), Height(2));
-    assert_eq!(engine.tip(), Some(Height(2)));
+    assert_eq!(engine.tip().unwrap(), Some(Height(2)));
     drop(engine);
 
     let mut engine = Engine::open(dir.path(), 1 << 30).unwrap();
-    assert_eq!(engine.tip(), Some(Height(1)));
-    assert_eq!(engine.next_addr_id(), AddrId(2));
+    assert_eq!(engine.tip().unwrap(), Some(Height(1)));
+    assert_eq!(engine.next_addr_id().unwrap(), AddrId(2));
     assert_eq!(engine.block(Height(1)).unwrap().unwrap().hash, [2; 32]);
     assert_eq!(
         engine.links(Height(1), TxIndex(0)).unwrap(),
@@ -87,7 +87,7 @@ fn a_folder_that_was_never_saved_opens_empty() {
     drop(engine);
 
     let engine = Engine::open(dir.path(), 1 << 30).unwrap();
-    assert_eq!(engine.tip(), None);
+    assert_eq!(engine.tip().unwrap(), None);
 }
 
 #[test]

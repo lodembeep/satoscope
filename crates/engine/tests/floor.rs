@@ -11,10 +11,10 @@ const RAM: u64 = 1 << 30;
 
 /// Appends a block whose coinbase pays one new address.
 fn append(engine: &mut Engine, branch: u8) {
-    let height = engine.tip().map_or(0, |tip| tip.0 + 1);
+    let height = engine.tip().unwrap().map_or(0, |tip| tip.0 + 1);
     let mut hash = [branch; 32];
     hash[..4].copy_from_slice(&height.to_be_bytes());
-    let addr_id: AddrId = engine.next_addr_id();
+    let addr_id: AddrId = engine.next_addr_id().unwrap();
     engine
         .append(Block {
             hash,
@@ -33,13 +33,13 @@ fn append(engine: &mut Engine, branch: u8) {
 
 /// Says that a cut to `last` is refused and nothing changes.
 fn refused(engine: &mut Engine, last: u32, floor: u32) {
-    let tip = engine.tip();
+    let tip = engine.tip().unwrap();
     let cut = engine.cut_to(Height(last));
     assert!(
         matches!(cut, Err(Error::Settled { floor: found, .. }) if found == floor),
         "cut to {last}: {cut:?}"
     );
-    assert_eq!(engine.tip(), tip);
+    assert_eq!(engine.tip().unwrap(), tip);
 }
 
 /// 250 blocks saved, so a grouping of them goes through block

@@ -478,7 +478,7 @@ mod tests {
     const PAID: u32 = 60;
 
     fn append(engine: &mut Engine, new: bool) {
-        let number = engine.tip().map_or(0, |tip| tip.0 + 1);
+        let number = engine.tip().unwrap().map_or(0, |tip| tip.0 + 1);
         let hash = |output: u32| {
             let mut hash = [0; 32];
             hash[..4].copy_from_slice(&number.wrapping_mul(2_654_435_761).to_be_bytes());
@@ -486,7 +486,7 @@ mod tests {
             hash[8..12].copy_from_slice(&output.to_be_bytes());
             hash
         };
-        let first = engine.next_addr_id().0;
+        let first = engine.next_addr_id().unwrap().0;
         let addr_id = |output| AddrId(if new { first + output } else { 0 });
         let new_addresses: Vec<_> = (0..PAID).filter(|_| new).map(hash).collect();
         let created: Vec<_> = (0..PAID)
