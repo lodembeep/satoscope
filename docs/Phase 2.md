@@ -798,6 +798,39 @@ print the `blocks` and `links` rows. `dump_links` prints each address with
 its amount, as `<addr_id>: <n> sat`. The commands, and how to run a test
 sync on mainnet, are in `README.md`.
 
+**Checking and timing (#30).**
+- `crates/index/examples/hash_index.rs` prints a SHA-256 of every table of
+  both environments, and one over all of them, to tell whether two indexes
+  hold the same bytes (`index::digest`). A table's hash covers its name and
+  every row in key order, each key and value after its 8 byte length, so
+  moving bytes between rows changes it. The tables are read from the
+  environments themselves. It opens both with `index::open_env_read_only`:
+  no writer lock, so a saving sync never waits for it, and a folder with no
+  `data.mdb` is refused instead of getting an empty index. It changes none
+  of the data files, but LMDB writes `lock.mdb` (the readers' table), so it
+  fails on a read-only copy. A long hash next to a live sync keeps old
+  pages from being reused and can make the sync's file grow, so it is for
+  finished indexes of this version: it refuses one without all the tables
+  (`index::TABLES` and `index::utxo::TABLES`). It is built with the
+  `profiling` profile.
+- `crates/ingest/examples/profile_rollups.rs` indexes a made-up chain into a
+  folder of its own (a temporary one removed at the end, or a new or empty
+  one it never removes), deletes what the sweep wrote (`day_rollups`,
+  `addr_flags`, `day_edges`, `big_edge_txs`) and times the catch-up that
+  writes it again, then the grouping and the cluster rollups
+  (`ingest::clusters::regroup_timed`, `regroup` with the time of its two
+  parts). It prints one line for each. It never opens an index of a real
+  chain. The first run on 2026-12-23, next to a running sync, took 0.708 s,
+  0.031 s and 0.019 s for 21,955 transactions (reported by the commit, so
+  the numbers mean little).
+- **The flamegraph command** is `cargo flamegraph --profile profiling -p
+  ingest --example profile_rollups`. It waits for the person: it needs
+  `cargo-flamegraph` installed and `perf` allowed, a system setting.
+- **The `profiling` profile** in the workspace `Cargo.toml` (release with
+  debug info, built into `target/profiling`, so `target/release` is never
+  rebuilt next to a running sync) waits for the person's yes. See
+  `CLAUDE.md`.
+
 **Commit size.** `index_chain` commits every 200,000 transactions by default
 (`SAVE_TXS` in `crates/ingest/src/memory.rs`, fewer when the memory is small),
 or earlier when the priced bytes of a save would pass its share of the limit
@@ -1043,6 +1076,33 @@ A run of the same sync through four fake peers gave the same peak, and the
 headers of 100,000 blocks add about 18 MB (both reported, the second an
 estimate from reading the code), so a real run to that height is expected
 near 700 MB. It runs on request, with the measuring test.
+
+`crates/ingest/tests/determinism.rs` checks that the index is the same bytes
+however it is built (#30), by hashing every table of both environments
+(`index::digest`) and comparing. A made-up chain of 600 blocks, with spends
+of random coins, block times that go back every seventh block and a spread of
+weeks, is indexed twice:
+- once in this process, in one go, with the defaults on every core. The
+  rollups are checked against the links and the coins against the balances,
+  and the chain is grouped once. Every table must have rows, so none is left
+  unchecked (transactions of more than 4 links are kept as big ones).
+- once in pieces, in child processes with one thread for the parallel work
+  (`RAYON_NUM_THREADS=1`), one block in each queue, saves of a few
+  transactions and an address cache of 4 scripts. One child dies between the
+  index and UTXO commits of the save that reaches block 150. Another stops at
+  four heights, takes a branch of 40 blocks that spends coins from before the
+  fork and pays new scripts, rolls it back, and indexes the real blocks.
+  Then the rollups, tags and edges are deleted and caught up 5 transactions
+  per commit, with the catch-up stopped after 1, 3 and 8 rounds and resumed
+  each time (at least one stop must leave some days counted and not all),
+  and the chain is grouped once at the same tip.
+
+The two builds must give the same hash for every table, metadata included.
+The hooks it needs are hidden from the docs: `Memory::with_cache_generation`,
+`Memory::with_catch_up_txs`, `Memory::abort_after_catch_up` and
+`Syncer::abort_after_index_commit`. Reported by a review, not run by the
+Scribe: skipping, in a rollback, the removal of `addr_dict` rows, the removal
+of `threads` rows or the putting back of spent coins makes it fail.
 
 On mainnet, the kill test (#18) ran a sync to last height 100000, killed
 several times and restarted each time. It matched an uninterrupted run

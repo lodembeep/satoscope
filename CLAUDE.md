@@ -235,6 +235,18 @@ document in the same change.
     the blocks in flight and the most a save may take
     (`crates/ingest/examples/index_chain.rs`).
 
+  From #30 (the index is the same bytes however it is built), waiting for
+  the person's yes: the code is built on `m3` and reviewed, but the person
+  has not confirmed this yet, so it is not approved. Do not treat it as
+  settled until it is:
+  - the `profiling` profile in the workspace `Cargo.toml` (release with
+    debug info, built into `target/profiling`), which the `hash_index` and
+    `profile_rollups` examples are run with, so that nothing rebuilds
+    `target/release` next to a running sync.
+
+  The flamegraph of `profile_rollups` also waits for the person: it needs
+  `cargo-flamegraph` installed and `perf` allowed, a system setting.
+
   From the restart speed-up, approved on 2026-12-22:
   - asking peers only for the headers after the last indexed block when
     `follow` starts, instead of from the genesis
