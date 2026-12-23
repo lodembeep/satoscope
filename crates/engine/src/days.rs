@@ -41,6 +41,7 @@ use codec::records::rollups::{bucket_is_complete, sum_by_id};
 use codec::records::undo::UNDO_BLOCKS;
 use logs::{DayLinks, DayWriter, LogError, Logs, Snapshot, WrittenDay};
 
+use crate::pause::{Pause, Reason};
 use crate::ram::{DAY_SLICE_MIN, LINK_BYTES};
 
 /// Bytes an address takes while its day is counted and written, about: its
@@ -253,6 +254,8 @@ pub struct Days {
     /// The most bytes the days may take while one is written.
     room: u64,
     waits: DayWaits,
+    /// Told while the blocks wait for a day.
+    pause: Pause,
     /// Set when what is counted no longer fits the logs, after an error:
     /// read them again before going on.
     stale: bool,
@@ -305,6 +308,7 @@ impl Days {
             slice_pairs: pairs_in(DAY_SLICE_MIN),
             room: u64::MAX,
             waits: DayWaits::default(),
+            pause: Pause::default(),
             stale: false,
             #[cfg(test)]
             gate: None,
@@ -331,6 +335,11 @@ impl Days {
     /// Without a call, there is no limit.
     pub fn set_room_bytes(&mut self, bytes: u64) {
         self.room = bytes;
+    }
+
+    /// Has the waits for a day told to who reads `pause`.
+    pub(crate) fn share_pause(&mut self, pause: &Pause) {
+        self.pause = pause.clone();
     }
 
     /// The times the blocks have waited since the folder was opened.
@@ -375,6 +384,7 @@ impl Days {
         let Some(writing) = self.writing.take() else {
             return Ok(());
         };
+        let paused = (!writing.thread.is_finished()).then(|| self.pause.begin(Reason::Days));
         #[cfg(test)]
         self.tell_waiting();
         let start = Instant::now();
@@ -382,6 +392,7 @@ impl Days {
             Err(io::Error::other("the thread that writes a day stopped").into())
         });
         self.waits.time += start.elapsed();
+        drop(paused);
         let added = written.and_then(|day| logs.finish_day(day));
         self.stale |= added.is_err();
 

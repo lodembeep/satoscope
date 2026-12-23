@@ -10,13 +10,15 @@
 //! 101. A save runs on a thread of its own, and so does a merge, while
 //! blocks go on being appended. The blocks wait only when a buffer is full
 //! and the save before it is not done, or when merges are too far behind or
-//! hold memory that the next save needs. [`Engine::waits`] says which.
+//! hold memory that the next save needs. [`Engine::waits`] counts which,
+//! and [`Engine::pause`] tells another thread while it happens.
 //! When the disk runs low, fewer merges run at once, and if not even one
 //! fits, what is appended is saved and no more is taken.
 
 mod background;
 mod grouping;
 mod lookahead;
+mod pause;
 mod reader;
 mod tables;
 mod unspent;
@@ -26,6 +28,7 @@ pub mod days;
 pub mod ram;
 pub use grouping::Listed;
 pub use lookahead::Lookahead;
+pub use pause::{Pause, Reason};
 pub use reader::Reader;
 
 use days::{DayWaits, Days};
@@ -307,7 +310,7 @@ pub struct Waits {
     /// Paused for memory: merges held what the RAM limit had to give to a
     /// save, until they were done.
     pub memory: Wait,
-    /// The buffers were full and the save before was not done: the disk is
+    /// A save was due and the one before was not done: the disk is
     /// behind.
     pub save: Wait,
     /// A table had too many runs: the merges are behind.
@@ -378,6 +381,8 @@ pub struct Engine {
     /// The waits of the appends, days apart, and what of them was told.
     waits: Waits,
     told: Waits,
+    /// What is waited for now.
+    pause: Pause,
     /// What the disk has free once a save is done, as if it deleted much.
     #[cfg(test)]
     freed_by_save: Option<u64>,
@@ -417,7 +422,9 @@ impl Engine {
             Err(LogError::AlreadyExists(_)) => Logs::open(dir)?,
             created => created?,
         };
-        let days = Days::open(&mut logs)?;
+        let mut days = Days::open(&mut logs)?;
+        let pause = Pause::default();
+        days.share_pause(&pause);
         let grouping = Grouping::open(dir, logs.sections())?;
         let dir = dir.join("tables");
         let tables = Tables::open(&dir, logs.sections(), ram_bytes)?;
@@ -461,6 +468,7 @@ impl Engine {
             slow_saves: std::time::Duration::ZERO,
             waits: Waits::default(),
             told: Waits::default(),
+            pause,
             #[cfg(test)]
             freed_by_save: None,
         };
@@ -663,6 +671,12 @@ impl Engine {
                 }
             }))
         })
+    }
+
+    /// Says, from any thread, whether the appends are paused now and why.
+    #[must_use]
+    pub fn pause(&self) -> Pause {
+        self.pause.clone()
     }
 
     /// What the appends have waited for since the folder was opened.
@@ -880,11 +894,6 @@ impl Engine {
         if store.buffer_bytes() >= store.buffer_room()
             || (rows > 0 && rows >= self.shares.buffers / 2)
         {
-            if self.save.as_ref().is_some_and(|save| !save.is_done()) {
-                let from = Instant::now();
-                self.finish_save()?;
-                self.waits.save.add(from);
-            }
             self.begin_save()?;
         }
 
@@ -892,6 +901,11 @@ impl Engine {
     }
 
     fn begin_save(&mut self) -> Result<(), Error> {
+        if self.save.as_ref().is_some_and(|save| !save.is_done()) {
+            let paused = self.pause.begin(Reason::Save);
+            self.finish_save()?;
+            self.waits.save.add(paused.from);
+        }
         self.finish_save()?;
         self.merge()?;
         self.catch_up()?;
@@ -983,13 +997,13 @@ impl Engine {
                     break;
                 }
                 _ => {
-                    paused.get_or_insert_with(Instant::now);
+                    paused.get_or_insert_with(|| self.pause.begin(Reason::Memory));
                     self.wait_for_a_merge()?;
                 }
             }
         }
-        if let Some(from) = paused {
-            self.waits.memory.add(from);
+        if let Some(paused) = paused {
+            self.waits.memory.add(paused.from);
         }
         // A third of the readers' part each: history, addresses and coins.
         let views = shares.readers / 3;
@@ -1073,11 +1087,11 @@ impl Engine {
             if self.merger.is_idle() {
                 break;
             }
-            paused.get_or_insert_with(Instant::now);
+            paused.get_or_insert_with(|| self.pause.begin(Reason::Merges));
             self.wait_for_a_merge()?;
         }
-        if let Some(from) = paused {
-            self.waits.merges.add(from);
+        if let Some(paused) = paused {
+            self.waits.merges.add(paused.from);
         }
 
         Ok(())
@@ -1101,11 +1115,11 @@ impl Engine {
             {
                 break;
             }
-            paused.get_or_insert_with(Instant::now);
+            paused.get_or_insert_with(|| self.pause.begin(Reason::Memory));
             self.wait_for_a_merge()?;
         }
-        if let Some(from) = paused {
-            self.waits.memory.add(from);
+        if let Some(paused) = paused {
+            self.waits.memory.add(paused.from);
         }
 
         Ok(())
@@ -1395,7 +1409,20 @@ mod tests {
         // hold that much.
         engine.shares.coins = limit;
         busy(&mut engine);
+        let pause = engine.pause();
+        let (going, done) = std::sync::mpsc::channel();
+        let watcher = std::thread::spawn(move || {
+            let mut seen = None;
+            while done.recv_timeout(Duration::from_millis(5)).is_err() {
+                seen = seen.or_else(|| pause.now());
+            }
+            seen
+        });
         engine.start_save().unwrap();
+        going.send(()).unwrap();
+        let seen = watcher.join().unwrap().map(|(reason, _)| reason);
+        assert_eq!(seen, Some(Reason::Memory));
+        assert_eq!(engine.pause().now(), None);
         assert!(engine.save.is_some(), "it did not go on by itself");
 
         // It went on by itself, once the merges had let go.
