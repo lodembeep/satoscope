@@ -1309,8 +1309,16 @@ it. It moves with the rest of this section.
   reasons of section 5.1 (`PauseReason`). The engine refuses to open if the
   process may open fewer than 2048 files, and its error says which `ulimit -n`
   to use. That is advice for a limit that is too low, not a step every run
-  needs. Ctrl+C saves what is done and exits. No speed of it has been
-  measured: the person runs every sync, and nobody else syncs from real peers.
+  needs. Ctrl+C saves what is done and exits.
+  One run of it was measured, by the person, on 2026-12-23 (the coordinator
+  reported it, and the Scribe did not run it): `engine_sync` at `489b486`,
+  blocks 0 to 250,000 from public peers, with 8 GB and 100 peers, took 5,094 s
+  in all (about 85 minutes), the grouping of the addresses included. Its saves
+  took 0.5 to 0.6 s. Of the spent coins, 84% were found in memory (38,373,288
+  found, 7,206,144 read from the files). That is one run on one machine. It is
+  not compared with `index_chain`: no run of the LMDB index on the same blocks
+  has been measured, so nothing here says which is faster. The person runs
+  every sync, and nobody else syncs from real peers.
 
 ## 10. Where the code and its comments disagree
 
