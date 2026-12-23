@@ -18,7 +18,9 @@
 //!
 //! A third child does appends, reorgs, saves, groupings and reopens in an
 //! order drawn from a printed seed, under a fault drawn from it too, session
-//! after session on one folder. `cargo test` takes two seeds; with
+//! after session on one folder. Its groupings are made at one of a few
+//! `CoinJoin` limits, and now and then another limit is asked for while one
+//! runs. `cargo test` takes two seeds; with
 //! `--ignored` it takes many more, from a seed of the clock.
 //! `SATOSCOPE_ENGINE_RANDOM_SEED` sets the first seed of either.
 //!
@@ -47,7 +49,7 @@ use codec::records::links::{LinksEntry, LinksValue};
 use codec::records::threads::{ThreadsKey, ThreadsValue};
 use codec::records::utxo::{UtxoKey, UtxoValue};
 use engine::days::{Day, Level};
-use engine::{Engine, Error, Reader};
+use engine::{Engine, Error, Preparation, Reader};
 use faults::{Change, Fault};
 use logs::LogError;
 use tempfile::TempDir;
@@ -1015,8 +1017,9 @@ fn grouping_number(list: &[u8]) -> Option<u64> {
 
 /// The group of each address the blocks up to `through` name, as its
 /// smallest `addr_id`: the inputs of a transaction are one group, except in
-/// coinbases and where 5 or more of them meet 5 or more equal outputs.
-fn model_groups(chain: &Expected, through: usize) -> Vec<u32> {
+/// coinbases and where `limit` or more of them meet `limit` or more equal
+/// outputs.
+fn model_groups(chain: &Expected, through: usize, limit: usize) -> Vec<u32> {
     fn root(group: &mut [u32], mut id: u32) -> u32 {
         while group[id as usize] != id {
             group[id as usize] = group[group[id as usize] as usize];
@@ -1034,9 +1037,9 @@ fn model_groups(chain: &Expected, through: usize) -> Vec<u32> {
                     .iter()
                     .filter(|other| other.amount == one.amount)
                     .count()
-                    >= 5
+                    >= limit
             });
-            if row.inputs.len() >= 5 && equal {
+            if row.inputs.len() >= limit && equal {
                 continue;
             }
             for other in row.inputs.iter().skip(1) {
@@ -1050,15 +1053,18 @@ fn model_groups(chain: &Expected, through: usize) -> Vec<u32> {
     (0..addresses).map(|id| root(&mut group, id)).collect()
 }
 
-/// Panics unless the folder lists one grouping, whole and as `chain` has it,
-/// and holds no other. Returns its number and the last block it takes.
-fn check_grouping(dir: &Path, chain: &Expected) -> (u64, u32) {
+/// Panics unless the folder lists one grouping, made at one of `limits`,
+/// whole and as `chain` has it, and holds no other. Returns its number and
+/// the last block it takes.
+fn check_grouping(dir: &Path, chain: &Expected, limits: &[u32]) -> (u64, u32) {
     let mut reader = Reader::open(dir, AMPLE).unwrap();
     let (listed, groups) = reader.grouping().unwrap().expect("no grouping is listed");
     let (through, files) = (listed.through.0, listed.files);
     assert_eq!(listed.rule, FILTER_VERSION);
 
-    let model = model_groups(chain, through as usize);
+    let limit = listed.coinjoin_min;
+    assert!(limits.contains(&limit), "grouped at a limit of {limit}");
+    let model = model_groups(chain, through as usize, limit as usize);
     assert_eq!(files.addresses as usize, model.len(), "through {through}");
     let mut wanted = BTreeMap::<u32, Vec<u32>>::new();
     for (id, &group) in (0..).zip(&model) {
@@ -1154,7 +1160,10 @@ fn grouped_start(chain: &Expected) -> BTreeMap<PathBuf, Vec<u8>> {
     group(&mut engine).unwrap();
     engine.save().unwrap();
     drop(engine);
-    assert_eq!(check_grouping(dir.path(), chain).0, 1);
+    assert_eq!(
+        check_grouping(dir.path(), chain, &[DEFAULT_COINJOIN_MIN]).0,
+        1
+    );
 
     files(dir.path())
 }
@@ -1235,7 +1244,7 @@ fn regrouped(dir: &Path, run: &faults::Run, blocks: &[Block], chain: &Expected, 
     let tip = engine.blocks().unwrap() as usize;
     assert!(tip >= GROUPED, "{what:?}: {tip} blocks");
     check_all(&engine, &blocks[..tip], &Ever::of([blocks]));
-    let (number, through) = check_grouping(dir, chain);
+    let (number, through) = check_grouping(dir, chain, &[DEFAULT_COINJOIN_MIN]);
     assert!(number == 1 || number == 2, "{what:?}: grouping {number}");
     if run.output.lines().any(|line| line.ends_with("switched")) {
         assert_eq!(number, 2, "{what:?}: the switch was lost, {through}");
@@ -1248,7 +1257,7 @@ fn regrouped(dir: &Path, run: &faults::Run, blocks: &[Block], chain: &Expected, 
     group(&mut engine).unwrap();
     engine.save().unwrap();
     drop(engine);
-    let through = check_grouping(dir, chain).1;
+    let through = check_grouping(dir, chain, &[DEFAULT_COINJOIN_MIN]).1;
     assert_eq!(through as usize, blocks.len() - 102, "{what:?}");
 }
 
@@ -1369,7 +1378,10 @@ fn a_switch_of_grouping_syncs_in_the_order_a_power_cut_needs() {
     assert_synced(&run);
     // Through the block 101 below the last one saved before it.
     let through = u32::try_from(SAVED).unwrap() - 102;
-    assert_eq!(check_grouping(dir.path(), &chain), (2, through));
+    assert_eq!(
+        check_grouping(dir.path(), &chain, &[DEFAULT_COINJOIN_MIN]),
+        (2, through)
+    );
 }
 
 /// Checks the order of the syncs around each commit of a run: what the list
@@ -1482,6 +1494,10 @@ const SESSION: &str = "SATOSCOPE_ENGINE_RANDOM_SESSION";
 /// The first seed of the random tests.
 const FIRST_SEED: &str = "SATOSCOPE_ENGINE_RANDOM_SEED";
 
+/// The `CoinJoin` limits the random sessions group at. The generated chains
+/// have at most 2 inputs a transaction, so only 2 joins fewer of them.
+const LIMITS: [u32; 3] = [2, 3, DEFAULT_COINJOIN_MIN];
+
 /// `SplitMix64`.
 struct Rng(u64);
 
@@ -1493,6 +1509,20 @@ impl Rng {
         z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
 
         (z ^ (z >> 31)) % limit
+    }
+}
+
+fn any_limit(rng: &mut Rng) -> u32 {
+    LIMITS[usize::try_from(rng.below(LIMITS.len() as u64)).unwrap()]
+}
+
+/// One of the limits that is not `limit`.
+fn another_limit(rng: &mut Rng, limit: u32) -> u32 {
+    loop {
+        let other = any_limit(rng);
+        if other != limit {
+            return other;
+        }
     }
 }
 
@@ -1663,7 +1693,8 @@ struct Wander<'a> {
     trail: Trail,
     /// The tip when a save was last asked for.
     asked: Option<usize>,
-    grouping: bool,
+    /// The `CoinJoin` limit of the grouping under way, if one is.
+    grouping: Option<u32>,
 }
 
 impl Wander<'_> {
@@ -1717,13 +1748,60 @@ impl Wander<'_> {
         Ok(())
     }
 
+    /// Starts a grouping at `limit`, unless there is nothing to group or one
+    /// is under way. Says whether it did.
+    fn start(&mut self, engine: &mut Engine, limit: u32) -> Result<bool, Error> {
+        let started = engine
+            .prepare_grouping(limit)
+            .and_then(|_| engine.start_grouping(0));
+        match started {
+            Ok(None) => Ok(false),
+            Ok(Some(_)) => {
+                self.grouping = Some(limit);
+                Ok(true)
+            }
+            Err(error) => self.no_grouping(error).map(|()| false),
+        }
+    }
+
+    /// Starts a grouping at one of the limits and leaves it running, switches
+    /// to it at once, or asks for another limit while it runs: that is
+    /// refused as busy, changes nothing, and is asked again after the switch.
+    fn regroup(&mut self, engine: &mut Engine, rng: &mut Rng) -> Result<(), Error> {
+        let limit = any_limit(rng);
+        if !self.start(engine, limit)? {
+            return Ok(());
+        }
+        match rng.below(3) {
+            0 => {}
+            1 => self.switch(engine)?,
+            _ => {
+                let other = another_limit(rng, limit);
+                match engine.prepare_grouping(other) {
+                    Ok(prepared) => {
+                        assert_eq!(prepared, Preparation::Busy);
+                        assert_eq!(engine.pending_coinjoin_min(), Some(limit));
+                    }
+                    Err(error) => self.no_grouping(error)?,
+                }
+                self.switch(engine)?;
+                if self.start(engine, other)? {
+                    self.switch(engine)?;
+                }
+            }
+        }
+
+        Ok(())
+    }
+
     /// Switches to a grouping that was started, if it can be built.
     fn switch(&mut self, engine: &mut Engine) -> Result<(), Error> {
-        self.grouping = false;
+        let limit = self.grouping.take();
         match engine.finish_grouping() {
             Ok(built) => {
                 self.save(engine)?;
                 if let Some(built) = built {
+                    assert_eq!(Some(engine.coinjoin_min()), limit);
                     println!("grouped {}", built.files.number);
                 }
             }
@@ -1747,42 +1825,32 @@ impl Wander<'_> {
     /// replaces.
     fn one(&mut self, mut engine: Engine, rng: &mut Rng) -> Result<Engine, Error> {
         match rng.below(100) {
-            0..60 => {
+            0..55 => {
                 for _ in 0..=rng.below(12) {
                     self.follow(&mut engine)?;
                 }
             }
-            60..68 => self.save(&mut engine)?,
-            68..76 => {
+            55..62 => self.save(&mut engine)?,
+            62..69 => {
                 engine.start_save()?;
                 self.asked = Some(self.trail.now());
             }
-            76..81 => {
+            69..74 => {
                 engine.wait()?;
                 if let Some(asked) = self.asked.take() {
                     self.trail.durable(asked);
                 }
             }
-            81..85 => engine.finish_days()?,
-            85..90 => {
+            74..78 => engine.finish_days()?,
+            78..90 => {
                 engine.finish_days()?;
                 self.save(&mut engine)?;
-                let started = engine
-                    .prepare_grouping(DEFAULT_COINJOIN_MIN)
-                    .and_then(|_| engine.start_grouping(0));
-                match started {
-                    // One may be running from before.
-                    Ok(started) => self.grouping |= started.is_some(),
-                    Err(error) => self.no_grouping(error)?,
-                }
-                if self.grouping && rng.below(2) == 0 {
-                    self.switch(&mut engine)?;
-                }
+                self.regroup(&mut engine, rng)?;
             }
-            90..94 if self.grouping => self.switch(&mut engine)?,
+            90..94 if self.grouping.is_some() => self.switch(&mut engine)?,
             94..97 => {
                 drop(engine);
-                (self.asked, self.grouping) = (None, false);
+                (self.asked, self.grouping) = (None, None);
                 engine = Engine::open(self.dir, self.ram)?;
                 let held = self.story.held(&engine);
                 self.trail.has(&held);
@@ -1836,7 +1904,7 @@ fn random_child_under_faults() {
             ..Trail::default()
         },
         asked: None,
-        grouping: false,
+        grouping: None,
     };
     wander.trail.tip(&wander.have);
 
@@ -1855,7 +1923,7 @@ fn random_child_under_faults() {
             }
         };
     }
-    let ended = if wander.grouping {
+    let ended = if wander.grouping.is_some() {
         wander.switch(&mut engine)
     } else {
         Ok(())
@@ -1888,7 +1956,7 @@ fn check_session(dir: &Path, story: &Story, ever: &Ever, trail: &Trail) -> Vec<B
         trail.grouping
     );
     if listed > 0 {
-        check_grouping(dir, &Expected::of(&chain));
+        check_grouping(dir, &Expected::of(&chain), &LIMITS);
     }
 
     chain
@@ -1984,7 +2052,7 @@ fn random(seed: u64, sessions: u64) {
     drop(engine);
     check_all(&Engine::open(dir.path(), AMPLE).unwrap(), &last, &ever);
     check_days(dir.path(), &last, true);
-    check_grouping(dir.path(), &Expected::of(&last));
+    check_grouping(dir.path(), &Expected::of(&last), &[DEFAULT_COINJOIN_MIN]);
 }
 
 /// The first seed: the one set, or `otherwise`.
