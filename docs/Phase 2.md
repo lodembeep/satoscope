@@ -328,8 +328,9 @@ is built on `m3` and reviewed. It is a batch job, not part of the sync:
   leaves out, which is the number on the printed line. The state records the
   filter version (`FILTER_VERSION`, 1; 0 was none), so a grouping made with
   another version is made again, and it is raised with any change to the rule
-  or its constant. The number 5 is the guide's default and the person has
-  not decided #22, so it is not approved. Known limit: `links` merges
+  or its constant. #22 is decided, on 2026-12-23: the limit must be
+  configurable, with 5 as the default. That is not built yet, so today it is
+  the constant. Known limit: `links` merges
   several equal outputs to one address into one, so they count once, and
   such a transaction is missed and not skipped wrongly.
 - **The second pass, what each group did each day (#29).** After the groups
@@ -824,11 +825,12 @@ sync on mainnet, are in `README.md`.
   0.031 s and 0.019 s for 21,955 transactions (reported by the commit, so
   the numbers mean little).
 - **The flamegraph command** is `cargo flamegraph --profile profiling -p
-  ingest --example profile_rollups`. It waits for the person: it needs
-  `cargo-flamegraph` installed and `perf` allowed, a system setting.
+  ingest --example profile_rollups`. It is approved, and waits for the
+  person: it needs `cargo-flamegraph` installed and `perf` allowed, a system
+  setting.
 - **The `profiling` profile** in the workspace `Cargo.toml` (release with
   debug info, built into `target/profiling`, so `target/release` is never
-  rebuilt next to a running sync) waits for the person's yes. See
+  rebuilt next to a running sync) is approved, on 2026-12-23. See
   `CLAUDE.md`.
 
 **Commit size.** `index_chain` commits every 200,000 transactions by default

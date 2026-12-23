@@ -169,14 +169,15 @@ document in the same change.
     makes the same check first of all (`crates/ingest/src/follow.rs`). The
     "From #25" entry below replaced this check.
 
-  From #25 (edges between addresses), waiting for the person's yes: the
-  code is built on `m3` and reviewed, but the person has not confirmed
-  these mechanics yet, so they are not approved. Do not treat them as
-  settled until they are:
+  From #25 (edges between addresses), approved on 2026-12-23:
   - `day_edges` and `big_edge_txs`, with a transaction of more than 10,000
     links (`MAX_EDGE_PAIRS`) kept as a `big_edge_txs` row whose links are
     worked out on request (`crates/index/src/edges.rs`,
-    `crates/codec/src/records/edges.rs`),
+    `crates/codec/src/records/edges.rs`).
+
+  From #25, still waiting for the person's yes: the code is built on `m3`
+  and reviewed, but the person has not confirmed these mechanics yet, so
+  they are not approved. Do not treat them as settled until they are:
   - the edges of a day written in slices of input addresses, each slice up
     to a fiftieth of the entered RAM limit (`crates/ingest/src/memory.rs`,
     `crates/ingest/src/indexer.rs`),
@@ -189,14 +190,21 @@ document in the same change.
     (`crates/ingest/src/sync.rs`), and `follow` makes the same check first
     of all (`crates/ingest/src/follow.rs`).
 
+  From #27 (clusters), approved on 2026-12-23:
+  - the `cluster_members` table, which lists the addresses of a group
+    (`crates/index/src/clusters.rs`, `crates/codec/src/records/clusters.rs`),
+  - a grouping stops 101 blocks below the tip (`UNDO_BLOCKS` + 1), so a
+    reorg, which can undo up to 100 blocks, never breaks a group
+    (`crates/index/src/clusters.rs`, `crates/ingest/src/rollback.rs`).
+
   From #27 (clusters), #28 (the CoinJoin rule) and #29 (cluster rollups),
-  waiting for the person's yes: the code is built on `m3` and reviewed, but
-  the person has not confirmed these mechanics yet, so they are not
-  approved. Do not treat them as settled until they are:
-  - `addr_clusters` and `cluster_members`, with a generation byte in their
-    keys, and the `clusters_state` value in `metadata` (generation, through
-    height, filter version, covered day) (`crates/index/src/clusters.rs`,
-    `crates/codec/src/records/clusters.rs`),
+  still waiting for the person's yes: the code is built on `m3` and
+  reviewed, but the person has not confirmed these mechanics yet, so they
+  are not approved. Do not treat them as settled until they are:
+  - `addr_clusters`, the generation byte in the keys of it and of
+    `cluster_members`, and the `clusters_state` value in `metadata`
+    (generation, through height, filter version, covered day)
+    (`crates/index/src/clusters.rs`, `crates/codec/src/records/clusters.rs`),
   - the grouping run once at the end of an `index_chain` run that reached
     its last height, with the line `Clusters: grouped up to block <h>, <n>
     likely CoinJoins left out` (or `Clusters: already grouped up to block
@@ -207,8 +215,9 @@ document in the same change.
     1: a transaction with at least 5 distinct input addresses and at least 5
     outputs of the same amount joins no addresses into a group, and is still
     indexed and counted like any other (`crates/ingest/src/coinjoin.rs`,
-    `crates/ingest/src/clusters.rs`). The number 5 is the guide's default and
-    the person has not decided it (#22),
+    `crates/ingest/src/clusters.rs`). #22 is decided, on 2026-12-23: the
+    limit must be configurable, with 5 as the default. That is not built
+    yet, so today the code holds 5 as a constant,
   - `cluster_day_rollups` (#29), a database of what each group of two or
     more did each day, counted in a second pass over `links` after the groups
     are written, with the covered day in the state and a transaction counted
@@ -234,17 +243,15 @@ document in the same change.
     (`impl Display for Memory` in `crates/ingest/src/memory.rs`, printed by
     `crates/ingest/examples/index_chain.rs`).
 
-  From #30 (the index is the same bytes however it is built), waiting for
-  the person's yes: the code is built on `m3` and reviewed, but the person
-  has not confirmed this yet, so it is not approved. Do not treat it as
-  settled until it is:
+  From #30 (the index is the same bytes however it is built), approved on
+  2026-12-23:
   - the `profiling` profile in the workspace `Cargo.toml` (release with
     debug info, built into `target/profiling`), which the `hash_index` and
     `profile_rollups` examples are run with, so that nothing rebuilds
     `target/release` next to a running sync.
 
-  The flamegraph of `profile_rollups` also waits for the person: it needs
-  `cargo-flamegraph` installed and `perf` allowed, a system setting.
+  The flamegraph of `profile_rollups` is approved too, and waits for the
+  person to install `cargo-flamegraph` and allow `perf`, a system setting.
 
   From the restart speed-up, approved on 2026-12-22:
   - asking peers only for the headers after the last indexed block when

@@ -528,8 +528,9 @@ main environment (`MAX_DBS` is 13), and one key in `metadata`.
   outputs of the same amount, whatever the amount
   (`crates/ingest/src/coinjoin.rs`). It is still indexed and counted like
   any other transaction: `links`, `threads`, the daily counts and the day
-  edges are unchanged. The number 5 is the guide's default, and the person
-  has not decided #22, so it is not approved.
+  edges are unchanged. #22 is decided, on 2026-12-23: the limit must be
+  configurable, with 5 as the default. That is not built yet, so today it is
+  the constant.
   The rule has one known limit: `links` keeps one amount per address and
   side, so several equal outputs to one address read as one output, and
   count once. No CoinJoin tool pays one address twice, and where it happens
