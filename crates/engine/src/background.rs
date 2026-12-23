@@ -61,19 +61,30 @@ fn save(
     })
 }
 
+/// The most merges that run at once: one a core.
+fn most_merges() -> usize {
+    thread::available_parallelism().map_or(4, std::num::NonZero::get)
+}
+
 type CoinMerge = coins::Merge<coins::CoinsOnDisk, coins::BalancesOnDisk>;
 type CoinMerged = coins::Merged<coins::CoinsOnDisk, coins::BalancesOnDisk>;
 
 /// Where the merges of the coins and balances are picked and installed: the
 /// store, or the save that has its tables.
 pub(crate) trait CoinMerges {
-    fn pick(&mut self) -> Result<Option<CoinMerge>, coins::Error>;
+    fn pick(
+        &mut self,
+        accept: &mut dyn FnMut(u64) -> bool,
+    ) -> Result<Option<CoinMerge>, coins::Error>;
     fn put(&mut self, merged: CoinMerged) -> Result<(), coins::Error>;
 }
 
 impl CoinMerges for unspent::Coins {
-    fn pick(&mut self) -> Result<Option<CoinMerge>, coins::Error> {
-        self.prepare_merge()
+    fn pick(
+        &mut self,
+        accept: &mut dyn FnMut(u64) -> bool,
+    ) -> Result<Option<CoinMerge>, coins::Error> {
+        self.prepare_merge_if(accept)
     }
 
     fn put(&mut self, merged: CoinMerged) -> Result<(), coins::Error> {
@@ -82,8 +93,11 @@ impl CoinMerges for unspent::Coins {
 }
 
 impl CoinMerges for unspent::Save {
-    fn pick(&mut self) -> Result<Option<CoinMerge>, coins::Error> {
-        self.prepare_merge()
+    fn pick(
+        &mut self,
+        accept: &mut dyn FnMut(u64) -> bool,
+    ) -> Result<Option<CoinMerge>, coins::Error> {
+        self.prepare_merge_if(accept)
     }
 
     fn put(&mut self, merged: CoinMerged) -> Result<(), coins::Error> {
@@ -124,24 +138,31 @@ impl Merge {
 }
 
 /// Picks the next merge of a part, or `None` if it has none to start. One
-/// that finds no memory now is left for later.
+/// that finds no memory now, or none beside a save of `save_rows` rows, is
+/// left for later, and so is one whose disk space `accept` does not take.
 fn pick(
     part: usize,
     tables: &mut Stores,
     coins: &mut impl CoinMerges,
+    save_rows: u64,
+    accept: &mut dyn FnMut(u64) -> bool,
 ) -> Result<Option<Merge>, Error> {
     let later = |error: &sorted::Error| matches!(error, sorted::Error::Share { .. });
 
     Ok(match part {
-        0 => match tables.history.prepare_merge() {
+        0 => match tables.history.prepare_merge_beside(save_rows) {
             Err(error) if later(&error) => None,
-            merge => merge?.map(Merge::History),
+            merge => merge?
+                .filter(|merge| accept(merge.input_bytes()))
+                .map(Merge::History),
         },
-        1 => match tables.addresses.prepare_merge() {
+        1 => match tables.addresses.prepare_merge_beside(save_rows) {
             Err(error) if later(&error) => None,
-            merge => merge?.map(Merge::Addresses),
+            merge => merge?
+                .filter(|merge| accept(merge.input_bytes()))
+                .map(Merge::Addresses),
         },
-        _ => match coins.pick() {
+        _ => match coins.pick(accept) {
             Err(coins::Error::BudgetTooSmall { .. }) => None,
             Err(coins::Error::Table(error)) if later(&error) => None,
             merge => merge?.map(Merge::Coins),
@@ -158,6 +179,10 @@ pub(crate) struct Merger {
     dir: PathBuf,
     /// Free disk space that merges leave alone.
     pub(crate) keep_free: u64,
+    /// The rows of the next save, which merges leave memory for.
+    pub(crate) save_rows: u64,
+    /// The part whose turn it is to pick first.
+    turn: usize,
     /// The disk space of a merge that was due and did not fit, if one did
     /// not the last time they were looked at.
     pub(crate) short: Option<u64>,
@@ -175,6 +200,8 @@ impl Merger {
             running: Vec::new(),
             dir,
             keep_free: 0,
+            save_rows: 0,
+            turn: 0,
             short: None,
             #[cfg(test)]
             hold: false,
@@ -234,8 +261,9 @@ impl Merger {
         Ok(installed)
     }
 
-    /// Starts every merge that is due and fits in memory and on the disk,
-    /// the parts taking turns so that none is last to get them.
+    /// Starts the merges that are due and fit in memory and on the disk, one
+    /// a core at most, the parts taking turns so that none is last to get
+    /// them.
     pub(crate) fn start(
         &mut self,
         tables: &mut Stores,
@@ -245,28 +273,30 @@ impl Merger {
         let mut spare = self
             .free_bytes()?
             .saturating_sub(self.keep_free.saturating_add(self.taken()));
-        self.short = None;
+        let mut short = None;
         let mut more = [true; 3];
-        while more.contains(&true) {
-            for (part, more) in more.iter_mut().enumerate() {
-                if !*more {
-                    continue;
-                }
-                let Some(merge) = pick(part, tables, coins)? else {
-                    *more = false;
-                    continue;
-                };
-                let bytes = merge.bytes();
-                if bytes > spare {
-                    // Given up, and picked again when there is room.
-                    self.short = Some(bytes);
-                    *more = false;
-                    continue;
-                }
-                spare -= bytes;
-                self.running.push((Job::start(move || merge.run()), bytes));
+        while more.contains(&true) && self.running.len() < most_merges() {
+            let part = self.turn % more.len();
+            self.turn = part + 1;
+            if !more[part] {
+                continue;
             }
+            let mut fits = |bytes| {
+                let fits = bytes <= spare;
+                if !fits {
+                    short = Some(bytes);
+                }
+                fits
+            };
+            let Some(merge) = pick(part, tables, coins, self.save_rows, &mut fits)? else {
+                more[part] = false;
+                continue;
+            };
+            let bytes = merge.bytes();
+            spare = spare.saturating_sub(bytes);
+            self.running.push((Job::start(move || merge.run()), bytes));
         }
+        self.short = short;
 
         Ok(())
     }

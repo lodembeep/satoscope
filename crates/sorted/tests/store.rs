@@ -826,3 +826,52 @@ fn an_old_view_never_stops_the_writer() -> Result<()> {
     assert_eq!(store.get(&coin(5))?, Some([1; 12]));
     Ok(())
 }
+
+#[test]
+fn a_merge_picked_beside_a_flush_leaves_it_room_at_any_share() -> Result<()> {
+    const ROWS: u32 = 2000;
+    let rows = |save: u32| {
+        let first = save * ROWS;
+        let mut rows: Vec<_> = (first..first + ROWS)
+            .map(|number| (coin(number), Some([1; 12])))
+            .collect();
+        rows.sort_unstable_by_key(|row| row.0);
+        rows
+    };
+    // A table with a merge due.
+    let due = |dir: &Path| -> Result<Store<Coins>> {
+        let options = Options {
+            ram_bytes: u64::MAX,
+            ..Options::hashes()
+        };
+        let mut store = Store::open(dir, &[], options)?;
+        for save in 0..u32::try_from(FAN_IN)? {
+            store.flush(rows(save))?;
+            commit(&mut store)?;
+        }
+        Ok(store)
+    };
+    let room = due(tempfile::tempdir()?.path())?.minimum_bytes(0);
+
+    let (mut given, mut refused) = (0, 0);
+    for step in 0..40 {
+        let dir = tempfile::tempdir()?;
+        let mut store = due(dir.path())?;
+        if store.set_ram_bytes(room * (30 + 3 * step) / 40).is_err() {
+            continue;
+        }
+        match store.prepare_merge_beside(u64::from(ROWS)) {
+            Ok(Some(merge)) => {
+                given += 1;
+                store.flush(rows(9))?;
+                drop(merge);
+            }
+            Ok(None) => panic!("a merge is due"),
+            Err(Error::Share { .. }) => refused += 1,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    assert!(given > 0 && refused > 0, "{given} given, {refused} refused");
+
+    Ok(())
+}

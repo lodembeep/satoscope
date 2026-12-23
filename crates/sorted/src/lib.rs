@@ -371,10 +371,29 @@ impl<T: Table> Store<T> {
     /// Returns [`Error::Share`] if the table's share has no room for it, or
     /// an error if a filter cannot be read.
     pub fn prepare_merge(&mut self) -> Result<Option<Merge<T>>, Error> {
+        self.prepare_merge_beside(0)
+    }
+
+    /// [`Store::prepare_merge`], giving the merge up if a flush of `rows`
+    /// rows would not fit in the share beside it.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::prepare_merge`].
+    pub fn prepare_merge_beside(&mut self, rows: u64) -> Result<Option<Merge<T>>, Error> {
         let Some((slice, first)) = self.due() else {
             return Ok(None);
         };
         let room = self.reserve(memory::writing::<T>(&self.options, self.merge_rows()))?;
+        if rows > 0 {
+            let beside = self.ledger.own_bytes() + self.ledger.reserved();
+            let flush = memory::writing::<T>(&self.options, rows);
+            // Dropping `room` here gives the merge's memory back.
+            self.check_share(
+                self.options.ram_bytes,
+                beside + memory::index_bytes(&self.current) + flush,
+            )?;
+        }
         let inputs = self.current.slices[&slice][first..first + FAN_IN].to_vec();
         let busy = Arc::new(Busy {
             slice,

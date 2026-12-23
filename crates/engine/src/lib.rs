@@ -285,6 +285,9 @@ pub struct Engine {
     /// Times the blocks waited for a merge.
     #[cfg(test)]
     merge_waits: u64,
+    /// What the disk has free once a save is done, as if it deleted much.
+    #[cfg(test)]
+    freed_by_save: Option<u64>,
 }
 
 impl Engine {
@@ -358,6 +361,8 @@ impl Engine {
             slow_saves: std::time::Duration::ZERO,
             #[cfg(test)]
             merge_waits: 0,
+            #[cfg(test)]
+            freed_by_save: None,
         };
         engine.share()?;
         engine.replay()?;
@@ -444,23 +449,27 @@ impl Engine {
     /// again once there is room.
     pub fn append(&mut self, block: Block<'_>) -> Result<Height, Error> {
         self.usable()?;
-        let free = self.free_disk_bytes()?;
-        if free < self.disk_needed {
-            return self.stop_for_disk(free, self.disk_needed);
-        }
-        if let Some(merge) = self.write(Self::stuck_merge)? {
-            let needed = self.disk_needed.saturating_add(merge);
-            return self.stop_for_disk(free, needed);
+        if self.short_of_disk()?.is_some() {
+            // Saved while there is still room for it, which also deletes
+            // what was replaced, often enough to go on.
+            self.save()?;
+            if let Some((free, needed)) = self.short_of_disk()? {
+                return Err(Error::DiskLow { free, needed });
+            }
         }
         self.write(|engine| engine.add(block))
     }
 
-    /// Saves what there is, while there is still room for it, and says that
-    /// the disk is too full.
-    fn stop_for_disk(&mut self, free: u64, needed: u64) -> Result<Height, Error> {
-        self.save()?;
+    /// What is free on the disk and what is needed, if too little is free to
+    /// go on.
+    fn short_of_disk(&mut self) -> Result<Option<(u64, u64)>, Error> {
+        let free = self.free_disk_bytes()?;
+        if free < self.disk_needed {
+            return Ok(Some((free, self.disk_needed)));
+        }
+        let merge = self.write(Self::stuck_merge)?;
 
-        Err(Error::DiskLow { free, needed })
+        Ok(merge.map(|merge| (free, self.disk_needed.saturating_add(merge))))
     }
 
     /// The disk space of a merge that the sync cannot go on without, if a
@@ -668,6 +677,8 @@ impl Engine {
             None => AddrId(self.logs.addresses()),
         };
         let (history_rows, addresses) = self.tables.below(line, first_kept);
+        // Merges that the save starts leave it room for these rows.
+        self.merger.save_rows = self.merger.save_rows.max(history_rows).max(addresses);
         self.make_room(history_rows, addresses)?;
         let tables = self.tables.freeze(line, first_kept)?;
         let coins = self.unspent.store.freeze()?;
@@ -694,6 +705,10 @@ impl Engine {
         self.tables.finish(done.tables);
         self.unspent.store.finish(done.coins);
         self.merger = done.merger;
+        #[cfg(test)]
+        if let Some(free) = self.freed_by_save {
+            self.merger.free_disk = Some(free);
+        }
 
         Ok(())
     }
@@ -733,6 +748,7 @@ impl Engine {
             .saturating_add(self.load.rows.saturating_mul(ram::ROW_BYTES));
         self.disk_needed = disk_needed(waiting);
         self.merger.keep_free = self.disk_needed;
+        self.merger.save_rows = load.rows;
 
         Ok(())
     }
@@ -1059,6 +1075,17 @@ mod tests {
         assert!(matches!(pay(&mut engine), Err(Error::DiskLow { .. })));
         engine.merger.free_disk = None;
         assert_eq!(pay(&mut engine).unwrap(), Height(3));
+    }
+
+    #[test]
+    fn a_save_that_frees_enough_disk_lets_the_blocks_go_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut engine = Engine::open(dir.path(), 1 << 30).unwrap();
+        pay(&mut engine).unwrap();
+
+        engine.merger.free_disk = Some(0);
+        engine.freed_by_save = Some(1 << 30);
+        assert_eq!(pay(&mut engine).unwrap(), Height(1));
     }
 
     #[test]

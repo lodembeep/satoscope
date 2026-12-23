@@ -46,29 +46,38 @@ impl<C: FixedTable<36, 12>, B: FixedTable<4, 8>> Merge<C, B> {
     }
 }
 
-/// Picks a merge that a save of a full buffer still fits beside.
+/// Picks a merge that a save of a full buffer still fits beside, of those
+/// whose size on the disk `accept` takes. The table with more runs is looked
+/// at first.
 pub(crate) fn prepare<C: FixedTable<36, 12>, B: FixedTable<4, 8>>(
     coins: &mut C,
     balances: &mut B,
     table_bytes: Option<u64>,
     buffer: &Buffer,
+    accept: &mut dyn FnMut(u64) -> bool,
 ) -> Result<Option<Merge<C, B>>, Error> {
     share_memory(coins, balances, table_bytes, buffer, (0, 0))?;
     // A merge's memory is set aside when it is picked. A save must not fail
     // for want of what it took, so one that leaves a full buffer's save no
     // room is given up.
     let full = (buffer.holds(), buffer.holds());
+    let balances_first = balances.most_runs() > coins.most_runs();
     let mut short = None;
-    if let Some(merge) = coins.prepare_merge()? {
+    for balances_turn in [balances_first, !balances_first] {
+        let merge = if balances_turn {
+            balances.prepare_merge()?.map(Merge::<C, B>::Balances)
+        } else {
+            coins.prepare_merge()?.map(Merge::Coins)
+        };
+        let Some(merge) = merge else { continue };
+        if !accept(merge.bytes()) {
+            continue;
+        }
+        // One that does not fit is dropped, and the other table is tried.
         match share_memory(coins, balances, table_bytes, buffer, full) {
-            Ok(()) => return Ok(Some(Merge::Coins(merge))),
+            Ok(()) => return Ok(Some(merge)),
             Err(error) => short = Some(error),
         }
-    }
-    // The smaller table's merge may fit where the other's did not.
-    if let Some(merge) = balances.prepare_merge()? {
-        share_memory(coins, balances, table_bytes, buffer, full)?;
-        return Ok(Some(Merge::Balances(merge)));
     }
 
     short.map_or(Ok(None), Err)

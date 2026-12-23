@@ -51,6 +51,9 @@ pub trait FixedTable<const K: usize, const V: usize>: FixedReader<K, V> {
     /// The most disk space a merge takes: the size of what it reads.
     fn merge_bytes(merge: &Self::Merge) -> u64;
 
+    /// The most runs a slice of the table has, which merges bring down.
+    fn most_runs(&self) -> usize;
+
     /// Writes the files of a merge. It needs no access to the table.
     ///
     /// # Errors
@@ -139,6 +142,10 @@ impl<const K: usize, const V: usize> FixedTable<K, V> for Store<Fixed<K, V>> {
 
     fn merge_bytes(merge: &Self::Merge) -> u64 {
         merge.input_bytes()
+    }
+
+    fn most_runs(&self) -> usize {
+        Snapshot::most_runs(self)
     }
 
     fn run_merge(merge: Self::Merge) -> Result<Self::Merged, Error> {

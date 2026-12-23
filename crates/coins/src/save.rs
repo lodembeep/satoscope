@@ -102,11 +102,25 @@ impl<C: FixedTable<36, 12>, B: FixedTable<4, 8>> Save<C, B> {
     /// Returns [`Error::BudgetTooSmall`] if the merge does not fit beside a
     /// save of a full buffer.
     pub fn prepare_merge(&mut self) -> Result<Option<Merge<C, B>>, Error> {
+        self.prepare_merge_if(&mut |_| true)
+    }
+
+    /// [`Save::prepare_merge`], of the merges whose size on the disk
+    /// `accept` takes.
+    ///
+    /// # Errors
+    ///
+    /// As [`Save::prepare_merge`].
+    pub fn prepare_merge_if(
+        &mut self,
+        accept: &mut dyn FnMut(u64) -> bool,
+    ) -> Result<Option<Merge<C, B>>, Error> {
         merge::prepare(
             &mut self.coins,
             &mut self.balances,
             self.table_bytes,
             &self.changes,
+            accept,
         )
     }
 

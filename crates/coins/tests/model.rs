@@ -67,6 +67,10 @@ impl<const K: usize, const V: usize> FixedTable<K, V> for Memory<K, V> {
         0
     }
 
+    fn most_runs(&self) -> usize {
+        0
+    }
+
     fn run_merge((): ()) -> Result<(), sorted::Error> {
         Ok(())
     }

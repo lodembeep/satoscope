@@ -573,13 +573,26 @@ impl<C: FixedTable<36, 12>, B: FixedTable<4, 8>> CoinStore<C, B> {
     /// does not fit beside a save of a full buffer, or the error of a merge
     /// that [`CoinStore::finish`] could not put in.
     pub fn prepare_merge(&mut self) -> Result<Option<Merge<C, B>>, Error> {
+        self.prepare_merge_if(&mut |_| true)
+    }
+
+    /// [`CoinStore::prepare_merge`], of the merges whose size on the disk
+    /// `accept` takes.
+    ///
+    /// # Errors
+    ///
+    /// As [`CoinStore::prepare_merge`].
+    pub fn prepare_merge_if(
+        &mut self,
+        accept: &mut dyn FnMut(u64) -> bool,
+    ) -> Result<Option<Merge<C, B>>, Error> {
         self.merge_failure()?;
         let (coins, balances) = self.tables.as_mut().ok_or(Error::Saving)?;
         if self.frozen.is_some() {
             return Ok(None);
         }
 
-        merge::prepare(coins, balances, self.table_bytes, &self.buffer)
+        merge::prepare(coins, balances, self.table_bytes, &self.buffer, accept)
     }
 
     /// Puts a merge that has run in place. There is then a new section to
