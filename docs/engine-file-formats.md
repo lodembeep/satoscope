@@ -1,11 +1,13 @@
 # The storage engine: file formats and rules (issue #59)
 
 Status: describes the code on the local branch `engine` up to commit
-`0c86a5c` (crates `sorted`, `logs`, `coins` and the part of `engine` that is
+`03e3d70` (crates `sorted`, `logs`, `coins` and the part of `engine` that is
 committed). The formats were read at `bef70d2` and the changes up to
-`0c86a5c` were read after that. Later commits (the reader, the join's
-days, the files of a grouping) and work that is not committed were not
-read. Nothing here is on `m3` or `main`, and the
+`0c86a5c` were read after that. After it, only the files of the grouping of
+addresses (section 4.1), the engine's reader (section 6.1) and the few
+lines of the join that these touch were read. Not covered: the days of the
+clusters, how the reader's memory covers the newest blocks, the pauses of
+`append`, and work that is not committed. Nothing here is on `m3` or `main`, and the
 person has not merged the engine. Where this document and the code differ, the code wins,
 and the document is wrong. The joining layer (`crates/engine`) is still
 changing: see section 9.
@@ -41,6 +43,8 @@ The folder holds the logs, which say what is valid, and the tables:
   days.log              frames of the finished days, back to back (a day has several)
   addrs/<n>.log         script hashes, 32 bytes per address, in segments
   coins/<n>.log         one frame per block of coins created and spent, in segments
+  clusters/<n>/roots    the group of each address, one grouping (section 4.1)
+  clusters/<n>/members  the addresses of each group of two or more
   tables/history/       sorted files of `threads` (kind History)
   tables/addresses/     sorted files of `addr_dict` (kind Fixed<32,4>)
   tables/coins/         sorted files of the unspent coins (Fixed<36,12>)
@@ -92,10 +96,11 @@ end-4   4      CRC32C of everything before it
 ```
 
 A section, one per part of the engine (1 is the history, 2 the addresses,
-3 the coins and balances):
+3 the coins and balances, 4 the grouping of the addresses, only once one was
+made):
 
 ```text
-1   part number (1 history, 2 addresses, 3 coins and balances)
+1   part number (1 history, 2 addresses, 3 coins and balances, 4 grouping)
 4   replay_from: the first block the part has not stored in its files
 1   0 if keep_id is none, 1 if it has one
 4   keep_id (0 when none): the first addr_id the part has not stored itself
@@ -475,6 +480,123 @@ row of a key wins.
 `CoinStore::open` deletes files a crash left, so only the writer may call
 it. A reader opens each table with `sorted::Snapshot::open` and the section.
 
+### 4.1 The groupings of addresses (`clusters/<n>/`)
+
+A grouping says which addresses were spent together (#27): the input
+addresses of a transaction are joined, except those of a coinbase
+(`tx_index` 0) and those of a likely CoinJoin (the rule of #28 on `m3`:
+at least 5 distinct input addresses and 5 outputs of one amount,
+`codec::coinjoin`, copied from there; the 5 is not decided by the person,
+#22). A group is named by its smallest `addr_id`. The grouping is made from
+the blocks that are **saved**, up to the block 101 below the last saved one
+(`blocks - 102`), never from blocks only in memory, so no reorg after a crash
+can reach it.
+
+A grouping has a number (each rebuild that starts takes the next, which is 1
+at first and, after the folder is opened, the listed number plus one) and a folder of its own, `clusters/<number>/` (the number in decimal,
+with no zeros), with two files that are written once and never changed
+(`File::create_new`, so one that exists is an error):
+
+| File | Entries | Entry | Per page |
+|---|---|---|---|
+| `roots` | one for each address below `addresses`, by `addr_id` | the group the address is in, u32: itself if it is alone | 1,023 |
+| `members` | one for each address of a group of two or more, the smallest included | (group u32, `addr_id` u32), sorted | 511 |
+
+Every entry is big-endian. The entries are in pages: a full page of `roots`
+is 1,023 \* 4 + 4 = 4,096 bytes, one of `members` 511 \* 8 + 4 = 4,092, and
+the last page of a file holds what is left. A page ends with a checksum:
+the CRC32C of the grouping's number (u64), a tag for the file (1 `roots`,
+2 `members`), the page number (u64) and the page's entries, in that order, so
+that no page can be taken for another file's, another page, or another
+grouping's. An address from `addresses` on, which is newer than the grouping,
+is its own group.
+
+Example: grouping 3 of 6 addresses, where addresses 1 and 4 are one group
+and 2, 3 and 5 another, and 0 is alone. The checksum is the last 4 bytes of
+each file.
+
+```text
+roots    00 00 00 00  00 00 00 01  00 00 00 02  00 00 00 02  00 00 00 01
+         00 00 00 02 | ed 00 7f 6d                                   28 bytes
+members  00 00 00 01 00 00 00 01  00 00 00 01 00 00 00 04
+         00 00 00 02 00 00 00 02  00 00 00 02 00 00 00 03
+         00 00 00 02 00 00 00 05 | b3 e1 7a 6b                       44 bytes
+```
+
+The list names the grouping with a section of part 4 (section 2.1), whose
+own bytes are 24:
+
+```text
+8   number
+4   through: the last block grouped
+4   rule: the version of the likely CoinJoin rule that made it (1, `FILTER_VERSION`)
+4   addresses: how many addresses it covers
+4   members: how many entries `members` has
+```
+
+The section's `replay_from` is the coins' one and there is no `keep_id`: it
+needs no log of its own. In the same example, with `through` 700, the rule
+1 and a `replay_from` of 5, the whole section as the list holds it is 38
+bytes:
+
+```text
+04 | 00 00 00 05 | 00 | 00 00 00 00 | 00 00 00 18
+00 00 00 00 00 00 00 03  00 00 02 bc  00 00 00 01  00 00 00 06  00 00 00 05
+```
+
+The checksums and the section were worked out with the same script as the
+other examples, and are not run through the engine, and no test copies them
+from this document.
+
+**What opening it checks.** `Groups::open(dir, files)` opens both files and
+checks that each is as long as the list says (`file_bytes`: its entries and one
+checksum for each page): `Gone` if one is not there, `Damaged` if the length
+is wrong. Each page it reads is checked with its checksum, and a page that
+does not match is `Damaged`. A question reads only the page it needs:
+`group_of(addr_id)` reads one page of `roots`, and `members(group)` finds
+the first page whose last pair is not before the group by bisection, and reads
+on from there until the group ends. No index is kept in memory.
+
+**Writing it.** The union-find is made from the blocks (one read of each block
+up to `through`), then `roots` is written, then `members`. The file is synced
+every 4,096 pages (about 16 MiB) as it grows, and at its end, then the folder
+of the grouping, `clusters/` and the engine's folder are synced. The members are
+written in passes, each holding the smallest pairs not written yet (up to the
+memory given for it, 16 bytes a pair), so less memory means more passes over
+`roots`, and the same files. The least memory (`ram_needed`) is 4 bytes for
+each address, one bit for each address in 8 bytes a word, 5,000,000 for the
+rows of one block (3.6 MB was the most measured by the commit's test, which
+the Scribe did not run) and 1,000,000 for the smallest slice. Less is refused
+(`TooLittle`) before anything is read or written.
+
+**The switch.** A grouping is rebuilt on a thread of its own, and is not
+named until a save does it:
+
+1. The engine builds grouping `n` in `clusters/n/`. It is in no list, so for
+   anyone reading it does not exist.
+2. The next save that begins after it is done puts a section of part 4 in the
+   sections it gives (`Commit::run`), and every later save does too, with the
+   same bytes, until another grouping replaces it (rule 5 of section 7). Before
+   it names one, the save opens its files: if they are not there, it names
+   nothing new, the one before stays, and the error is told.
+3. The list is renamed. **This is the commit point.**
+4. After the tables deleted what was replaced, the save deletes the folder of
+   the grouping before, `clusters/n-1/`. A reader that has its files open
+   goes on reading them (section 6.1).
+
+*A crash before the rename:* the list names the grouping before, or none, and
+`clusters/n/` is a folder the list does not name. *A crash after the rename
+and before the deletion:* the list names `n` and `clusters/n-1/` is such a
+folder. *A crash while the files are written:* a folder with files that are
+short or missing, not named either. When the folder is opened, every folder
+of `clusters/` that the list does not name is deleted, so the numbers of
+deleted ones may be given again. A rebuild that fails or is told to stop
+deletes its own folder (and if that fails, the next open does). One that is
+stopped is never named, also if the stop came after its files were written.
+A reorg while a rebuild reads makes it start over with the same last block
+on the logs as saved then (`Reorged`, a wait of 100 ms, the logs opened
+again).
+
 ## 5. A save, a reorg and opening, step by step
 
 ### 5.1 A save (`Engine::save`, or `start_save` and `wait`)
@@ -539,7 +661,9 @@ and the balances pick the table with more runs first, and when a merge of
 one does not fit the disk, the other is looked at. The blocks stop
 only when a slice of a table has more than 32 runs (`MOST_RUNS`) and no merge
 fits: then what is appended is saved and `DiskLow` says the needed bytes,
-`disk_needed` plus the merge. A merge that waited for the tables and found
+`disk_needed` plus the merge. If a merge finished after the save took its lists, its old files go only with
+the next one, so when the disk is short and that is owed, one more save is made
+before the disk is read again. A merge that waited for the tables and found
 no memory for its files is dropped and made again; any other error of it is
 given by the next freeze or merge, not lost. These are rules of the engine
 layer: the logs and the sorted files only fail, with the error of the disk, if a
@@ -602,7 +726,9 @@ writes until the folder is opened again.
 3. The logs are cut back to the list. `days.log` is cut here and only here,
    at the `days_len` of the list. The segment files that end before the
    starts are deleted. `list.tmp` is deleted.
-4. Each table is opened from the section in the list, and the sorted files
+4. The folders of `clusters/` that the section of part 4 does not name are
+   deleted (section 4.1), and the next grouping's number is the listed one plus
+   one (1 if none). Each table is opened from the section in the list, and the sorted files
    that no section names are deleted (`Store::sweep`, called by the engine).
 5. The rows of the blocks the tables have not stored, from the smallest
    `replay_from`, are made again from the logs, into memory.
@@ -652,7 +778,52 @@ block, and the tables hold the blocks up to `replay_from`, which is 101
 below the tip of the last save. The newer blocks' history, addresses and
 coins are in the writer's memory only. A reader who needs them has to make
 them again from the logs, as the writer does when it opens. How a reader in
-another program is served is not designed yet (section 9).
+another program is served is not designed yet (section 9), except by the
+engine's own reader of section 6.1.
+
+### 6.1 The engine's reader (`engine::Reader`)
+
+`Reader::open(dir, ram_bytes)` joins the rules above for the whole engine: it
+opens the folder to read, beside a writer in this process or another. It takes
+no lock and writes, creates, changes and deletes nothing. It answers as of one
+save (the logs' list when it opened) with `addr_id`, `balance`, `history`,
+`coin`, `block`, `links`, `bucket`, `edges`, `tip`, `next_addr_id` and the
+grouping, until `refresh` is called.
+
+- **Opening.** It opens the logs with `logs::Snapshot::open`, each table
+  from its section with `sorted::Snapshot::open`, and the grouping of the list
+  (section 4.1), with the block indexes and filters of the tables kept within
+  `ram_bytes`. The blocks that no table holds yet are read from the logs into
+  memory, as the writer does when it opens. How that memory is counted is
+  still changing, and is left out here.
+- **It notices a reorg.** Every answer that comes from the tables, the coins
+  or the grouping looks at the cut counter of the list after it is read, and
+  is `Error::Logs(Reorged)` if a reorg has cut the logs since the save the
+  reader is on, until `refresh`. So are `block` and `links`, which read the
+  logs, and the days. A file the writer replaced or deleted meanwhile is `Gone`
+  at opening: the reader reads the list again and starts over, up to 100
+  tries (`TRIES`), then gives `ListChanged`.
+- **It notices replaced files.** The files of the save it is on stay open, so
+  it goes on reading them after the writer deletes them: the tables' files for
+  as long as the reader's views fit the cap that the writer set (then
+  `StaleView`, section 6), and the two files of a grouping until `refresh`
+  takes a newer one. Their disk space is the writer's until the reader lets
+  go.
+- **`refresh`.** It takes in the save the writer has made since, opening only
+  the files it does not have open and sharing the ones both saves have, and
+  the grouping too: it keeps the open files if the list names the same
+  grouping. The new block indexes are read into what the old save leaves free,
+  and the old filters are dropped first where the two do not fit, so that no
+  step takes more than `ram_bytes`. If the new indexes still do not fit
+  beside the old ones, it stays on the old save and gives
+  `sorted::Error::Share`: drop the reader and open another. If only a filter
+  of the new save cannot be read, the save is taken in all the same and the
+  error returned. After any other error it stays on the save it was on.
+- **The grouping.** `Reader::grouping()` gives the grouping the list names, as
+  `(Listed, &Groups)`, or nothing if none was saved: `Listed` has `through`,
+  `rule` and the files' numbers, and `Groups` answers `group_of` and `members`
+  from the pages of its two files. It keeps no index in memory, so it adds
+  nothing to `ram_bytes`.
 
 ## 7. The rules that keep data right
 
@@ -710,6 +881,10 @@ another program is served is not designed yet (section 9).
     does not fit beyond that (section 5.1). Nothing is written then, so
     there is no damage to repair: the folder is as it was, and appending
     works again once there is room.
+12. **A grouping.** A folder of `clusters/` is written once and never
+    changed, and the list names at most one. A grouping is made only from saved
+    blocks, 101 below the last saved one, and is deleted only after the list
+    that names its successor is renamed.
 
 ## 8. Limits and numbers
 
@@ -731,10 +906,15 @@ another program is served is not designed yet (section 9).
 | Free disk space kept beyond the next save (`DISK_MARGIN`) | 256 MiB |
 | Most runs of a slice before the blocks wait for merges (`MOST_RUNS`) | 32 |
 | Files the process must be able to open | 2048 |
+| Page of `roots`, full (1,023 entries and a checksum) | 4,096 bytes |
+| Page of `members`, full (511 entries and a checksum) | 4,092 bytes |
+| Pages of a grouping between two syncs | 4,096 (about 16 MiB) |
+| Tries of the engine's reader when the writer changes files | 100 |
 
 ## 9. Still changing: the joining layer (`crates/engine`)
 
-Short, because it moves (read at `6120ff9`):
+Short, because it moves (read at `0c86a5c`, and for the grouping, the
+reader and the days of the join at `03e3d70`):
 
 - The committed engine opens the folder, appends blocks, saves, cuts back
   for a reorg and answers `addr_id`, `balance`, `coin`, `history`, `block` and
@@ -767,9 +947,26 @@ Short, because it moves (read at `6120ff9`):
   more memory than `Days::set_room_bytes` gave them (`Days::waits` counts
   both). A day that cannot be written is told by the call that finds out, and
   the next call reads the blocks from the logs again, so no count shifts.
-  `bucket` and `edges` answer a day, week, month or year. At `0c86a5c` the
-  join does not call `Days::collect` before a save or `set_room_bytes` yet.
-- Not built: the readers' side of the engine.
+  `bucket` and `edges` answer a day, week, month or year. The join drives it:
+  `append` calls `Days::follow`, a save calls `Days::collect` before it
+  begins, the RAM split calls `set_slice_bytes` and `set_room_bytes`, and
+  `Engine::finish_days` waits for the day under way at the end of a run (this
+  wiring was read in `ea66af9` and `a1b96fb`, only as far as it touches the
+  above).
+- The grouping of the addresses (section 4.1) is rebuilt on a thread of its
+  own. It takes its memory from the sync's address cache alone, in two calls:
+  `prepare_grouping` lowers the cache's share (half of it, or what the
+  grouping needs if that is more) and says how far the cache may grow, and
+  `start_grouping` starts it once the cache holds that little, or says
+  `CacheNotShrunk` and leaves it prepared. A new split that no longer holds its
+  memory stops a rebuild, which keeps its memory counted until its thread has
+  ended, and if the cache and the system's part do not hold it, the blocks
+  wait for it. It looks at its stop flag at least every 2^20 entries, so a
+  stop is noticed within a second or so (0.3 to 0.75 s was the longest
+  stretch measured by the commit, which the Scribe did not repeat).
+  `finish_grouping` waits for it at the end of a run, and the next save names
+  it. Dropping the writer stops a rebuild and removes its folder.
+- The reader (`engine::Reader`, section 6.1) is built.
 - Open design points, from the issue: how a reader in another program gets the
   newest 101 blocks, and the version policy.
 
