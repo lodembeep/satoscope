@@ -44,7 +44,7 @@ use codec::records::undo::UNDO_BLOCKS;
 use codec::union_find::UnionFind;
 use logs::{LogError, Logs, Snapshot};
 
-use crate::days::{Bucket, Rows, Smallest};
+use crate::days::{Bucket, Rows, Smallest, add_counts};
 
 /// A file of a grouping.
 #[derive(Debug, Clone, Copy)]
@@ -979,6 +979,7 @@ impl Groups {
         Ok(Rows::new(
             (start, next, complete),
             bytes,
+            add_counts,
             overflow,
             move |held| {
                 if start >= end {

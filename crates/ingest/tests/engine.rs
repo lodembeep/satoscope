@@ -404,10 +404,14 @@ fn compare_buckets(both: &mut Both, all: &[&Block]) {
                 day.0
             );
             let want = edges.bucket(&rtxn, level, day).unwrap();
-            let got = reader.edges(level, day).unwrap();
+            let got = {
+                let mut found = reader.edges(level, day).unwrap();
+                let rows: Vec<_> = found.by_ref().map(Result::unwrap).collect();
+                (found.start, found.next, rows, found.complete)
+            };
             counted += want.rows.len();
             assert_eq!(
-                (got.start, got.next, got.rows, got.complete),
+                got,
                 (want.start, want.next, want.rows, want.complete),
                 "links of {level:?} {}",
                 day.0

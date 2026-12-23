@@ -28,7 +28,7 @@
 //! day, week, month or year, and [`Snapshot::is_miner`] for a tag. All stop
 //! at the last day written.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -203,7 +203,16 @@ impl Open {
 /// miners.
 fn write(mut writer: DayWriter, open: Open, max_pairs: usize) -> Result<WrittenDay, LogError> {
     for part in open.links(max_pairs) {
-        writer.links(&part?)?;
+        match part? {
+            // A slice is as large as the writer's limit allows. A reader's
+            // may be much smaller, and it takes a frame at a time.
+            DayLinks::Edges(edges) if edges.len() > EDGE_FRAME_LINKS => {
+                for frame in edges.chunks(EDGE_FRAME_LINKS) {
+                    writer.links(&DayLinks::Edges(frame.to_vec()))?;
+                }
+            }
+            part => writer.links(&part)?,
+        }
     }
     let Open { rows, miners, .. } = open;
     let mut rows: Vec<_> = rows.into_iter().collect();
@@ -213,6 +222,9 @@ fn write(mut writer: DayWriter, open: Open, max_pairs: usize) -> Result<WrittenD
 
     writer.close(rows, miners)
 }
+
+/// The most links of one frame of a day's links.
+const EDGE_FRAME_LINKS: usize = 65_536;
 
 /// The thread that writes a day.
 struct Writing {
@@ -701,94 +713,110 @@ fn is_complete(logs: &Snapshot, level: Level, day: Day) -> Result<bool, LogError
     Ok(bucket_is_complete(level, day, mark, horizon))
 }
 
-/// The rows of one pass over a bucket: of the ids from `from` on, the
+/// The rows of one pass over a bucket: of the keys from `from` on, the
 /// smallest `most`.
-pub(crate) struct Smallest {
-    /// Added up only now and then. At most twice `most`.
-    rows: Vec<(AddrId, DayRollupValue)>,
+pub(crate) struct Smallest<K = AddrId, V = DayRollupValue> {
+    /// Added up only now and then.
+    rows: Vec<(K, V)>,
     most: usize,
-    from: AddrId,
-    /// The smallest id left for a later pass.
-    left: Option<AddrId>,
+    /// The first key of this pass, `None` in the first one.
+    from: Option<K>,
+    /// The smallest key left for a later pass.
+    left: Option<K>,
+    /// The length at which the rows are next added up.
+    sum_at: usize,
+    plus: fn(V, V) -> Option<V>,
 }
 
-impl Smallest {
-    /// Whether a count of `id` is taken in this pass.
-    pub(crate) fn wants(&self, id: AddrId) -> bool {
-        id >= self.from && self.left.is_none_or(|left| id < left)
+/// The fewest rows worth adding up before the end of a pass.
+const SUM_MIN: usize = 1 << 16;
+
+impl<K: Copy + Ord, V: Copy> Smallest<K, V> {
+    /// Whether a count of `key` is taken in this pass.
+    pub(crate) fn wants(&self, key: K) -> bool {
+        self.from.is_none_or(|from| key >= from) && self.left.is_none_or(|left| key < left)
     }
 
-    /// Takes a count, if this pass wants it. An error is the id whose sum
-    /// does not fit in a u32.
-    pub(crate) fn add(&mut self, id: AddrId, value: DayRollupValue) -> Result<(), AddrId> {
-        if !self.wants(id) {
+    /// Takes a count, if this pass wants it. An error is the key whose sum
+    /// does not fit.
+    pub(crate) fn add(&mut self, key: K, value: V) -> Result<(), K> {
+        if !self.wants(key) {
             return Ok(());
         }
-        let full = self.most.saturating_mul(2);
         if self.rows.len() == self.rows.capacity() {
-            // Never past `full`, as growing by itself would.
-            let more = self.rows.len().max(16).min(full - self.rows.len());
+            // Never past `sum_at`, as growing by itself would.
+            let more = self.rows.len().max(16).min(self.sum_at - self.rows.len());
             self.rows.reserve_exact(more);
         }
-        self.rows.push((id, value));
-        if self.rows.len() >= full {
+        self.rows.push((key, value));
+        if self.rows.len() >= self.sum_at {
             self.sum()?;
         }
 
         Ok(())
     }
 
-    /// Adds up the rows of each id, and leaves all but the smallest `most`.
-    fn sum(&mut self) -> Result<(), AddrId> {
+    /// Adds up the rows of each key, and leaves all but the smallest `most`.
+    fn sum(&mut self) -> Result<(), K> {
         self.rows.sort_unstable_by_key(|row| row.0);
+        let plus = self.plus;
         let mut overflow = None;
         self.rows.dedup_by(|row, kept| {
             if row.0 != kept.0 {
                 return false;
             }
-            let as_input = kept.1.as_input.checked_add(row.1.as_input);
-            let as_output = kept.1.as_output.checked_add(row.1.as_output);
-            if let (Some(as_input), Some(as_output)) = (as_input, as_output) {
-                kept.1 = DayRollupValue {
-                    as_input,
-                    as_output,
-                };
+            if let Some(sum) = plus(kept.1, row.1) {
+                kept.1 = sum;
             } else {
                 overflow = Some(kept.0);
             }
             true
         });
-        if let Some(id) = overflow {
-            return Err(id);
+        if let Some(key) = overflow {
+            return Err(key);
         }
-        if let Some(&(id, _)) = self.rows.get(self.most) {
-            self.left = Some(id);
+        if let Some(&(key, _)) = self.rows.get(self.most) {
+            self.left = Some(key);
             self.rows.truncate(self.most);
         }
+        // Twice the keys held, so that sorting stays cheap, and never more
+        // than twice `most` rows.
+        self.sum_at = self
+            .rows
+            .len()
+            .saturating_mul(2)
+            .max(SUM_MIN)
+            .min(self.most.saturating_mul(2));
 
         Ok(())
     }
 }
 
 /// Gives a pass every count of a bucket.
-type Pass<'a, E> = Box<dyn FnMut(&mut Smallest) -> Result<(), E> + 'a>;
+type Pass<'a, E, K, V> = Box<dyn FnMut(&mut Smallest<K, V>) -> Result<(), E> + 'a>;
 
-/// The counts of one bucket by id, in id order, made in passes over its
+/// The counts of one bucket by key, in key order, made in passes over its
 /// days, so that a bucket of any size takes the same memory. Each pass reads
-/// every day again and adds up the next ids it has room for. Beside that
-/// room, it holds one day as it is read.
+/// every day again and adds up the next keys it has room for. Beside that
+/// room, it holds what one day is read by: its counts, or one frame of its
+/// links.
+///
+/// The keys are addresses for the counts ([`rows`]), and links, as (from,
+/// to), for [`edge_rows`].
 ///
 /// It ends early only after giving an error: what came before is then a part
 /// of the bucket, not an answer. A reorg between two passes is such an
 /// error.
 ///
 /// A pass over a large bucket is not cheap. Estimates, not measured: the
-/// busiest year of the whole chain has some 250 to 350 million rows to read,
-/// 3 to 4 GB. With some 200 million ids in it, that year takes 5 passes with
-/// 1 GB and about 50 with 100 MB. Up to block 100,000 a year is under a
-/// million rows, one pass. To do it in one pass at any size, the logs would
-/// have to keep a day in small frames, and the days be merged.
-pub struct Rows<'a, E = BucketError> {
+/// busiest year of the whole chain has some 250 to 350 million rows of
+/// counts to read, 3 to 4 GB. With some 200 million ids in it, that year
+/// takes 5 passes with 1 GB and about 50 with 100 MB. A year of links might
+/// have around a billion distinct pairs, a guess, which is some 25 passes
+/// with 1 GB. Up to block 100,000 a year is one pass. To do it in one pass
+/// at any size, the logs would have to keep a day in small frames, and the
+/// days be merged.
+pub struct Rows<'a, E = BucketError, K = AddrId, V = DayRollupValue> {
     /// The first day of the bucket.
     pub start: Day,
 
@@ -798,26 +826,31 @@ pub struct Rows<'a, E = BucketError> {
     /// Whether every day of the bucket is written, or has no block.
     pub complete: bool,
 
-    pass: Pass<'a, E>,
-    overflow: fn(AddrId) -> E,
-    held: Smallest,
+    pass: Pass<'a, E, K, V>,
+    overflow: fn(K) -> E,
+    held: Smallest<K, V>,
     /// Rows of `held` given out.
     at: usize,
     /// No pass is left to make.
     last: bool,
 }
 
-impl<'a, E> Rows<'a, E> {
-    /// The rows `pass` gives, added up with at most about `bytes` of memory,
-    /// and never fewer than one id a pass.
+/// The links of one bucket, each with the number of transactions that made
+/// it.
+pub type EdgeRows<'a> = Rows<'a, BucketError, (AddrId, AddrId), u32>;
+
+impl<'a, E, K: Copy + Ord, V: Copy> Rows<'a, E, K, V> {
+    /// The rows `pass` gives, added up by `plus` with at most about `bytes`
+    /// of memory, and never fewer than one key a pass.
     pub(crate) fn new(
         (start, next, complete): (Day, Day, bool),
         bytes: u64,
-        overflow: fn(AddrId) -> E,
-        pass: impl FnMut(&mut Smallest) -> Result<(), E> + 'a,
+        plus: fn(V, V) -> Option<V>,
+        overflow: fn(K) -> E,
+        pass: impl FnMut(&mut Smallest<K, V>) -> Result<(), E> + 'a,
     ) -> Self {
         // Twice `most` rows are held at most.
-        let row = 2 * size_of::<(AddrId, DayRollupValue)>() as u64;
+        let row = 2 * size_of::<(K, V)>() as u64;
         let most = usize::try_from(bytes / row).unwrap_or(usize::MAX).max(1);
 
         Self {
@@ -829,8 +862,10 @@ impl<'a, E> Rows<'a, E> {
             held: Smallest {
                 rows: Vec::new(),
                 most,
-                from: AddrId(0),
+                from: None,
                 left: None,
+                sum_at: SUM_MIN.min(most.saturating_mul(2)),
+                plus,
             },
             at: 0,
             last: false,
@@ -839,15 +874,15 @@ impl<'a, E> Rows<'a, E> {
 }
 
 #[cfg(test)]
-impl<E> Rows<'_, E> {
-    /// The ids a pass has room for.
+impl<E, K, V> Rows<'_, E, K, V> {
+    /// The keys a pass has room for.
     pub(crate) fn most(&self) -> usize {
         self.held.most
     }
 }
 
-impl<E> Iterator for Rows<'_, E> {
-    type Item = Result<(AddrId, DayRollupValue), E>;
+impl<E, K: Copy + Ord, V: Copy> Iterator for Rows<'_, E, K, V> {
+    type Item = Result<(K, V), E>;
 
     fn next(&mut self) -> Option<Self::Item> {
         loop {
@@ -859,7 +894,7 @@ impl<E> Iterator for Rows<'_, E> {
                 return None;
             }
             if let Some(left) = self.held.left.take() {
-                self.held.from = left;
+                self.held.from = Some(left);
             }
             self.held.rows.clear();
             self.at = 0;
@@ -873,6 +908,14 @@ impl<E> Iterator for Rows<'_, E> {
             self.last = self.held.left.is_none();
         }
     }
+}
+
+/// The sum of two counts of an address, if it fits.
+pub(crate) fn add_counts(a: DayRollupValue, b: DayRollupValue) -> Option<DayRollupValue> {
+    Some(DayRollupValue {
+        as_input: a.as_input.checked_add(b.as_input)?,
+        as_output: a.as_output.checked_add(b.as_output)?,
+    })
 }
 
 fn overflow(addr_id: AddrId) -> BucketError {
@@ -894,6 +937,7 @@ pub fn rows(logs: &Snapshot, level: Level, day: Day, bytes: u64) -> Result<Rows<
     Ok(Rows::new(
         (start, next, complete),
         bytes,
+        add_counts,
         overflow,
         move |held| {
             for record in logs.days(start..next) {
@@ -925,6 +969,61 @@ pub fn bucket(logs: &Snapshot, level: Level, day: Day) -> Result<Bucket, BucketE
     })
 }
 
+/// The links of [`edges`] a few at a time, in passes, with at most about
+/// `bytes` of memory beside one frame of a day's links ([`Rows`] has what
+/// that costs). The links of a transaction with too many to count are worked
+/// out from its row again in each pass.
+///
+/// # Errors
+///
+/// Returns [`BucketError::Logs`] if the logs cannot be read, are damaged or
+/// had a reorg. What the iterator returns can fail the same way, and with
+/// [`BucketError::Overflow`] if a sum is too large.
+pub fn edge_rows(
+    logs: &Snapshot,
+    level: Level,
+    day: Day,
+    bytes: u64,
+) -> Result<EdgeRows<'_>, BucketError> {
+    let (start, next) = (level.start(day), level.next(day));
+    let complete = is_complete(logs, level, day)?;
+
+    Ok(Rows::new(
+        (start, next, complete),
+        bytes,
+        u32::checked_add,
+        edge_overflow,
+        move |held| {
+            for day in (start.0..next.0).map(Day) {
+                for part in logs.day_links(day) {
+                    match part? {
+                        DayLinks::Edges(edges) => {
+                            for (from, to, count) in edges {
+                                held.add((from, to), count).map_err(edge_overflow)?;
+                            }
+                        }
+                        DayLinks::Big(big) => {
+                            for (height, tx_index) in big {
+                                let Some(row) = logs.links(height, tx_index)? else {
+                                    return Err(LogError::NoBlock { height: height.0 }.into());
+                                };
+                                for pair in pairs(&LinksKey { height, tx_index }, &row) {
+                                    held.add(pair, 1).map_err(edge_overflow)?;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(())
+        },
+    ))
+}
+
+fn edge_overflow((from, _): (AddrId, AddrId)) -> BucketError {
+    overflow(from)
+}
+
 /// Adds up the links of the written days of the bucket of `level` that holds
 /// `day`, those of its big transactions included.
 ///
@@ -932,43 +1031,14 @@ pub fn bucket(logs: &Snapshot, level: Level, day: Day) -> Result<Bucket, BucketE
 ///
 /// As [`bucket`].
 pub fn edges(logs: &Snapshot, level: Level, day: Day) -> Result<EdgeBucket, BucketError> {
-    let (start, next) = (level.start(day), level.next(day));
-
-    let mut counts: BTreeMap<(AddrId, AddrId), u32> = BTreeMap::new();
-    let mut add = |pair: (AddrId, AddrId), count: u32| {
-        let sum = counts.entry(pair).or_default();
-        *sum = sum
-            .checked_add(count)
-            .ok_or(BucketError::Overflow { addr_id: pair.0.0 })?;
-        Ok::<_, BucketError>(())
-    };
-    for day in (start.0..next.0).map(Day) {
-        for part in logs.day_links(day) {
-            match part? {
-                DayLinks::Edges(edges) => {
-                    for (from, to, count) in edges {
-                        add((from, to), count)?;
-                    }
-                }
-                DayLinks::Big(big) => {
-                    for (height, tx_index) in big {
-                        let Some(row) = logs.links(height, tx_index)? else {
-                            return Err(LogError::NoBlock { height: height.0 }.into());
-                        };
-                        for pair in pairs(&LinksKey { height, tx_index }, &row) {
-                            add(pair, 1)?;
-                        }
-                    }
-                }
-            }
-        }
-    }
+    let mut found = edge_rows(logs, level, day, u64::MAX)?;
+    let all = found.by_ref().collect::<Result<_, _>>()?;
 
     Ok(EdgeBucket {
-        start,
-        next,
-        rows: counts.into_iter().collect(),
-        complete: is_complete(logs, level, day)?,
+        start: found.start,
+        next: found.next,
+        rows: all,
+        complete: found.complete,
     })
 }
 
@@ -1358,7 +1428,8 @@ mod tests {
         };
         // Added up in the middle of a pass, and at its end.
         for ids in [1, 8] {
-            let mut found = Rows::new((Day(0), Day(1), true), room(ids), overflow, |held| {
+            let head = (Day(0), Day(1), true);
+            let mut found = Rows::new(head, room(ids), add_counts, overflow, |held| {
                 held.add(AddrId(7), big).map_err(overflow)?;
                 held.add(AddrId(7), big).map_err(overflow)
             });
@@ -1368,5 +1439,34 @@ mod tests {
             ));
             assert!(found.next().is_none());
         }
+    }
+
+    #[test]
+    fn links_written_in_one_large_frame_read_the_same() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut logs, mut days) = open(dir.path());
+        for _ in 0..102 {
+            pay(&mut logs, &mut days, 0, &[1]);
+        }
+        // As before the frames had a largest size: one for the whole slice.
+        let links: Vec<_> = (0..70_000)
+            .map(|i| (AddrId(i / 100), AddrId(1_000 + i % 100), 1 + i % 3))
+            .collect();
+        assert!(links.len() > EDGE_FRAME_LINKS);
+        let mut writer = logs.start_day(Day(0), Height(0)).unwrap();
+        writer.links(&DayLinks::Edges(links.clone())).unwrap();
+        let written = writer.close(Vec::new(), Vec::new()).unwrap();
+        logs.finish_day(written).unwrap();
+        save(&mut logs);
+
+        let snapshot = logs.snapshot();
+        assert!(snapshot.largest_day().unwrap() >= 12 * 70_000);
+        let room = 1_000 * 2 * size_of::<((AddrId, AddrId), u32)>() as u64;
+        let found = edge_rows(&snapshot, Level::Day, Day(0), room).unwrap();
+        let found: Vec<_> = found
+            .map(Result::unwrap)
+            .map(|((from, to), count)| (from, to, count))
+            .collect();
+        assert_eq!(found, links);
     }
 }

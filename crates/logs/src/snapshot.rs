@@ -420,9 +420,9 @@ impl Snapshot {
         self.day_index.get(at).map(|at| at.day)
     }
 
-    /// The bytes of the counts and miners of the largest day written, which
-    /// is what reading one day takes, about, or a part of it. Only the
-    /// headers of the frames are read.
+    /// The most bytes of the days written that are read at once: the counts
+    /// and miners of a day, or one frame of its links. Only the headers of
+    /// the frames are read.
     ///
     /// All of them are, at each call. A reader calls it at each open and
     /// refresh, so for the whole chain, keeping the answer is a later step.
@@ -439,8 +439,9 @@ impl Snapshot {
                 let mut bytes = 0;
                 loop {
                     let header = self.day_header(offset)?;
-                    if matches!(header.kind, DayKind::Rows | DayKind::Miners) {
-                        bytes += header.body_len();
+                    match header.kind {
+                        DayKind::Rows | DayKind::Miners => bytes += header.body_len(),
+                        DayKind::Edges | DayKind::Big => largest = largest.max(header.body_len()),
                     }
                     if header.last {
                         break;
@@ -544,6 +545,11 @@ impl Snapshot {
     /// The links between addresses written for `day`, a part at a time,
     /// none if the day is not written. Each part is an error if it cannot be
     /// read or is damaged, or after a reorg, and then it is the last.
+    ///
+    /// A frame is held twice while it is read, as bytes and as links, and
+    /// the one before is gone by then if the caller let it go. So the three
+    /// times the largest frame a reader allows hold however many frames a
+    /// day has.
     pub fn day_links(&self, day: Day) -> impl Iterator<Item = Result<DayLinks, LogError>> + '_ {
         let mut next = self
             .day_index

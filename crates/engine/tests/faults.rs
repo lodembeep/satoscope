@@ -403,9 +403,8 @@ fn check_days(dir: &Path, chain: &[Block], all: bool) {
         let got_links: Vec<_> = reader
             .edges(Level::Day, Day(day))
             .unwrap()
-            .rows
-            .iter()
-            .map(|&((from, to), count)| ((from.0, to.0), count))
+            .map(Result::unwrap)
+            .map(|((from, to), count)| ((from.0, to.0), count))
             .collect();
         let wanted_links: Vec<_> = links
             .counts

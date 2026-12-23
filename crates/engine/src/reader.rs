@@ -13,7 +13,7 @@ use codec::traits::{Decode, Encode};
 use logs::{BlockRecord, LogError, Snapshot};
 use sorted::{AddrDict, Fixed, History, Options, Table};
 
-use crate::days::{self, BucketError, Day, EdgeBucket, Level, Rows};
+use crate::days::{self, BucketError, Day, EdgeRows, Level, Rows};
 use crate::ram::TooLittle;
 use crate::tables::{ADDRESSES, HISTORY, Tables};
 use crate::unspent::COINS;
@@ -25,6 +25,10 @@ const TRIES: u32 = 100;
 
 /// The least a bucket's passes get, beside the day they read.
 const PASS_MIN: u64 = 1 << 20;
+
+/// Room for the row of a transaction with too many links to count, as it is
+/// read from its block and its links are worked out.
+const BIG_ROW_BYTES: u64 = 5_000_000;
 
 /// The names of the four tables' folders.
 const TABLES: [&str; 4] = ["history", "addresses", "coins", "balances"];
@@ -59,10 +63,9 @@ struct Newer {
 /// addresses keeps nothing in memory: each question reads the pages it
 /// needs.
 ///
-/// A part of the limit, an eighth of it or what the busiest day takes and
-/// 1 MiB more, is set aside to read one bucket at a time
-/// ([`Reader::bucket`]). [`Reader::edges`] does not keep to it: it loads its
-/// whole bucket, which is still to be done.
+/// A part of the limit, an eighth of it or what the largest day or frame of
+/// links takes and a few MiB more, is set aside to read one bucket at a time
+/// ([`Reader::bucket`], [`Reader::edges`]).
 pub struct Reader {
     dir: PathBuf,
     ram_bytes: u64,
@@ -225,9 +228,12 @@ impl Reader {
             day_bytes: 0,
             grouping,
         };
-        // A day is held three times over as it is read: its bytes, the rows
+        // What is read at once is held three times over: its bytes, the rows
         // of a frame, and the record.
-        reader.day_bytes = reader.logs.largest_day()?.saturating_mul(3);
+        reader.day_bytes = match reader.logs.largest_day()? {
+            0 => 0,
+            day => day.saturating_mul(3).saturating_add(BIG_ROW_BYTES),
+        };
         let taken = held + first_room - room;
         reader.replay(
             coins.replay_from.0,
@@ -582,14 +588,17 @@ impl Reader {
         days::rows(&self.logs, level, day, bytes)
     }
 
-    /// The links between addresses of the bucket of `level` that holds
-    /// `day`, of the days written.
+    /// The links between addresses of the bucket of `level` that holds `day`,
+    /// of the days written, in (from, to) order: [`days::edge_rows`], read
+    /// within the same part of the RAM limit as [`Reader::bucket`].
     ///
     /// # Errors
     ///
-    /// As [`days::edges`].
-    pub fn edges(&self, level: Level, day: Day) -> Result<EdgeBucket, BucketError> {
-        days::edges(&self.logs, level, day)
+    /// As [`days::edge_rows`].
+    pub fn edges(&mut self, level: Level, day: Day) -> Result<EdgeRows<'_>, BucketError> {
+        let bytes = self.pass_bytes();
+
+        days::edge_rows(&self.logs, level, day, bytes)
     }
 
     /// Whether the address mined, as of the last day written.
@@ -824,7 +833,7 @@ mod tests {
 
         let largest = Snapshot::open(dir.path()).unwrap().largest_day().unwrap();
         assert!(largest > 0);
-        let day_bytes = 3 * largest;
+        let day_bytes = 3 * largest + BIG_ROW_BYTES;
         let (mut refused, mut smallest) = (0, 1 << 30);
         while smallest - refused > 1 {
             let middle = u64::midpoint(refused, smallest);
@@ -841,11 +850,17 @@ mod tests {
         for (limit, bytes) in [(smallest, PASS_MIN), (large, large / 8 - day_bytes)] {
             let mut reader = Reader::open(dir.path(), limit).unwrap();
             assert_eq!(reader.day_bytes, day_bytes);
-            // Two rows are held for each id there is room for.
+            // Two rows are held for each key there is room for.
+            let keys = |row: usize| usize::try_from(bytes).unwrap() / (2 * row);
             let row = size_of::<(AddrId, codec::records::rollups::DayRollupValue)>();
-            let ids = usize::try_from(bytes).unwrap() / (2 * row);
-            let found = reader.bucket(Level::Day, Day(1)).unwrap().most();
-            assert_eq!(found, ids, "at {limit}");
+            let counts = reader.bucket(Level::Day, Day(1)).unwrap().most();
+            assert_eq!(counts, keys(row), "at {limit}");
+            let links = reader.edges(Level::Day, Day(1)).unwrap().most();
+            assert_eq!(
+                links,
+                keys(size_of::<((AddrId, AddrId), u32)>()),
+                "at {limit}"
+            );
         }
     }
 }

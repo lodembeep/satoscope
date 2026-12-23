@@ -9,7 +9,8 @@ use codec::primitives::{AddrId, Height, TxIndex};
 use codec::records::edges::pairs;
 use codec::records::links::{LinksEntry, LinksKey, LinksValue};
 use codec::records::rollups::RollupMark;
-use engine::days::{Day, Days, Level, bucket, edges, rows as bucket_in_passes};
+use engine::days::{Day, Days, Level, bucket, edge_rows, edges, rows as bucket_in_passes};
+use engine::{Engine, Reader};
 use logs::{DayLinks, Logs, Snapshot};
 use testkit::chain::{Expected, Step, generate};
 
@@ -124,6 +125,10 @@ fn check(logs: &Snapshot, expected: &Expected) {
 /// Bytes given to the passes over a bucket, from room for one id.
 const ROOMS: [u64; 5] = [0, 24, 72, 168, 1_000];
 
+/// The same for the links, of which a bucket has far more: in room for one,
+/// a year of them is read thousands of times.
+const LINK_ROOMS: [u64; 2] = [1_000, 10_000];
+
 fn check_buckets(logs: &Snapshot, expected: &Expected) {
     let mark = expected.closed().unwrap() as usize;
     let rows = expected.rollups(u32::try_from(mark).unwrap());
@@ -138,10 +143,11 @@ fn check_buckets(logs: &Snapshot, expected: &Expected) {
             let (start, next) = (level.start(day), level.next(day));
             // The passes are tried once for each bucket: in little room
             // they read its days again and again.
-            let rooms: &[u64] = if day == start || day.0 == first - 2 {
-                &ROOMS
+            let once = day == start || day.0 == first - 2;
+            let (rooms, link_rooms): (&[u64], &[u64]) = if once {
+                (&ROOMS, &LINK_ROOMS)
             } else {
-                &[]
+                (&[], &[])
             };
 
             let mut sums = BTreeMap::<u32, (u32, u32)>::new();
@@ -195,6 +201,11 @@ fn check_buckets(logs: &Snapshot, expected: &Expected) {
             let wanted: Vec<_> = sums.into_iter().collect();
             assert_eq!(got_rows, wanted, "{level:?} {day:?}");
             assert_eq!(got.complete, next.0 - 1 < horizon, "{level:?} {day:?}");
+            for &room in link_rooms {
+                let found = edge_rows(logs, level, day, room).unwrap();
+                let found: Vec<_> = found.map(Result::unwrap).collect();
+                assert_eq!(found, got.rows, "{level:?} {day:?}, room {room}");
+            }
         }
     }
 }
@@ -457,4 +468,121 @@ fn a_big_transaction_is_listed_and_its_links_read_from_its_row() {
     // none from 2 to itself or from 1 to 2 and 3, which are inputs.
     assert_eq!(got.rows.len(), 101 * 100 + 3);
     assert_eq!(got.rows.iter().map(|row| row.1).sum::<u32>(), 10_103);
+}
+
+/// A row from the addresses in to the addresses out.
+fn spend(inputs: std::ops::Range<u32>, outputs: std::ops::Range<u32>) -> LinksValue {
+    let side = |ids: std::ops::Range<u32>| {
+        ids.map(|id| LinksEntry {
+            addr_id: AddrId(id),
+            amount: 1,
+        })
+        .collect()
+    };
+
+    LinksValue {
+        inputs: side(inputs),
+        outputs: side(outputs),
+    }
+}
+
+/// The smallest RAM limit a reader of `dir` opens with.
+fn smallest_reader(dir: &Path) -> u64 {
+    let (mut refused, mut opens) = (0, 1 << 30);
+    while opens - refused > 1 {
+        let middle = u64::midpoint(refused, opens);
+        if Reader::open(dir, middle).is_ok() {
+            opens = middle;
+        } else {
+            refused = middle;
+        }
+    }
+
+    opens
+}
+
+#[test]
+fn links_written_with_a_large_limit_are_read_with_the_smallest() {
+    // Seven transactions of as many links as are counted, more than one
+    // frame holds, and one with too many to count, whose links the first
+    // of the seven made too. The first is made again the next day.
+    let counted: Vec<_> = (0..7)
+        .map(|tx| spend(tx * 101..tx * 101 + 100, 1_000..1_100))
+        .collect();
+    let big = spend(0..101, 1_000..1_100);
+    let coinbase = spend(0..0, 0..1);
+    let mut first_day = vec![coinbase.clone()];
+    first_day.extend(counted.clone());
+    first_day.push(big);
+    // Every address is paid enough to spend from.
+    let mut funds = spend(0..0, 0..1_100);
+    funds.outputs.iter_mut().for_each(|out| out.amount = 10);
+    let mut blocks = vec![
+        (1, vec![funds]),
+        (1, first_day),
+        (2, vec![coinbase.clone(), counted[0].clone()]),
+    ];
+    // Far enough past them that both days are closed for good.
+    blocks.extend((0..102).map(|_| (3, vec![coinbase.clone()])));
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut engine = Engine::open(dir.path(), 1 << 30).unwrap();
+    let new: Vec<[u8; 32]> = (0..1_100_u32)
+        .map(|id| {
+            let mut hash = [0; 32];
+            hash[..4].copy_from_slice(&id.to_be_bytes());
+            hash
+        })
+        .collect();
+    let mut wanted = BTreeMap::new();
+    for (height, (day, links)) in (0_u32..).zip(&blocks) {
+        for (tx_index, row) in (0..).zip(links) {
+            let key = LinksKey {
+                height: Height(height),
+                tx_index: TxIndex(tx_index),
+            };
+            for (from, to) in pairs(&key, row) {
+                *wanted.entry((from.0, to.0)).or_insert(0) += 1;
+            }
+        }
+        let mut hash = [0; 32];
+        hash[..4].copy_from_slice(&height.to_be_bytes());
+        engine
+            .append(engine::Block {
+                hash,
+                header_time: day * 86_400,
+                bits: 0,
+                links,
+                new_addresses: if height == 0 { &new } else { &[] },
+                created: &[],
+                spent: &[],
+            })
+            .unwrap();
+    }
+    engine.finish_days().unwrap();
+    engine.save().unwrap();
+    // In the first frame of its day, in the big one and in the next day.
+    assert_eq!(wanted[&(0, 1_000)], 3);
+    assert_eq!(wanted.len(), 70_100);
+
+    let written = Snapshot::open(dir.path()).unwrap();
+    let parts: Vec<_> = written
+        .day_links(Day(1))
+        .map(|part| match part.unwrap() {
+            DayLinks::Edges(edges) => edges.len(),
+            DayLinks::Big(big) => {
+                assert_eq!(big.len(), 1);
+                0
+            }
+        })
+        .collect();
+    assert_eq!(parts, [65_536, 70_000 - 65_536, 0]);
+
+    let mut reader = Reader::open(dir.path(), smallest_reader(dir.path())).unwrap();
+    let found = reader.edges(Level::Month, Day(1)).unwrap();
+    let found: Vec<_> = found
+        .map(Result::unwrap)
+        .map(|((from, to), count)| ((from.0, to.0), count))
+        .collect();
+    assert_eq!(found, wanted.into_iter().collect::<Vec<_>>());
 }
