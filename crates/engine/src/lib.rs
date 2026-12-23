@@ -14,6 +14,7 @@
 //! fits, what is appended is saved and no more is taken.
 
 mod background;
+mod grouping;
 mod lookahead;
 mod reader;
 mod tables;
@@ -22,6 +23,7 @@ mod unspent;
 pub mod clusters;
 pub mod days;
 pub mod ram;
+pub use grouping::Listed;
 pub use lookahead::Lookahead;
 pub use reader::Reader;
 
@@ -39,6 +41,8 @@ pub use logs::{Block, BlockRecord};
 use logs::{Coins, LogError, Logs};
 
 use background::{Job, Merger, Saving};
+use clusters::{Built, GroupsError};
+use grouping::Grouping;
 use tables::Tables;
 use unspent::{COINS, Unspent};
 
@@ -76,6 +80,11 @@ pub enum Error {
     /// The RAM limit is too small.
     #[error(transparent)]
     Ram(#[from] ram::TooLittle),
+
+    /// The grouping of addresses failed, or has too little memory. The
+    /// engine takes blocks all the same.
+    #[error(transparent)]
+    Grouping(#[from] GroupsError),
 
     /// The process may not open enough files.
     #[error(
@@ -278,6 +287,7 @@ pub struct Engine {
     save: Option<Job<Saving>>,
     /// The last save that is done and was not asked about.
     saved: Option<Saved>,
+    grouping: Grouping,
     /// The merges that run, or nothing while a save has them.
     merger: Merger,
     logs: Logs,
@@ -287,7 +297,10 @@ pub struct Engine {
     /// The folder of the tables.
     dir: PathBuf,
     ram_bytes: u64,
+    /// How the limit is shared, less what a grouping under way has of it.
     shares: ram::Shares,
+    /// How it is shared without that.
+    split: ram::Shares,
     /// The blocks the tables and coins have taken.
     blocks: u32,
     /// What has come to the line since the last save began.
@@ -349,6 +362,7 @@ impl Engine {
             created => created?,
         };
         let days = Days::open(&mut logs)?;
+        let grouping = Grouping::open(dir, logs.sections())?;
         let dir = dir.join("tables");
         let tables = Tables::open(&dir, logs.sections(), ram_bytes)?;
         let section = match logs.sections().iter().find(|section| section.part == COINS) {
@@ -369,6 +383,7 @@ impl Engine {
         let mut engine = Self {
             save: None,
             saved: None,
+            grouping,
             merger: Merger::new(dir.clone()),
             unspent: Unspent::new(store, section.replay_from.0),
             logs,
@@ -377,6 +392,7 @@ impl Engine {
             dir,
             ram_bytes,
             shares,
+            split: shares,
             blocks: from,
             load: Load::default(),
             last_load: Load::default(),
@@ -598,6 +614,48 @@ impl Engine {
         self.write(|engine| Ok(engine.days.finish(&mut engine.logs)?))
     }
 
+    /// Starts to group the addresses spent together in what is saved, on a
+    /// thread of its own, and returns the last block it takes. It never
+    /// waits. `None` if there is nothing to do: the chain is too short,
+    /// what is saved is grouped already, or a grouping is under way or
+    /// waits for a save to name it.
+    ///
+    /// Its memory comes out of what nothing has reserved: the address
+    /// cache first, then what is left to the system. It takes half of the
+    /// two, or what it needs if that is more, until it is done.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Grouping`] if they do not hold it, or the error of
+    /// the grouping before if it was not asked about. Blocks are taken all
+    /// the same.
+    pub fn start_grouping(&mut self) -> Result<Option<Height>, Error> {
+        self.usable()?;
+        self.grouping.collect(false);
+        self.grouping.take_failure()?;
+        let spare = self.split.address_cache.saturating_add(self.split.system);
+        let started = self.grouping.start(self.logs.snapshot(), spare)?;
+        self.lend();
+
+        Ok(started)
+    }
+
+    /// Waits for the grouping under way, if one is, and returns what the
+    /// last one made, once. The next save names it: until then readers see
+    /// the one before. For the end of a run.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error that kept it from being made. Blocks are taken all
+    /// the same.
+    pub fn finish_grouping(&mut self) -> Result<Option<Built>, Error> {
+        self.usable()?;
+        self.grouping.collect(true);
+        self.lend();
+
+        self.grouping.take_done().transpose()
+    }
+
     /// Removes the blocks above `last`, for a reorg: what follows is
     /// appended as before. It is durable when it returns, with everything
     /// appended up to `last`. A save that runs is waited for first. With
@@ -732,6 +790,7 @@ impl Engine {
         self.finish_save()?;
         self.merge()?;
         self.catch_up()?;
+        self.grouping.collect(false);
         self.share()?;
 
         let line = self.line();
@@ -757,7 +816,9 @@ impl Engine {
         };
         let merger = self.merger.take();
         let tip = self.tip();
-        self.save = Some(background::start_save(tables, coins, merger, commit, tip));
+        let named = self.grouping.name();
+        let save = background::start_save(tables, coins, merger, commit, named, tip);
+        self.save = Some(save);
         self.last_load = std::mem::take(&mut self.load);
 
         Ok(())
@@ -818,10 +879,8 @@ impl Engine {
         self.unspent.store.set_views_bytes(views);
         self.unspent.store.set_budget(shares.coins)?;
         self.days.set_slice_bytes(shares.day_slice);
-        // A day being written may also take what the system was left.
-        let room = self.days.ram_bytes().saturating_add(shares.system);
-        self.days.set_room_bytes(room);
-        self.shares = shares;
+        self.split = shares;
+        self.lend();
         let store = &self.unspent.store;
         let waiting = store
             .buffer_bytes()
@@ -831,6 +890,22 @@ impl Engine {
         self.merger.save_rows = load.rows;
 
         Ok(())
+    }
+
+    /// Takes what a grouping under way holds out of the split, from the
+    /// address cache and then from what is left to the system. No part that
+    /// something waits on changes, so no block waits for the grouping.
+    fn lend(&mut self) {
+        let mut shares = self.split;
+        let from_cache = self.grouping.bytes().min(shares.address_cache);
+        shares.address_cache -= from_cache;
+        shares.system = shares
+            .system
+            .saturating_sub(self.grouping.bytes() - from_cache);
+        self.shares = shares;
+        // A day being written may also take what the system was left.
+        let room = self.days.ram_bytes().saturating_add(shares.system);
+        self.days.set_room_bytes(room);
     }
 
     /// Puts the merges that are done in place and starts those that are

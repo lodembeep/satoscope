@@ -127,6 +127,10 @@ pub enum GroupsError {
         file: &'static str,
     },
 
+    /// The list's entry for the grouping is not one.
+    #[error("the list's entry for the grouping of addresses is damaged")]
+    Entry,
+
     /// A file operation failed.
     #[error(transparent)]
     Io(#[from] io::Error),
@@ -138,7 +142,7 @@ pub enum GroupsError {
     /// The memory given does not hold what has to be.
     #[error(
         "grouping {addresses} addresses needs {needed} bytes of memory, {} more than \
-         the {ram} given: nothing was written",
+         the {ram} it may take: nothing was written",
         needed - ram
     )]
     TooLittle {
@@ -212,7 +216,7 @@ impl Pages {
 
 /// The highest block a grouping of `blocks` blocks may go through: 101
 /// below the last one.
-fn highest(blocks: u32) -> Option<Height> {
+pub(crate) fn highest(blocks: u32) -> Option<Height> {
     blocks.checked_sub(UNDO_BLOCKS + 2).map(Height)
 }
 
@@ -266,6 +270,22 @@ pub fn build(
     number: u64,
     ram_bytes: u64,
 ) -> Result<Built, GroupsError> {
+    let addresses = addresses_through(saved, through)?;
+    let needed = ram_needed(addresses);
+    if ram_bytes < needed {
+        return Err(GroupsError::TooLittle {
+            addresses,
+            needed,
+            ram: ram_bytes,
+        });
+    }
+
+    group(saved, through, addresses, dir, number, ram_bytes)
+}
+
+/// How many addresses the blocks up to `through` have, if no reorg can
+/// reach them.
+pub(crate) fn addresses_through(saved: &Snapshot, through: Height) -> Result<u32, GroupsError> {
     let blocks = saved.blocks();
     let next = Height(through.0.saturating_add(1));
     let record = match highest(blocks) {
@@ -278,16 +298,20 @@ pub fn build(
             blocks,
         });
     };
-    let addresses = record.first_addr_id.0;
-    let needed = ram_needed(addresses);
-    if ram_bytes < needed {
-        return Err(GroupsError::TooLittle {
-            addresses,
-            needed,
-            ram: ram_bytes,
-        });
-    }
 
+    Ok(record.first_addr_id.0)
+}
+
+/// [`build`] once it is known that it can be. It reads no block above
+/// `through`, so a snapshot that a reorg has cut down to it serves.
+pub(crate) fn group(
+    saved: &Snapshot,
+    through: Height,
+    addresses: u32,
+    dir: &Path,
+    number: u64,
+    ram_bytes: u64,
+) -> Result<Built, GroupsError> {
     let mut groups = UnionFind::new(addresses);
     let mut coinjoins = 0;
     for height in 0..=through.0 {
@@ -1047,7 +1071,7 @@ mod tests {
             refused.to_string(),
             format!(
                 "grouping 60 addresses needs {needed} bytes of memory, 1 more than the {} \
-                 given: nothing was written",
+                 it may take: nothing was written",
                 needed - 1
             )
         );

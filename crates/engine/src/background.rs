@@ -8,6 +8,7 @@ use std::time::Instant;
 use logs::{Commit, Committed, Section};
 use sorted::{AddrDict, History};
 
+use crate::grouping::Named;
 use crate::tables::{Stores, Write};
 use crate::unspent::{self, COINS};
 use crate::{Error, Height, Saved};
@@ -29,6 +30,7 @@ fn save(
     mut coins: unspent::Save,
     mut merger: Merger,
     commit: Commit,
+    named: Option<Named>,
     tip: Option<Height>,
 ) -> Result<Saving, Error> {
     let mut start = Instant::now();
@@ -50,7 +52,7 @@ fn save(
     // Taken after the last merge went in, so that they name its files.
     let [history, addresses] = tables.sections();
     let section = coins.section()?;
-    let sections = [
+    let mut sections = vec![
         history,
         addresses,
         Section {
@@ -60,11 +62,19 @@ fn save(
             bytes: section.to_bytes(),
         },
     ];
+    sections.extend(
+        named
+            .as_ref()
+            .map(|named| named.section(section.replay_from.0)),
+    );
     // What is installed from here on is not in the lists just taken.
     merger.installed = false;
     let committed = commit.run(&sections)?;
     tables.committed(&sections)?;
     coins.committed(&section)?;
+    if let Some(named) = named {
+        named.delete_replaced()?;
+    }
 
     Ok(Saving {
         tables,
@@ -212,6 +222,9 @@ pub(crate) struct Merger {
     /// lists: none is installed until that save is done.
     #[cfg(test)]
     pub(crate) late: bool,
+    /// Makes each merge started take this much longer.
+    #[cfg(test)]
+    pub(crate) slow: std::time::Duration,
     /// Starts no merge unless asked to.
     #[cfg(test)]
     pub(crate) hold: bool,
@@ -232,6 +245,8 @@ impl Merger {
             installed: false,
             #[cfg(test)]
             late: false,
+            #[cfg(test)]
+            slow: std::time::Duration::ZERO,
             #[cfg(test)]
             hold: false,
             #[cfg(test)]
@@ -333,7 +348,14 @@ impl Merger {
             };
             let bytes = merge.bytes();
             spare = spare.saturating_sub(bytes);
-            self.running.push((Job::start(move || merge.run()), bytes));
+            #[cfg(test)]
+            let slow = self.slow;
+            let job = Job::start(move || {
+                #[cfg(test)]
+                thread::sleep(slow);
+                merge.run()
+            });
+            self.running.push((job, bytes));
         }
         self.short = short;
 
@@ -372,7 +394,7 @@ fn install(merged: Merged, tables: &mut Stores, coins: &mut impl CoinMerges) -> 
 pub(crate) struct Job<T>(Option<JoinHandle<Result<T, Error>>>);
 
 impl<T: Send + 'static> Job<T> {
-    fn start(work: impl FnOnce() -> Result<T, Error> + Send + 'static) -> Self {
+    pub(crate) fn start(work: impl FnOnce() -> Result<T, Error> + Send + 'static) -> Self {
         Self(Some(thread::spawn(work)))
     }
 
@@ -404,7 +426,8 @@ pub(crate) fn start_save(
     coins: unspent::Save,
     merger: Merger,
     commit: Commit,
+    named: Option<Named>,
     tip: Option<Height>,
 ) -> Job<Saving> {
-    Job::start(move || save(tables, coins, merger, commit, tip))
+    Job::start(move || save(tables, coins, merger, commit, named, tip))
 }
