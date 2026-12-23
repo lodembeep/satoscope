@@ -184,6 +184,12 @@ pub enum GroupsError {
     },
 }
 
+/// The ids or pairs a long loop takes between two looks at the stop flag.
+const STEP: u32 = 1 << 20;
+
+/// About 16 MiB.
+const PAGES_PER_SYNC: u64 = 1 << 12;
+
 /// A file being written, a page at a time.
 struct Pages {
     file: BufWriter<File>,
@@ -220,6 +226,11 @@ impl Pages {
         self.file.write_all(&sum)?;
         self.page.clear();
         self.done += 1;
+        // Synced as it grows, so that no sync has long to wait for.
+        if self.done.is_multiple_of(PAGES_PER_SYNC) {
+            self.file.flush()?;
+            self.file.get_ref().sync_data()?;
+        }
 
         Ok(())
     }
@@ -410,7 +421,7 @@ fn write(
     fs::create_dir(&folder)?;
 
     let addresses = groups.len();
-    let roots = groups.into_roots();
+    let roots = groups.into_roots(STEP, || go_on(stop))?;
     let mut file = Pages::create(&folder, ROOTS, number)?;
     for (id, root) in (0_u32..).zip(&roots) {
         if id.is_multiple_of(ROOTS.per_page) {
@@ -445,7 +456,10 @@ fn write_members(
 ) -> Result<u32, GroupsError> {
     // A root is in a group only if another address has it as root.
     let mut shared = vec![0_u64; roots.len().div_ceil(64)];
-    for (id, &root) in (0..).zip(roots) {
+    for (id, &root) in (0_u32..).zip(roots) {
+        if id.is_multiple_of(STEP) {
+            go_on(stop)?;
+        }
         if root != id {
             shared[root as usize / 64] |= 1 << (root % 64);
         }
@@ -461,14 +475,14 @@ fn write_members(
     // At its full size from the start, so that growing does not take more.
     let mut pairs: Vec<(u32, u32)> = Vec::with_capacity((most * 2).min(roots.len()));
     let mut written = None;
-    let mut members = 0;
+    let mut members = 0_u32;
     loop {
         go_on(stop)?;
         // The smallest pair this pass has had to leave.
         let mut left = None;
         pairs.clear();
         for (id, &root) in (0_u32..).zip(roots) {
-            if id.is_multiple_of(1 << 20) {
+            if id.is_multiple_of(STEP) {
                 go_on(stop)?;
             }
             let pair = (root, id);
@@ -484,10 +498,13 @@ fn write_members(
                 pairs.truncate(most);
             }
         }
-        pairs.sort_unstable();
+        sort(&mut pairs, stop)?;
         let more = left.is_some() || pairs.len() > most;
         pairs.truncate(most);
         for &(root, id) in &pairs {
+            if members.is_multiple_of(STEP) {
+                go_on(stop)?;
+            }
             let mut entry = [0; 8];
             entry[..4].copy_from_slice(&root.to_be_bytes());
             entry[4..].copy_from_slice(&id.to_be_bytes());
@@ -502,6 +519,20 @@ fn write_members(
     file.finish()?;
 
     Ok(members)
+}
+
+/// Sorts a piece at a time, looking at `stop` in between, and takes no
+/// memory beside.
+fn sort(pairs: &mut [(u32, u32)], stop: &AtomicBool) -> Result<(), GroupsError> {
+    go_on(stop)?;
+    if pairs.len() <= STEP as usize {
+        pairs.sort_unstable();
+        return Ok(());
+    }
+    let middle = pairs.len() / 2;
+    let (before, _, after) = pairs.select_nth_unstable(middle);
+    sort(before, stop)?;
+    sort(after, stop)
 }
 
 fn sync_dir(dir: &Path) -> io::Result<()> {

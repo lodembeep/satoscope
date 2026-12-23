@@ -33,14 +33,26 @@ impl UnionFind {
     }
 
     /// The root of every id's group, by id, in the memory of the
-    /// union-find.
-    #[must_use]
-    pub fn into_roots(mut self) -> Vec<u32> {
+    /// union-find. `between` is called before every `step` ids.
+    ///
+    /// # Errors
+    ///
+    /// Returns what `between` returns.
+    pub fn into_roots<E>(
+        mut self,
+        step: u32,
+        mut between: impl FnMut() -> Result<(), E>,
+    ) -> Result<Vec<u32>, E> {
         for id in 0..self.len() {
-            let root = self.find(id);
-            self.parent[id as usize] = root;
+            if id.is_multiple_of(step) {
+                between()?;
+            }
+            // A parent is never above its id, so it has its root by now.
+            let parent = self.parent[id as usize];
+            self.parent[id as usize] = self.parent[parent as usize];
         }
-        self.parent
+
+        Ok(self.parent)
     }
 
     /// The root of `id`'s group. Shortens the path on the way.
@@ -123,7 +135,13 @@ mod tests {
         groups.union(3, 1);
         groups.union(4, 2);
         assert_eq!(groups.len(), 6);
-        assert_eq!(groups.into_roots(), [0, 1, 2, 1, 2, 1]);
+        let mut calls = 0;
+        let roots = groups.into_roots(4, || {
+            calls += 1;
+            Ok::<_, ()>(())
+        });
+        assert_eq!(roots, Ok(vec![0, 1, 2, 1, 2, 1]));
+        assert_eq!(calls, 2);
         assert!(UnionFind::new(0).is_empty());
     }
 }
