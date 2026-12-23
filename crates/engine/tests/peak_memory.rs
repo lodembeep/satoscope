@@ -28,9 +28,8 @@ const TASK: &str = "SATOSCOPE_PEAK_MEMORY";
 const BLOCKS: u32 = 600;
 
 /// The transactions of a block, each with one input and two outputs, one to
-/// an address not seen before. About half a full block: with twice as many,
-/// a limit of 1 GB is refused at block 128, since the newest 101 blocks,
-/// which no save can take, are then 189 MB.
+/// an address not seen before. About half a full block, which keeps the run
+/// short. With twice as many, both limits hold as well.
 const TXS: u32 = 1_500;
 
 /// A block spends half the outputs of the block this many before it.
