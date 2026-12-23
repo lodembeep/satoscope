@@ -16,6 +16,7 @@
 //! fits, what is appended is saved and no more is taken.
 
 mod background;
+mod folder;
 mod grouping;
 mod lookahead;
 mod pause;
@@ -89,6 +90,15 @@ pub enum Error {
     /// engine takes blocks all the same.
     #[error(transparent)]
     Grouping(#[from] GroupsError),
+
+    /// The folder has something in it, and the engine did not make it.
+    /// Nothing in it was changed.
+    #[error(
+        "{} is not a folder of the engine and is not empty: give a new or an empty one. \
+         Nothing in it was changed",
+        .0.display()
+    )]
+    NotEngineFolder(PathBuf),
 
     /// The process may not open enough files.
     #[error(
@@ -393,13 +403,15 @@ pub struct Engine {
 
 impl Engine {
     /// Opens the folder as last saved, or creates it if there is none, to
-    /// work in `ram_bytes` of memory.
+    /// work in `ram_bytes` of memory. A folder with something in it that the
+    /// engine did not make is refused, and left as it is.
     ///
     /// What was appended after the last save is cut off.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Logs`] if another writer has the folder,
+    /// Returns [`Error::NotEngineFolder`] for a folder that is neither empty
+    /// nor the engine's, [`Error::Logs`] if another writer has the folder,
     /// [`Error::Ram`] or [`Error::OpenFiles`] if the process has too little
     /// memory or too few files, and an error if it holds damaged or unlisted
     /// logs or tables, or if a file cannot be read or written.
@@ -421,6 +433,7 @@ impl Engine {
     ) -> Result<Self, Error> {
         check_open_files()?;
         let dir = dir.as_ref();
+        folder::claim(dir)?;
         let mut logs = match Logs::create(dir) {
             Err(LogError::AlreadyExists(_)) => Logs::open(dir)?,
             created => created?,

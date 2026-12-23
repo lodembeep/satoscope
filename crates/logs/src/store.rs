@@ -271,6 +271,20 @@ impl Logs {
         Self::open_locked(dir, segment_bytes, lock)
     }
 
+    /// Whether `dir` has a list that reads as one of these logs. It changes
+    /// nothing, and `false` also stands for a folder that is not there.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if there is a list that cannot be read.
+    pub fn holds_list(dir: impl AsRef<Path>) -> Result<bool, LogError> {
+        match fs::read(dir.as_ref().join(LIST)) {
+            Ok(bytes) => Ok(decode_list(&bytes).is_ok()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     /// Opens the logs of `dir` for writing, as last committed, and deletes
     /// what a save that did not finish left behind.
     ///
