@@ -222,6 +222,12 @@ pub(crate) struct Reader<T: Table> {
 
 impl<T: Table> Reader<T> {
     pub(crate) fn open(dir: &Path, meta: FileMeta) -> Result<Self, Error> {
+        Self::open_within(dir, meta, u64::MAX)
+    }
+
+    /// [`Reader::open`], refusing with [`Error::Share`] a block index of
+    /// more than `room` bytes before memory is taken for it.
+    pub(crate) fn open_within(dir: &Path, meta: FileMeta, room: u64) -> Result<Self, Error> {
         let path = path_of(dir, meta.id);
         let damaged = |what| Error::Damaged {
             path: path.clone(),
@@ -263,6 +269,15 @@ impl<T: Table> Reader<T> {
             .filter(|_| index_offset >= HEADER as u64)
             .and_then(|size| usize::try_from(size).ok())
             .ok_or_else(|| damaged("index out of place"))?;
+        let blocks = size.saturating_sub(T::KEY_LEN) / (T::KEY_LEN + 8);
+        let needed = (blocks * size_of::<(T::Key, u64)>()) as u64;
+        if needed > room {
+            return Err(Error::Share {
+                path: dir.to_path_buf(),
+                share: room,
+                needed,
+            });
+        }
         let mut bytes = vec![0; size];
         file.read_exact_at(&mut bytes, index_offset)
             .map_err(Error::io(&path))?;
@@ -309,6 +324,11 @@ impl<T: Table> Reader<T> {
             last,
             filter: RwLock::new(None),
         })
+    }
+
+    /// The table's folder.
+    pub(crate) fn dir(&self) -> &Path {
+        self.path.parent().unwrap_or(&self.path)
     }
 
     pub(crate) fn first_key(&self) -> T::Key {

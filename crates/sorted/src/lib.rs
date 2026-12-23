@@ -37,7 +37,7 @@ mod section;
 mod table;
 mod varint;
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::ErrorKind;
 use std::ops::Deref;
@@ -109,6 +109,8 @@ fn load<T: Table>(
     dir: &Path,
     section: &[u8],
     options: &Options,
+    old: Option<&Snapshot<T>>,
+    mut room: u64,
 ) -> Result<(u64, Snapshot<T>), Error> {
     let section = if section.is_empty() {
         Section {
@@ -122,6 +124,11 @@ fn load<T: Table>(
         return Err(Error::Section("made with another slice width"));
     }
 
+    let open: HashMap<u64, &Arc<Reader<T>>> = old
+        .into_iter()
+        .flat_map(Snapshot::readers)
+        .map(|file| (file.meta.id, file))
+        .collect();
     let mut seen = HashSet::new();
     let mut slices = Slices::new();
     for (slice, runs) in &section.slices {
@@ -132,7 +139,16 @@ fn load<T: Table>(
                 if meta.id >= section.next_id || !seen.insert(meta.id) {
                     return Err(Error::Section("a file number that does not fit"));
                 }
-                readers.push(Arc::new(Reader::open(dir, meta)?));
+                let held = open
+                    .get(&meta.id)
+                    .filter(|file| file.meta == meta && file.has_index());
+                if let Some(&file) = held {
+                    readers.push(Arc::clone(file));
+                    continue;
+                }
+                let file = Reader::open_within(dir, meta, room)?;
+                room = room.saturating_sub(file.index_bytes());
+                readers.push(Arc::new(file));
             }
             if readers.is_empty() {
                 return Err(Error::Section("a run without files"));
@@ -168,7 +184,7 @@ impl<T: Table> Snapshot<T> {
     /// Returns [`Error::Share`] if the indexes do not fit, or an error if
     /// the section does not fit or a file cannot be read or is damaged.
     pub fn open(dir: &Path, section: &[u8], options: Options) -> Result<Self, Error> {
-        let (_, snapshot) = load::<T>(dir, section, &options)?;
+        let (_, snapshot) = load::<T>(dir, section, &options, None, u64::MAX)?;
         let needed = memory::index_bytes(&snapshot);
         if needed > options.ram_bytes {
             return Err(Error::Share {
@@ -179,6 +195,70 @@ impl<T: Table> Snapshot<T> {
         }
         memory::fit(&snapshot, options.ram_bytes)?;
         Ok(snapshot)
+    }
+
+    /// [`Snapshot::open`] for a later section of a table that `old` has open:
+    /// the files both name are shared, and nothing is read of them again.
+    /// Here `options.ram_bytes` is the most the block indexes of the other
+    /// files may take. No filter is read until [`Snapshot::fit`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Snapshot::open`]. It takes no memory past `options.ram_bytes`.
+    pub fn open_beside(
+        dir: &Path,
+        section: &[u8],
+        options: Options,
+        old: Option<&Self>,
+    ) -> Result<Self, Error> {
+        let (_, snapshot) = load::<T>(dir, section, &options, old, options.ram_bytes)?;
+        Ok(snapshot)
+    }
+
+    /// The bytes of the block indexes and loaded filters of its files.
+    #[must_use]
+    pub fn loaded_bytes(&self) -> u64 {
+        memory::loaded_bytes(self)
+    }
+
+    /// The bytes of the block indexes of its files.
+    #[must_use]
+    pub fn index_bytes(&self) -> u64 {
+        memory::index_bytes(self)
+    }
+
+    /// The bytes of the block indexes of the files that `old` does not share.
+    #[must_use]
+    pub fn index_bytes_beside(&self, old: Option<&Self>) -> u64 {
+        let shared = |file: &Arc<Reader<T>>| {
+            old.is_some_and(|old| old.readers().any(|other| Arc::ptr_eq(other, file)))
+        };
+
+        self.readers()
+            .filter(|file| !shared(file))
+            .map(|file| file.index_bytes())
+            .sum()
+    }
+
+    /// Drops and loads filters so that the files take `ram_bytes` at most:
+    /// for a snapshot that was opened to read, since a filter is shared by
+    /// all who hold its file.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Share`] if the block indexes alone take more, or an
+    /// error if a filter cannot be read.
+    pub fn fit(&self, ram_bytes: u64) -> Result<(), Error> {
+        let needed = self.index_bytes();
+        if needed > ram_bytes {
+            let dir = self.readers().next().map(|file| file.dir());
+            return Err(Error::Share {
+                path: dir.unwrap_or(Path::new("")).to_path_buf(),
+                share: ram_bytes,
+                needed,
+            });
+        }
+        memory::fit(self, ram_bytes)
     }
 }
 
@@ -228,7 +308,7 @@ impl<T: Table> Store<T> {
     pub fn open(dir: &Path, section: &[u8], options: Options) -> Result<Self, Error> {
         fs::create_dir_all(dir).map_err(Error::io(dir))?;
 
-        let (next_id, current) = load::<T>(dir, section, &options)?;
+        let (next_id, current) = load::<T>(dir, section, &options, None, u64::MAX)?;
 
         // Past what a save that did not finish left, so that no new file
         // takes the name of an old one.
