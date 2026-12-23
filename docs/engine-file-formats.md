@@ -995,17 +995,19 @@ grouping, until `refresh` is called.
   rows, 3 to 4 GB, so with some 200 million ids that year takes about 5 passes
   with 1 GB and about 50 with 100 MB; up to block 100,000 a year is under a
   million rows, one pass.
-  `Reader::edges(level, day)` (`d8cbbb0`, in review) reads the links of a bucket
-  the same way: it takes `&mut self` and returns an iterator of ((`from`,
-  `to`), count) in that order, which reads in passes over the days of the
-  bucket, in the same part of the RAM limit, adds up a pair that is in more
-  than one frame or day, and ends after an error (`BucketError::Overflow` if a
-  sum does not fit). A pass holds one frame of a day's links beside what it
-  adds up. The links of a transaction with too many to count are worked out
+  `Reader::edges(level, day)` (`d8cbbb0`, in review) reads the links of a
+  bucket the same way: it takes `&mut self` and returns an iterator of
+  ((`from`, `to`), count) in that order, which reads in passes over the days
+  of the bucket, in the same part of the RAM limit, adds up a pair that is in
+  more than one frame or day, and ends after an error (`BucketError::Overflow`
+  if a sum does not fit). A pass holds one frame of a day's links beside what
+  it adds up. The links of a transaction with too many to count are worked out
   again from its row in each pass. `Snapshot::largest_day` now also counts the
   largest frame of links, and once a day is written the reader adds
-  `BIG_ROW_BYTES` (5,000,000) for the row of such a transaction to the three
-  times that it counts for what one day or frame takes, before the 1 MiB
+  `BIG_ROW_BYTES` (5,000,000, an assumed room, not a measured need: a review
+  measured a peak of 2.6 MB at the smallest reader with a 25,000-output
+  transaction in the day) for the row of such a transaction to the three times
+  that it counts for what one day or frame takes, before the 1 MiB
   (`PASS_MIN`). The number of passes of a year of links is a guess of the
   commit's, around 25 with 1 GB if a year has a billion distinct pairs, which
   nobody measured. `days::edges` still loads a whole bucket at once.
@@ -1110,7 +1112,7 @@ grouping, until `refresh` is called.
 | Page of `days`, full (255 entries and a checksum) | 4,084 bytes |
 | Pages of a grouping between two syncs | 4,096 (about 16 MiB) |
 | Tries of the engine's reader when the writer changes files | 100 |
-| What a reader sets aside to read one bucket | an eighth of `ram_bytes`, or three times the largest day (counts and miners) or frame of links plus 5,000,000 bytes (`BIG_ROW_BYTES`) and 1 MiB (`PASS_MIN`), if that is more |
+| What a reader sets aside to read one bucket | an eighth of `ram_bytes`, or three times the largest day (counts and miners) or frame of links plus 5,000,000 bytes (`BIG_ROW_BYTES`, assumed) and 1 MiB (`PASS_MIN`), if that is more |
 | Links of one frame of a day's links, as written (`EDGE_FRAME_LINKS`) | 65,536, older frames may have more |
 
 ## 9. Still changing: the joining layer (`crates/engine`)
