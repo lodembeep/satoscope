@@ -27,7 +27,7 @@ const TRIES: u32 = 100;
 const PASS_MIN: u64 = 1 << 20;
 
 /// Room for the row of a transaction with too many links to count, as it is
-/// read from its block and its links are worked out.
+/// read from its block and its links are worked out. Assumed, not measured.
 const BIG_ROW_BYTES: u64 = 5_000_000;
 
 /// The names of the four tables' folders.

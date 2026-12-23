@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::thread;
 
 use bitcoin::Block;
 use codec::primitives::{AddrId, Height, TxIndex};
@@ -210,99 +211,111 @@ fn check_buckets(logs: &Snapshot, expected: &Expected) {
     }
 }
 
-#[test]
-fn days_and_miners_stay_right_through_reorgs_saves_and_reopening() {
-    let mut late_blocks = 0;
-    let mut empty_days = 0;
-    let mut slices = 0;
+/// The chain of `seed`, appended, saved, reorganized and checked. Says how
+/// many blocks had a time before their day, how many days had no block, and
+/// the most slices a day was written in.
+fn days_of_a_random_chain(seed: u64) -> (usize, usize, usize) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut logs = Logs::create(dir.path()).unwrap();
+    let mut days = Days::open(&mut logs).unwrap();
+    // Slices of a few links for one seed.
+    if seed == 1 {
+        days.set_slice_bytes(96 * 4);
+    }
+    let mut chain: Vec<Block> = Vec::new();
+    let steps = generate(seed).0;
+    let mut steps = steps.into_iter().peekable();
+    // Saves of every block for one seed, of many for another.
+    let every = [1, 7, 90][usize::try_from(seed).unwrap()];
+    let mut reopens = 0;
 
-    for seed in 0..3 {
-        let dir = tempfile::tempdir().unwrap();
-        let mut logs = Logs::create(dir.path()).unwrap();
-        let mut days = Days::open(&mut logs).unwrap();
-        // Slices of a few links for one seed.
-        if seed == 1 {
-            days.set_slice_bytes(96 * 4);
-        }
-        let mut chain: Vec<Block> = Vec::new();
-        let steps = generate(seed).0;
-        let mut steps = steps.into_iter().peekable();
-        // Saves of every block for one seed, of many for another.
-        let every = [1, 7, 90][usize::try_from(seed).unwrap()];
-        let mut reopens = 0;
-
-        while let Some(step) = steps.next() {
-            match step {
-                Step::Block(block) => {
-                    // The blocks up to the next reorg, worked out at once.
-                    let from = chain.len();
+    while let Some(step) = steps.next() {
+        match step {
+            Step::Block(block) => {
+                // The blocks up to the next reorg, worked out at once.
+                let from = chain.len();
+                chain.push(block);
+                while let Some(Step::Block(_)) = steps.peek() {
+                    let Some(Step::Block(block)) = steps.next() else {
+                        unreachable!();
+                    };
                     chain.push(block);
-                    while let Some(Step::Block(_)) = steps.peek() {
-                        let Some(Step::Block(block)) = steps.next() else {
-                            unreachable!();
-                        };
-                        chain.push(block);
+                }
+                let expected = Expected::of(&chain);
+                let mut height = from;
+                let mut saved = from;
+                while height < chain.len() {
+                    append(&mut logs, &mut days, &expected, height);
+                    height += 1;
+                    if height.is_multiple_of(every) {
+                        save(&mut logs);
+                        saved = height;
                     }
-                    let expected = Expected::of(&chain);
-                    let mut height = from;
-                    let mut saved = from;
-                    while height < chain.len() {
-                        append(&mut logs, &mut days, &expected, height);
-                        height += 1;
-                        if height.is_multiple_of(every) {
-                            save(&mut logs);
-                            saved = height;
+                    if height.is_multiple_of(61) && reopens < height {
+                        reopens = height;
+                        (logs, days) = reopen(dir.path(), logs, days);
+                        if seed == 1 {
+                            days.set_slice_bytes(96 * 4);
                         }
-                        if height.is_multiple_of(61) && reopens < height {
-                            reopens = height;
-                            (logs, days) = reopen(dir.path(), logs, days);
-                            if seed == 1 {
-                                days.set_slice_bytes(96 * 4);
-                            }
-                            // A save before these blocks may have held
-                            // fewer of them.
-                            height = logs.blocks() as usize;
-                            assert!(height >= saved.min(from));
-                        }
+                        // A save before these blocks may have held
+                        // fewer of them.
+                        height = logs.blocks() as usize;
+                        assert!(height >= saved.min(from));
                     }
-                    days.finish(&mut logs).unwrap();
-                    check(&logs, &expected);
                 }
-                Step::Reorg(depth) => {
-                    chain.truncate(chain.len() - depth);
-                    logs.cut_to(Height(u32::try_from(chain.len() - 1).unwrap()), &[])
-                        .unwrap();
-                }
-                Step::Refused(depth) => {
-                    let keep = u32::try_from(chain.len() - depth - 1).unwrap();
-                    assert!(logs.cut_to(Height(keep), &[]).is_err());
-                }
+                days.finish(&mut logs).unwrap();
+                check(&logs, &expected);
             }
-            // A reorg leaves the logs saved, the blocks before it too.
-            save(&mut logs);
+            Step::Reorg(depth) => {
+                chain.truncate(chain.len() - depth);
+                logs.cut_to(Height(u32::try_from(chain.len() - 1).unwrap()), &[])
+                    .unwrap();
+            }
+            Step::Refused(depth) => {
+                let keep = u32::try_from(chain.len() - depth - 1).unwrap();
+                assert!(logs.cut_to(Height(keep), &[]).is_err());
+            }
         }
-
-        let expected = Expected::of(&chain);
-        days.finish(&mut logs).unwrap();
+        // A reorg leaves the logs saved, the blocks before it too.
         save(&mut logs);
-        check(&logs, &expected);
-        check_buckets(&logs, &expected);
-        // What a reader in this process sees is what is saved.
-        check_buckets(&logs.snapshot(), &expected);
-        slices = slices.max(most_slices(&logs));
-
-        late_blocks += expected
-            .blocks
-            .iter()
-            .filter(|block| block.header_time / 86_400 < block.day)
-            .count();
-        empty_days += expected
-            .blocks
-            .windows(2)
-            .filter(|pair| pair[1].day > pair[0].day + 1)
-            .count();
     }
 
+    let expected = Expected::of(&chain);
+    days.finish(&mut logs).unwrap();
+    save(&mut logs);
+    check(&logs, &expected);
+    thread::scope(|scope| {
+        scope.spawn(|| check_buckets(&logs, &expected));
+        // What a reader in this process sees is what is saved.
+        check_buckets(&logs.snapshot(), &expected);
+    });
+
+    let late_blocks = expected
+        .blocks
+        .iter()
+        .filter(|block| block.header_time / 86_400 < block.day)
+        .count();
+    let empty_days = expected
+        .blocks
+        .windows(2)
+        .filter(|pair| pair[1].day > pair[0].day + 1)
+        .count();
+
+    (late_blocks, empty_days, most_slices(&logs))
+}
+
+#[test]
+fn days_and_miners_stay_right_through_reorgs_saves_and_reopening() {
+    // Side by side: each takes a while, and they share nothing.
+    let seeds = thread::scope(|scope| {
+        [0, 1, 2]
+            .map(|seed| scope.spawn(move || days_of_a_random_chain(seed)))
+            .map(|chain| chain.join().unwrap())
+    });
+
+    let late_blocks: usize = seeds.iter().map(|&(late, _, _)| late).sum();
+    let empty_days: usize = seeds.iter().map(|&(_, empty, _)| empty).sum();
+    let slices = seeds.iter().map(|&(_, _, slices)| slices).max().unwrap();
     assert!(late_blocks > 0, "no block with a time before its day");
     assert!(empty_days > 0, "no day without a block");
     assert!(slices > 2, "no day in several slices");
