@@ -481,7 +481,14 @@ impl Engine {
             // Saved while there is still room for it, which also deletes
             // what was replaced, often enough to go on.
             self.save()?;
-            if let Some((free, needed)) = self.short_of_disk()? {
+            let mut short = self.short_of_disk()?;
+            // A merge that finished after the save took its lists frees its
+            // old files with the next one.
+            if short.is_some() && self.merger.owes_space() {
+                self.save()?;
+                short = self.short_of_disk()?;
+            }
+            if let Some((free, needed)) = short {
                 return Err(Error::DiskLow { free, needed });
             }
         }
@@ -768,8 +775,14 @@ impl Engine {
         self.merger = done.merger;
         self.saved = Some(done.saved);
         #[cfg(test)]
-        if let Some(free) = self.freed_by_save {
-            self.merger.free_disk = Some(free);
+        {
+            self.merger.late = false;
+            // The old files of a merge go once a save has installed it.
+            if let Some(free) = self.freed_by_save
+                && !self.merger.owes_space()
+            {
+                self.merger.free_disk = Some(free);
+            }
         }
 
         Ok(())
@@ -1173,6 +1186,35 @@ mod tests {
         engine.merger.free_disk = Some(0);
         engine.freed_by_save = Some(1 << 30);
         assert_eq!(pay(&mut engine).unwrap(), Height(1));
+    }
+
+    #[test]
+    fn a_merge_that_finishes_after_a_save_is_freed_by_one_more() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut engine = Engine::open(dir.path(), 1 << 30).unwrap();
+        engine.merger.hold = true;
+        for _ in 0..150 {
+            pay(&mut engine).unwrap();
+        }
+        // A run a save, until merges are due.
+        for _ in 0..8 {
+            pay(&mut engine).unwrap();
+            engine.save().unwrap();
+        }
+        let stores = engine.tables.stores().unwrap();
+        engine
+            .merger
+            .start(stores, &mut engine.unspent.store)
+            .unwrap();
+        assert!(!engine.merger.is_idle());
+        while !engine.merger.owes_space() {
+            std::thread::yield_now();
+        }
+
+        engine.merger.late = true;
+        engine.merger.free_disk = Some(0);
+        engine.freed_by_save = Some(1 << 30);
+        assert_eq!(pay(&mut engine).unwrap(), Height(158));
     }
 
     #[test]

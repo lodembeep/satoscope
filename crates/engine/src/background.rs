@@ -60,6 +60,8 @@ fn save(
             bytes: section.to_bytes(),
         },
     ];
+    // What is installed from here on is not in the lists just taken.
+    merger.installed = false;
     let committed = commit.run(&sections)?;
     tables.committed(&sections)?;
     coins.committed(&section)?;
@@ -203,6 +205,13 @@ pub(crate) struct Merger {
     /// The disk space of a merge that was due and did not fit, if one did
     /// not the last time they were looked at.
     pub(crate) short: Option<u64>,
+    /// A merge was installed since the last save took its lists, so its old
+    /// files stay on the disk until the next one.
+    installed: bool,
+    /// As if the merges that run finished only after the next save took its
+    /// lists: none is installed until that save is done.
+    #[cfg(test)]
+    pub(crate) late: bool,
     /// Starts no merge unless asked to.
     #[cfg(test)]
     pub(crate) hold: bool,
@@ -220,6 +229,9 @@ impl Merger {
             save_rows: 0,
             turn: 0,
             short: None,
+            installed: false,
+            #[cfg(test)]
+            late: false,
             #[cfg(test)]
             hold: false,
             #[cfg(test)]
@@ -247,6 +259,11 @@ impl Merger {
         self.running.is_empty()
     }
 
+    /// Whether a merge is done whose old files the next save would delete.
+    pub(crate) fn owes_space(&self) -> bool {
+        self.installed || self.running.iter().any(|(job, _)| job.is_done())
+    }
+
     /// Takes the merges, to go to another thread.
     pub(crate) fn take(&mut self) -> Self {
         Self {
@@ -263,11 +280,16 @@ impl Merger {
         tables: &mut Stores,
         coins: &mut impl CoinMerges,
     ) -> Result<bool, Error> {
+        #[cfg(test)]
+        if self.late {
+            return Ok(false);
+        }
         let mut installed = false;
         while let Some(done) = self.running.iter().position(|(job, _)| job.is_done()) {
             let merged = self.running.swap_remove(done).0.wait()?;
             install(merged, tables, coins)?;
             installed = true;
+            self.installed = true;
         }
         #[cfg(test)]
         if self.hold {
@@ -328,7 +350,10 @@ impl Merger {
             return Ok(());
         }
         let merged = self.running.remove(0).0.wait()?;
-        install(merged, tables, coins)
+        install(merged, tables, coins)?;
+        self.installed = true;
+
+        Ok(())
     }
 }
 
