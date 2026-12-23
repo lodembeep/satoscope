@@ -1,5 +1,5 @@
-//! The progress display of the sync examples: one for `index_chain` and
-//! `engine_sync`, so that they cannot drift apart.
+//! The progress display of `index_chain`: one for its LMDB index and its
+//! engine, so that they cannot drift apart.
 
 use std::collections::VecDeque;
 use std::io::IsTerminal;

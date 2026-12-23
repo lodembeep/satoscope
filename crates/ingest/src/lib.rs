@@ -52,3 +52,6 @@ pub mod sync;
 
 /// The same hash for the same data from an LMDB index or an engine folder.
 pub mod store_digest;
+
+/// The two forms of `index_chain`, and the folders each accepts.
+pub mod command;

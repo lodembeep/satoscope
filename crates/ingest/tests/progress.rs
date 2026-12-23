@@ -1,5 +1,5 @@
-//! The lines `index_chain` and `engine_sync` print, from the module they
-//! share.
+//! The lines `index_chain` prints, for the LMDB index and the engine alike,
+//! from the module they share.
 
 #[allow(dead_code, reason = "each user takes its part of the module")]
 #[path = "../examples/progress/mod.rs"]
