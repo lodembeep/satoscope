@@ -69,6 +69,7 @@ fn every_change_is_seen_in_order() {
     assert_eq!(
         run.changes,
         [
+            Change::Create(new.clone()),
             Change::Write(new.clone()),
             Change::Write(new.clone()),
             // The second truncation is to the length the file has.
@@ -85,27 +86,27 @@ fn every_change_is_seen_in_order() {
 
 #[test]
 fn a_stop_comes_before_the_change_it_names() {
-    for change in 1..=7 {
+    for change in 1..=8 {
         let (dir, run) = under(Fault::StopBefore(change), false);
 
         assert!(run.stopped(), "{change}: {}", run.output);
         assert_eq!(run.changes.len() as u64, change);
         assert_eq!(run.changes.last(), Some(&Change::Stopped));
-        assert_eq!(dir.path().join("list").exists(), change > 5, "{change}");
+        assert_eq!(dir.path().join("list").exists(), change > 6, "{change}");
         assert!(dir.path().join("old").exists());
     }
-    let (_dir, run) = under(Fault::StopBefore(8), false);
+    let (_dir, run) = under(Fault::StopBefore(9), false);
     assert!(run.status.success() && !run.stopped(), "{}", run.output);
 }
 
 #[test]
 fn a_refused_change_is_not_made_and_the_process_hears_of_it() {
-    for change in 1..=7 {
+    for change in 1..=8 {
         let (dir, run) = under(Fault::Refuse(change), false);
 
         assert!(run.status.success(), "{change}: {}", run.output);
         assert!(run.changes.contains(&Change::Refused), "{change}");
-        assert_eq!(dir.path().join("list").exists(), change > 5, "{change}");
+        assert_eq!(dir.path().join("list").exists(), change > 6, "{change}");
         assert!(dir.path().join("old").exists(), "{change}");
     }
 }
@@ -142,4 +143,46 @@ fn a_run_that_changes_nothing_fails() {
     command.args(["--exact", "child"]);
 
     run(dir.path(), Fault::None, &mut command);
+}
+
+/// Calls through which the shell and its tools make files and folders, each
+/// of which has to be seen: `open`, `open64`, `openat` and `mkdir`.
+#[test]
+fn files_and_folders_made_and_emptied_are_seen() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("old"), b"old").unwrap();
+    fs::write(dir.path().join("kept"), b"kept").unwrap();
+    let mut command = Command::new("/bin/sh");
+    command.current_dir(dir.path()).args([
+        "-c",
+        "mkdir sub && : > sub/redirected && touch sub/touched && cp old sub/copied \
+         && : > old && : >> kept",
+    ]);
+
+    let run = run(dir.path(), Fault::None, &mut command);
+
+    assert!(run.status.success(), "{}", run.output);
+    for change in [
+        Change::Mkdir(path(dir.path(), "sub")),
+        Change::Create(path(dir.path(), "sub/redirected")),
+        Change::Create(path(dir.path(), "sub/touched")),
+        Change::Create(path(dir.path(), "sub/copied")),
+        Change::Truncate(path(dir.path(), "old")),
+    ] {
+        assert!(
+            run.changes.contains(&change),
+            "{change:?}: {:?}",
+            run.changes
+        );
+    }
+    // Opened to append to what is there, which changes nothing by itself.
+    let kept = path(dir.path(), "kept");
+    assert!(
+        !run.changes.iter().any(|change| matches!(
+            change,
+            Change::Create(path) | Change::Truncate(path) if *path == kept
+        )),
+        "{:?}",
+        run.changes
+    );
 }

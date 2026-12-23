@@ -4,8 +4,8 @@
 //! (issue #59). Linux only, and only ever a dev-dependency.
 //!
 //! [`run`] starts a process with a small library loaded in front of the C
-//! library (`src/shim.rs`), which counts every write, truncation, sync,
-//! rename and deletion of the files under one folder. It can stop the
+//! library (`src/shim.rs`), which counts every file and folder made, write,
+//! truncation, sync, rename and deletion under one folder. It can stop the
 //! process before any one of them, refuse any one, or fill the disk after
 //! any number of bytes. The code under test is not changed, and nothing else loads the
 //! library.
@@ -59,6 +59,10 @@ pub enum Fault {
 /// A change of a file under the folder, or the fault itself.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Change {
+    /// The file was made.
+    Create(PathBuf),
+    /// The folder was made.
+    Mkdir(PathBuf),
     /// Bytes were written to the file.
     Write(PathBuf),
     /// The file's length was changed.
@@ -154,6 +158,8 @@ fn change(line: &str) -> Change {
     let mut path = || PathBuf::from(fields.next().expect("a path in the log"));
 
     match kind {
+        "create" => Change::Create(path()),
+        "mkdir" => Change::Mkdir(path()),
         "write" => Change::Write(path()),
         "truncate" => Change::Truncate(path()),
         "sync" => Change::Sync(path()),
@@ -196,8 +202,8 @@ impl Run {
     /// # Panics
     ///
     /// Panics if there is no such rename, if a file written or truncated
-    /// before one was not synced since, if the folder of a new file was not
-    /// synced, or if anything changes after one before its folder is synced.
+    /// before one was not synced since, if the folder of a new file, folder
+    /// or name was not synced, or if anything changes after one before its folder is synced.
     pub fn assert_synced_around(&self, name: &str) {
         let mut known = self.existed.clone();
         let mut unsynced = BTreeSet::new();
@@ -215,6 +221,11 @@ impl Run {
                 }
             }
             match change {
+                Change::Create(path) | Change::Mkdir(path) => {
+                    if known.insert(path.clone()) {
+                        unlisted.insert(path.clone());
+                    }
+                }
                 Change::Write(path) | Change::Truncate(path) => {
                     unsynced.insert(path.clone());
                     if known.insert(path.clone()) {
@@ -243,8 +254,13 @@ impl Run {
                         );
                         renamed_in = to.parent().map(Path::to_path_buf);
                         renames += 1;
-                    } else if unsynced.remove(from) {
-                        unsynced.insert(to.clone());
+                    } else {
+                        // The new name is found only once its folder is
+                        // synced.
+                        unlisted.insert(to.clone());
+                        if unsynced.remove(from) {
+                            unsynced.insert(to.clone());
+                        }
                     }
                 }
                 Change::Stopped | Change::Full | Change::Refused => {}

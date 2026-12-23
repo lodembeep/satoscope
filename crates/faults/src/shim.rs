@@ -3,14 +3,14 @@
 //! a chosen change, refuses one, or fills the disk after a chosen number of
 //! bytes.
 //!
-//! It takes over the calls through which Rust's standard library writes,
-//! truncates, syncs, renames and deletes, and passes each on to the C
+//! It takes over the calls through which files and folders are made, written,
+//! truncated, synced, renamed and deleted, and passes each on to the C
 //! library. `unsafe` is needed for that and nothing else.
 
 // The one exception to the workspace's ban, for this file only.
 #![allow(unsafe_code)]
 
-use std::ffi::{CStr, OsStr, c_char, c_int, c_void};
+use std::ffi::{CStr, OsStr, c_char, c_int, c_uint, c_void};
 use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
@@ -20,6 +20,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// The exit status of a process stopped on purpose. `lib.rs` has the same.
 const STOPPED: c_int = 86;
 const ENOSPC: c_int = 28;
+const O_CREAT: c_int = 0o100;
+const O_TRUNC: c_int = 0o1000;
+const AT_FDCWD: c_int = -100;
 const EIO: c_int = 5;
 
 unsafe extern "C" {
@@ -331,4 +334,161 @@ pub unsafe extern "C" fn unlink(path: *const c_char) -> c_int {
         Some((plan, path)) => change(plan, &format!("delete\t{}", path.display()), pass),
         None => pass(),
     }
+}
+
+/// The change an `open` with these flags makes to the file of this name, if
+/// any: it creates it, or empties it.
+fn opening(path: &std::path::Path, flags: c_int) -> Option<String> {
+    let kind = match std::fs::symlink_metadata(path) {
+        Err(_) if flags & O_CREAT != 0 => "create",
+        Ok(file) if flags & O_TRUNC != 0 && file.is_file() && file.len() > 0 => "truncate",
+        _ => return None,
+    };
+
+    Some(format!("{kind}\t{}", path.display()))
+}
+
+/// Opens, counting it first if it changes a file under the folder.
+///
+/// # Safety
+///
+/// As `openat(2)` for `dirfd` and `path`.
+unsafe fn open_from(
+    dirfd: c_int,
+    path: *const c_char,
+    flags: c_int,
+    pass: impl FnOnce() -> c_int,
+) -> c_int {
+    let Some(plan) = plan().filter(|_| flags & (O_CREAT | O_TRUNC) != 0) else {
+        return pass();
+    };
+    // SAFETY: the caller passes on what the C function was given.
+    let name = unsafe { CStr::from_ptr(path) }.to_bytes();
+    let name = PathBuf::from(OsStr::from_bytes(name));
+    let full = if name.is_absolute() || dirfd == AT_FDCWD {
+        std::path::absolute(&name).ok()
+    } else {
+        std::fs::read_link(format!("/proc/self/fd/{dirfd}"))
+            .ok()
+            .map(|folder| folder.join(&name))
+    };
+    let line = full
+        .filter(|full| full.starts_with(&plan.dir))
+        .and_then(|full| opening(&full, flags));
+    let Some(line) = line else {
+        return pass();
+    };
+    if !plan.count() {
+        return -1;
+    }
+    let fd = pass();
+    if fd >= 0 {
+        plan.note(&line);
+    }
+
+    fd
+}
+
+// `open` takes the mode as a variable argument, which stable Rust cannot
+// define. On x86-64 it is passed where a third fixed one would be, and the
+// kernel only reads it when a file is made. So the lint that asks for the
+// variable form is allowed on these.
+macro_rules! open {
+    ($function:ident, $name:literal) => {
+        /// # Safety
+        ///
+        /// As `open(2)`.
+        #[allow(invalid_runtime_symbol_definitions)]
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn $function(
+            path: *const c_char,
+            flags: c_int,
+            mode: c_uint,
+        ) -> c_int {
+            type Real = unsafe extern "C" fn(*const c_char, c_int, ...) -> c_int;
+            let real = real!($name, Real);
+            // SAFETY: the caller's arguments.
+            let pass = || unsafe { real(path, flags, mode) };
+
+            // SAFETY: `path` is a string, as `open` asks.
+            unsafe { open_from(AT_FDCWD, path, flags, pass) }
+        }
+    };
+}
+
+macro_rules! openat {
+    ($function:ident, $name:literal) => {
+        /// # Safety
+        ///
+        /// As `openat(2)`.
+        #[allow(invalid_runtime_symbol_definitions)]
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn $function(
+            dirfd: c_int,
+            path: *const c_char,
+            flags: c_int,
+            mode: c_uint,
+        ) -> c_int {
+            type Real = unsafe extern "C" fn(c_int, *const c_char, c_int, ...) -> c_int;
+            let real = real!($name, Real);
+            // SAFETY: the caller's arguments.
+            let pass = || unsafe { real(dirfd, path, flags, mode) };
+
+            // SAFETY: `path` is a string, as `openat` asks.
+            unsafe { open_from(dirfd, path, flags, pass) }
+        }
+    };
+}
+
+open!(open, c"open");
+open!(open64, c"open64");
+openat!(openat, c"openat");
+openat!(openat64, c"openat64");
+
+/// Counts a folder that is about to be made under the folder.
+///
+/// # Safety
+///
+/// `path` must point to a string that ends with a zero byte.
+unsafe fn make_folder(path: *const c_char, pass: impl FnOnce() -> c_int) -> c_int {
+    // SAFETY: the caller passes on what the C function was given.
+    match unsafe { watched_path(path) } {
+        // One that is there is not made.
+        Some((plan, path)) if !path.exists() => {
+            change(plan, &format!("mkdir\t{}", path.display()), pass)
+        }
+        _ => pass(),
+    }
+}
+
+/// # Safety
+///
+/// As `mkdir(2)`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mkdir(path: *const c_char, mode: c_uint) -> c_int {
+    type Real = unsafe extern "C" fn(*const c_char, c_uint) -> c_int;
+    let real = real!(c"mkdir", Real);
+    // SAFETY: the caller's arguments.
+    let pass = || unsafe { real(path, mode) };
+
+    // SAFETY: it is a string, as `mkdir` asks.
+    unsafe { make_folder(path, pass) }
+}
+
+/// # Safety
+///
+/// As `mkdirat(2)`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mkdirat(dirfd: c_int, path: *const c_char, mode: c_uint) -> c_int {
+    type Real = unsafe extern "C" fn(c_int, *const c_char, c_uint) -> c_int;
+    let real = real!(c"mkdirat", Real);
+    // SAFETY: the caller's arguments.
+    let pass = || unsafe { real(dirfd, path, mode) };
+
+    // A path from another folder than the current one is not watched.
+    if dirfd != AT_FDCWD {
+        return pass();
+    }
+    // SAFETY: it is a string, as `mkdirat` asks.
+    unsafe { make_folder(path, pass) }
 }
