@@ -504,9 +504,12 @@ with no zeros), with two files that are written once and never changed
 
 Every entry is big-endian. The entries are in pages: a full page of `roots`
 is 1,023 \* 4 + 4 = 4,096 bytes, one of `members` 511 \* 8 + 4 = 4,092, and
-the last page of a file holds what is left. A page ends with a checksum:
-the CRC32C of the grouping's number (u64), a tag for the file (1 `roots`,
-2 `members`), the page number (u64) and the page's entries, in that order, so
+the last page of a file holds what is left. There is no padding and no
+header: page `n` starts at `n` \* 4,096 bytes in `roots` and at `n` \* 4,092
+in `members`, and a file is as long as `file_bytes` says (its entries and one
+checksum for each page). A page ends with a checksum: the CRC32C of the
+grouping's number (u64), a tag for the file (one byte: 1 `roots`, 2
+`members`), the page number (u64) and the page's entries, in that order, so
 that no page can be taken for another file's, another page, or another
 grouping's. An address from `addresses` on, which is newer than the grouping,
 is its own group.
@@ -560,7 +563,8 @@ on from there until the group ends. No index is kept in memory.
 **Writing it.** The union-find is made from the blocks (one read of each block
 up to `through`), then `roots` is written, then `members`. The file is synced
 every 4,096 pages (about 16 MiB) as it grows, and at its end, then the folder
-of the grouping, `clusters/` and the engine's folder are synced. The members are
+of the grouping and `clusters/` are synced, and the engine's folder too, but
+only when `clusters/` was new. The members are
 written in passes, each holding the smallest pairs not written yet (up to the
 memory given for it, 16 bytes a pair), so less memory means more passes over
 `roots`, and the same files. The least memory (`ram_needed`) is 4 bytes for
@@ -581,13 +585,14 @@ named until a save does it:
    nothing new, the one before stays, and the error is told.
 3. The list is renamed. **This is the commit point.**
 4. After the tables deleted what was replaced, the save deletes the folder of
-   the grouping before, `clusters/n-1/`. A reader that has its files open
-   goes on reading them (section 6.1).
+   the grouping the list named before. Its number is not always `n - 1`: a
+   rebuild that was stopped or failed has used up a number. A reader that has
+   its files open goes on reading them (section 6.1).
 
 *A crash before the rename:* the list names the grouping before, or none, and
 `clusters/n/` is a folder the list does not name. *A crash after the rename
-and before the deletion:* the list names `n` and `clusters/n-1/` is such a
-folder. *A crash while the files are written:* a folder with files that are
+and before the deletion:* the list names `n` and the folder of the one
+before is such a folder. *A crash while the files are written:* a folder with files that are
 short or missing, not named either. When the folder is opened, every folder
 of `clusters/` that the list does not name is deleted, so the numbers of
 deleted ones may be given again. A rebuild that fails or is told to stop
@@ -759,12 +764,15 @@ the writer wait. It sees what was last committed.
    section names is not there: the writer committed a newer section and
    deleted the file. Read the list again, take the new section and open
    again. If the section is still the one in the list, the table lost a file.
-5. **`StaleView`.** A reader's view of files that were replaced is kept only
-   while all such views fit the cap the writer set (`set_views_bytes`). Past
-   it, a read of a replaced file gives `StaleView`: take a new snapshot.
+5. **`StaleView`.** The cap the writer sets (`set_views_bytes`) covers only the
+   copies of views that are taken inside the writer, such as the lookahead,
+   and a read of a replaced file through one of these past the cap gives
+   `StaleView`. A reader that opens the folder itself (`Snapshot::open`) is not
+   under that cap and cannot get it: the files it holds stay readable.
 6. **Cost to the writer's disk.** A snapshot holds its files open. A file the
    writer deleted keeps its disk space until every snapshot that opened it is
-   dropped. Do not keep one longer than an answer takes.
+   dropped, and stays readable meanwhile. Do not keep one longer than an
+   answer takes.
 7. **Days.** `Snapshot::day`, `days`, `day_links` and `is_miner` read what
    `days.log` and the list say are written (section 2.6): they stop at the
    last day written, and the newest blocks' days are not there yet. Weeks,
@@ -804,11 +812,10 @@ grouping, until `refresh` is called.
   at opening: the reader reads the list again and starts over, up to 100
   tries (`TRIES`), then gives `ListChanged`.
 - **It notices replaced files.** The files of the save it is on stay open, so
-  it goes on reading them after the writer deletes them: the tables' files for
-  as long as the reader's views fit the cap that the writer set (then
-  `StaleView`, section 6), and the two files of a grouping until `refresh`
-  takes a newer one. Their disk space is the writer's until the reader lets
-  go.
+  it goes on reading them after the writer deletes them, the tables' files
+  and the two files of a grouping, until `refresh` takes a newer save. The
+  writer's cap on views (section 6, item 5) does not apply to it. Their disk
+  space is not given back until the reader lets go.
 - **`refresh`.** It takes in the save the writer has made since, opening only
   the files it does not have open and sharing the ones both saves have, and
   the grouping too: it keeps the open files if the list names the same
@@ -927,11 +934,12 @@ reader and the days of the join at `03e3d70`):
   most, and a save looks after them between its parts. The blocks wait only when a buffer is full and
   the save before it is not done, or when a slice has more than 32 runs. The
   folder is refused at opening if the process may not open 2048 files.
-- The RAM limit is split among the parts (`ram.rs`), and the readers' part of
-  it is the cap on the old files that readers' views hold, a third for each of
-  history, addresses and coins. The split counts the hash of every header of
-  the chain (the sync keeps three copies with several peers) and the bits of
-  each, and a slice of a day's links (`day_slice`).
+- The RAM limit is split among the parts (`ram.rs`), and the part for views
+  is the cap on the old files that views taken inside the writer hold (item 5
+  of section 6), a third for each of history, addresses and coins. The split counts 176 bytes for every header of
+  the chain (`HEADER_BYTES`, since `5f15bcb`): its 80 bytes and its hash three
+  times, as the sync keeps them with several peers. It also counts a slice of a
+  day's links (`day_slice`).
 - Reorgs are built: `Engine::cut_to` (section 5.2). What `Logs::cut_to`
   refuses is refused here too.
 - Days are built as the module `engine::days`: `Days` counts a block once no
