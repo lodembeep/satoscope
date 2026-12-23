@@ -246,8 +246,10 @@ is built on `m3` and reviewed. It is a batch job, not part of the sync:
   CoinJoins in a union-find rooted at the smallest id, and writes the rows in commits of at
   most a million. The old generation is deleted only after the new one is
   current.
-- **Memory.** It needs 13 bytes for each address up to that height
-  (`BYTES_PER_ADDRESS`), checked against the whole memory entered when the
+- **Memory.** The grouping of the addresses needs 13 bytes for each address
+  up to that height (`BYTES_PER_ADDRESS`). Since #29 the check also counts the
+  second pass below, and its formula is left out here until it settles. It is
+  checked against the whole memory entered when the
   program starts (the memory argument of `index_chain`, `Memory::target_bytes`,
   or the smallest allowed without one) before anything on disk changes. If it
   does not fit, `ClusterError::TooLittleMemory` says how many bytes are
@@ -269,6 +271,43 @@ is built on `m3` and reviewed. It is a batch job, not part of the sync:
   not decided #22, so it is not approved. Known limit: `links` merges
   several equal outputs to one address into one, so they count once, and
   such a transaction is missed and not skipped wrongly.
+- **The second pass, what each group did each day (#29).** After the groups
+  are written, `regroup` reads `links` again and counts what each group of two
+  or more did on each day into `cluster_day_rollups` (`count_rollups` in
+  `crates/ingest/src/clusters.rs`). The layout and the rules (the covered day,
+  how a lone address is read) are in `docs/database-schema.md`, section
+  "addr_clusters, cluster_members and cluster_day_rollups". It is built on `m3`
+  and reviewed.
+  - **The plan comes first.** Before anything is written, `regroup` reads the
+    day of every block up to the one after `through` (a day never earlier than
+    the day of the block before it), the covered day (the last day both the
+    grouping and the day rollups reach), and the busiest counted day, as the
+    number of addresses with a `day_rollups` row on it. If the memory the
+    grouping would take is over the limit entered, it refuses with
+    `ClusterError::TooLittleMemory` and changes nothing. The formula is left
+    out here until it settles.
+  - **Day by day.** Only the days up to the covered day are counted. A day is
+    read in read transactions of at most 1,000 blocks (`BLOCKS_PER_READ`), and
+    its counts are held in memory as a map until its blocks are all read. The
+    sweep and this pass share one counting function (`count_tx`, with the sweep
+    using the address itself as the thing counted): a transaction counts once
+    per group and side. The addresses that are in no group count as one
+    stand-in, which is dropped before anything is written, since their counts
+    are their own `day_rollups` rows.
+  - **A CoinJoin still counts.** The rule of #28 only keeps a transaction from
+    joining addresses. Its inputs and outputs count for the groups they are in
+    like those of any transaction.
+  - **Writing.** The rows go out in day order, in commits of at least a million
+    rows, after the rows of the groups and before the state is written, under
+    the same generation. A count that does not fit in a u32 is
+    `ClusterError::RollupOverflow`, with the day and the cluster.
+  - **Unchanged.** A grouping that has the same `through`, filter version and
+    covered day as the new plan is left as it is. If the day rollups moved on,
+    the covered day differs and the grouping is made again.
+  - **The state.** It moved to the key `clusters_state` and gained the covered
+    day (13 bytes). A grouping from before #29 has no state under that key, is
+    never read, and is deleted by the next one, with its old key.
+  - The printed lines are the same as before.
 
 ## 5. Checkpoints and resume
 

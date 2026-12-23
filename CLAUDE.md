@@ -58,7 +58,8 @@ document in the same change.
   reviewed. So are the links between addresses per day (#25, `day_edges`
   and `big_edge_txs`). The clusters (#27, addresses spent together) are
   built there too, and reviewed, with the CoinJoin rule that keeps likely
-  CoinJoins out of the groups (#28).
+  CoinJoins out of the groups (#28). What each group did each day (#29,
+  `cluster_day_rollups`) is built there as well, and reviewed.
 - Parsing is parallel (#14) and the tip is followed (#16). The first 10,000
   mainnet blocks were indexed and checked against the real chain. Next is the
   sync to height 100,000 (#17). Decided on 2026-12-22: 100,000 blocks are
@@ -188,13 +189,13 @@ document in the same change.
     (`crates/ingest/src/sync.rs`), and `follow` makes the same check first
     of all (`crates/ingest/src/follow.rs`).
 
-  From #27 (clusters) and #28 (the CoinJoin rule), waiting for the person's
-  yes: the code is built on `m3` and reviewed, but the person has not
+  From #27 (clusters), #28 (the CoinJoin rule) and #29 (cluster rollups),
+  waiting for the person's yes: the code is built on `m3` and reviewed, but the person has not
   confirmed these mechanics yet, so they are not approved. Do not treat
   them as settled until they are:
   - `addr_clusters` and `cluster_members`, with a generation byte in their
-    keys, and the `clusters` state in `metadata` (generation, through
-    height, filter version) (`crates/index/src/clusters.rs`,
+    keys, and the `clusters_state` value in `metadata` (generation, through
+    height, filter version, covered day) (`crates/index/src/clusters.rs`,
     `crates/codec/src/records/clusters.rs`),
   - the grouping run once at the end of an `index_chain` run that reached
     its last height, with the line `Clusters: grouped up to block <h>, <n>
@@ -207,7 +208,14 @@ document in the same change.
     outputs of the same amount joins no addresses into a group, and is still
     indexed and counted like any other (`crates/ingest/src/coinjoin.rs`,
     `crates/ingest/src/clusters.rs`). The number 5 is the guide's default and
-    the person has not decided it (#22).
+    the person has not decided it (#22),
+  - `cluster_day_rollups` (#29), a database of what each group of two or
+    more did each day, counted in a second pass over `links` after the groups
+    are written, with the covered day in the state and a transaction counted
+    once per group and side, CoinJoins included. An address in no group is
+    read from `day_rollups`, cut at the same covered day
+    (`crates/index/src/clusters.rs`, `crates/ingest/src/clusters.rs`,
+    `crates/codec/src/records/rollups.rs`).
 
   From the restart speed-up, approved on 2026-12-22:
   - asking peers only for the headers after the last indexed block when
