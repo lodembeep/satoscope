@@ -16,11 +16,12 @@ and `e80e18f` (the CoinJoin limit in the list, which is format 2, and what
 `5a5609a` (the queue of closed days, section 9) and `d8cbbb0` (the links of a
 bucket read in passes, and the frames of a day's links, sections 2.6 and 6.1).
 `ac8cbc4` and its fix `e80e18f` are reviewed and approved. `ae6e589`,
-`5a5609a` and `d8cbbb0` are still in review. Not covered: work that is not
-committed. Nothing here is on `m3` or `main`, and the person has not merged
-the engine. Where this document and the code differ, the code wins, and the
-document is wrong. The joining layer (`crates/engine`) is still changing: see
-section 9.
+`5a5609a`, `d8cbbb0` and the later commits up to `d66b5b2` (the disk and RAM
+fixes of section 5.1 and 9) are reviewed and approved too. Not covered: work
+that is not committed. Nothing here is on `m3` or `main`, and the person has
+not merged the engine. Where this document and the code differ, the code wins,
+and the document is wrong. The joining layer (`crates/engine`) is still
+changing: see section 9.
 
 The examples are worked out from the code by hand (a script that follows
 the encoders). Tests write them with the real code and compare them with
@@ -281,7 +282,7 @@ once.
   limit (`Shares::day_slice`, at least 20 MB, `DAY_SLICE_MIN`, which is more
   than `MAX_EDGE_PAIRS` links at the 96 bytes a link that the code assumes),
   and writes a slice that has more than 65,536 links as frames of at most that
-  many (`EDGE_FRAME_LINKS`, `d8cbbb0`, in review), so that a reader takes
+  many (`EDGE_FRAME_LINKS`, `d8cbbb0`, reviewed and approved), so that a reader takes
   little to read one. A frame written before that, with more links, is read
   the same, and the format number is not changed. Each `Edges` row is a link
   from an input address to an output address of a transaction, counted once
@@ -451,6 +452,15 @@ runs of its slice, newest first, and the first row it finds is the one that
 counts. `FAN_IN` (4) adjacent runs of one level, the oldest first, merge
 into one run of the next level, in one merge. Levels never grow from older
 to newer runs.
+
+The last row of an address in the history (`Snapshot<History>::last`, which
+holds its balance) takes the runs newest first and stops at the first run
+that has a row of the address, instead of walking all of them (`62181d3`,
+reviewed and approved). That needs the runs written in chain order: none
+holds a row of a block before those in the runs written earlier, except a
+row stored again. An address whose last row is in the oldest run costs as
+much as before: a review measured 26, 147 and 415 microseconds at 3, 101 and
+301 files, which the Scribe did not repeat.
 
 The value of a `Fixed` table that is all `0xFF` bytes is the delete marker:
 a deleted key is a row of that value, and it hides older rows of the key. So
@@ -647,7 +657,12 @@ each address, one bit for each address in 8 bytes a word, 5,000,000 for the
 rows of one block (3.6 MB was the most measured by the commit's test, which
 the Scribe did not run) and 1,000,000 for the smallest slice (the same figure with the `days` as at
 `03e3d70`; the days add none). Less is refused
-(`TooLittle`) before anything is read or written.
+(`TooLittle`) before anything is read or written. The check is made
+against the sync's address cache, which is small at a small limit: a review
+measured that at 1 GB the grouping is refused past about 3.2 million
+addresses, with `TooLittle` saying how many bytes are missing, and that the
+sync itself goes on (the review's number, which the Scribe did not
+repeat).
 
 **The CoinJoin limit (#22).** `Engine::prepare_grouping(limit)` takes N, and a
 limit under 2 is refused with `GroupsError::CoinJoinMinTooSmall` before
@@ -797,15 +812,18 @@ hold, or when no merge runs and none owes its files to the next save.
 the next save, plus a margin of 256 MiB (`DISK_MARGIN`). It is recomputed
 whenever the RAM is shared (when a save begins, and when the headers are
 counted), and the figure a block is checked against (`Engine::needed_now`,
-`c306ff8`, in review) depends on whether a save runs. While one does, it is
+`c306ff8`, reviewed and approved) depends on whether a save runs. While one does, it is
 the figure that save began with, since the save is still writing it. With no
 save running, it is worked out from what waits to be written then, so that
 room is not asked for again for what a save has already put on the disk:
 before `c306ff8` it stayed the figure from when the last save began, and an
 append could find the disk short, save, and then go on at the next block with
 the smaller figure (a commit measured 10 such stops in 12 runs on a simulated
-small disk before, and none in 12 after, which the Scribe did not repeat). A
-merge starts only if what it reads fits in the free space
+small disk before, and none in 12 after, which the Scribe did not repeat).
+The merges keep that room free too (`Merger::keep_free`), and since `d66b5b2`
+they take the new figure after an append has saved to make room, where they
+kept the one from before that save, so that a merge that was needed could
+not fit. A merge starts only if what it reads fits in the free space
 beyond `disk_needed` and beyond what the merges already running may still
 take (each may take as much as the size of its input files). One that does
 not fit is left for later, and fewer merges run at once. At most one merge
@@ -1010,7 +1028,7 @@ grouping, until `refresh` is called.
   rows, 3 to 4 GB, so with some 200 million ids that year takes about 5 passes
   with 1 GB and about 50 with 100 MB; up to block 100,000 a year is under a
   million rows, one pass.
-  `Reader::edges(level, day)` (`d8cbbb0`, in review) reads the links of a
+  `Reader::edges(level, day)` (`d8cbbb0`, reviewed and approved) reads the links of a
   bucket the same way: it takes `&mut self` and returns an iterator of
   ((`from`, `to`), count) in that order, which reads in passes over the days
   of the bucket, in the same part of the RAM limit, adds up a pair that is in
@@ -1150,12 +1168,29 @@ reader, the pauses and the days of the join at `d90bb1b`):
   low, a slice with more than 32 runs, and closed days that take more memory
   than they were given. The folder
   is refused at opening if the process may not open 2048 files.
-- The RAM limit is split among the parts (`ram.rs`), and the part for views
-  is the cap on the old files that views taken inside the writer hold (item 5
-  of section 6), a third for each of history, addresses and coins. The split counts 176 bytes for every header of
-  the chain (`HEADER_BYTES`, since `5f15bcb`): its 80 bytes and its hash three
-  times, as the sync keeps them with several peers. It also counts a slice of a
-  day's links (`day_slice`).
+- The RAM limit is split among the parts (`ram.rs`), and the part for views is
+  the cap on the old files that views taken inside the writer hold (item 5 of
+  section 6), a third for each of history, addresses and coins. The split
+  counts 176 bytes for every header of the chain (`HEADER_BYTES`, since
+  `5f15bcb`): its 80 bytes and its hash three times, as the sync keeps them
+  with several peers. It also counts a slice of a day's links (`day_slice`).
+  Three changes of the split came late, all reviewed and approved. The history
+  and address shares count what their files hold now, with the merges under
+  way and the merge that is due (`Sizes::history_held` and `addresses_held`,
+  `62181d3`), since files that wait for merges take more memory than their
+  rows would as one, and at a small limit a save waited for memory that was
+  free. The coins give back what they were given while the engine was empty:
+  only their two buffers cannot shrink, so what stays reserved is the buffers
+  and what the tables need now (`Engine::coin_floor`, `e28fd10`). At 1 GB with
+  blocks of 3,000 transactions the append of block 133 failed with 47 MB too
+  few before that, and 400 such blocks need about 785 MB after it (the
+  commit's figure; a review measured a peak of 438 MB against a share of 457
+  MB for 1,200 blocks, which the Scribe did not repeat). The sync waits only
+  when the RAM really is full, and with the disk changes of section 5.1 it no
+  longer stops for a disk that is not short. A queued day counts for the room
+  of its own, not for that of the busiest day before it (`62181d3`), and a
+  limit that is too small for any folder, and an empty folder path, are
+  refused when the engine opens.
 - Reorgs are built: `Engine::cut_to` (section 5.2). What `Logs::cut_to`
   refuses is refused here too.
 - Days are built as the module `engine::days`: `Days` counts a block once no
@@ -1163,7 +1198,7 @@ reader, the pauses and the days of the join at `d90bb1b`):
   counted. A closed day is written on a thread of its own, from memory, past
   the end of `days.log` (section 2.6), so blocks go on being appended, and one
   day is written at a time. Days that close meanwhile wait in a queue, in
-  memory, and are written oldest first (`5a5609a`, in review). A day is in the
+  memory, and are written oldest first (`5a5609a`, reviewed and approved). A day is in the
   logs, whole, only once `Days::follow` or `Days::collect` finds it done, and
   the save after that commits it. A save never waits for them: one that begins
   before leaves them out, and after a crash or a close the days not written
