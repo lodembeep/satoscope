@@ -59,9 +59,10 @@ const MEMBERS: Kind = Kind {
 
 const CHECKSUM: usize = 4;
 
-/// Room for the rows of one block as they are read: an estimate, well over
-/// the largest block.
-const BLOCK_BYTES: u64 = 8_000_000;
+/// Room for one block's rows as they are read and joined. The worst block
+/// there can be, of as many transactions as fit, took 3.6 MB when measured
+/// (`tests/cluster_memory.rs`).
+const BLOCK_BYTES: u64 = 5_000_000;
 
 /// The least memory for the members, which are written a slice at a time.
 const SLICE_MIN: u64 = 1_000_000;
@@ -226,7 +227,9 @@ pub fn through(logs: &Logs) -> Option<Height> {
 /// The least memory [`build`] takes to group `addresses`.
 #[must_use]
 pub fn ram_needed(addresses: u32) -> u64 {
-    held(addresses) + BLOCK_BYTES.max(SLICE_MIN)
+    // The members are written after the blocks are read, but the allocator
+    // may still hold what a block took.
+    held(addresses) + BLOCK_BYTES + SLICE_MIN
 }
 
 /// What a grouping holds all along: each address's parent, and a bit.
@@ -293,7 +296,8 @@ pub fn build(
             .ok_or(LogError::NoBlock { height })?;
         coinjoins += join(&mut groups, &rows);
     }
-    let files = write(dir, number, groups, ram_bytes - held(addresses))?;
+    let slice = ram_bytes - held(addresses) - BLOCK_BYTES;
+    let files = write(dir, number, groups, slice)?;
 
     Ok(Built { files, coinjoins })
 }
