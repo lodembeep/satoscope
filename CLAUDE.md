@@ -217,6 +217,17 @@ document in the same change.
     (`crates/index/src/clusters.rs`, `crates/ingest/src/clusters.rs`,
     `crates/codec/src/records/rollups.rs`).
 
+  From #60 (the sync follows the entered RAM limit), waiting for the
+  person's yes: the code is built on `m3` and reviewed, but the person has
+  not confirmed these two points yet, so they are not approved. Do not treat
+  them as settled until they are:
+  - the smallest limit is 1 GB (`MIN_GB`, from `smallest_limit()` in
+    `crates/ingest/src/memory.rs`), where it was 10 GB, and a target under
+    it is refused with `MemoryError::TooSmall`,
+  - a number of transactions per save entered that does not fit the limit
+    is refused at the start, naming the largest that does
+    (`MemoryError::SaveTooLarge`, `crates/ingest/src/memory.rs`).
+
   From the restart speed-up, approved on 2026-12-22:
   - asking peers only for the headers after the last indexed block when
     `follow` starts, instead of from the genesis
