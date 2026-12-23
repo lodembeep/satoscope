@@ -14,7 +14,9 @@
 //! limit: the address cache is sized from it, and what the sync does not
 //! use is left to the system to cache the database files. Without it, the
 //! address cache takes about 1.2 GB. The batch is how many transactions
-//! are saved at once, 200,000 by default.
+//! are saved at once: by default 200,000, or fewer if the memory is too
+//! small for them. A batch entered with a memory that cannot hold it is
+//! refused, naming the largest that fits.
 
 use std::io::IsTerminal;
 use std::time::{Duration, Instant};
@@ -30,9 +32,6 @@ use ingest::sync::WritingNow;
 
 /// Time between two progress lines, when there is no progress bar.
 const LINE_INTERVAL: Duration = Duration::from_secs(5);
-
-/// Transactions indexed per commit, by default.
-const BATCH_TXS: usize = 200_000;
 
 /// Groups the clusters once a run has reached its last height, after the
 /// sync has freed its caches. A run stopped before keeps the old ones.
@@ -56,6 +55,43 @@ fn group_clusters(main: &heed::Env, last: usize, target: u64) -> anyhow::Result<
         ),
     }
     Ok(())
+}
+
+/// The memory target and the transactions per save, from their arguments.
+fn memory_and_batch(
+    memory_arg: Option<String>,
+    batch_arg: Option<String>,
+) -> anyhow::Result<(Memory, usize)> {
+    let entered_batch: Option<u64> = batch_arg
+        .map(|arg| {
+            arg.parse()
+                .with_context(|| format!("invalid batch size: {arg}"))
+        })
+        .transpose()?;
+    ensure!(
+        entered_batch != Some(0),
+        "the batch must hold at least one transaction"
+    );
+
+    let memory = if let Some(arg) = memory_arg {
+        let gb = arg
+            .parse()
+            .with_context(|| format!("invalid memory in GB: {arg}"))?;
+        let memory = Memory::new(gb, memory::machine(), entered_batch)?;
+        eprintln!(
+            "Memory: {gb} GB in all, as a target, not a hard limit. {memory}, the rest is left to the system's file cache."
+        );
+        memory
+    } else {
+        let memory = Memory::default();
+        eprintln!("Memory: no target given, {memory}.");
+        memory
+    };
+
+    // Without a memory target, an entered batch is used as it is.
+    let batch_txs = usize::try_from(entered_batch.unwrap_or(memory.save_txs()))
+        .context("the batch does not fit in this machine's addresses")?;
+    Ok((memory, batch_txs))
 }
 
 #[tokio::main]
@@ -91,33 +127,8 @@ async fn main() -> anyhow::Result<()> {
         })
         .transpose()?;
 
-    let memory = if let Some(arg) = args.next() {
-        let gb = arg
-            .parse()
-            .with_context(|| format!("invalid memory in GB: {arg}"))?;
-        let memory = Memory::new(gb, memory::machine())?;
-        eprintln!(
-            "Memory: {gb} GB in all, as a target, not a hard limit. {memory}, the rest is left to the system's file cache."
-        );
-        memory
-    } else {
-        let memory = Memory::default();
-        eprintln!("Memory: no target given, {memory}.");
-        memory
-    };
-
-    let batch_txs: usize = args
-        .next()
-        .map(|arg| {
-            arg.parse()
-                .with_context(|| format!("invalid batch size: {arg}"))
-        })
-        .transpose()?
-        .unwrap_or(BATCH_TXS);
-    ensure!(
-        batch_txs > 0,
-        "the batch must hold at least one transaction"
-    );
+    let memory_arg = args.next();
+    let (memory, batch_txs) = memory_and_batch(memory_arg, args.next())?;
     eprintln!("Saving every {batch_txs} transactions.");
 
     std::fs::create_dir_all(&main_dir).with_context(|| format!("creating {main_dir}"))?;

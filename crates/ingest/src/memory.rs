@@ -29,6 +29,20 @@ pub enum MemoryError {
     #[error("{0} GB of memory is too little: the sync needs at least {MIN_GB} GB")]
     TooSmall(u64),
 
+    /// The transactions per save entered do not fit the target with what
+    /// else the sync needs.
+    #[error(
+        "{txs} transactions per save do not fit in {gb} GB of memory: the largest that fits is {largest}"
+    )]
+    SaveTooLarge {
+        /// The transactions per save entered.
+        txs: u64,
+        /// The target, in GB.
+        gb: u64,
+        /// The most transactions per save that fit.
+        largest: u64,
+    },
+
     /// The target is over what the machine has.
     #[error("{target} GB of memory is more than this machine's {machine} GB")]
     TooLarge {
@@ -56,6 +70,9 @@ pub struct Memory {
 
     /// What each queue of the sync may hold beyond one block.
     pub(crate) queues: Queues,
+
+    /// Transactions per save.
+    save_txs: u64,
 }
 
 /// The share of the memory target that one slice of a day's edges takes:
@@ -83,19 +100,21 @@ impl Default for Memory {
             edge_bound: MAX_EDGE_PAIRS,
             target: MIN_GB * GB,
             queues: CEILING,
+            save_txs: SAVE_TXS,
         }
     }
 }
 
 impl Memory {
     /// Shares a target of `gb` GB, on a machine with `machine` bytes of
-    /// memory if that is known.
+    /// memory if that is known, with `save_txs` transactions per save if
+    /// entered, else as many as the target allows up to [`SAVE_TXS`].
     ///
     /// # Errors
     ///
     /// Returns an error if the target is under [`MIN_GB`] or over the
-    /// machine's memory.
-    pub fn new(gb: u64, machine: Option<u64>) -> Result<Self, MemoryError> {
+    /// machine's memory, or the save entered does not fit.
+    pub fn new(gb: u64, machine: Option<u64>, save_txs: Option<u64>) -> Result<Self, MemoryError> {
         if gb < MIN_GB {
             return Err(MemoryError::TooSmall(gb));
         }
@@ -108,12 +127,28 @@ impl Memory {
             });
         }
 
+        let shares = match split(gb * GB, save_txs) {
+            Ok(shares) => shares,
+            Err(error) => {
+                let fits = largest_save(gb * GB);
+                return Err(match save_txs {
+                    Some(txs) if fits >= BLOCK_TXS => MemoryError::SaveTooLarge {
+                        txs,
+                        gb,
+                        largest: fits,
+                    },
+                    _ => MemoryError::TooSmall(error.limit / GB),
+                });
+            }
+        };
+
         Ok(Self {
             generation: ScriptCache::generation_for((gb - BUFFERS_GB) * GB / 3),
             edge_slice_pairs: edge_slice_pairs(gb * GB),
             edge_bound: MAX_EDGE_PAIRS,
             target: gb * GB,
-            queues: split(gb * GB, None).map_or(CEILING, |split| split.queues),
+            queues: shares.queues,
+            save_txs: shares.save_txs,
         })
     }
 
@@ -122,6 +157,12 @@ impl Memory {
     #[must_use]
     pub fn target_bytes(&self) -> u64 {
         self.target
+    }
+
+    /// Transactions per save.
+    #[must_use]
+    pub fn save_txs(&self) -> u64 {
+        self.save_txs
     }
 
     /// Bytes the address cache takes once full.
@@ -319,6 +360,12 @@ pub struct TooLittle {
     pub save: u64,
 }
 
+/// The most transactions per save that fit in `limit` bytes with what else
+/// the sync needs.
+fn largest_save(limit: u64) -> u64 {
+    limit.saturating_sub(BASE + SYNC_FLOOR + HEADERS * HEADER_BYTES) / SAVE_TX_BYTES
+}
+
 /// Shares `limit` bytes, with `save_txs` transactions per save if entered.
 ///
 /// The order: what the sync cannot work without, then the queues, which
@@ -391,11 +438,11 @@ mod tests {
 
     #[test]
     fn a_third_of_what_the_buffers_leave_goes_to_the_addresses() {
-        let memory = Memory::new(42, Some(64 * GB)).unwrap();
+        let memory = Memory::new(42, Some(64 * GB), None).unwrap();
         assert!(memory.address_cache_bytes() <= 12 * GB);
         assert!(memory.address_cache_bytes() > 6 * GB);
 
-        let smallest = Memory::new(MIN_GB, None).unwrap();
+        let smallest = Memory::new(MIN_GB, None, None).unwrap();
         assert!(smallest.address_cache_bytes() >= Memory::default().address_cache_bytes());
     }
 
@@ -408,7 +455,7 @@ mod tests {
         assert_eq!(split.catch_up_txs, CATCH_UP_TXS);
         assert_eq!(
             ScriptCache::generation_for(split.address_cache),
-            Memory::new(42, None).unwrap().generation
+            Memory::new(42, None, None).unwrap().generation
         );
     }
 
@@ -420,7 +467,7 @@ mod tests {
             assert_eq!(split.save_txs, SAVE_TXS, "{gb} GB");
             assert_eq!(
                 ScriptCache::generation_for(split.address_cache),
-                Memory::new(gb, None).unwrap().generation,
+                Memory::new(gb, None, None).unwrap().generation,
                 "{gb} GB"
             );
         }
@@ -460,10 +507,34 @@ mod tests {
     }
 
     #[test]
-    fn targets_that_do_not_fit_are_refused() {
-        assert_eq!(Memory::new(4, None), Err(MemoryError::TooSmall(4)));
+    fn an_entered_save_that_does_not_fit_names_the_largest_that_does() {
+        let usual = Memory::new(42, None, Some(1_000_000)).unwrap();
+        assert_eq!(usual.save_txs(), 1_000_000);
+        assert_eq!(Memory::new(42, None, None).unwrap().save_txs(), SAVE_TXS);
+
+        let largest = largest_save(10 * GB);
+        assert!(Memory::new(10, None, Some(largest)).is_ok());
+        let error = Memory::new(10, None, Some(largest + 1)).unwrap_err();
         assert_eq!(
-            Memory::new(42, Some(32 * GB + 5)),
+            error,
+            MemoryError::SaveTooLarge {
+                txs: largest + 1,
+                gb: 10,
+                largest
+            }
+        );
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("the largest that fits is {largest}"))
+        );
+    }
+
+    #[test]
+    fn targets_that_do_not_fit_are_refused() {
+        assert_eq!(Memory::new(4, None, None), Err(MemoryError::TooSmall(4)));
+        assert_eq!(
+            Memory::new(42, Some(32 * GB + 5), None),
             Err(MemoryError::TooLarge {
                 target: 42,
                 machine: 32
