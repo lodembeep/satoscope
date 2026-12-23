@@ -424,6 +424,9 @@ impl Snapshot {
     /// is what reading one day takes, about, or a part of it. Only the
     /// headers of the frames are read.
     ///
+    /// All of them are, at each call. A reader calls it at each open and
+    /// refresh, so for the whole chain, keeping the answer is a later step.
+    ///
     /// # Errors
     ///
     /// Returns an error if a read fails or a header is damaged, or after a
@@ -498,6 +501,12 @@ impl Snapshot {
     }
 
     /// Reads the frames of the day that starts at `offset`.
+    ///
+    /// A reader allows three times the bytes of a day's frames for reading
+    /// it ([`Snapshot::largest_day`]): the bytes of a frame, the rows made of
+    /// them and the record they are added to. That rests on the counts of a
+    /// day being one frame. Spread over many, the record would be copied as
+    /// it grew.
     pub(crate) fn day_record(&self, mut offset: u64) -> Result<DayRecord, LogError> {
         let mut header = self.day_header(offset)?;
         let mut record = DayRecord {

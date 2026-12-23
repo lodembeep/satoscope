@@ -9,7 +9,7 @@ use codec::primitives::{AddrId, Height, TxIndex};
 use codec::records::edges::pairs;
 use codec::records::links::{LinksEntry, LinksKey, LinksValue};
 use codec::records::rollups::RollupMark;
-use engine::days::{Day, Days, Level, bucket, edges};
+use engine::days::{Day, Days, Level, bucket, edges, rows as bucket_in_passes};
 use logs::{DayLinks, Logs, Snapshot};
 use testkit::chain::{Expected, Step, generate};
 
@@ -121,6 +121,9 @@ fn check(logs: &Snapshot, expected: &Expected) {
 }
 
 /// Panics unless every bucket answers as the chain.
+/// Bytes given to the passes over a bucket, from room for one id.
+const ROOMS: [u64; 5] = [0, 24, 72, 168, 1_000];
+
 fn check_buckets(logs: &Snapshot, expected: &Expected) {
     let mark = expected.closed().unwrap() as usize;
     let rows = expected.rollups(u32::try_from(mark).unwrap());
@@ -133,6 +136,14 @@ fn check_buckets(logs: &Snapshot, expected: &Expected) {
     for level in [Level::Day, Level::Week, Level::Month, Level::Year] {
         for day in (first - 2..=last + 2).map(Day) {
             let (start, next) = (level.start(day), level.next(day));
+            // The passes are tried once for each bucket: in little room
+            // they read its days again and again.
+            let rooms: &[u64] = if day == start || day.0 == first - 2 {
+                &ROOMS
+            } else {
+                &[]
+            };
+
             let mut sums = BTreeMap::<u32, (u32, u32)>::new();
             for (&(_, addr_id), &(as_input, as_output)) in rows.range((start.0, 0)..(next.0, 0)) {
                 let sum = sums.entry(addr_id).or_default();
@@ -153,6 +164,11 @@ fn check_buckets(logs: &Snapshot, expected: &Expected) {
                 "{level:?} {day:?}"
             );
             assert_eq!(got.complete, next.0 - 1 < horizon, "{level:?} {day:?}");
+            for &room in rooms {
+                let found = bucket_in_passes(logs, level, day, room).unwrap();
+                let found: Vec<_> = found.map(Result::unwrap).collect();
+                assert_eq!(found, got.rows, "{level:?} {day:?}, room {room}");
+            }
 
             let mut sums = BTreeMap::<(u32, u32), u32>::new();
             for (&(_, from, to), &count) in links.counts.range((start.0, 0, 0)..(next.0, 0, 0)) {

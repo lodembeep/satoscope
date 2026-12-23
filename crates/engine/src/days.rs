@@ -838,6 +838,14 @@ impl<'a, E> Rows<'a, E> {
     }
 }
 
+#[cfg(test)]
+impl<E> Rows<'_, E> {
+    /// The ids a pass has room for.
+    pub(crate) fn most(&self) -> usize {
+        self.held.most
+    }
+}
+
 impl<E> Iterator for Rows<'_, E> {
     type Item = Result<(AddrId, DayRollupValue), E>;
 

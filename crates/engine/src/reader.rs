@@ -791,4 +791,61 @@ mod tests {
         }
         assert!(refused > 0 && taken > 0, "{refused} and {taken}");
     }
+
+    #[test]
+    fn a_pass_is_given_what_is_set_aside_less_what_one_day_takes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut engine = Engine::open(dir.path(), 1 << 30).unwrap();
+        // One day of a few blocks, closed for good by the next.
+        for height in 0..110_u32 {
+            let mut hash = [0; 32];
+            hash[..4].copy_from_slice(&height.to_be_bytes());
+            let outputs = vec![LinksEntry {
+                addr_id: AddrId(0),
+                amount: 1,
+            }];
+            engine
+                .append(Block {
+                    hash,
+                    header_time: if height < 5 { 86_400 } else { 2 * 86_400 },
+                    bits: 0,
+                    links: &[LinksValue {
+                        inputs: Vec::new(),
+                        outputs,
+                    }],
+                    new_addresses: if height == 0 { &[[1; 32]] } else { &[] },
+                    created: &[],
+                    spent: &[],
+                })
+                .unwrap();
+        }
+        engine.finish_days().unwrap();
+        engine.save().unwrap();
+
+        let largest = Snapshot::open(dir.path()).unwrap().largest_day().unwrap();
+        assert!(largest > 0);
+        let day_bytes = 3 * largest;
+        let (mut refused, mut smallest) = (0, 1 << 30);
+        while smallest - refused > 1 {
+            let middle = u64::midpoint(refused, smallest);
+            if Reader::open(dir.path(), middle).is_ok() {
+                smallest = middle;
+            } else {
+                refused = middle;
+            }
+        }
+
+        // At the smallest limit, the least there is; at a large one, an
+        // eighth of it.
+        let large = 1 << 30;
+        for (limit, bytes) in [(smallest, PASS_MIN), (large, large / 8 - day_bytes)] {
+            let mut reader = Reader::open(dir.path(), limit).unwrap();
+            assert_eq!(reader.day_bytes, day_bytes);
+            // Two rows are held for each id there is room for.
+            let row = size_of::<(AddrId, codec::records::rollups::DayRollupValue)>();
+            let ids = usize::try_from(bytes).unwrap() / (2 * row);
+            let found = reader.bucket(Level::Day, Day(1)).unwrap().most();
+            assert_eq!(found, ids, "at {limit}");
+        }
+    }
 }
