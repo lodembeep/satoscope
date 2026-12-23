@@ -107,6 +107,10 @@ const MIN_GROWTH: f64 = 0.1;
 /// A chunk is never considered slow before this time.
 const MIN_SLOW_AFTER: Duration = Duration::from_secs(3);
 
+/// Longest a block that waits for room sleeps before it looks again,
+/// besides being woken when the reader takes blocks.
+const ROOM_WAIT: Duration = Duration::from_secs(1);
+
 /// Pause of a worker whose peer failed, before it tries the next one.
 const RETRY_DELAY: Duration = Duration::from_millis(500);
 
@@ -556,7 +560,10 @@ impl Shared {
 
         while let Some((index, is_helper)) = self.take_chunk(worker) {
             let start = Instant::now();
-            let result = self.download(&mut stream, worker, index);
+            let (result, waited) = match self.download(&mut stream, worker, index) {
+                Ok((blocks, waited)) => (Ok(blocks), waited),
+                Err(error) => (Err(error), Duration::ZERO),
+            };
 
             let mut state = self.lock();
             state.receiving.remove(&worker);
@@ -567,7 +574,8 @@ impl Shared {
 
             match result? {
                 Some(blocks) if !state.is_done(index) => {
-                    let took = start.elapsed();
+                    // Waiting for room is not the peer's time.
+                    let took = start.elapsed().saturating_sub(waited);
                     let size: usize = blocks.iter().map(Block::total_size).sum();
                     state.add_size(size, blocks.len());
                     state.running.remove(&index);
@@ -589,7 +597,7 @@ impl Shared {
                         (bytes, time, since) = (0, Duration::ZERO, Instant::now());
                     }
                 }
-                // No room for it any more.
+                // Closed while it waited for room.
                 None if !state.is_done(index) => return Ok(Outcome::Reconnect),
                 // The other worker was faster.
                 _ if !is_helper => return Ok(Outcome::Slow("too slow".to_string())),
@@ -653,25 +661,65 @@ impl Shared {
         }
     }
 
-    /// Downloads one chunk, or returns `None` once another worker has it or
-    /// it no longer fits in memory.
+    /// Waits until the block of `length` bytes that `worker` is about to
+    /// receive for the chunk `index` fits the budget, and returns `true`,
+    /// or `false` once another worker has the chunk or the download is
+    /// closed. The peer keeps its connection while it waits: the block the
+    /// reader needs next always fits, and the others fit as the reader
+    /// takes blocks. The time waited is added to `waited`, and does not
+    /// count against the chunk, which waits for us and not for its peer.
+    fn wait_for_room(
+        &self,
+        worker: usize,
+        index: usize,
+        length: usize,
+        waited: &mut Duration,
+    ) -> bool {
+        let mut state = self.lock();
+        loop {
+            if state.closed || state.is_done(index) {
+                return false;
+            }
+            if state.incoming(worker, index, length) {
+                return true;
+            }
+            // The indexer sets the pace, as with a full queue.
+            state.queue_full = true;
+            let start = Instant::now();
+            state = self
+                .changed
+                .wait_timeout(state, ROOM_WAIT)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+            let wait = start.elapsed();
+            *waited += wait;
+            // The chunk is not slow for it: a helper starts later.
+            if let Some(running) = state.running.get_mut(&index) {
+                running.since += wait;
+            }
+        }
+    }
+
+    /// Downloads one chunk, or returns `None` once another worker has it,
+    /// with the time spent waiting for room.
     fn download(
         &self,
         stream: &mut TcpStream,
         worker: usize,
         index: usize,
-    ) -> Result<Option<Vec<Block>>, FetchError> {
+    ) -> Result<(Option<Vec<Block>>, Duration), FetchError> {
         let hashes = &self.hashes[self.lock().chunks[index].clone()];
         let mut source =
             P2pBlockSource::new(stream, self.magic, hashes.iter().copied(), CHUNK_BLOCKS);
         let mut blocks = Vec::with_capacity(hashes.len());
+        let mut waited = Duration::ZERO;
 
         loop {
-            let room = |length| self.lock().incoming(worker, index, length);
+            let room = |length| self.wait_for_room(worker, index, length, &mut waited);
             let block = match source.next_block_within(room) {
                 Ok(Some(block)) => block,
                 Ok(None) => break,
-                Err(FetchError::NoRoom) => return Ok(None),
+                Err(FetchError::NoRoom) => return Ok((None, waited)),
                 Err(error) => return Err(error),
             };
             let bytes = block.total_size();
@@ -680,11 +728,11 @@ impl Shared {
             let mut state = self.lock();
             state.arrived(worker, bytes);
             if blocks.len() < hashes.len() && state.is_done(index) {
-                return Ok(None);
+                return Ok((None, waited));
             }
         }
 
-        Ok(Some(blocks))
+        Ok((Some(blocks), waited))
     }
 }
 
@@ -798,6 +846,9 @@ impl State {
         let fits = index == self.next_read || held <= self.ahead_budget;
         if fits {
             self.most_held = self.most_held.max(held);
+        } else if let Some(receiving) = self.receiving.get_mut(&worker) {
+            // A block that waits for room holds none.
+            receiving.incoming = 0;
         }
         fits
     }

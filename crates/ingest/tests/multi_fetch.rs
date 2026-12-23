@@ -273,3 +273,119 @@ fn a_hundred_peers_all_have_work_and_are_faster_than_25_within_the_budget() {
         few.took
     );
 }
+
+/// Blocks of about 1.5 MB, like the ones of the chain far from the genesis.
+fn huge_chain(len: u32) -> Vec<Block> {
+    let mut blocks = linked_chain(len);
+    for block in &mut blocks {
+        // The header, and so the hash, stays the same.
+        block
+            .txdata
+            .push(tx(&[OutPoint::null()], vec![script(&vec![0; 1_500_000])]));
+    }
+    blocks
+}
+
+/// What a download of big blocks from 100 slow peers took.
+struct Resumed {
+    took: Duration,
+    received: usize,
+    failure: Option<String>,
+    /// Requests for blocks, all peers together.
+    requests: usize,
+    /// Peers that were asked for blocks.
+    asked: usize,
+    replaced: usize,
+    most_held: u64,
+}
+
+fn resumed_download(blocks: &[Block], budget: u64) -> Resumed {
+    let shared = Arc::new(Mutex::new(blocks.to_vec()));
+    // 200 kB/s each: a block of 1.5 MB takes 7.5 seconds.
+    let nodes: Vec<FakeNode> = (0..100)
+        .map(|_| FakeNode::start_sharing(&shared, Behavior::Throttled))
+        .collect();
+    let addrs: Vec<SocketAddr> = nodes.iter().map(|node| node.addr).collect();
+    let hashes: Vec<BlockHash> = blocks.iter().map(Block::block_hash).collect();
+
+    let start = Instant::now();
+    let mut source = MultiPeerSource::within(addrs, Magic::REGTEST, &hashes, budget, nodes.len());
+    let handle = source.handle();
+    let mut received = 0;
+    let mut failure = None;
+    for hash in &hashes {
+        match source.next_block() {
+            Ok(Some(block)) => {
+                assert_eq!(block.block_hash(), *hash, "in order");
+                received += 1;
+            }
+            Ok(None) => {
+                failure = Some("the download ended early".to_string());
+                break;
+            }
+            Err(error) => {
+                failure = Some(error.to_string());
+                break;
+            }
+        }
+    }
+
+    Resumed {
+        took: start.elapsed(),
+        received,
+        failure,
+        requests: nodes
+            .iter()
+            .map(|node| node.requests.load(Ordering::Relaxed))
+            .sum(),
+        asked: nodes
+            .iter()
+            .filter(|node| node.requests.load(Ordering::Relaxed) > 0)
+            .count(),
+        replaced: handle.take_replaced().len(),
+        most_held: handle.most_held_bytes(),
+    }
+}
+
+/// A sync that goes on from a far block asks 100 slow peers for big blocks
+/// before it knows how large blocks are. It must not give up, nor ask for the
+/// same block again and again when the budget is small.
+#[test]
+#[ignore = "takes a minute or two: 192 blocks of 1.5 MB from 100 peers at 200 kB/s"]
+fn a_far_resume_over_100_slow_peers_finishes_without_asking_again_and_again() {
+    let blocks = huge_chain(192);
+    for budget in [CEILING.ahead, 500_000_000] {
+        let resumed = resumed_download(&blocks, budget);
+        eprintln!(
+            "PROBE budget {} MB: took {:?}, {}/{} blocks, failure {:?}, requests {}, \
+             peers asked {}, replaced {}, most held {} MB",
+            budget / 1_000_000,
+            resumed.took,
+            resumed.received,
+            blocks.len(),
+            resumed.failure,
+            resumed.requests,
+            resumed.asked,
+            resumed.replaced,
+            resumed.most_held / 1_000_000
+        );
+        assert_eq!(resumed.failure, None, "budget {budget}");
+        assert_eq!(resumed.received, blocks.len(), "budget {budget}");
+        assert!(
+            resumed.took < Duration::from_secs(120),
+            "{:?}",
+            resumed.took
+        );
+        // Each block is asked for once, a few twice for a helper. With
+        // 500 MB the blocks do not all fit at once: a peer whose block has
+        // no room waits with its connection open. At 1795e00 it was dropped
+        // and asked again, 1,923 requests for the 192 blocks.
+        assert!(
+            resumed.requests <= 2 * blocks.len(),
+            "budget {budget}: {} requests for {} blocks",
+            resumed.requests,
+            blocks.len()
+        );
+        assert_eq!(resumed.replaced, 0, "budget {budget}: nobody dropped");
+    }
+}
