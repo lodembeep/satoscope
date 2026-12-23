@@ -11,8 +11,9 @@
 //! smallest id, so nothing is renumbered: a different id is a difference.
 //!
 //! Both stores are only read. An engine folder is read through an
-//! [`engine::Reader`] within the memory it is given; the largest thing held
-//! beside it is one day of a table.
+//! [`engine::Reader`] within the memory it is given, and its rows are
+//! handed on as they are read. The LMDB index's `edges` and `group_days`
+//! are read a day at a time, as its own readers give them.
 
 use std::fmt::Write as _;
 
@@ -21,7 +22,7 @@ use codec::primitives::{AddrId, Height, TxIndex};
 use codec::records::blocks::{BlockKey, BlockValue};
 use codec::records::clusters::ClusterId;
 use codec::records::links::LinksKey;
-use codec::records::rollups::{Day, DayRollupKey, DayRollupValue, Level};
+use codec::records::rollups::{Day, DayRollupKey, Level};
 use codec::records::threads::{ThreadsKey, ThreadsValue};
 use codec::records::undo::{UNDO_BLOCKS, UndoValue};
 use codec::traits::{Decode, Encode};
@@ -630,9 +631,8 @@ fn first_time(reader: &Reader) -> Result<Option<u32>, DigestError> {
 
 fn engine_days(reader: &mut Reader, cut: &Cut, emit: &mut Emit<'_>) -> Result<(), DigestError> {
     for day in days(first_time(reader)?, cut.covered) {
-        let rows: Vec<(AddrId, DayRollupValue)> =
-            reader.bucket(Level::Day, day)?.collect::<Result<_, _>>()?;
-        for (addr_id, value) in rows {
+        for row in reader.bucket(Level::Day, day)? {
+            let (addr_id, value) = row?;
             if !emit(&day_key(day, addr_id.0), &value.encode()) {
                 return Ok(());
             }
@@ -644,9 +644,8 @@ fn engine_days(reader: &mut Reader, cut: &Cut, emit: &mut Emit<'_>) -> Result<()
 
 fn engine_edges(reader: &mut Reader, cut: &Cut, emit: &mut Emit<'_>) -> Result<(), DigestError> {
     for day in days(first_time(reader)?, cut.covered) {
-        let rows: Vec<((AddrId, AddrId), u32)> =
-            reader.edges(Level::Day, day)?.collect::<Result<_, _>>()?;
-        for ((from, to), count) in rows {
+        for row in reader.edges(Level::Day, day)? {
+            let ((from, to), count) = row?;
             if !emit(&edge_key(day, from, to), &count.to_be_bytes()) {
                 return Ok(());
             }
@@ -670,8 +669,8 @@ fn engine_groups(
             let Some(rows) = reader.group_bucket(Level::Day, day)? else {
                 break;
             };
-            let rows: Vec<(AddrId, DayRollupValue)> = rows.collect::<Result<_, _>>()?;
-            for (id, value) in rows {
+            for row in rows {
+                let (id, value) = row?;
                 if !emit(&day_key(day, id.0), &value.encode()) {
                     return Ok(());
                 }

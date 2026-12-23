@@ -4,14 +4,16 @@
 //! nothing changes and a running sync never waits. A folder of the wrong
 //! kind is refused.
 //!
-//! The memory is the RAM limit, in GB, entered for the engine's reader.
+//! The memory is the RAM limit, in GB of 10^9 bytes, entered for the
+//! engine's reader, which reads a day of a table at a time.
 //!
 //! Usage:
 //! `cargo run --profile profiling -p ingest --example hash_store -- lmdb <main-db-dir> <utxo-db-dir> <GB>`
 //! `cargo run --profile profiling -p ingest --example hash_store -- engine <engine-dir> <GB>`
 //! `cargo run --profile profiling -p ingest --example hash_store -- compare <main-db-dir> <utxo-db-dir> <engine-dir> <GB>`
 //!
-//! `compare` exits with 1 when the stores differ.
+//! `compare` exits with 1 when the stores differ. Any command exits with 2
+//! when it is refused or cannot read a store.
 
 use anyhow::{Context, bail};
 use engine::Reader;
@@ -24,7 +26,19 @@ const USAGE: &str = "usage: hash_store lmdb <main-db-dir> <utxo-db-dir> <GB> | \
                      hash_store engine <engine-dir> <GB> | \
                      hash_store compare <main-db-dir> <utxo-db-dir> <engine-dir> <GB>";
 
-fn main() -> anyhow::Result<()> {
+fn main() {
+    match run() {
+        Ok(true) => {}
+        Ok(false) => std::process::exit(1),
+        Err(error) => {
+            eprintln!("Error: {error:#}");
+            std::process::exit(2);
+        }
+    }
+}
+
+/// Runs the command: `false` when the stores differ.
+fn run() -> anyhow::Result<bool> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     match args.as_slice() {
@@ -73,20 +87,20 @@ fn main() -> anyhow::Result<()> {
                         difference.first
                     );
                 }
-                std::process::exit(1);
+                return Ok(false);
             }
         }
         _ => bail!(USAGE),
     }
 
-    Ok(())
+    Ok(true)
 }
 
 fn gigabytes(text: &str) -> anyhow::Result<u64> {
     let gb: u64 = text
         .parse()
         .with_context(|| format!("{text} is not a number of GB"))?;
-    gb.checked_mul(1 << 30)
+    gb.checked_mul(1_000_000_000)
         .filter(|&bytes| bytes > 0)
         .with_context(|| format!("{text} GB is not a memory limit"))
 }
@@ -126,5 +140,9 @@ fn print_tables(tables: &[TableDigest]) {
     for table in tables {
         println!("{} {} rows {}", table.name, table.rows, hex(&table.hash));
     }
-    println!("all {}", hex(&digest::all(tables)));
+    println!(
+        "all of the {} compared tables (not the LMDB index's whole) {}",
+        tables.len(),
+        hex(&digest::all(tables))
+    );
 }
