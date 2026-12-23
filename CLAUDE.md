@@ -190,9 +190,9 @@ document in the same change.
     of all (`crates/ingest/src/follow.rs`).
 
   From #27 (clusters), #28 (the CoinJoin rule) and #29 (cluster rollups),
-  waiting for the person's yes: the code is built on `m3` and reviewed, but the person has not
-  confirmed these mechanics yet, so they are not approved. Do not treat
-  them as settled until they are:
+  waiting for the person's yes: the code is built on `m3` and reviewed, but
+  the person has not confirmed these mechanics yet, so they are not
+  approved. Do not treat them as settled until they are:
   - `addr_clusters` and `cluster_members`, with a generation byte in their
     keys, and the `clusters_state` value in `metadata` (generation, through
     height, filter version, covered day) (`crates/index/src/clusters.rs`,
