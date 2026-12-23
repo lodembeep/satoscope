@@ -14,6 +14,7 @@
 //! a grouping made with another filter is made again.
 
 use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
 
 use codec::primitives::{AddrId, Height};
 use codec::records::blocks::BlockKey;
@@ -261,11 +262,31 @@ fn plan(env: &Env, clusters: &ClustersDb<'_>) -> Result<Option<Plan>, ClusterErr
 /// Returns an error if a database operation fails or the memory needed is
 /// over `limit`, in which case nothing was changed.
 pub fn regroup(env: &Env, limit: u64) -> Result<Regrouped, ClusterError> {
+    regroup_timed(env, limit).map(|(regrouped, _)| regrouped)
+}
+
+/// How long the parts of a [`regroup`] took.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RegroupTimes {
+    /// Joining the addresses and writing the groups, old rows deleted.
+    pub grouping: Duration,
+    /// Counting what each group did each day.
+    pub rollups: Duration,
+}
+
+/// [`regroup`], with how long its parts took (#30).
+///
+/// # Errors
+///
+/// As [`regroup`].
+pub fn regroup_timed(env: &Env, limit: u64) -> Result<(Regrouped, RegroupTimes), ClusterError> {
+    let mut times = RegroupTimes::default();
+    let started = Instant::now();
     let clusters = ClustersDb::open(env)?;
     let links = LinksDb::open(env)?;
 
     let Some(plan) = plan(env, &clusters)? else {
-        return Ok(Regrouped::TooShort);
+        return Ok((Regrouped::TooShort, times));
     };
     if let Some(old) = plan.old
         && old.through == plan.through
@@ -275,7 +296,7 @@ pub fn regroup(env: &Env, limit: u64) -> Result<Regrouped, ClusterError> {
         // What a grouping that stopped part way, or the one before the
         // last, left.
         delete(env, &clusters, old.generation ^ 1)?;
-        return Ok(Regrouped::Unchanged(old));
+        return Ok((Regrouped::Unchanged(old), times));
     }
 
     let needed = plan.needed();
@@ -305,6 +326,7 @@ pub fn regroup(env: &Env, limit: u64) -> Result<Regrouped, ClusterError> {
     }
     let grouped = Grouped::new(&mut groups);
     write(env, &clusters, &mut groups, &grouped, generation)?;
+    let counting = Instant::now();
     count_rollups(
         env,
         &links,
@@ -314,14 +336,17 @@ pub fn regroup(env: &Env, limit: u64) -> Result<Regrouped, ClusterError> {
         &plan,
         generation,
     )?;
+    times.rollups = counting.elapsed();
     let mut wtxn = env.write_txn().map_err(IndexError::Lmdb)?;
     clusters.set_state(&mut wtxn, &state)?;
     wtxn.commit().map_err(IndexError::Lmdb)?;
     if let Some(old) = plan.old {
         delete(env, &clusters, old.generation)?;
     }
+    // The rest: joining, writing and deleting.
+    times.grouping = started.elapsed().saturating_sub(times.rollups);
 
-    Ok(Regrouped::New(state, skipped))
+    Ok((Regrouped::New(state, skipped), times))
 }
 
 /// Joins the input addresses of every transaction up to `through` but the
