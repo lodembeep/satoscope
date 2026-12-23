@@ -711,7 +711,12 @@ inside another gives the outer reason back when it ends. The reasons:
 | `merges` | A slice of a table has more than `MOST_RUNS` runs when a save begins: it waits for merges until it does not. |
 | `days` | The next day closed before the day before it was written, or the days hold more memory than `Days::set_room_bytes` gave them (section 9), or `finish_days` is waiting at the end of a run. |
 
-Nothing else makes the sync wait.
+Two waits are not pauses and are not counted: `cut_to` for a reorg waits for
+a save that runs or is due (`Engine::wait`), and `finish_grouping` waits for
+the rebuild of a grouping at the end of a run. Nothing else makes the sync
+wait. A wait inside another is counted under both reasons (`pause()` shows
+the inner one, and gives the outer back when it ends), so the totals of
+`waits()` can add up to more than the time that really passed.
 
 **Free disk space (`Engine::append`, and the merges).** Before each block the
 engine reads the free space of the folder's disk (`statvfs`, the space
