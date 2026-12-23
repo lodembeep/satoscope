@@ -293,13 +293,15 @@ is built on `m3` and reviewed. It is a batch job, not part of the sync:
   caches (`crates/ingest/examples/index_chain.rs`). A run stopped before
   that height, such as with Ctrl+C, does not run it and keeps the clusters it
   had. `follow` with no last height never runs it.
-- **What it prints.** `Clusters: grouped up to block <h>, <n> likely
-  CoinJoins left out` after a new grouping, `Clusters: already grouped up to
-  block <h>` when the grouping was already current, or `Clusters: the chain is
-  too short to group` when no block is 101 below the tip. An error ends the
-  run with the message `grouping the clusters` and leaves the old clusters
-  as they were. An error midway can also leave rows of a half-written
-  generation, which are never read and which the next run deletes first.
+- **What it prints.** `Clusters: grouped up to block <h>, <n> likely CoinJoins
+  left out (at least <m> input addresses and outputs of one value)` after a
+  new grouping, `<m>` being the CoinJoin limit it used, `Clusters: already
+  grouped up to block <h>` when the grouping was already current, or
+  `Clusters: the chain is too short to group` when no block is 101 below the
+  tip. An error ends the run with the message `grouping the clusters` and
+  leaves the old clusters as they were. An error midway can also leave rows of
+  a half-written generation, which are never read and which the next run
+  deletes first.
 - **How far it goes.** Up to the tip of the index less 101 (`UNDO_BLOCKS`
   and one), so no rollback reaches it. It reads `links` in read transactions
   of 1,000 blocks, so no read holds pages for long, joins the input
@@ -321,18 +323,32 @@ is built on `m3` and reviewed. It is a batch job, not part of the sync:
 - **While it runs.** It does not react to Ctrl+C and prints nothing until
   it is done. At 100,000 blocks that hardly matters.
 - **The CoinJoin rule (#28).** A transaction joins no addresses if it is a
-  likely CoinJoin: at least `MIN_EQUAL_OUTPUTS` (5) distinct input addresses
-  and at least that many outputs of the same amount
-  (`crates/ingest/src/coinjoin.rs`, `is_likely_coinjoin`). It is still indexed
-  and counted like any other transaction, and `regroup` counts the ones it
-  leaves out, which is the number on the printed line. The state records the
-  filter version (`FILTER_VERSION`, 1; 0 was none), so a grouping made with
-  another version is made again, and it is raised with any change to the rule
-  or its constant. #22 is decided, on 2026-12-23: the limit must be
-  configurable, with 5 as the default. That is not built yet, so today it is
-  the constant. Known limit: `links` merges
-  several equal outputs to one address into one, so they count once, and
-  such a transaction is missed and not skipped wrongly.
+  likely CoinJoin: at least N distinct input addresses and at least N
+  outputs of the same amount (`crates/ingest/src/coinjoin.rs`,
+  `is_likely_coinjoin`). It is still indexed and counted like any other
+  transaction, and `regroup` counts the ones it leaves out, which is the
+  number on the printed line. The state records the filter version
+  (`FILTER_VERSION`, 1; 0 was none), so a grouping made with another version
+  is made again, and it is raised with any change to the rule.
+- **The CoinJoin limit N (#22).** Decided by the person on 2026-12-23: it must
+  be configurable, with 5 as the default. It is a parameter of `regroup(env,
+  limit, coinjoin_min)`: `DEFAULT_COINJOIN_MIN` is 5, and a value under
+  `LEAST_COINJOIN_MIN`, 2, is refused with `ClusterError::CoinJoinMinTooSmall`
+  before anything changes, since every transaction would be a CoinJoin. The
+  limit is stored in `clusters_state` (below). `index_chain` has no argument
+  for it: it regroups with the stored limit (`current_coinjoin_min`), or 5
+  when there is no grouping yet, so a run keeps the limit last chosen. A
+  grouping made with another N is replaced through the other generation, as
+  any new grouping is, so readers keep the old groups until the new ones are
+  complete and the two never mix. Nothing is synced again: it reads `links`
+  and `day_rollups`, which do not depend on N. Built on `m3`. For the step
+  that will let a UI change it: a regroup next to a running sync holds LMDB's
+  writer lock for about 0.6 s for each million rows it writes when the pages
+  are cached, and more on a cold or slow disk (measured by a review in a
+  scratch LMDB on the development machine, not by the Scribe), and its RAM
+  limit comes on top of the sync's. Known limit: `links` merges several equal
+  outputs to one address into one, so they count once, and such a transaction
+  is missed and not skipped wrongly.
 - **The second pass, what each group did each day (#29).** After the groups
   are written, `regroup` reads `links` again and counts what each group of two
   or more did on each day into `cluster_day_rollups` (`count_rollups` in
@@ -363,13 +379,17 @@ is built on `m3` and reviewed. It is a batch job, not part of the sync:
     rows, after the rows of the groups and before the state is written, under
     the same generation. A count that does not fit in a u32 is
     `ClusterError::RollupOverflow`, with the day and the cluster.
-  - **Unchanged.** A grouping that has the same `through`, filter version and
-    covered day as the new plan is left as it is. If the day rollups moved on,
-    the covered day differs and the grouping is made again.
+  - **Unchanged.** A grouping that has the same `through`, filter version,
+    CoinJoin limit and covered day as the new plan is left as it is. If the
+    day rollups moved on, the covered day differs and the grouping is made
+    again.
   - **The state.** It moved to the key `clusters_state` and gained the covered
-    day (13 bytes). A grouping from before #29 has no state under that key, is
-    never read, and is deleted by the next one, with its old key.
-  - The printed lines are the same as before.
+    day (13 bytes), then the CoinJoin limit (#22), which makes it 17 bytes. A
+    grouping from before #29 has no state under that key, is never read, and
+    is deleted by the next one, with its old key. A state of 13 bytes, from
+    before #22, reads as no grouping the same way: the next grouping starts
+    over and clears both generations.
+  - The printed line of a new grouping names the CoinJoin limit it used.
 
 ## 5. Checkpoints and resume
 

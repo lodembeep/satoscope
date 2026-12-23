@@ -745,6 +745,69 @@ fn the_coinjoin_limit_is_a_setting_kept_with_the_groups() {
 }
 
 #[test]
+fn a_regroup_at_another_limit_stopped_before_the_switch_keeps_the_old_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let (main, utxo) = open(dir.path());
+    let blocks = chain(220, 7);
+    sync(&main, &utxo, &blocks[..180], 50);
+    let Regrouped::New(old, _) = regroup(&main, LIMIT, 4).unwrap() else {
+        panic!("no grouping");
+    };
+    let clean = all_rows(&main);
+
+    // What a regroup at 3 leaves when it stops before its state is
+    // written: rows of the other generation only.
+    let clusters = ClustersDb::open(&main).unwrap();
+    let mut wtxn = main.write_txn().unwrap();
+    for id in 0..30 {
+        let key = AddrClusterKey {
+            generation: old.generation ^ 1,
+            addr_id: AddrId(id),
+        };
+        clusters.put_addr(&mut wtxn, &key, ClusterId(0)).unwrap();
+        let day = ClusterDayKey {
+            generation: old.generation ^ 1,
+            day: old.covered.unwrap(),
+            cluster: ClusterId(id),
+        };
+        let value = DayRollupValue {
+            as_input: 9,
+            as_output: 9,
+        };
+        clusters.put_day(&mut wtxn, &day, &value).unwrap();
+    }
+    wtxn.commit().unwrap();
+    assert_eq!(state(&main), Some(old), "the old state is current");
+
+    // The next run regroups with the stored limit: nothing to group, and
+    // the leftovers are gone.
+    let stored = current_coinjoin_min(&main).unwrap();
+    assert_eq!(stored, 4);
+    assert_eq!(
+        regroup(&main, LIMIT, stored).unwrap(),
+        Regrouped::Unchanged(old)
+    );
+    assert_eq!(all_rows(&main), clean);
+
+    // Leftovers again, then the chain grows: the new grouping keeps 4.
+    let mut wtxn = main.write_txn().unwrap();
+    let key = AddrClusterKey {
+        generation: old.generation ^ 1,
+        addr_id: AddrId(3),
+    };
+    clusters.put_addr(&mut wtxn, &key, ClusterId(0)).unwrap();
+    wtxn.commit().unwrap();
+    sync(&main, &utxo, &blocks, 50);
+    let stored = current_coinjoin_min(&main).unwrap();
+    let Regrouped::New(new, _) = regroup(&main, LIMIT, stored).unwrap() else {
+        panic!("not grouped again");
+    };
+    assert_eq!(new.coinjoin_min, 4);
+    assert!(new.through > old.through);
+    check(&main, new);
+}
+
+#[test]
 fn a_coinjoin_limit_under_two_is_refused_before_anything_changes() {
     let dir = tempfile::tempdir().unwrap();
     let (main, utxo) = open(dir.path());

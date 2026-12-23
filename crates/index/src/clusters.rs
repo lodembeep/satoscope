@@ -102,12 +102,13 @@ impl<'env> ClustersDb<'env> {
 
     /// The current grouping, if one was ever finished.
     ///
+    /// A state from before the `CoinJoin` limit was stored with it reads
+    /// as none, so the next grouping starts over.
+    ///
     /// # Errors
     ///
     /// Returns an error if the LMDB read fails or the state cannot be
     /// decoded.
-    /// A state from before the `CoinJoin` limit was stored with it reads
-    /// as none, so the next grouping starts over.
     pub fn state(&self, txn: &RoTxn<'env>) -> Result<Option<ClustersState>, IndexError> {
         self.metadata
             .get(txn, STATE_KEY)
