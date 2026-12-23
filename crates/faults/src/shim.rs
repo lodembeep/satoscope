@@ -11,7 +11,8 @@
 #![allow(unsafe_code)]
 
 use std::ffi::{CStr, OsStr, c_char, c_int, c_uint, c_void};
-use std::io::Write;
+use std::fmt::Write as _;
+use std::io::Write as _;
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -142,6 +143,11 @@ fn fail(error: c_int) {
     unsafe { *__errno_location() = error };
 }
 
+/// The length of the file, 0 for a folder or if there is none.
+fn length(path: &std::path::Path) -> u64 {
+    std::fs::metadata(path).map_or(0, |file| if file.is_file() { file.len() } else { 0 })
+}
+
 /// Makes a change under the folder and notes it if it was made.
 fn change(plan: &Plan, line: &str, make: impl FnOnce() -> c_int) -> c_int {
     if !plan.count() {
@@ -155,8 +161,16 @@ fn change(plan: &Plan, line: &str, make: impl FnOnce() -> c_int) -> c_int {
     result
 }
 
-/// Writes through `write`, as far as the disk has room.
-fn fill(plan: &Plan, line: &str, count: usize, write: impl FnOnce(usize) -> isize) -> isize {
+/// Writes through `write`, as far as the disk has room, and notes where the
+/// bytes start and end. `at` is where, if the call says; without it the whole
+/// file counts as written.
+fn fill(
+    plan: &Plan,
+    path: &std::path::Path,
+    at: Option<u64>,
+    count: usize,
+    write: impl FnOnce(usize) -> isize,
+) -> isize {
     if !plan.count() {
         return -1;
     }
@@ -175,8 +189,12 @@ fn fill(plan: &Plan, line: &str, count: usize, write: impl FnOnce(usize) -> isiz
     }
 
     let written = write(granted);
-    if written >= 0 {
-        plan.note(line);
+    if let Ok(bytes) = u64::try_from(written) {
+        let (start, end) = match at {
+            Some(at) => (at, at + bytes),
+            None => (0, length(path)),
+        };
+        plan.note(&format!("write\t{}\t{start}\t{end}", path.display()));
     }
 
     written
@@ -192,7 +210,7 @@ pub unsafe extern "C" fn write(fd: c_int, buf: *const c_void, count: usize) -> i
     let pass = |count| unsafe { real(fd, buf, count) };
 
     match watched_fd(fd).filter(|_| count > 0) {
-        Some((plan, path)) => fill(plan, &format!("write\t{}", path.display()), count, pass),
+        Some((plan, path)) => fill(plan, &path, None, count, pass),
         None => pass(count),
     }
 }
@@ -213,7 +231,7 @@ pub unsafe extern "C" fn pwrite64(
     let pass = |count| unsafe { real(fd, buf, count, offset) };
 
     match watched_fd(fd).filter(|_| count > 0) {
-        Some((plan, path)) => fill(plan, &format!("write\t{}", path.display()), count, pass),
+        Some((plan, path)) => fill(plan, &path, u64::try_from(offset).ok(), count, pass),
         None => pass(count),
     }
 }
@@ -264,7 +282,7 @@ pub unsafe extern "C" fn ftruncate64(fd: c_int, len: i64) -> c_int {
         std::fs::metadata(path).map_or(true, |file| i64::try_from(file.len()) != Ok(len))
     };
     match watched_fd(fd).filter(|(_, path)| changes(path)) {
-        Some((plan, path)) => change(plan, &format!("truncate\t{}", path.display()), pass),
+        Some((plan, path)) => change(plan, &format!("truncate\t{}\t{len}", path.display()), pass),
         None => pass(),
     }
 }
@@ -275,7 +293,11 @@ fn sync(fd: c_int, real: unsafe extern "C" fn(c_int) -> c_int) -> c_int {
     let pass = || unsafe { real(fd) };
 
     match watched_fd(fd) {
-        Some((plan, path)) => change(plan, &format!("sync\t{}", path.display()), pass),
+        Some((plan, path)) => {
+            // What was written before the call is what it keeps.
+            let line = format!("sync\t{}\t{}", path.display(), length(&path));
+            change(plan, &line, pass)
+        }
         None => pass(),
     }
 }
@@ -312,7 +334,19 @@ pub unsafe extern "C" fn rename(from: *const c_char, to: *const c_char) -> c_int
     // SAFETY: both are strings, as `rename` asks.
     match unsafe { (watched_path(from), watched_path(to)) } {
         (Some((plan, from)), Some((_, to))) => {
-            let line = format!("rename\t{}\t{}", from.display(), to.display());
+            // With the bytes of a small file, which a test may need to
+            // know what a commit holds.
+            let bytes = if length(&from) <= 1 << 20 {
+                std::fs::read(&from).unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let mut hex = String::with_capacity(2 * bytes.len());
+            for byte in bytes {
+                // Writing to a string does not fail.
+                let _ = write!(hex, "{byte:02x}");
+            }
+            let line = format!("rename\t{}\t{}\t{hex}", from.display(), to.display());
             change(plan, &line, pass)
         }
         _ => pass(),
@@ -344,8 +378,9 @@ fn opening(path: &std::path::Path, flags: c_int) -> Option<String> {
         Ok(file) if flags & O_TRUNC != 0 && file.is_file() && file.len() > 0 => "truncate",
         _ => return None,
     };
+    let length = if kind == "truncate" { "\t0" } else { "" };
 
-    Some(format!("{kind}\t{}", path.display()))
+    Some(format!("{kind}\t{}{length}", path.display()))
 }
 
 /// Opens, counting it first if it changes a file under the folder.

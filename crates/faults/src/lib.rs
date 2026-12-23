@@ -27,7 +27,7 @@
 //! Stopping a process loses nothing it wrote, synced or not, so what a power
 //! cut could lose is checked apart: [`Run::assert_synced_around`].
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
@@ -90,8 +90,22 @@ pub struct Run {
     pub output: String,
     /// The changes made under the folder, in order.
     pub changes: Vec<Change>,
-    /// The files that were there before.
-    existed: BTreeSet<PathBuf>,
+    /// What else the library noted of each change.
+    details: Vec<Detail>,
+    /// The files that were there before, and their lengths.
+    existed: BTreeMap<PathBuf, u64>,
+}
+
+/// What the order check needs of a change beside which file it is.
+#[derive(Debug, Default)]
+struct Detail {
+    /// Where a write starts, or the length a sync keeps or a truncation
+    /// leaves.
+    start: u64,
+    /// Where a write ends.
+    end: u64,
+    /// The bytes of a renamed file.
+    bytes: Vec<u8>,
 }
 
 /// Runs `command` to its end, watching the files under `dir`.
@@ -136,10 +150,12 @@ pub fn run(dir: &Path, fault: Fault, command: &mut Command) -> Run {
     let noted = fs::read_to_string(&log).unwrap_or_default();
     let _ = fs::remove_file(&log);
     let printed = [&output.stdout[..], &output.stderr[..]].concat();
+    let (changes, details) = noted.lines().map(change).unzip();
     let run = Run {
         status: output.status,
         output: String::from_utf8_lossy(&printed).into_owned(),
-        changes: noted.lines().map(change).collect(),
+        changes,
+        details,
         existed,
     };
     assert!(
@@ -152,35 +168,65 @@ pub fn run(dir: &Path, fault: Fault, command: &mut Command) -> Run {
     run
 }
 
-fn change(line: &str) -> Change {
+fn change(line: &str) -> (Change, Detail) {
     let mut fields = line.split('\t');
     let kind = fields.next().unwrap_or_default();
-    let mut path = || PathBuf::from(fields.next().expect("a path in the log"));
+    let mut field = || fields.next().expect("a field in the log");
+    let number = |text: &str| text.parse().expect("a number in the log");
+    let mut detail = Detail::default();
 
-    match kind {
-        "create" => Change::Create(path()),
-        "mkdir" => Change::Mkdir(path()),
-        "write" => Change::Write(path()),
-        "truncate" => Change::Truncate(path()),
-        "sync" => Change::Sync(path()),
-        "rename" => Change::Rename(path(), path()),
-        "delete" => Change::Delete(path()),
+    let change = match kind {
+        "create" => Change::Create(PathBuf::from(field())),
+        "mkdir" => Change::Mkdir(PathBuf::from(field())),
+        "write" => {
+            let file = PathBuf::from(field());
+            detail.start = number(field());
+            detail.end = number(field());
+            Change::Write(file)
+        }
+        "truncate" | "sync" => {
+            let file = PathBuf::from(field());
+            detail.start = number(field());
+            if kind == "sync" {
+                Change::Sync(file)
+            } else {
+                Change::Truncate(file)
+            }
+        }
+        "rename" => {
+            let (from, to) = (PathBuf::from(field()), PathBuf::from(field()));
+            let hex = field().as_bytes();
+            detail.bytes = hex
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| {
+                    let pair = std::str::from_utf8(pair).expect("hex in the log");
+                    u8::from_str_radix(pair, 16).expect("hex in the log")
+                })
+                .collect();
+            Change::Rename(from, to)
+        }
+        "delete" => Change::Delete(PathBuf::from(field())),
         "stopped" => Change::Stopped,
         "full" => Change::Full,
         "refused" => Change::Refused,
         _ => panic!("a line of the log that means nothing: {line}"),
-    }
+    };
+
+    (change, detail)
 }
 
-/// Every file under `dir`.
-fn files(dir: &Path) -> BTreeSet<PathBuf> {
-    let mut found = BTreeSet::new();
+/// Every file under `dir`, with its length.
+fn files(dir: &Path) -> BTreeMap<PathBuf, u64> {
+    let mut found = BTreeMap::new();
     for entry in fs::read_dir(dir).expect("the folder can be read") {
         let path = entry.expect("the folder can be read").path();
         if path.is_dir() {
             found.extend(files(&path));
         } else {
-            found.insert(path);
+            let length = fs::metadata(&path).expect("the file is there").len();
+            found.insert(path, length);
         }
     }
 
@@ -197,26 +243,51 @@ impl Run {
     /// Checks the order of the syncs around every rename onto a file named
     /// `name`, which is a commit: what a power cut could lose. Everything
     /// written before a commit has to be part of it: the process must not
-    /// append while a save runs.
+    /// write while another thread commits.
     ///
     /// # Panics
     ///
     /// Panics if there is no such rename, if a file written or truncated
     /// before one was not synced since, if the folder of a new file, folder
-    /// or name was not synced, or if anything changes after one before its folder is synced.
+    /// or name was not synced, or if anything changes after one before its
+    /// folder is synced.
     pub fn assert_synced_around(&self, name: &str) {
-        let mut known = self.existed.clone();
+        self.assert_synced_around_listed(name, |_, _| None);
+    }
+
+    /// As [`Run::assert_synced_around`], for a commit that lists how long
+    /// each file is good, so that more may be written while it is made.
+    /// `listed` takes the bytes of the file renamed onto `name` and the path
+    /// of a file, and says how many of its bytes the commit holds, or `None`
+    /// if all of it has to be synced.
+    ///
+    /// # Panics
+    ///
+    /// As [`Run::assert_synced_around`], but only for the bytes a commit
+    /// holds.
+    pub fn assert_synced_around_listed(
+        &self,
+        name: &str,
+        listed: impl Fn(&[u8], &Path) -> Option<u64>,
+    ) {
+        let mut known: BTreeSet<PathBuf> = self.existed.keys().cloned().collect();
+        // How much of each file a power cut would keep.
+        let mut durable = self.existed.clone();
+        // How far each file has been written.
+        let mut written: BTreeMap<PathBuf, u64> = BTreeMap::new();
         let mut unsynced = BTreeSet::new();
         // Files whose folder has yet to be synced for them to be found.
         let mut unlisted: BTreeSet<PathBuf> = BTreeSet::new();
         let mut renamed_in: Option<PathBuf> = None;
         let mut renames = 0;
 
-        for change in &self.changes {
+        for (change, detail) in self.changes.iter().zip(&self.details) {
             if let Some(folder) = &renamed_in {
                 match change {
                     Change::Sync(path) if path == folder => renamed_in = None,
-                    Change::Sync(_) => {}
+                    // Another thread may write on while the folder is not
+                    // synced, but nothing may take a name away.
+                    Change::Sync(_) | Change::Write(_) => {}
                     _ => panic!("{change:?} before {} is synced", folder.display()),
                 }
             }
@@ -226,18 +297,36 @@ impl Run {
                         unlisted.insert(path.clone());
                     }
                 }
-                Change::Write(path) | Change::Truncate(path) => {
+                Change::Write(path) => {
+                    let kept = durable.entry(path.clone()).or_default();
+                    *kept = (*kept).min(detail.start);
+                    let end = written.entry(path.clone()).or_default();
+                    *end = (*end).max(detail.end);
+                    unsynced.insert(path.clone());
+                    if known.insert(path.clone()) {
+                        unlisted.insert(path.clone());
+                    }
+                }
+                Change::Truncate(path) => {
+                    let kept = durable.entry(path.clone()).or_default();
+                    *kept = (*kept).min(detail.start);
+                    written.insert(path.clone(), detail.start);
                     unsynced.insert(path.clone());
                     if known.insert(path.clone()) {
                         unlisted.insert(path.clone());
                     }
                 }
                 Change::Sync(path) => {
-                    unsynced.remove(path);
+                    durable.insert(path.clone(), detail.start);
+                    if written.get(path).is_none_or(|&end| end <= detail.start) {
+                        unsynced.remove(path);
+                    }
                     unlisted.retain(|file| file.parent() != Some(path));
                 }
                 Change::Delete(path) => {
                     known.remove(path);
+                    durable.remove(path);
+                    written.remove(path);
                     unsynced.remove(path);
                     unlisted.remove(path);
                 }
@@ -246,11 +335,29 @@ impl Run {
                     known.insert(to.clone());
                     // The rename itself is what lists the file renamed.
                     unlisted.remove(from);
+                    let kept = durable.remove(from).unwrap_or(0);
+                    let end = written.remove(from).unwrap_or(0);
                     if to.file_name().is_some_and(|file| file == name) {
-                        assert!(unsynced.is_empty(), "not synced at a commit: {unsynced:?}");
+                        let held = |file: &PathBuf| listed(&detail.bytes, file);
                         assert!(
-                            unlisted.is_empty(),
-                            "new files whose folder is not synced at a commit: {unlisted:?}"
+                            !unsynced.contains(from),
+                            "not synced at a commit: {}",
+                            from.display()
+                        );
+                        let lost: Vec<_> = unsynced
+                            .iter()
+                            .filter(|&file| {
+                                held(file).is_none_or(|n| n > *durable.get(file).unwrap_or(&0))
+                            })
+                            .collect();
+                        assert!(lost.is_empty(), "not synced at a commit: {lost:?}");
+                        let lost: Vec<_> = unlisted
+                            .iter()
+                            .filter(|&file| held(file) != Some(0))
+                            .collect();
+                        assert!(
+                            lost.is_empty(),
+                            "new files whose folder is not synced at a commit: {lost:?}"
                         );
                         renamed_in = to.parent().map(Path::to_path_buf);
                         renames += 1;
@@ -262,6 +369,8 @@ impl Run {
                             unsynced.insert(to.clone());
                         }
                     }
+                    durable.insert(to.clone(), kept);
+                    written.insert(to.clone(), end);
                 }
                 Change::Stopped | Change::Full | Change::Refused => {}
             }
