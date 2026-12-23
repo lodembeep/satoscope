@@ -189,16 +189,6 @@ end. A folder given must not exist or must be empty, and is never removed:
 cargo run --profile profiling -p ingest --example profile_rollups -- [new-empty-dir] [blocks] [txs-per-block]
 ```
 
-To see where the time goes, a flamegraph of the same run:
-
-```
-cargo flamegraph --profile profiling -p ingest --example profile_rollups
-```
-
-It needs `cargo-flamegraph` installed and permission to use `perf`, which is
-a system setting. Both are the person's to do: nothing installs them or
-changes the setting for you.
-
 ## Other tools
 
 Connect to a public mainnet peer, then print the command name and payload

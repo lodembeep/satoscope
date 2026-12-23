@@ -250,9 +250,6 @@ document in the same change.
     `profile_rollups` examples are run with, so that nothing rebuilds
     `target/release` next to a running sync.
 
-  The flamegraph of `profile_rollups` is approved too, and waits for the
-  person to install `cargo-flamegraph` and allow `perf`, a system setting.
-
   From the restart speed-up, approved on 2026-12-22:
   - asking peers only for the headers after the last indexed block when
     `follow` starts, instead of from the genesis

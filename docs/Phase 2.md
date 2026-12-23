@@ -824,10 +824,6 @@ sync on mainnet, are in `README.md`.
   chain. The first run on 2026-12-23, next to a running sync, took 0.708 s,
   0.031 s and 0.019 s for 21,955 transactions (reported by the commit, so
   the numbers mean little).
-- **The flamegraph command** is `cargo flamegraph --profile profiling -p
-  ingest --example profile_rollups`. It is approved, and waits for the
-  person: it needs `cargo-flamegraph` installed and `perf` allowed, a system
-  setting.
 - **The `profiling` profile** in the workspace `Cargo.toml` (release with
   debug info, built into `target/profiling`, so `target/release` is never
   rebuilt next to a running sync) is approved, on 2026-12-23. See
