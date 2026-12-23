@@ -330,25 +330,25 @@ is built on `m3` and reviewed. It is a batch job, not part of the sync:
   number on the printed line. The state records the filter version
   (`FILTER_VERSION`, 1; 0 was none), so a grouping made with another version
   is made again, and it is raised with any change to the rule.
-- **The CoinJoin limit N (#22).** Decided by the person on 2026-12-23: it
-  must be configurable, with 5 as the default. It is a parameter of
-  `regroup(env, limit, coinjoin_min)`: `DEFAULT_COINJOIN_MIN` is 5, and a
-  value under `LEAST_COINJOIN_MIN`, 2, is refused with
-  `ClusterError::CoinJoinMinTooSmall` before anything changes, since every
-  transaction would be a CoinJoin. The limit is stored in `clusters_state`
-  (below). `index_chain` has no argument for it: it regroups with the stored
-  limit (`current_coinjoin_min`), or 5 when there is no grouping yet, so a
-  run keeps the limit last chosen. A grouping made with another N is replaced
-  through the other generation, as any new grouping is, so readers keep the
-  old groups until the new ones are complete and the two never mix. Nothing
-  is synced again: it reads `links` and `day_rollups`, which do not depend
-  on N. Built on `m3`. For the step that will let a UI change it: a regroup
-  next to a running sync holds LMDB's writer lock for about 0.6 s for each
-  million rows it writes when the pages are cached, and more on a cold or
-  slow disk (measured by a review in a scratch LMDB on the development
-  machine, not by the Scribe), and its RAM limit comes on top of the sync's. Known limit: `links` merges several
-  equal outputs to one address into one, so they count once, and such a
-  transaction is missed and not skipped wrongly.
+- **The CoinJoin limit N (#22).** Decided by the person on 2026-12-23: it must
+  be configurable, with 5 as the default. It is a parameter of `regroup(env,
+  limit, coinjoin_min)`: `DEFAULT_COINJOIN_MIN` is 5, and a value under
+  `LEAST_COINJOIN_MIN`, 2, is refused with `ClusterError::CoinJoinMinTooSmall`
+  before anything changes, since every transaction would be a CoinJoin. The
+  limit is stored in `clusters_state` (below). `index_chain` has no argument
+  for it: it regroups with the stored limit (`current_coinjoin_min`), or 5
+  when there is no grouping yet, so a run keeps the limit last chosen. A
+  grouping made with another N is replaced through the other generation, as
+  any new grouping is, so readers keep the old groups until the new ones are
+  complete and the two never mix. Nothing is synced again: it reads `links`
+  and `day_rollups`, which do not depend on N. Built on `m3`. For the step
+  that will let a UI change it: a regroup next to a running sync holds LMDB's
+  writer lock for about 0.6 s for each million rows it writes when the pages
+  are cached, and more on a cold or slow disk (measured by a review in a
+  scratch LMDB on the development machine, not by the Scribe), and its RAM
+  limit comes on top of the sync's. Known limit: `links` merges several equal
+  outputs to one address into one, so they count once, and such a transaction
+  is missed and not skipped wrongly.
 - **The second pass, what each group did each day (#29).** After the groups
   are written, `regroup` reads `links` again and counts what each group of two
   or more did on each day into `cluster_day_rollups` (`count_rollups` in
