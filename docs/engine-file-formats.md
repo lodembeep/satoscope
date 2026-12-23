@@ -785,8 +785,14 @@ stuck on a merge that does not fit (below), the block is not taken: what was
 appended before it is saved, which also deletes the files that the save
 replaced, and the free space is read again. If it is enough now, the block
 is taken and the sync goes on. If it is still too little, `append` gives
-`DiskLow` with the free and the needed bytes, and it works again once there
-is room.
+`DiskLow` with the free and the needed bytes, and it works again once there is
+room, unless the merges that run would give the room back (`1ab7acc`, in
+review): a merge takes disk for the files it writes and frees what it read
+only with the save after it, so while what the merges running hold between
+them (what each may still take, `Merger::holds`) covers what is missing,
+`append` waits for a merge to finish, saves, reads the free space again, and
+repeats, and gives `DiskLow` only when the disk is short by more than they
+hold, or when no merge runs and none owes its files to the next save.
 `disk_needed` is twice what the buffers and the rows in memory will write in
 the next save, plus a margin of 256 MiB (`DISK_MARGIN`). It is recomputed
 whenever the RAM is shared (when a save begins, and when the headers
@@ -804,8 +810,8 @@ one does not fit the disk, the other is looked at. The blocks stop
 only when a slice of a table has more than 32 runs (`MOST_RUNS`) and no merge
 fits: then what is appended is saved and `DiskLow` says the needed bytes,
 `disk_needed` plus the merge. If a merge finished after the save took its lists, its old files go only with
-the next one, so when the disk is short and that is owed, one more save is made
-before the disk is read again. A merge that waited for the tables and found
+the next one, so when the disk is short and that is owed, one more save is
+made before the disk is read again (the loop above). A merge that waited for the tables and found
 no memory for its files is dropped and made again; any other error of it is
 given by the next freeze or merge, not lost. These are rules of the engine
 layer: the logs and the sorted files only fail, with the error of the disk, if a
