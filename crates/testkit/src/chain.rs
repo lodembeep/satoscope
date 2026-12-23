@@ -418,6 +418,195 @@ fn block(prev_blockhash: BlockHash, time: u32, txdata: Vec<Transaction>) -> Bloc
     }
 }
 
+/// A transaction of [`coinjoins`] that a grouping has to get right.
+#[derive(Debug, Clone, Copy)]
+pub struct Shape {
+    pub what: &'static str,
+    /// The block it is in, and its place there.
+    pub height: usize,
+    pub tx_index: usize,
+    /// Whether the rule of 5 leaves it out as a likely `CoinJoin`.
+    pub skipped: bool,
+}
+
+/// Builds the chain of [`coinjoins`].
+#[derive(Default)]
+struct Shaped {
+    blocks: Vec<Block>,
+    shapes: Vec<Shape>,
+    /// Numbers the addresses, never twice.
+    addresses: u64,
+}
+
+impl Shaped {
+    fn address(&mut self) -> u64 {
+        self.addresses += 1;
+        self.addresses
+    }
+
+    fn fresh<const N: usize>(&mut self) -> [u64; N] {
+        std::array::from_fn(|_| self.address())
+    }
+
+    /// A block a day after the last one. Its coinbase pays `coins`, or a new
+    /// address if there are none, and `txs` follow.
+    fn mine(&mut self, coins: &[(u64, u64)], txs: Vec<Transaction>) -> &Transaction {
+        let height = u32::try_from(self.blocks.len()).unwrap();
+        let prev = self
+            .blocks
+            .last()
+            .map_or_else(BlockHash::all_zeros, Block::block_hash);
+        let outputs = if coins.is_empty() {
+            vec![paid(self.address(), 50)]
+        } else {
+            coins.iter().map(|&(to, value)| paid(to, value)).collect()
+        };
+        let number = ScriptBuf::from_bytes(height.to_be_bytes().to_vec());
+        let coinbase = transaction(vec![input(OutPoint::null(), number)], outputs);
+        let txs = std::iter::once(coinbase).chain(txs).collect();
+        self.blocks
+            .push(block(prev, 1_231_006_505 + height * 86_400, txs));
+
+        &self.blocks.last().unwrap().txdata[0]
+    }
+
+    /// A coin of 100 for each of `to`, which may name an address twice.
+    fn fund(&mut self, to: &[u64]) -> Vec<OutPoint> {
+        let coins: Vec<_> = to.iter().map(|&to| (to, 100)).collect();
+        let txid = self.mine(&coins, Vec::new()).compute_txid();
+
+        (0..u32::try_from(to.len()).unwrap())
+            .map(|vout| OutPoint::new(txid, vout))
+            .collect()
+    }
+
+    /// Spends `coins` to `to` in a block of its own, and returns the coins
+    /// this makes.
+    fn spend(
+        &mut self,
+        what: &'static str,
+        skipped: bool,
+        coins: &[OutPoint],
+        to: &[(u64, u64)],
+    ) -> Vec<OutPoint> {
+        let inputs = coins
+            .iter()
+            .map(|&coin| input(coin, ScriptBuf::new()))
+            .collect();
+        let outputs = to.iter().map(|&(to, value)| paid(to, value)).collect();
+        let tx = transaction(inputs, outputs);
+        let txid = tx.compute_txid();
+        self.shapes.push(Shape {
+            what,
+            height: self.blocks.len(),
+            tx_index: 1,
+            skipped,
+        });
+        self.mine(&[], vec![tx]);
+
+        (0..u32::try_from(to.len()).unwrap())
+            .map(|vout| OutPoint::new(txid, vout))
+            .collect()
+    }
+
+    /// Funds `from`, and spends it all to `outputs` new addresses, `value`
+    /// each.
+    fn pay_out(
+        &mut self,
+        what: &'static str,
+        skipped: bool,
+        from: &[u64],
+        outputs: usize,
+        value: u64,
+    ) {
+        let coins = self.fund(from);
+        let to: Vec<_> = (0..outputs).map(|_| (self.address(), value)).collect();
+        self.spend(what, skipped, &coins, &to);
+    }
+}
+
+fn paid(to: u64, value: u64) -> TxOut {
+    TxOut {
+        value: Amount::from_sat(value),
+        script_pubkey: ScriptBuf::from_bytes([b"c".as_slice(), &to.to_be_bytes()].concat()),
+    }
+}
+
+/// A chain of its own, without reorgs, with the transactions a grouping of
+/// addresses (#27) and its `CoinJoin` rule (#28) are most likely to get
+/// wrong. Every shape spends addresses of its own, so that a join that should
+/// not be made shows. The last shape is 101 blocks below the tip, so that a
+/// grouping may take all of them.
+#[must_use]
+pub fn coinjoins() -> (Vec<Block>, Vec<Shape>) {
+    let mut chain = Shaped::default();
+
+    let five = chain.fresh::<5>();
+    chain.pay_out("5 inputs and 5 equal outputs", true, &five, 5, 90);
+    let four = chain.fresh::<4>();
+    chain.pay_out("4 inputs and 5 equal outputs", false, &four, 5, 70);
+    let five = chain.fresh::<5>();
+    chain.pay_out("5 inputs and 4 equal outputs", false, &five, 4, 90);
+    // Left out by a limit of 3, not by one of 5.
+    let three = chain.fresh::<3>();
+    chain.pay_out("3 inputs and 3 equal outputs", false, &three, 3, 90);
+    let one = chain.fresh::<1>();
+    chain.pay_out("a payout from 1 input", false, &one, 12, 8);
+    let two = chain.fresh::<2>();
+    chain.pay_out("a payout from 2 inputs", false, &two, 10, 19);
+    let many = chain.fresh::<40>();
+    chain.pay_out("40 inputs consolidated", false, &many, 1, 3_900);
+
+    let four = chain.fresh::<4>();
+    let from = [four[0], four[1], four[2], four[3], four[0]];
+    chain.pay_out("5 coins of 4 addresses", false, &from, 5, 90);
+    let inputs = chain.fresh::<5>();
+    let coins = chain.fund(&inputs);
+    let paid_to = chain.fresh::<4>();
+    let to = [0, 0, 1, 2, 3].map(|one| (paid_to[one], 90));
+    chain.spend("5 equal amounts, 2 to one address", false, &coins, &to);
+    let five = chain.fresh::<6>().map(|to| (to, 50));
+    chain.mine(&five, Vec::new());
+    chain.shapes.push(Shape {
+        what: "a coinbase with 6 equal outputs",
+        height: chain.blocks.len() - 1,
+        tx_index: 0,
+        skipped: false,
+    });
+
+    // Two groups, joined much later.
+    let left = chain.fresh::<2>();
+    let right = chain.fresh::<2>();
+    let one = chain.fund(&[left[0], left[1], left[0]]);
+    let other = chain.fund(&[right[0], right[1], right[0]]);
+    let to = [(chain.address(), 200)];
+    chain.spend("the first of two groups", false, &one[..2], &to);
+    let to = [(chain.address(), 200)];
+    chain.spend("the second of two groups", false, &other[..2], &to);
+
+    // One group that takes 20 new addresses a day, past the 511 members of
+    // a page of the grouping's files.
+    let anchor = chain.address();
+    let mut kept = chain.fund(&[anchor])[0];
+    let mut total = 100;
+    for _ in 0..27 {
+        let new = chain.fresh::<20>();
+        let mut coins = chain.fund(&new);
+        coins.push(kept);
+        total += 2_000;
+        kept = chain.spend("a day of the big group", false, &coins, &[(anchor, total)])[0];
+    }
+
+    let to = [(chain.address(), 200)];
+    chain.spend("the two groups joined", false, &[one[2], other[2]], &to);
+
+    for _ in 0..101 {
+        chain.mine(&[], Vec::new());
+    }
+
+    (chain.blocks, chain.shapes)
+}
+
 /// What a block should leave behind.
 #[derive(Debug, Clone)]
 pub struct ExpectedBlock {
@@ -672,6 +861,57 @@ impl Expected {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_shapes_are_what_they_say() {
+        let (chain, shapes) = coinjoins();
+        let expected = Expected::of(&chain);
+        // Each address's group, the plain way.
+        let mut group: Vec<usize> = (0..expected.addresses.len()).collect();
+        for block in &expected.blocks {
+            for (tx_index, row) in block.links.iter().enumerate().skip(1) {
+                let height = usize::try_from(block.header_time - 1_231_006_505).unwrap() / 86_400;
+                let shape = shapes
+                    .iter()
+                    .find(|shape| (shape.height, shape.tx_index) == (height, tx_index))
+                    .unwrap();
+                let equal = row.outputs.iter().any(|one| {
+                    let same = |other: &&LinksEntry| other.amount == one.amount;
+                    row.outputs.iter().filter(same).count() >= 5
+                });
+                assert_eq!(
+                    row.inputs.len() >= 5 && equal,
+                    shape.skipped,
+                    "{}",
+                    shape.what
+                );
+                if shape.skipped {
+                    continue;
+                }
+                for other in &row.inputs {
+                    let from = group[other.addr_id.0 as usize];
+                    let to = group[row.inputs[0].addr_id.0 as usize];
+                    for one in &mut group {
+                        if *one == from {
+                            *one = to;
+                        }
+                    }
+                }
+            }
+        }
+
+        let size = |of: usize| group.iter().filter(|&&one| one == of).count();
+        let skipped = &expected.blocks[shapes[0].height].links[1].inputs;
+        assert_eq!(skipped.len(), 5);
+        for entry in skipped {
+            assert_eq!(size(group[entry.addr_id.0 as usize]), 1);
+        }
+        assert!(group.iter().any(|&one| size(one) == 541), "no big group");
+        let joined = &expected.blocks[shapes.last().unwrap().height].links[1].inputs;
+        assert_eq!(size(group[joined[0].addr_id.0 as usize]), 4);
+        let last = shapes.iter().map(|shape| shape.height).max().unwrap();
+        assert_eq!(last + 102, chain.len());
+    }
 
     fn pay(to: u64) -> TxOut {
         TxOut {
