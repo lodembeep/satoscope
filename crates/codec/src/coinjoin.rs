@@ -2,8 +2,9 @@
 //! the clusters can leave them out.
 //!
 //! The rule (#22): a transaction is a likely `CoinJoin` when some output
-//! value appears at least [`MIN_EQUAL_OUTPUTS`] times and it has at least
-//! that many distinct input addresses. An exchange payout can have equal
+//! value appears at least N times and it has at least N distinct input
+//! addresses. N is a setting, [`DEFAULT_COINJOIN_MIN`] unless another is
+//! given, and at least [`LEAST_COINJOIN_MIN`]. An exchange payout can have equal
 //! outputs, but it spends few addresses, so the rule looks at both. Coins,
 //! not addresses, would make one address spending many coins look like
 //! many people.
@@ -14,25 +15,28 @@
 //! skipped wrongly.
 
 /// The least number of outputs of one value, and of input addresses, that
-/// makes a transaction a likely `CoinJoin`.
-pub const MIN_EQUAL_OUTPUTS: usize = 5;
+/// makes a transaction a likely `CoinJoin` when no other is given.
+pub const DEFAULT_COINJOIN_MIN: u32 = 5;
+
+/// The smallest limit allowed: under 2, every transaction would be one.
+pub const LEAST_COINJOIN_MIN: u32 = 2;
 
 /// The version of the rule, for a grouping to record. Raise it with any
-/// change to the rule or [`MIN_EQUAL_OUTPUTS`].
+/// change to the rule. The limit is stored on its own.
 pub const FILTER_VERSION: u32 = 1;
 
 /// Whether a transaction with `inputs` distinct input addresses and
-/// outputs of `output_values` satoshis is likely a `CoinJoin`.
+/// outputs of `output_values` satoshis is likely a `CoinJoin`, at a limit
+/// of `min` for both.
 #[must_use]
-pub fn is_likely_coinjoin(inputs: usize, output_values: &[u64]) -> bool {
-    if inputs < MIN_EQUAL_OUTPUTS || output_values.len() < MIN_EQUAL_OUTPUTS {
+pub fn is_likely_coinjoin(inputs: usize, output_values: &[u64], min: u32) -> bool {
+    let min = usize::try_from(min).unwrap_or(usize::MAX);
+    if inputs < min || output_values.len() < min {
         return false;
     }
     let mut values = output_values.to_vec();
     values.sort_unstable();
-    values
-        .chunk_by(|a, b| a == b)
-        .any(|run| run.len() >= MIN_EQUAL_OUTPUTS)
+    values.chunk_by(|a, b| a == b).any(|run| run.len() >= min)
 }
 
 #[cfg(test)]
@@ -55,7 +59,7 @@ mod tests {
 
     #[test]
     fn known_shapes_are_told_apart() {
-        let n = MIN_EQUAL_OUTPUTS;
+        let n = DEFAULT_COINJOIN_MIN as usize;
         // Wasabi 2 rounds pay standard amounts, several copies of each.
         let wasabi_2 = join(&[
             equal(8, 5_000_000),
@@ -144,17 +148,21 @@ mod tests {
         ];
 
         for (name, inputs, outputs, expected) in cases {
-            assert_eq!(is_likely_coinjoin(inputs, &outputs), expected, "{name}");
+            assert_eq!(
+                is_likely_coinjoin(inputs, &outputs, DEFAULT_COINJOIN_MIN),
+                expected,
+                "{name}"
+            );
         }
     }
 
     #[test]
     fn the_order_of_the_outputs_does_not_matter() {
-        let mut outputs = join(&[different(7, 500), equal(MIN_EQUAL_OUTPUTS, 42)]);
-        assert!(is_likely_coinjoin(MIN_EQUAL_OUTPUTS, &outputs));
+        let mut outputs = join(&[different(7, 500), equal(5, 42)]);
+        assert!(is_likely_coinjoin(5, &outputs, DEFAULT_COINJOIN_MIN));
         outputs.reverse();
-        assert!(is_likely_coinjoin(MIN_EQUAL_OUTPUTS, &outputs));
+        assert!(is_likely_coinjoin(5, &outputs, DEFAULT_COINJOIN_MIN));
         outputs.rotate_left(3);
-        assert!(is_likely_coinjoin(MIN_EQUAL_OUTPUTS, &outputs));
+        assert!(is_likely_coinjoin(5, &outputs, DEFAULT_COINJOIN_MIN));
     }
 }

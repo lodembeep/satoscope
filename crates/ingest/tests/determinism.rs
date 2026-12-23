@@ -18,6 +18,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use bitcoin::{Block, BlockHash, OutPoint, Transaction, Txid};
+use codec::coinjoin::DEFAULT_COINJOIN_MIN;
 use codec::primitives::Height;
 use common::{
     assert_coins_equal_balances, assert_rollups_match_links, block, coinbase, script, tx,
@@ -257,7 +258,10 @@ fn determinism_child() {
             let rounds = task["catch-up ".len()..].parse().unwrap();
             drop(Syncer::open(&main, &utxo, tiny().abort_after_catch_up(rounds)).unwrap());
         }
-        "group" => assert!(matches!(regroup(&main, LIMIT).unwrap(), Regrouped::New(..))),
+        "group" => assert!(matches!(
+            regroup(&main, LIMIT, DEFAULT_COINJOIN_MIN).unwrap(),
+            Regrouped::New(..)
+        )),
         other => panic!("unknown step {other}"),
     }
 }
@@ -291,7 +295,10 @@ fn an_index_is_the_same_bytes_however_it_is_built() {
     sync(&main, &utxo, &blocks, edges(), usize::MAX, &[]);
     assert_rollups_match_links(&main);
     assert_coins_equal_balances(&main, &utxo);
-    assert!(matches!(regroup(&main, LIMIT).unwrap(), Regrouped::New(..)));
+    assert!(matches!(
+        regroup(&main, LIMIT, DEFAULT_COINJOIN_MIN).unwrap(),
+        Regrouped::New(..)
+    ));
     let expected = digests(&main, &utxo);
     let empty: Vec<&str> = expected
         .iter()

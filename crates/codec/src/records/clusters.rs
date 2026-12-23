@@ -59,6 +59,9 @@ pub struct ClustersState {
     /// The version of the filter that kept transactions from grouping
     /// their inputs, 0 for none.
     pub filter: u32,
+    /// The least number of input addresses, and of outputs of one value,
+    /// that made a transaction a likely `CoinJoin` (#22).
+    pub coinjoin_min: u32,
     /// The last day its rollups count, for groups and lone addresses
     /// alike, `None` if no day is counted yet.
     pub covered: Option<Day>,
@@ -166,28 +169,33 @@ impl Decode for ClusterDayKey {
 /// `covered` stored when there is none.
 const NO_DAY: u32 = u32::MAX;
 
+/// Bytes of the state before the `CoinJoin` limit was stored with it.
+pub const CLUSTERS_STATE_BEFORE_22: usize = 13;
+
 impl Encode for ClustersState {
-    type Bytes = [u8; 13];
+    type Bytes = [u8; 17];
 
     fn encode(&self) -> Self::Bytes {
-        let mut bytes = [0; 13];
+        let mut bytes = [0; 17];
         bytes[0] = self.generation;
         bytes[1..5].copy_from_slice(&self.through.0.to_be_bytes());
         bytes[5..9].copy_from_slice(&self.filter.to_be_bytes());
         let covered = self.covered.map_or(NO_DAY, |day| day.0);
-        bytes[9..].copy_from_slice(&covered.to_be_bytes());
+        bytes[9..13].copy_from_slice(&covered.to_be_bytes());
+        bytes[13..].copy_from_slice(&self.coinjoin_min.to_be_bytes());
         bytes
     }
 }
 
 impl Decode for ClustersState {
     fn decode(bytes: &[u8]) -> Result<Self, CodecError> {
-        check(bytes, 13)?;
+        check(bytes, 17)?;
         let covered = word(bytes, 9);
         Ok(Self {
             generation: bytes[0],
             through: Height(word(bytes, 1)),
             filter: word(bytes, 5),
+            coinjoin_min: word(bytes, 13),
             covered: (covered != NO_DAY).then_some(Day(covered)),
         })
     }
@@ -220,6 +228,7 @@ mod tests {
             generation: 1,
             through: Height(99_899),
             filter: 0,
+            coinjoin_min: 3,
             covered: Some(Day(14_975)),
         };
         assert_eq!(ClustersState::decode(&state.encode()), Ok(state));
@@ -239,6 +248,10 @@ mod tests {
         assert!(
             ClustersState::decode(&[0; 9]).is_err(),
             "the state before #29"
+        );
+        assert!(
+            ClustersState::decode(&[0; CLUSTERS_STATE_BEFORE_22]).is_err(),
+            "the state before #22"
         );
     }
 }

@@ -25,6 +25,7 @@ use bitcoin::{
     Amount, Block, BlockHash, CompactTarget, OutPoint, ScriptBuf, Sequence, Transaction, TxIn,
     TxMerkleNode, TxOut, Witness,
 };
+use codec::coinjoin::DEFAULT_COINJOIN_MIN;
 use heed::types::Bytes;
 use heed::{CommitOrAbort, Env};
 use ingest::block_source::BlockSource;
@@ -201,7 +202,7 @@ fn run(dir: &Path, len: u32, txs: usize) -> anyhow::Result<()> {
         start.elapsed().as_secs_f64()
     );
 
-    let (regrouped, times) = regroup_timed(&main, memory.target_bytes())?;
+    let (regrouped, times) = regroup_timed(&main, memory.target_bytes(), DEFAULT_COINJOIN_MIN)?;
     ensure!(
         matches!(regrouped, Regrouped::New(..)),
         "the chain is too short to group"

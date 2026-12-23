@@ -36,7 +36,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use codec::checksum::crc32c;
-use codec::coinjoin::{MIN_EQUAL_OUTPUTS, is_likely_coinjoin};
+use codec::coinjoin::{DEFAULT_COINJOIN_MIN, is_likely_coinjoin};
 use codec::primitives::{AddrId, Height};
 use codec::records::links::{LinksEntry, LinksValue};
 use codec::records::rollups::{Day, DayRollupValue, Level, sum_by_id};
@@ -448,9 +448,9 @@ fn join(groups: &mut UnionFind, rows: &[LinksValue]) -> u64 {
     let mut coinjoins = 0;
     for row in rows.iter().skip(1) {
         // One entry per address: the inputs are distinct.
-        if row.inputs.len() >= MIN_EQUAL_OUTPUTS {
+        if row.inputs.len() >= DEFAULT_COINJOIN_MIN as usize {
             let amounts: Vec<u64> = row.outputs.iter().map(|entry| entry.amount).collect();
-            if is_likely_coinjoin(row.inputs.len(), &amounts) {
+            if is_likely_coinjoin(row.inputs.len(), &amounts, DEFAULT_COINJOIN_MIN) {
                 coinjoins += 1;
                 continue;
             }
@@ -1376,7 +1376,7 @@ mod tests {
             let row = &expected.blocks[shape.height].links[shape.tx_index];
             let amounts: Vec<u64> = row.outputs.iter().map(|entry| entry.amount).collect();
             assert_eq!(
-                is_likely_coinjoin(row.inputs.len(), &amounts),
+                is_likely_coinjoin(row.inputs.len(), &amounts, DEFAULT_COINJOIN_MIN),
                 shape.skipped,
                 "{}",
                 shape.what
