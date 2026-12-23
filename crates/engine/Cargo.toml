@@ -15,6 +15,7 @@ sorted = { version = "0.0.0", path = "../sorted" }
 thiserror = "2.0.21"
 
 [dev-dependencies]
+faults = { version = "0.0.0", path = "../faults" }
 tempfile = "3"
 # The test chains and their expected answers.
 bitcoin = "0.32.103"

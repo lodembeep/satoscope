@@ -335,6 +335,7 @@ dependencies = [
  "bitcoin",
  "codec",
  "coins",
+ "faults",
  "logs",
  "rustix",
  "sorted",
