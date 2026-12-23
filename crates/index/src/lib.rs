@@ -176,6 +176,32 @@ pub fn open_env(path: impl AsRef<Path>) -> Result<heed::Env, IndexError> {
     Ok(env)
 }
 
+/// Opens an existing environment of either kind for reading only: it takes
+/// no writer lock, so a running sync never waits for it, and changes
+/// nothing. A folder with no environment in it is refused, where opening it
+/// to write would make an empty one.
+///
+/// # Errors
+///
+/// Returns an error if the folder holds no environment or LMDB fails.
+pub fn open_env_read_only(path: impl AsRef<Path>) -> Result<heed::Env, IndexError> {
+    let path = path.as_ref();
+    if !path.join("data.mdb").is_file() {
+        return Err(IndexError::Lmdb(heed::Error::Io(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("no index in {}", path.display()),
+        ))));
+    }
+    unsafe {
+        EnvOpenOptions::new()
+            .max_dbs(MAX_DBS)
+            .map_size(MAP_SIZE)
+            .flags(EnvFlags::READ_ONLY | EnvFlags::NO_READ_AHEAD)
+            .open(path)
+            .map_err(IndexError::Lmdb)
+    }
+}
+
 /// The `addr_dict` database: script hash maps to addr_id.
 pub mod addr_dict;
 

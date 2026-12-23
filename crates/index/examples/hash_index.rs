@@ -1,7 +1,9 @@
 //! Prints a SHA-256 of every table of an index, of both environments, and
 //! one over all of them, to tell whether two indexes hold the same bytes.
-//! It only reads. The index must be of this version of satoscope, with
-//! every table made: a finished run of `index_chain`.
+//! It opens both environments for reading only, so it changes nothing and
+//! a running sync never waits for it, and it refuses a folder with no
+//! index. The index must be of this version of satoscope, with every table
+//! made: a finished run of `index_chain`.
 //!
 //! Usage: `cargo run --profile profiling -p index --example hash_index -- <main-db-dir> <utxo-db-dir>`
 
@@ -14,8 +16,10 @@ fn main() -> anyhow::Result<()> {
     let main_dir = args.next().context(usage)?;
     let utxo_dir = args.next().context(usage)?;
 
-    let main = index::open_env(&main_dir).with_context(|| format!("opening {main_dir}"))?;
-    let utxo = index::utxo::open_env(&utxo_dir).with_context(|| format!("opening {utxo_dir}"))?;
+    let main =
+        index::open_env_read_only(&main_dir).with_context(|| format!("opening {main_dir}"))?;
+    let utxo =
+        index::open_env_read_only(&utxo_dir).with_context(|| format!("opening {utxo_dir}"))?;
 
     let mut every = Vec::new();
     for (label, env, wanted) in [

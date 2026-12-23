@@ -96,6 +96,10 @@ pub struct Memory {
     /// Transactions counted into day rollups per commit when an index
     /// catches up on them.
     pub(crate) catch_up_txs: u64,
+
+    /// For tests: the process aborts after this many rounds of the
+    /// catch-up, each a few days committed.
+    pub(crate) abort_after_catch_up: Option<u32>,
 }
 
 /// The share of the memory target that one slice of a day's edges takes:
@@ -127,6 +131,7 @@ impl Default for Memory {
             // Without a target, saves end by their count only.
             save_bytes: u64::MAX,
             catch_up_txs: CATCH_UP_TXS,
+            abort_after_catch_up: None,
         }
     }
 }
@@ -176,6 +181,7 @@ impl Memory {
             // to save, and the bytes only when memory runs out.
             save_bytes: shares.save + shares.system,
             catch_up_txs: shares.catch_up_txs,
+            abort_after_catch_up: None,
         })
     }
 
@@ -259,6 +265,18 @@ impl Memory {
     pub fn with_catch_up_txs(self, txs: u64) -> Self {
         Self {
             catch_up_txs: txs,
+            ..self
+        }
+    }
+
+    /// The same, aborting the process after `rounds` rounds of the
+    /// catch-up of the day rollups, each a few days committed. For tests of
+    /// a catch-up stopped part way.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn abort_after_catch_up(self, rounds: u32) -> Self {
+        Self {
+            abort_after_catch_up: Some(rounds),
             ..self
         }
     }

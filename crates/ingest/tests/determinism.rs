@@ -10,17 +10,18 @@
 
 mod common;
 
+use std::collections::HashSet;
 use std::convert::Infallible;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::thread::sleep;
-use std::time::Duration;
 
-use bitcoin::{Block, BlockHash};
+use bitcoin::{Block, BlockHash, OutPoint, Transaction, Txid};
 use codec::primitives::Height;
-use common::{assert_coins_equal_balances, assert_rollups_match_links, block, coinbase};
+use common::{
+    assert_coins_equal_balances, assert_rollups_match_links, block, coinbase, script, tx,
+};
 use heed::types::Bytes;
 use heed::{CommitOrAbort, Env};
 use index::digest::{self, TableDigest};
@@ -69,12 +70,39 @@ fn chain() -> Vec<Block> {
     blocks
 }
 
-/// Blocks of coinbases only, for the heights the reorg replaces.
-fn side_branch() -> Vec<Block> {
-    (LEN - SIDE - 40..LEN - 40)
+/// The blocks the reorg replaces: at each height of the real chain's
+/// blocks, the transactions that spend coins made before the fork, kept to
+/// those coins and paying new scripts. The branch reuses the address ids
+/// and spends the coins that the real blocks then take, so a rollback that
+/// leaves an address or loses a spent coin changes a table.
+fn side_branch(blocks: &[Block]) -> Vec<Block> {
+    let fork = (LEN - SIDE - 40) as usize;
+    let before: HashSet<Txid> = blocks[..fork]
+        .iter()
+        .flat_map(|block| block.txdata.iter().map(Transaction::compute_txid))
+        .collect();
+    (fork..fork + SIDE as usize)
         .map(|height| {
-            let mut side = block(vec![coinbase(height + 1_000_000)]);
-            side.header.time = 1_231_006_505 + height * 3_600 + 60;
+            let real = &blocks[height];
+            let mut txs = vec![coinbase(u32::try_from(height).unwrap() + 1_000_000)];
+            for (index, spend) in real.txdata.iter().skip(1).enumerate() {
+                let inputs: Vec<OutPoint> = spend
+                    .input
+                    .iter()
+                    .map(|input| input.previous_output)
+                    .filter(|coin| before.contains(&coin.txid))
+                    .collect();
+                if !inputs.is_empty() {
+                    let new = [
+                        b's',
+                        u8::try_from(height % 251).unwrap(),
+                        u8::try_from(index).unwrap(),
+                    ];
+                    txs.push(tx(&inputs, vec![script(&new)]));
+                }
+            }
+            let mut side = block(txs);
+            side.header.time = real.header.time + 60;
             side
         })
         .collect()
@@ -205,7 +233,13 @@ fn determinism_child() {
         "reorg" => {
             sync(&main, &utxo, &blocks[..before_side], tiny(), 3, &[200, 260]);
             let mut branch = blocks[..before_side].to_vec();
-            branch.extend(side_branch());
+            let side = side_branch(&blocks);
+            let spends: usize = side.iter().map(|side| side.txdata.len() - 1).sum();
+            assert!(
+                spends > 20,
+                "the branch spends coins from before it: {spends}"
+            );
+            branch.extend(side);
             sync(&main, &utxo, &branch, tiny(), 3, &[]);
             rollback::roll_back(
                 &main,
@@ -218,6 +252,11 @@ fn determinism_child() {
         "delete" => delete_derived(&main),
         // Opening the index catches up on what was deleted.
         "catch-up" => drop(Syncer::open(&main, &utxo, tiny()).unwrap()),
+        // Dies after a few rounds of the catch-up, each a few days.
+        task if task.starts_with("catch-up ") => {
+            let rounds = task["catch-up ".len()..].parse().unwrap();
+            drop(Syncer::open(&main, &utxo, tiny().abort_after_catch_up(rounds)).unwrap());
+        }
         "group" => assert!(matches!(regroup(&main, LIMIT).unwrap(), Regrouped::New(..))),
         other => panic!("unknown step {other}"),
     }
@@ -285,23 +324,28 @@ fn an_index_is_the_same_bytes_however_it_is_built() {
         .collect();
     assert_eq!(emptied, [0; 4]);
     drop((main, utxo));
-    // Killed during the catch-up, sooner or later, until it finishes.
-    let mut kills = 0;
-    for attempt in 0_u64.. {
-        let mut catch_up = child(pieces.path(), "catch-up");
-        sleep(Duration::from_millis(20 * (attempt % 6)));
-        if catch_up.try_wait().unwrap().is_some() {
-            break;
+    // Stopped part way through the catch-up a few times, each resuming
+    // where the last stopped. One stop at least leaves some days counted
+    // but not all.
+    let full = |tables: &[TableDigest]| {
+        tables
+            .iter()
+            .find(|table| table.name == "day_rollups")
+            .unwrap()
+            .rows
+    };
+    let all_days = full(&expected);
+    let mut part_way = 0;
+    for rounds in [1, 3, 8] {
+        run_child(pieces.path(), &format!("catch-up {rounds}"));
+        let (main, utxo) = open(pieces.path());
+        let days = full(&digests(&main, &utxo));
+        drop((main, utxo));
+        if days > 0 && days < all_days {
+            part_way += 1;
         }
-        if attempt >= 6 {
-            assert!(catch_up.wait().unwrap().success());
-            break;
-        }
-        catch_up.kill().unwrap();
-        catch_up.wait().unwrap();
-        kills += 1;
     }
-    println!("the catch-up was killed {kills} times");
+    assert!(part_way > 0, "no stop left the catch-up part way");
     assert!(run_child(pieces.path(), "catch-up"));
     assert!(run_child(pieces.path(), "group"));
 

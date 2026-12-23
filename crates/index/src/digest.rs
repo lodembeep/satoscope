@@ -131,6 +131,19 @@ mod tests {
     }
 
     #[test]
+    fn a_read_only_environment_hashes_the_same_and_a_folder_without_one_is_refused() {
+        let (dir, env) = env_with(&[(b"k", b"v")]);
+        let written = tables(&env).unwrap();
+        drop(env);
+        let read = crate::open_env_read_only(dir.path()).unwrap();
+        assert_eq!(tables(&read).unwrap(), written);
+
+        let empty = tempfile::tempdir().unwrap();
+        assert!(crate::open_env_read_only(empty.path()).is_err());
+        assert!(!empty.path().join("data.mdb").exists(), "nothing was made");
+    }
+
+    #[test]
     fn every_table_is_read_from_the_environment() {
         let (_dir, env) = env_with(&[(b"k", b"v")]);
         let names: Vec<String> = tables(&env).unwrap().into_iter().map(|t| t.name).collect();

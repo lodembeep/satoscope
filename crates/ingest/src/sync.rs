@@ -255,7 +255,13 @@ impl<'env, 'utxo> Syncer<'env, 'utxo> {
         // An index made before the day rollups, or stopped during a sweep,
         // gets them here, a few days at a time.
         let catch_up = usize::try_from(memory.catch_up_txs).unwrap_or(usize::MAX);
-        while indexer.sweep(catch_up)? {}
+        let mut rounds = 0;
+        while indexer.sweep(catch_up)? {
+            rounds += 1;
+            if memory.abort_after_catch_up == Some(rounds) {
+                std::process::abort();
+            }
+        }
 
         let tip = {
             let rtxn = env.read_txn().map_err(IndexError::Lmdb)?;
