@@ -14,11 +14,13 @@
 //! fits, what is appended is saved and no more is taken.
 
 mod background;
+mod reader;
 mod tables;
 mod unspent;
 
 pub mod days;
 pub mod ram;
+pub use reader::Reader;
 
 use std::fs;
 use std::path::{Path, PathBuf};

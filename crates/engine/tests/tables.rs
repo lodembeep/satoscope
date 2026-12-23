@@ -8,7 +8,7 @@ use bitcoin::Block;
 use bitcoin::hashes::{Hash, sha256};
 use codec::primitives::AddrId;
 use codec::records::links::{LinksEntry, LinksValue};
-use engine::{Engine, Error, UtxoKey, UtxoValue};
+use engine::{Engine, Error, Reader, UtxoKey, UtxoValue};
 use testkit::chain::{Expected, Step, generate};
 
 /// A limit large enough that no buffer fills.
@@ -480,4 +480,160 @@ fn after_a_save_that_failed_no_read_answers() {
         engine.save().unwrap();
         check(&engine, &chain);
     }
+}
+
+/// The folder the reading process looks at.
+const READ_DIR: &str = "SATOSCOPE_READ_DIR";
+
+/// The file that tells it the writer is done.
+const DONE: &str = "done";
+
+/// Panics unless the reader answers as the chain that ends at its tip. An
+/// answer that a reorg has overtaken is an error.
+fn check_reader(reader: &Reader, chain: &Chain) -> Result<(), Error> {
+    let expected = &chain.expected;
+    let blocks = reader.tip()?.map_or(0, |tip| tip.0 + 1);
+    let addresses = reader.next_addr_id()?.0;
+
+    let mut wanted = vec![Vec::new(); addresses as usize];
+    for (&(addr_id, height, tx_index), &balance) in &expected.history {
+        if height < blocks {
+            wanted[addr_id as usize].push((height, tx_index, balance));
+        }
+    }
+    for (addr_id, wanted) in (0..).zip(wanted) {
+        let addr_id = AddrId(addr_id);
+        let history: Vec<_> = reader
+            .history(addr_id)?
+            .into_iter()
+            .map(|(key, value)| (key.height.0, key.tx_index.0, value.balance))
+            .collect();
+        assert_eq!(history, wanted, "history of {addr_id:?} at {blocks} blocks");
+        let balance = wanted.last().map_or(0, |row| row.2);
+        assert_eq!(reader.balance(addr_id)?, balance, "{addr_id:?}");
+        let script_hash = expected.addresses[addr_id.0 as usize];
+        assert_eq!(reader.addr_id(&script_hash)?, Some(addr_id));
+    }
+
+    let mut unspent = HashMap::new();
+    for (created, spent) in &chain.coins[..blocks as usize] {
+        unspent.extend(created.iter().copied());
+        for (key, _) in spent {
+            unspent.remove(key);
+        }
+    }
+    for (key, _) in chain.coins.iter().flat_map(|(created, _)| created) {
+        assert_eq!(reader.coin(key)?, unspent.get(key).copied());
+    }
+
+    Ok(())
+}
+
+/// Run by the test below, in its own process: reads and checks until the
+/// writer is done.
+#[test]
+fn reading_child() {
+    let Some(dir) = std::env::var_os(READ_DIR) else {
+        return;
+    };
+    let dir = Path::new(&dir);
+    // Every chain the writer goes through, by the hash of its last block.
+    let mut chains = HashMap::new();
+    let mut chain = Vec::new();
+    for step in generate(SHOWN).0 {
+        match step {
+            Step::Block(block) => chain.push(block),
+            Step::Reorg(depth) => chain.truncate(chain.len() - depth),
+            Step::Refused(_) => continue,
+        }
+        if let Some(tip) = chain.last() {
+            let hash = tip.block_hash().to_byte_array();
+            chains.insert(hash, chain.clone());
+        }
+    }
+
+    let mut reader = Reader::open(dir.join("engine"), AMPLE).unwrap();
+    let (mut tips, mut reorged, mut seen) = (0, 0, None);
+    loop {
+        // Looked at first, so that the last save is checked.
+        let done = dir.join(DONE).exists();
+        reader.refresh().unwrap();
+        let checked = (|| {
+            let Some(tip) = reader.tip()? else {
+                return Ok::<_, Error>(None);
+            };
+            let hash = reader.block(tip)?.expect("the tip is there").hash;
+            if seen == Some(hash) {
+                return Ok(None);
+            }
+            check_reader(&reader, &Chain::of(&chains[&hash]))?;
+            Ok(Some(hash))
+        })();
+        match checked {
+            Ok(Some(hash)) => {
+                seen = Some(hash);
+                tips += 1;
+            }
+            Ok(None) if done => break,
+            Ok(None) => std::thread::yield_now(),
+            Err(Error::Logs(logs::LogError::Reorged)) => reorged += 1,
+            Err(error) => panic!("{error}"),
+        }
+    }
+    println!(
+        "read {tips} tips, {reorged} reorged, last {:?}",
+        reader.tip()
+    );
+}
+
+/// The seed of the chain the two processes follow.
+const SHOWN: u64 = 1;
+
+#[test]
+fn a_reader_in_another_process_answers_as_the_writer_goes() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut engine = Engine::open(dir.path().join("engine"), AMPLE).unwrap();
+    engine.save().unwrap();
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "reading_child", "--nocapture"])
+        .env(READ_DIR, dir.path())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let mut chain = Vec::new();
+    let mut expected = None;
+    for (number, step) in generate(SHOWN).0.into_iter().enumerate() {
+        match step {
+            Step::Block(block) => {
+                chain.push(block);
+                let now = Chain::of(&chain);
+                append(&mut engine, &now, chain.len() - 1).unwrap();
+                expected = Some(now);
+                if number % 5 == 0 {
+                    engine.save().unwrap();
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            }
+            Step::Reorg(depth) => {
+                chain.truncate(chain.len() - depth);
+                engine.cut_to(height_of(chain.len(), 0)).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Step::Refused(_) => {}
+        }
+    }
+    engine.save().unwrap();
+    check(&engine, &expected.unwrap());
+    std::fs::write(dir.path().join(DONE), "").unwrap();
+
+    let output = child.wait_with_output().unwrap();
+    let printed = String::from_utf8_lossy(&output.stdout);
+    println!("{printed}");
+    assert!(output.status.success(), "{printed}");
+    let tips: u32 = printed
+        .lines()
+        .find_map(|line| line.split_once("read ")?.1.split(' ').next()?.parse().ok())
+        .expect("the child says what it read");
+    assert!(tips > 10, "{printed}");
 }

@@ -20,8 +20,8 @@ use sorted::{AddrDict, History, Options, Snapshot, Store};
 use crate::Error;
 
 /// Their numbers among the parts of the logs' list.
-const HISTORY: u8 = 1;
-const ADDRESSES: u8 = 2;
+pub(crate) const HISTORY: u8 = 1;
+pub(crate) const ADDRESSES: u8 = 2;
 
 type Row = (ThreadsKey, ThreadsValue);
 
@@ -122,6 +122,34 @@ impl Tables {
             history_from: history.map_or(0, |section| section.replay_from),
             addresses_from: addresses.map_or(0, |section| section.replay_from),
         })
+    }
+
+    /// Over tables opened to read, which hold the history below block
+    /// `history_from` and the addresses below `addresses_from`.
+    pub(crate) fn reader(
+        history: Snapshot<History>,
+        addresses: Snapshot<AddrDict>,
+        history_from: u32,
+        addresses_from: u32,
+    ) -> Self {
+        Self {
+            history,
+            addresses,
+            stores: None,
+            rows: BTreeMap::new(),
+            ids: BTreeMap::new(),
+            frozen: Arc::default(),
+            history_from,
+            addresses_from,
+        }
+    }
+
+    pub(crate) fn history_view(&self) -> Snapshot<History> {
+        self.history.clone()
+    }
+
+    pub(crate) fn addresses_view(&self) -> Snapshot<AddrDict> {
+        self.addresses.clone()
     }
 
     /// The first blocks whose history rows and addresses are not in the
