@@ -75,7 +75,10 @@ pub struct Memory {
     save_txs: u64,
 
     /// Bytes a save may take, priced by [`save_price`]: a save ends before
-    /// a block that would take it past them.
+    /// a block that would take it past them. It is what the split reserves
+    /// for a save and all it leaves to the system. LMDB's changed pages are
+    /// in the price: they are held in the process's own memory until the
+    /// commit, and the measurement counts them.
     pub(crate) save_bytes: u64,
 
     /// Transactions counted into day rollups per commit when an index
@@ -160,7 +163,9 @@ impl Memory {
             target: gb * GB,
             queues: shares.queues,
             save_txs: shares.save_txs,
-            save_bytes: shares.save,
+            // Everything the limit leaves: the count entered decides when
+            // to save, and the bytes only when memory runs out.
+            save_bytes: shares.save + shares.system,
             catch_up_txs: shares.catch_up_txs,
         })
     }
@@ -529,7 +534,12 @@ mod tests {
         assert!(memory.address_cache_bytes() <= 12 * GB);
         assert_eq!(memory.save_txs(), 1_000_000);
         assert_eq!(memory.queues, CEILING);
-        assert!(split.needed + memory.queues.total() + memory.address_cache_bytes() <= 42 * GB);
+        let others = split.needed - split.save + memory.queues.total();
+        assert!(others + memory.address_cache_bytes() + memory.save_bytes <= 42 * GB);
+
+        // A stretch of 2 inputs and 20 outputs per transaction still saves
+        // at the count entered.
+        assert!(memory.save_bytes >= 1_000_000 * save_price(2, 20));
     }
 
     #[test]
@@ -541,8 +551,11 @@ mod tests {
                 let split = split(gb * GB, save).unwrap();
                 // The smallest cache in what the sync needs is the cache.
                 let smallest = ScriptCache::bytes(ScriptCache::generation_for(0));
-                let used =
-                    split.needed - smallest + memory.queues.total() + memory.address_cache_bytes();
+                // A save may take what the system is left.
+                let used = split.needed - smallest - split.save
+                    + memory.queues.total()
+                    + memory.address_cache_bytes()
+                    + memory.save_bytes;
                 assert!(used <= gb * GB, "{gb} GB, save {save:?}: {used}");
             }
         }

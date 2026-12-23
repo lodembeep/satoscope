@@ -22,7 +22,7 @@ use index::utxo::UtxoDb;
 use index::utxo_cache::UtxoCache;
 use ingest::block_source::BlockSource;
 use ingest::indexer::{Indexer, IndexerError};
-use ingest::memory::Memory;
+use ingest::memory::{Memory, save_price};
 use ingest::prepare::PreparedBlock;
 use ingest::rollback;
 use ingest::sync::{ResumeError, SyncError, Syncer};
@@ -1059,6 +1059,20 @@ fn a_save_ends_before_a_block_that_would_pass_its_bytes() {
         commits.len()
     );
     assert_eq!(commits.last(), Some(&299));
+    // None goes past its bytes.
+    let price = |block: &Block| -> u64 {
+        PreparedBlock::new(block)
+            .txs
+            .iter()
+            .map(|tx| save_price(tx.inputs.len() as u64, tx.outputs.len() as u64))
+            .sum()
+    };
+    let mut first = 0;
+    for &last in &commits {
+        let bytes: u64 = blocks[first..=last as usize].iter().map(price).sum();
+        assert!(bytes <= 20_000, "blocks {first} to {last}: {bytes}");
+        first = last as usize + 1;
+    }
 }
 
 #[test]
