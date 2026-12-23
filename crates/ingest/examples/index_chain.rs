@@ -93,8 +93,12 @@ fn memory_and_batch(
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let mut args = std::env::args().skip(1);
+    run_lmdb(std::env::args().skip(1)).await
+}
 
+/// Indexes into the LMDB index, from the arguments after the program's
+/// name.
+async fn run_lmdb(mut args: impl Iterator<Item = String>) -> anyhow::Result<()> {
     let addr = args.next().unwrap_or_else(|| "seeds".to_string());
 
     let window: usize = args
