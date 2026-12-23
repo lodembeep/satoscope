@@ -625,15 +625,15 @@ With several, `follow` downloads blocks from many at once. The code is in
   below it, see "Peer speed". The seeds themselves are only asked for
   addresses, not connected to.
 - **Chunks.** `multi_fetch::MultiPeerSource` cuts the blocks to fetch into
-  chunks of consecutive ones. A chunk aims at about 1 MB, going by a moving
-  average of the size of recent blocks: up to 16 small blocks (16 is Bitcoin
-  Core's limit per peer), or a single big one, so that a big block does not
-  wait behind 15 others on one slow peer. A peer that has no speed yet gets
-  just enough blocks to reach 100 kB, which measures it (see "Peer
-  speed"), and one with a speed gets what it sends in about 5 seconds
+  chunks of consecutive ones. A chunk of a peer with no known speed aims at
+  just enough blocks to reach 100 kB, which measures it (see "Peer speed"),
+  and never at more than about 1 MB, going by a moving average of the size of
+  recent blocks: up to 16 small blocks (16 is Bitcoin Core's limit per peer),
+  or a single big one, so that a big block does not wait behind 15 others on
+  one slow peer. A peer with a speed gets what it sends in about 5 seconds
   (`CHUNK_TIME`), from 1 to 16 blocks, so a slow peer holds one block and
-  never a minute of them (`3e09660`, built on `engine`, waiting for the
-  person's yes). Until a block has arrived and
+  never a minute of them (`3e09660`, built on `engine` and reviewed, and the
+  finer mechanics wait for the person's yes). Until a block has arrived and
   said how large blocks are (`1795e00`), a chunk is one block. Each worker
   has one peer and one chunk at a time. Blocks are handed out ahead of the
   next block the indexer needs up to a window of 250, or two chunks of 16 for
@@ -675,7 +675,7 @@ With several, `follow` downloads blocks from many at once. The code is in
   goes to the back of the list and is tried again once all the others were. A worker waits half a second between peers.
 - **Slow chunks.** A chunk can still take a long time even from a good peer,
   so slow has to be measured against what is usual. Since `3e09660` (built on
-  `engine`, in review, and waiting for the person's yes, see "Peer speed"):
+  `engine`, reviewed, and waiting for the person's yes, see "Peer speed"):
   - The chunk the indexer is waiting for is late once it has taken twice what
     the median peer needs for it, going by the recent block sizes and the
     median speed, and never under 3 seconds (`MIN_SLOW_AFTER`). While no peer
@@ -700,7 +700,10 @@ With several, `follow` downloads blocks from many at once. The code is in
   slow ones are replaced much sooner than before. That ends the fixed 0.5 MB/s
   rule (`MIN_SPEED`, gone in `3e09660`). The card was a tap, and the
   coordinator reported it. The finer mechanics below were not on it, and wait
-  for the person's yes (see `CLAUDE.md`):
+  for the person's yes (see `CLAUDE.md`). One part of the card was left out
+  on purpose: the next blocks the indexer needs do not go only to fast peers.
+  Any peer may take them, and a late one gets a fast helper, because the
+  strict rule could stall the download in the simulation:
   - The download starts with the number of peers asked for, 100 by default
     (`DEFAULT_PEERS`, an optional argument of `index_chain`, in both of its
     forms), never goes below it, and adds at most as many again, so at most
@@ -727,8 +730,8 @@ With several, `follow` downloads blocks from many at once. The code is in
     2026-12-22. The line says `<x> MB/s, under a quarter of the median <y>
     MB/s`. When all the peers are slow the median is slow too, so none is
     replaced for being slow among equals.
-  - **When the number of peers is cut,** a peer that is not fast leaves after
-    its chunk, the slow ones first. The 0.5 MB/s rule used to do that
+  - **When the number of peers is cut,** any peer that is not fast may leave
+    after its chunk, in no order. The 0.5 MB/s rule used to do that
     shedding.
   - **Resting addresses.** An address that failed, closed the connection or
     was replaced rests 30 seconds (`FIRST_REST`), twice as long each time it
@@ -750,7 +753,7 @@ With several, `follow` downloads blocks from many at once. The code is in
     `crates/ingest/tests/multi_fetch_mixed.rs` (three long ones, ignored, run
     with `--include-ignored`, and one normal) and unit tests in
     `multi_fetch.rs`.
-  - **The number of peers** is judged each time the peers have sent 8 MB in
+  - **When the number of peers is judged:** each time the peers have sent 8 MB in
     chunks of at least 0.5 MB (`JUDGE_AFTER`, `MEASURED_CHUNK`), see below.
   - **The number of peers** is steered by the bytes received from all peers
     together over the last 10 seconds (`RATE_WINDOW`). Each judgment of any

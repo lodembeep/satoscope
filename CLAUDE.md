@@ -274,7 +274,7 @@ document in the same change.
     person said on 2026-12-23: "a new test with proper progress and 100
     peers minimum" (`crates/ingest/src/multi_fetch.rs`).
 
-  From the slow peer fix (`3e09660`), built on `engine`, still in review, and
+  From the slow peer fix (`3e09660`), built on `engine`, reviewed, and
   waiting for the person's yes. The person chose the fix on 2026-12-23 (see
   above), and not these mechanics. Do not treat them as settled until they
   are:
@@ -285,10 +285,13 @@ document in the same change.
     and one block or just enough to measure a peer with no speed yet,
   - a slow peer, under a quarter of the median, replaced after 2 ranked
     chunks or 10 seconds, only if the reader waited since it connected and an
-    address is ready, and a peer that is not fast leaving first when the peer
-    count is cut,
+    address is ready, and any peer that is not fast leaving after its chunk
+    when the peer count is cut,
   - a late next chunk (twice what the median peer needs, at least 3 seconds)
-    given to one fast helper at a time, three workers on a chunk at most,
+    given to one fast helper at a time, three workers on a chunk at most.
+    One part of the card was left out on purpose: the next blocks do not go
+    only to fast peers. Any peer may take them, because the strict rule could
+    stall the download in the simulation,
   - an address that failed, closed or was replaced resting 30 seconds,
     doubled each time up to 10 minutes, until a good chunk, and the first
     connection to each address made at once, the others at most 10 a second
