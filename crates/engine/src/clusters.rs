@@ -24,6 +24,7 @@ use std::fs::{self, File};
 use std::io::{self, BufWriter, Write};
 use std::os::unix::fs::FileExt;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use codec::checksum::crc32c;
 use codec::coinjoin::{MIN_EQUAL_OUTPUTS, is_likely_coinjoin};
@@ -126,6 +127,25 @@ pub enum GroupsError {
         /// The file's name.
         file: &'static str,
     },
+
+    /// It was told to stop, and nothing of it is listed.
+    #[error("the grouping was stopped before it was done")]
+    Stopped,
+
+    /// The sync's cache was not shrunk as far as it was told to.
+    #[error(
+        "the grouping waits for the address cache to be at most {most} bytes, and it holds {held}"
+    )]
+    CacheNotShrunk {
+        /// What the cache holds.
+        held: u64,
+        /// What it may.
+        most: u64,
+    },
+
+    /// Memory was set aside for a grouping that was never started.
+    #[error("the grouping was prepared and never started")]
+    NotStarted,
 
     /// The list's entry for the grouping is not one.
     #[error("the list's entry for the grouping of addresses is damaged")]
@@ -280,7 +300,16 @@ pub fn build(
         });
     }
 
-    group(saved, through, addresses, dir, number, ram_bytes)
+    let go = AtomicBool::new(false);
+    group(saved, through, addresses, dir, number, ram_bytes, &go)
+}
+
+/// An error if `stop` was set.
+fn go_on(stop: &AtomicBool) -> Result<(), GroupsError> {
+    if stop.load(Ordering::Relaxed) {
+        return Err(GroupsError::Stopped);
+    }
+    Ok(())
 }
 
 /// How many addresses the blocks up to `through` have, if no reorg can
@@ -311,17 +340,19 @@ pub(crate) fn group(
     dir: &Path,
     number: u64,
     ram_bytes: u64,
+    stop: &AtomicBool,
 ) -> Result<Built, GroupsError> {
     let mut groups = UnionFind::new(addresses);
     let mut coinjoins = 0;
     for height in 0..=through.0 {
+        go_on(stop)?;
         let rows = saved
             .links_block(Height(height))?
             .ok_or(LogError::NoBlock { height })?;
         coinjoins += join(&mut groups, &rows);
     }
     let slice = ram_bytes - held(addresses) - BLOCK_BYTES;
-    let files = write(dir, number, groups, slice)?;
+    let files = write(dir, number, groups, slice, stop)?;
 
     Ok(Built { files, coinjoins })
 }
@@ -369,6 +400,7 @@ fn write(
     number: u64,
     groups: UnionFind,
     slice_bytes: u64,
+    stop: &AtomicBool,
 ) -> Result<GroupFiles, GroupsError> {
     let made = !dir.try_exists()?;
     if made {
@@ -380,11 +412,14 @@ fn write(
     let addresses = groups.len();
     let roots = groups.into_roots();
     let mut file = Pages::create(&folder, ROOTS, number)?;
-    for root in &roots {
+    for (id, root) in (0_u32..).zip(&roots) {
+        if id.is_multiple_of(ROOTS.per_page) {
+            go_on(stop)?;
+        }
         file.push(&root.to_be_bytes())?;
     }
     file.finish()?;
-    let members = write_members(&folder, number, &roots, slice_bytes)?;
+    let members = write_members(&folder, number, &roots, slice_bytes, stop)?;
 
     sync_dir(&folder)?;
     sync_dir(dir)?;
@@ -401,7 +436,13 @@ fn write(
 
 /// Writes (root, id) for every id of a group of two or more, in order,
 /// taking the smallest pairs still to write in each pass over `roots`.
-fn write_members(folder: &Path, number: u64, roots: &[u32], slice_bytes: u64) -> io::Result<u32> {
+fn write_members(
+    folder: &Path,
+    number: u64,
+    roots: &[u32],
+    slice_bytes: u64,
+    stop: &AtomicBool,
+) -> Result<u32, GroupsError> {
     // A root is in a group only if another address has it as root.
     let mut shared = vec![0_u64; roots.len().div_ceil(64)];
     for (id, &root) in (0..).zip(roots) {
@@ -422,10 +463,14 @@ fn write_members(folder: &Path, number: u64, roots: &[u32], slice_bytes: u64) ->
     let mut written = None;
     let mut members = 0;
     loop {
+        go_on(stop)?;
         // The smallest pair this pass has had to leave.
         let mut left = None;
         pairs.clear();
-        for (id, &root) in (0..).zip(roots) {
+        for (id, &root) in (0_u32..).zip(roots) {
+            if id.is_multiple_of(1 << 20) {
+                go_on(stop)?;
+            }
             let pair = (root, id);
             if !grouped(id, root)
                 || written.is_some_and(|written| pair <= written)
@@ -640,6 +685,16 @@ mod tests {
     use crate::{Block, Engine, Error};
 
     use super::*;
+
+    /// [`super::write`], never stopped.
+    fn write(
+        dir: &Path,
+        number: u64,
+        groups: UnionFind,
+        slice_bytes: u64,
+    ) -> Result<GroupFiles, GroupsError> {
+        super::write(dir, number, groups, slice_bytes, &AtomicBool::new(false))
+    }
 
     const ADDRESSES: u32 = 6_000;
 

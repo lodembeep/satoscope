@@ -614,30 +614,53 @@ impl Engine {
         self.write(|engine| Ok(engine.days.finish(&mut engine.logs)?))
     }
 
-    /// Starts to group the addresses spent together in what is saved, on a
-    /// thread of its own, and returns the last block it takes. It never
-    /// waits. `None` if there is nothing to do: the chain is too short,
-    /// what is saved is grouped already, or a grouping is under way or
-    /// waits for a save to name it.
+    /// The first of the two calls that group the addresses spent together
+    /// in what is saved. It sets aside a part of the sync's address cache
+    /// and returns the most the cache may hold from now on: shrink it to
+    /// that, then call [`Engine::start_grouping`]. It never waits.
     ///
-    /// Its memory comes out of what nothing has reserved: the address
-    /// cache first, then what is left to the system. It takes half of the
-    /// two, or what it needs if that is more, until it is done.
+    /// `None` if there is nothing to do: the chain is too short, what is
+    /// saved is grouped already, or a grouping is under way or waits for a
+    /// save to name it.
+    ///
+    /// It takes half of the address cache's share, or what it needs if that
+    /// is more, until it is done.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Grouping`] if they do not hold it, or the error of
-    /// the grouping before if it was not asked about. Blocks are taken all
-    /// the same.
-    pub fn start_grouping(&mut self) -> Result<Option<Height>, Error> {
+    /// Returns [`Error::Grouping`] if the share does not hold it, or the
+    /// error of the grouping before if it was not asked about. Blocks are
+    /// taken all the same.
+    #[must_use = "the grouping waits for start_grouping"]
+    pub fn prepare_grouping(&mut self) -> Result<Option<u64>, Error> {
         self.usable()?;
         self.grouping.collect(false);
         self.grouping.take_failure()?;
-        let spare = self.split.address_cache.saturating_add(self.split.system);
-        let started = self.grouping.start(self.logs.snapshot(), spare)?;
+        self.lend();
+        let cache = self.split.address_cache;
+        let planned = self.grouping.plan(self.logs.snapshot(), cache)?;
         self.lend();
 
-        Ok(started)
+        Ok(planned.then_some(self.shares.address_cache))
+    }
+
+    /// The second call: starts the grouping that was prepared, on a thread
+    /// of its own, and returns the last block it takes. `cache_bytes` is
+    /// what the sync's address cache holds now. `None` if none is prepared.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Grouping`] if the cache holds more than it may. The
+    /// grouping stays prepared.
+    pub fn start_grouping(&mut self, cache_bytes: u64) -> Result<Option<Height>, Error> {
+        self.usable()?;
+        let most = self.shares.address_cache;
+        if self.grouping.planned() && cache_bytes > most {
+            let held = cache_bytes;
+            return Err(GroupsError::CacheNotShrunk { held, most }.into());
+        }
+
+        Ok(self.grouping.start())
     }
 
     /// Waits for the grouping under way, if one is, and returns what the
@@ -646,10 +669,15 @@ impl Engine {
     ///
     /// # Errors
     ///
-    /// Returns the error that kept it from being made. Blocks are taken all
-    /// the same.
+    /// Returns the error that kept it from being made, or
+    /// [`GroupsError::NotStarted`] for one that was prepared and never
+    /// started. Blocks are taken all the same.
     pub fn finish_grouping(&mut self) -> Result<Option<Built>, Error> {
         self.usable()?;
+        if self.grouping.give_up_plan() {
+            self.lend();
+            return Err(GroupsError::NotStarted.into());
+        }
         self.grouping.collect(true);
         self.lend();
 
@@ -880,6 +908,7 @@ impl Engine {
         self.unspent.store.set_budget(shares.coins)?;
         self.days.set_slice_bytes(shares.day_slice);
         self.split = shares;
+        self.grouping.fit(shares.address_cache);
         self.lend();
         let store = &self.unspent.store;
         let waiting = store
@@ -892,16 +921,12 @@ impl Engine {
         Ok(())
     }
 
-    /// Takes what a grouping under way holds out of the split, from the
-    /// address cache and then from what is left to the system. No part that
-    /// something waits on changes, so no block waits for the grouping.
+    /// Takes what is set aside for a grouping out of the address cache's
+    /// share. No part that something waits on changes, so no block waits for
+    /// the grouping.
     fn lend(&mut self) {
         let mut shares = self.split;
-        let from_cache = self.grouping.bytes().min(shares.address_cache);
-        shares.address_cache -= from_cache;
-        shares.system = shares
-            .system
-            .saturating_sub(self.grouping.bytes() - from_cache);
+        shares.address_cache = shares.address_cache.saturating_sub(self.grouping.bytes());
         self.shares = shares;
         // A day being written may also take what the system was left.
         let room = self.days.ram_bytes().saturating_add(shares.system);

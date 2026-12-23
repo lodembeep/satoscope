@@ -1,14 +1,19 @@
 //! The grouping the list names (#27), and the rebuild of the next one on a
 //! thread of its own.
 //!
-//! A rebuild takes its memory from the parts of the limit that nothing has
-//! reserved, the address cache and what is left to the system, so the blocks
-//! never wait for it. If they do not hold it, it is refused. The save after
-//! it is done names it in the list, and deletes the folder of the one before.
+//! A rebuild takes its memory from the sync's address cache alone, which
+//! nothing waits on: the system's part is the room a day being written grows
+//! into. It is prepared first, which lowers the cache's share, and started
+//! once the sync says its cache is that small, so the total never passes the
+//! limit. If the share does not hold it, it is refused. The save after it is
+//! done names it in the list, and deletes the folder of the one before.
+//! Dropping the writer stops it.
 
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 
@@ -112,10 +117,36 @@ impl Named {
     }
 }
 
+/// A rebuild that has its memory set aside and is not started.
+struct Plan {
+    saved: Snapshot,
+    through: Height,
+    addresses: u32,
+    ram_bytes: u64,
+}
+
+/// Tells a rebuild to stop, on demand or when dropped.
+struct Stop(Arc<AtomicBool>);
+
+impl Stop {
+    fn set(&self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+impl Drop for Stop {
+    fn drop(&mut self) {
+        self.set();
+    }
+}
+
 /// A rebuild under way.
 struct Rebuild {
+    // Before the job, whose drop waits for the thread.
+    stop: Stop,
     job: Job<Result<Built, GroupsError>>,
     through: Height,
+    ram_bytes: u64,
 }
 
 /// The writer's side of the groupings of a folder.
@@ -129,10 +160,9 @@ pub(crate) struct Grouping {
     /// Built, for the next save to name.
     ready: Option<Listed>,
 
-    running: Option<Rebuild>,
+    planned: Option<Plan>,
 
-    /// The memory the rebuild may take while it runs.
-    bytes: u64,
+    running: Option<Rebuild>,
 
     /// The number the next one gets.
     next: u64,
@@ -169,8 +199,8 @@ impl Grouping {
             dir: dir.to_path_buf(),
             listed,
             ready: None,
+            planned: None,
             running: None,
-            bytes: 0,
             next: listed.map_or(1, |listed| listed.files.number + 1),
             done: None,
             #[cfg(test)]
@@ -178,52 +208,108 @@ impl Grouping {
         })
     }
 
-    /// The memory the rebuild under way may take, or 0.
+    /// The memory set aside for the rebuild prepared or under way, or 0.
     pub(crate) fn bytes(&self) -> u64 {
-        self.bytes
+        let planned = self.planned.as_ref().map(|plan| plan.ram_bytes);
+        let running = self.running.as_ref().map(|running| running.ram_bytes);
+
+        planned.or(running).unwrap_or(0)
     }
 
-    /// Starts to group what is `saved`, in half of `spare` bytes of memory
-    /// or what it needs if that is more, and returns the last block it takes. `None` if there is nothing to do or
-    /// one is not yet named by a save.
-    pub(crate) fn start(&mut self, saved: Snapshot, spare: u64) -> Result<Option<Height>, Error> {
+    pub(crate) fn planned(&self) -> bool {
+        self.planned.is_some()
+    }
+
+    /// Prepares to group what is `saved`, taking half of the `cache` bytes
+    /// there are, or what it needs if that is more. Says whether one is
+    /// prepared: not if there is nothing to do, or one is under way or not
+    /// yet named by a save.
+    pub(crate) fn plan(&mut self, saved: Snapshot, cache: u64) -> Result<bool, Error> {
+        if self.planned.is_some() {
+            return Ok(true);
+        }
         if self.running.is_some() || self.ready.is_some() {
-            return Ok(None);
+            return Ok(false);
         }
         let Some(through) = clusters::highest(saved.blocks()) else {
-            return Ok(None);
+            return Ok(false);
         };
         let done = |listed: Listed| listed.through >= through && listed.rule == FILTER_VERSION;
         if self.listed.is_some_and(done) {
-            return Ok(None);
+            return Ok(false);
         }
         let addresses = clusters::addresses_through(&saved, through)?;
         let needed = clusters::ram_needed(addresses);
-        if spare < needed {
+        if cache < needed {
             return Err(GroupsError::TooLittle {
                 addresses,
                 needed,
-                ram: spare,
+                ram: cache,
             }
             .into());
         }
+        self.planned = Some(Plan {
+            saved,
+            through,
+            addresses,
+            ram_bytes: (cache / 2).max(needed),
+        });
 
-        let ram_bytes = (spare / 2).max(needed);
+        Ok(true)
+    }
+
+    /// Starts what is prepared, and returns the last block it takes.
+    pub(crate) fn start(&mut self) -> Option<Height> {
+        let Plan {
+            saved,
+            through,
+            addresses,
+            ram_bytes,
+        } = self.planned.take()?;
         let (dir, number) = (self.dir.clone(), self.next);
+        let stop = Arc::new(AtomicBool::new(false));
+        let told = Arc::clone(&stop);
         #[cfg(test)]
         let gate = self.gate.take();
         let job = Job::start(move || {
             #[cfg(test)]
             if let Some(gate) = gate {
-                let _ = gate.recv();
+                use std::sync::mpsc::TryRecvError;
+                while gate.try_recv() == Err(TryRecvError::Empty) && !told.load(Ordering::Relaxed) {
+                    thread::yield_now();
+                }
             }
-            Ok(rebuild(saved, &dir, through, addresses, number, ram_bytes))
+            Ok(rebuild(
+                saved, &dir, through, addresses, number, ram_bytes, &told,
+            ))
         });
-        self.running = Some(Rebuild { job, through });
-        self.bytes = ram_bytes;
+        self.running = Some(Rebuild {
+            stop: Stop(stop),
+            job,
+            through,
+            ram_bytes,
+        });
         self.next += 1;
 
-        Ok(Some(through))
+        Some(through)
+    }
+
+    /// Gives up what is prepared, and says whether there was something.
+    pub(crate) fn give_up_plan(&mut self) -> bool {
+        self.planned.take().is_some()
+    }
+
+    /// Gives up, if the cache's share no longer holds what was set aside.
+    pub(crate) fn fit(&mut self, cache: u64) {
+        if self.bytes() <= cache {
+            return;
+        }
+        if self.give_up_plan() {
+            self.done = Some(Err(GroupsError::Stopped.into()));
+        }
+        if let Some(running) = &self.running {
+            running.stop.set();
+        }
     }
 
     /// Takes in the rebuild if it is done, or waits for it if `wait`.
@@ -234,14 +320,16 @@ impl Grouping {
         else {
             return;
         };
-        self.bytes = 0;
-        let built = running
-            .job
-            .wait()
-            .and_then(|built| built.map_err(Error::from));
+        let Rebuild {
+            stop: _stop,
+            job,
+            through,
+            ..
+        } = running;
+        let built = job.wait().and_then(|built| built.map_err(Error::from));
         if let Ok(built) = &built {
             self.ready = Some(Listed {
-                through: running.through,
+                through,
                 rule: FILTER_VERSION,
                 files: built.files,
             });
@@ -283,7 +371,7 @@ impl Grouping {
 
 /// Builds grouping `number` through `through`, which no reorg reaches: one
 /// that cuts the logs meanwhile only makes it start over on what is saved
-/// then. What a failed one wrote is deleted.
+/// then. What one that failed or was stopped wrote is deleted.
 fn rebuild(
     mut saved: Snapshot,
     dir: &Path,
@@ -291,10 +379,12 @@ fn rebuild(
     addresses: u32,
     number: u64,
     ram_bytes: u64,
+    stop: &AtomicBool,
 ) -> Result<Built, GroupsError> {
     let folder = dir.join(FOLDER);
     let built = loop {
-        match clusters::group(&saved, through, addresses, &folder, number, ram_bytes) {
+        let built = clusters::group(&saved, through, addresses, &folder, number, ram_bytes, stop);
+        match built {
             Err(GroupsError::Logs(LogError::Reorged)) => {
                 thread::sleep(RETRY);
                 match Snapshot::open(dir) {
@@ -305,7 +395,7 @@ fn rebuild(
             built => break built,
         }
     };
-    if built.is_err() {
+    if built.is_err() || stop.load(Ordering::Relaxed) {
         // If this fails, the next open deletes it.
         let _ = fs::remove_dir_all(folder.join(number.to_string()));
     }
@@ -360,7 +450,11 @@ mod tests {
             engine
                 .append(Block {
                     hash: hashes[0],
-                    header_time: height,
+                    header_time: if height < 200 {
+                        height
+                    } else {
+                        86_400 + height
+                    },
                     bits: 0,
                     links: &links,
                     new_addresses: &hashes,
@@ -416,9 +510,15 @@ mod tests {
         names
     }
 
+    /// Both calls, the cache shrunk as asked.
+    fn start(engine: &mut Engine) -> Option<Height> {
+        let most = engine.prepare_grouping().unwrap()?;
+        engine.start_grouping(most).unwrap()
+    }
+
     /// Groups what is saved, and names it with a save.
     fn group(engine: &mut Engine) -> Option<Height> {
-        let through = engine.start_grouping().unwrap();
+        let through = start(engine);
         engine.finish_grouping().unwrap();
         engine.save().unwrap();
 
@@ -431,17 +531,17 @@ mod tests {
         let mut engine = Engine::open(dir.path(), RAM).unwrap();
         grow(&mut engine, 101);
         engine.save().unwrap();
-        assert_eq!(engine.start_grouping().unwrap(), None);
+        assert_eq!(start(&mut engine), None);
 
         grow(&mut engine, 150);
         engine.save().unwrap();
         // More blocks, in memory only, do not move the last block.
         grow(&mut engine, 170);
-        assert_eq!(engine.start_grouping().unwrap(), Some(Height(48)));
+        assert_eq!(start(&mut engine), Some(Height(48)));
         let built = engine.finish_grouping().unwrap().unwrap();
         assert!(engine.finish_grouping().unwrap().is_none());
         // It waits for a save, and nothing else starts meanwhile.
-        assert_eq!(engine.start_grouping().unwrap(), None);
+        assert_eq!(start(&mut engine), None);
         assert!(named(dir.path()).is_none());
         engine.save().unwrap();
 
@@ -456,7 +556,7 @@ mod tests {
         check(&first, 48);
         check(&named(dir.path()).unwrap(), 68);
         // Nothing is left to group, and the saves go on naming it.
-        assert_eq!(engine.start_grouping().unwrap(), None);
+        assert_eq!(start(&mut engine), None);
         engine.save().unwrap();
         check(&named(dir.path()).unwrap(), 68);
 
@@ -489,7 +589,7 @@ mod tests {
 
         let (go, gate) = mpsc::channel();
         engine.grouping.gate = Some(gate);
-        assert_eq!(engine.start_grouping().unwrap(), Some(Height(148)));
+        assert_eq!(start(&mut engine), Some(Height(148)));
         // Two reorgs, down to the last block grouped, as deep as they can
         // ever go. The view the rebuild holds reads no more.
         engine.cut_to(Height(200)).unwrap();
@@ -511,7 +611,7 @@ mod tests {
         engine.save().unwrap();
 
         assert!(matches!(
-            engine.start_grouping(),
+            engine.prepare_grouping(),
             Err(Error::Grouping(GroupsError::TooLittle { .. }))
         ));
         assert!(engine.finish_grouping().unwrap().is_none());
@@ -538,7 +638,7 @@ mod tests {
             .start(stores, &mut engine.unspent.store)
             .unwrap();
         let cache = engine.shares().address_cache;
-        assert!(engine.start_grouping().unwrap().is_some());
+        assert!(start(&mut engine).is_some());
         assert!(engine.shares().address_cache < cache);
         assert!(!engine.merger.is_idle(), "the merge is to run beside it");
         for blocks in 159..170 {
@@ -549,5 +649,79 @@ mod tests {
         engine.save().unwrap();
         assert_eq!(engine.merge_waits, 0);
         check(&named(dir.path()).unwrap(), 56);
+    }
+
+    #[test]
+    fn a_grouping_starts_only_once_the_cache_is_shrunk() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut engine = Engine::open(dir.path(), RAM).unwrap();
+        grow(&mut engine, 150);
+        engine.save().unwrap();
+        let before = *engine.shares();
+
+        let most = engine.prepare_grouping().unwrap().unwrap();
+        assert_eq!(engine.shares().address_cache, most);
+        assert!(most < before.address_cache);
+        // What a day being written may grow into is left alone.
+        assert_eq!(engine.shares().system, before.system);
+        assert!(matches!(
+            engine.start_grouping(most + 1),
+            Err(Error::Grouping(GroupsError::CacheNotShrunk { .. }))
+        ));
+        // Saves go on beside it, and keep the loan.
+        grow(&mut engine, 160);
+        engine.save().unwrap();
+        assert!(engine.shares().address_cache < before.address_cache);
+
+        // One that is never started is an error, and gives the cache back.
+        assert!(matches!(
+            engine.finish_grouping(),
+            Err(Error::Grouping(GroupsError::NotStarted))
+        ));
+        assert!(engine.shares().address_cache > most);
+        assert_eq!(engine.start_grouping(0).unwrap(), None);
+        assert!(start(&mut engine).is_some());
+        engine.finish_grouping().unwrap().unwrap();
+    }
+
+    #[test]
+    fn a_day_grows_beside_a_rebuild_without_waiting_for_it() {
+        let dir = tempfile::tempdir().unwrap();
+        // A limit whose address cache is small, though not the days' room.
+        let mut engine = Engine::open(dir.path(), 600_000_000).unwrap();
+        grow(&mut engine, 150);
+        engine.save().unwrap();
+        assert!(engine.shares().address_cache < 80_000_000);
+
+        let (go, gate) = mpsc::channel();
+        engine.grouping.gate = Some(gate);
+        let system = engine.shares().system;
+        assert!(start(&mut engine).is_some());
+        assert_eq!(engine.shares().system, system);
+        let waits = engine.days.waits().ram;
+        // Past the first day, which closes and is written while the second
+        // grows.
+        grow(&mut engine, 600);
+        assert_eq!(engine.days.waits().ram, waits);
+        go.send(()).unwrap();
+        engine.finish_grouping().unwrap();
+    }
+
+    #[test]
+    fn dropping_the_writer_stops_a_rebuild_and_lists_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut engine = Engine::open(dir.path(), RAM).unwrap();
+        grow(&mut engine, 150);
+        engine.save().unwrap();
+
+        // Held until it is told to stop.
+        let (go, gate) = mpsc::channel();
+        engine.grouping.gate = Some(gate);
+        assert!(start(&mut engine).is_some());
+        drop(engine);
+        drop(go);
+
+        assert!(named(dir.path()).is_none());
+        assert_eq!(folders(dir.path()), [""; 0]);
     }
 }
