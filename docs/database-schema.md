@@ -471,8 +471,8 @@ own overhead (an estimate, not a measurement).
   from a given address on. It ends before the first input address that
   would take it over its size, so each input address is in one slice,
   whole. The size is a fiftieth of the entered memory target, at 64 B a
-  link (an estimate: 200 MB, about 3.1 million links, at the smallest
-  target of 10 GB). One input address alone is never cut, so a wallet that
+  link (an estimate: 200 MB, about 3.1 million links, at 10 GB, which the
+  sync assumes without a target; 20 MB at the smallest target, 1 GB). One input address alone is never cut, so a wallet that
   pays millions of different outputs in a day can make a slice larger than
   its share. Only the first slice, from address 0, keeps the big
   transactions.

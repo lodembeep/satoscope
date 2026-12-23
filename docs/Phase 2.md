@@ -57,21 +57,80 @@ reserved up front. Without a memory target (section 7) the cache holds the
 last 15 to 29 million scripts, about 1.2 GB. With one, it is sized from the
 target:
 
-- The target is in GB, for satoscope as a whole. It is not a hard limit.
-- The sync's own buffers count as 6 GB (`BUFFERS_GB` in
-  `crates/ingest/src/memory.rs`): blocks downloaded ahead, the queues
-  between the stages, and the coins and rows of a batch.
-- A third of the rest goes to the address cache. The rest is left to the
-  system, which caches the database files in it, and may give it more or
-  less. A hash map has a power of two of slots, so the cache takes the
-  largest size that fits: for example, at a target of 42 GB it takes about
-  9.9 GB. 42 is only an example value for the command, not a limit of the
-  program: the target is whatever is entered.
-- A target under 10 GB (`MIN_GB`) is refused, since the cache would be
-  smaller than without a target. So is one over the machine's memory,
-  read from `/proc/meminfo`. The messages are `<n> GB of memory is too
-  little: the sync needs at least 10 GB` and `<n> GB of memory is more than
-  this machine's <m> GB`.
+- The target is in GB, for satoscope as a whole. It is not a hard limit: it
+  is what `memory::split` divides (#60), and the sync follows it as far as
+  the list at the end of this section says. 42 is only an example value for
+  the command, not a limit of the program: the target is whatever is
+  entered. The parts, in the order they are taken (every name is a constant
+  or function in `crates/ingest/src/memory.rs`, and the figures are the
+  measured ones of 2026-12-23, which may change):
+  1. **Base.** The process itself, `BASE`, 64 MB (35 MB measured).
+  2. **The least for blocks in flight,** `SYNC_FLOOR`: one largest block
+     (`MAX_BLOCK`, 4 MB) in each place of the line, decoded (`DECODED`
+     bytes of memory per serialized byte) or prepared for the writer
+     (`PREPARED`), and the bytes two peers are receiving.
+  3. **Headers.** `HEADERS`, a ceiling of a million, at `HEADER_BYTES`
+     each: the header and its hash three times, 176 bytes.
+  4. **The smallest address cache.**
+  5. **A save,** priced as below, at least one heaviest block
+     (`BLOCK_SAVE`).
+
+  Those five are `needed`. What is left is shared like this:
+  - **Queues.** Half of it goes to the queues of the sync, up to today's
+    lengths (`CEILING`, reached from 20 GB up). Each queue has a share of
+    bytes besides its length (section 5).
+  - **Address cache.** What it got before the split, a third of what a fixed
+    `BUFFERS_GB` of 6 GB left, wherever the rest still fits `needed` and the
+    queues, so the usual runs do not change: at 42 GB it takes about 9.9 GB.
+    Where that does not fit, a third of what is left after the queues. A hash
+    map has a power of two of slots, so the cache takes the largest size that
+    fits.
+  - **The save, which gets everything that is left.** `save + system`: what
+    the split reserved for a save, and all the rest, which the system would
+    otherwise use to cache the database files and where the slices of a day's
+    edges sit (a fiftieth of the limit). The count of transactions entered
+    decides when a save starts, and these bytes only when memory runs out.
+
+  The parts add up to the limit, and a test checks it from 0 to 64 GB.
+- **When a save starts.** At the transactions per save entered (the eighth
+  argument of `index_chain`, 200,000 by default, `SAVE_TXS`, or fewer when the
+  limit is small: a tenth of what the limit leaves after the first four
+  parts, over `TYPICAL_TX`), or earlier, before a block whose priced bytes
+  would take the save past its share of bytes. A save always holds at least
+  one block. Prices are per transaction, input and output: `save_price` is
+  `SAVE_TX` + inputs \* `SAVE_INPUT` + outputs \* `SAVE_OUTPUT`, 200, 300 and
+  500 bytes (about 436 bytes an output and 258 an input were measured, each
+  figure in a process of its own by `tests/memory_use.rs`, which runs on
+  request and which the Scribe did not run, so the prices keep a margin of
+  15 to 45 %). A count entered is judged at `TYPICAL_TX`, two inputs and
+  three outputs. Without a target there is no limit on bytes, and a count
+  entered is used as it is. The day rollups' catch-up in `Syncer::open`
+  commits a tenth of what the limit leaves after the first four parts, over
+  `TYPICAL_TX`, between 1 and a million transactions.
+- **Refusals,** waiting for the person's yes (the code is built and
+  reviewed, the person has not confirmed them): the smallest limit is
+  `smallest_limit()`, the first four parts and a save of one heaviest block,
+  about 0.66 GB, so `MIN_GB` is 1. A target below it is refused with
+  `<n> GB of memory is too little: the sync needs at least <m> MB, so 1 GB or
+  more` (`MemoryError::TooSmall`). A count of transactions per save that does
+  not fit the target is refused at the start, before any work, with
+  `<t> transactions per save do not fit in <n> GB of memory: the largest that
+  fits is <k>` (`MemoryError::SaveTooLarge`). A target over the machine's
+  memory, read from `/proc/meminfo`, is refused with `<n> GB of memory is
+  more than this machine's <m> GB`. Without a target, the sync assumes
+  `DEFAULT_GB`, 10 GB, for the jobs sized from it.
+- **What does not follow the limit yet,** all small by height 100,000
+  (sizes by reading the code, not measured on a real day): the maps of
+  `write_day` (the counts and the miner set of a day, one entry per address
+  active in it), the peak at the `threads` flush, and the key lists of
+  `Clusters::delete_generation` (up to the rows of one commit, freed after
+  each database).
+- **One known gap for a much larger index.** LMDB can hold up to 4 KB of
+  changed page per row written (the Tech Priest measured 4,160 bytes a put for
+  spread updates of a table of a million rows), capped by the size of the
+  table. The save price was measured on fresh, dense tables, where a put took
+  56 bytes, and does not cover that: on a much larger index a save of a
+  million transactions could hold far more than it is priced at.
 
 Ids start at 0 (the genesis address) and have no gaps, so the next id is
 the number of `addr_dict` rows. No counter is stored. Nothing removes an
@@ -251,7 +310,7 @@ is built on `m3` and reviewed. It is a batch job, not part of the sync:
   second pass below, and its formula is left out here until it settles. It is
   checked against the whole memory entered when the
   program starts (the memory argument of `index_chain`, `Memory::target_bytes`,
-  or the smallest allowed without one) before anything on disk changes. If it
+  or `DEFAULT_GB`, 10 GB, without one) before anything on disk changes. If it
   does not fit, `ClusterError::TooLittleMemory` says how many bytes are
   missing, and the clusters are left as they were. 13 bytes is an upper
   figure from the code, not a measurement, and it leaves out LMDB's own
@@ -351,7 +410,11 @@ the error this causes is ignored. Without Ctrl+C, 30 seconds of silence
 from the peer is an error.
 
 `Syncer::run` has four stages, joined by bounded queues (64 blocks, and
-24 for the third):
+24 for the third). Each of the three also has a budget of bytes from the
+split (`budget::channel`, #60): a block enters while it fits, and always when
+nothing is held, so one block of any size still moves. Its bytes come back
+when the block is passed on or, for the writer's, indexed, so a batch of
+prepare or of the lookups stays counted until it is let go:
 
 1. One thread reads blocks from the source.
 2. One thread prepares them on every core with rayon, which keeps their
@@ -543,7 +606,13 @@ With several, `follow` downloads blocks from many at once. The code is in
   wait behind 15 others on one slow peer. Before any block was seen, a
   chunk has 16. Each worker has one peer and one chunk at a time. Only 250
   blocks (under 1 GB of the largest ones, 4 MB each) are handed out ahead of
-  the next block the indexer needs, so memory stays bounded. The source
+  the next block the indexer needs, and `follow` also gives the download a
+  share of bytes from the split: a block on its way counts as the largest a
+  peer may send, decoded (a peer can send 4 MB for any header, the merkle
+  root being unchecked), and an arrived one at its size. A chunk is cut to the
+  room left, and none is handed out once it is full, besides one block when
+  nothing is held. An abandoned chunk and a helper's copy of the one the
+  reader waits for are always handed out. So memory stays bounded. The source
   returns the blocks in order, so the indexer does not change.
 - **A peer is replaced when:**
   - it fails in any way: it does not connect, the handshake or a read
@@ -727,8 +796,9 @@ its amount, as `<addr_id>: <n> sat`. The commands, and how to run a test
 sync on mainnet, are in `README.md`.
 
 **Commit size.** `index_chain` commits every 200,000 transactions by
-default (`BATCH_TXS` in `crates/ingest/examples/index_chain.rs`), or when it
-stops. It is the optional eighth argument, so that save sizes can be
+default (`SAVE_TXS` in `crates/ingest/src/memory.rs`, fewer when the memory
+is small), or earlier when the priced bytes of a save would pass its share of
+the limit (section 3), or when it stops. It is the optional eighth argument, so that save sizes can be
 compared without a rebuild. It prints `Saving every <n> transactions.` at
 the start, and 0 is refused. Indexing stops during a save, so a bigger batch
 means fewer and longer pauses, and a crash loses at most one batch of work.
@@ -744,13 +814,14 @@ practice much sooner since later blocks hold many transactions.
 (`seeds`) or one address for debugging, window (`16`), main db directory
 (`./satoscope-db`), UTXO db directory (`./satoscope-utxo-db`), network
 (`bitcoin`), last height (none), memory in GB (none) and transactions per
-save (`200000`). A later argument
+save (`200000`, or fewer when the memory is small). A later argument
 needs the ones before it. The last height maps to `Config::last_height`
 (section 6). The memory maps to `Config::memory` and sizes the address cache
 (section 3). It prints one line at the start: `Memory: <n> GB in all, as a
-target, not a hard limit. address cache <x> GB, the rest is left to the
-system's file cache.`, or `Memory: no target given, address cache <x> GB.`
-without it. A target that does not fit is refused with the messages of
+target, not a hard limit. address cache <x> GB, blocks in flight up to <y>
+GB, a save up to <z> GB. What a save does not use is left to the system's
+file cache.`, or `Memory: no target given, address cache <x> GB.` without it.
+A target or a save size that does not fit is refused with the messages of
 section 3. With no
 argument at all it starts a full mainnet sync in the current folder, and
 follows the tip. The regtest fixture needs its address and `regtest` spelled
@@ -953,8 +1024,20 @@ no tags is refused and left byte-identical. The regtest test checks the tags
 too. A unit test in `crates/codec/src/records/flags.rs` checks the byte.
 
 Unit tests in `crates/ingest/src/memory.rs` check that the default is the
-old cache, that a third of what the buffers leave goes to the addresses,
-and that targets that do not fit are refused.
+old cache, that 42 GB with a million transactions per save gets today's
+queues, save and cache, that every limit from 20 GB up gets today's
+lengths, that the parts add up to the limit and never pass it, that one
+byte under the smallest limit is refused, that the catch-up follows the
+limit, and that a save size that does not fit names the largest that does.
+Two more tests (#60): the same made-up chain is indexed and grouped with one
+block in each queue and saves of 3 transactions, and with every queue and
+save as large as any limit gives, and every table of both environments is
+the same. A sync of blocks of about 1 MB under the smallest limit, 1 GB,
+stays under it as the process's own memory (689 MB reported by the
+Meeseeks, 728 MB in the Tech Priest's run, neither run by the Scribe). That
+test leaves out the download stage and the headers, so it is not the peak of
+a real run (the Tech Priest estimated one near 810 MB, from a run through
+fake peers and from reading). It runs on request, with the measuring test.
 
 On mainnet, the kill test (#18) ran a sync to last height 100000, killed
 several times and restarted each time. It matched an uninterrupted run

@@ -45,21 +45,24 @@ cargo run --release -p ingest --example index_chain -- seeds 128 ./satoscope-db 
 ```
 
 To give the sync more memory, add it in GB as the seventh argument. It is a
-target for the whole sync, not a hard limit: it sizes the address cache,
-and what the sync does not use is left to the system to cache the database
-files. Any value from 10 up to the machine's memory works, and 42 is only
-an example:
+target for the whole sync, not a hard limit: the sync divides it between
+its queues, the address cache and its saves, and what it does not use is
+left to the system to cache the database files. Any value from 1 up to the
+machine's memory works, and 42 is only an example:
 
 ```
 cargo run --release -p ingest --example index_chain -- seeds 128 ./satoscope-db ./satoscope-utxo-db bitcoin 100000 42
 ```
 
-Without it, the address cache takes about 1.2 GB. A target under 10 GB, or
+Without it, the address cache takes about 1.2 GB. A target under 1 GB, or
 over the machine's memory, is refused with a message.
 
 The eighth argument is how many transactions are saved at once, `200000`
-by default. Indexing stops during a save, so it sets how long the pauses
-are and how much a crash can lose. To save every 400,000 transactions,
+by default, or fewer when the memory is small. Indexing stops during a
+save, so it sets how long the pauses are and how much a crash can lose. A
+save also ends early when its memory would pass its share of the target. A
+number that does not fit the target is refused, and the message names the
+largest that does. To save every 400,000 transactions,
 with 42 as the memory target (an example):
 
 ```
