@@ -1,5 +1,7 @@
 //! Writes the byte examples of `docs/engine-file-formats.md`, sections 3.1
-//! and 3.2, so the document and the code cannot drift apart.
+//! and 3.2, and compares them with bytes copied from the document into this
+//! test. So a change of the format in the code fails here. A change of the
+//! document alone goes unnoticed: nothing reads it.
 
 use std::fs;
 

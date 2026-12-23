@@ -1491,8 +1491,10 @@ fn hex(text: &str) -> Vec<u8> {
         .collect()
 }
 
-// The tests below write the examples of `docs/engine-file-formats.md`, so
-// the document and the code cannot drift apart.
+// The tests below write the examples of `docs/engine-file-formats.md` and
+// compare them with bytes copied from the document into the tests. So a change
+// of a format in the code fails here. A change of the document alone goes
+// unnoticed: nothing reads it.
 
 #[test]
 fn the_list_of_the_format_document() {
