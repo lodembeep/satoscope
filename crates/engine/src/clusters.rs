@@ -4,13 +4,20 @@
 //! [`build`] makes a grouping from the saved blocks: the input addresses of
 //! each transaction are joined, except those of coinbases and of likely
 //! `CoinJoin`s ([`codec::coinjoin`]). A grouping has a number, and its own
-//! folder under that number, whose two files are written once and never
+//! folder under that number, whose three files are written once and never
 //! changed:
 //!
 //! - `roots`: for each address, by `addr_id`, the group it is in, which is
 //!   itself if it is alone.
 //! - `members`: (group, address) for every address of a group of two or
 //!   more, in order.
+//! - `days`: (day, group, as input, as output) for every group of two or
+//!   more and every day it was active, in order: the transactions of the day
+//!   with any of its addresses among the inputs, and among the outputs, each
+//!   counted once. A coinbase's inputs do not count, `CoinJoin`s do. The
+//!   days are those the logs had written when the grouping was made
+//!   ([`GroupFiles::covered`]), and no block above what is grouped.
+//!   [`Groups::bucket`] adds the addresses that are alone from the logs.
 //!
 //! Entries are big-endian u32s, in pages of at most 4,096 bytes. A page
 //! ends with the CRC32C of the grouping's number, the file, the page's
@@ -20,8 +27,10 @@
 //! Nothing here says which grouping is current: that is the list's, with
 //! the [`GroupFiles`] that reading one takes.
 
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Write};
+use std::ops::Range;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -29,10 +38,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use codec::checksum::crc32c;
 use codec::coinjoin::{MIN_EQUAL_OUTPUTS, is_likely_coinjoin};
 use codec::primitives::{AddrId, Height};
-use codec::records::links::LinksValue;
+use codec::records::links::{LinksEntry, LinksValue};
+use codec::records::rollups::{Day, DayRollupValue, Level, sum_by_id};
 use codec::records::undo::UNDO_BLOCKS;
 use codec::union_find::UnionFind;
 use logs::{LogError, Logs, Snapshot};
+
+use crate::days::Bucket;
 
 /// A file of a grouping.
 #[derive(Debug, Clone, Copy)]
@@ -58,7 +70,17 @@ const MEMBERS: Kind = Kind {
     per_page: 511,
 };
 
+const DAYS: Kind = Kind {
+    name: "days",
+    tag: 3,
+    entry: 16,
+    per_page: 255,
+};
+
 const CHECKSUM: usize = 4;
+
+/// The memory a group takes while a day is counted, about.
+const GROUP_BYTES: u64 = 48;
 
 /// Room for one block's rows as they are read and joined. The worst block
 /// there can be, of as many transactions as fit, took 3.6 MB when measured
@@ -75,10 +97,10 @@ impl Kind {
     }
 
     /// The length of a file of `entries`.
-    fn file_bytes(self, entries: u32) -> u64 {
-        let pages = u64::from(entries.div_ceil(self.per_page));
+    fn file_bytes(self, entries: u64) -> u64 {
+        let pages = entries.div_ceil(u64::from(self.per_page));
 
-        u64::from(entries) * u64::from(self.entry) + pages * CHECKSUM as u64
+        entries * u64::from(self.entry) + pages * CHECKSUM as u64
     }
 
     /// The bytes of the entries of a full page.
@@ -106,6 +128,12 @@ pub struct GroupFiles {
 
     /// Addresses in a group of two or more.
     pub members: u32,
+
+    /// The last day counted, whole, or `None` if no day is.
+    pub covered: Option<Day>,
+
+    /// The counts of a group on a day.
+    pub day_rows: u64,
 }
 
 /// Why the files of a grouping cannot be written or read.
@@ -126,6 +154,13 @@ pub enum GroupsError {
         number: u64,
         /// The file's name.
         file: &'static str,
+    },
+
+    /// A sum does not fit in a u32.
+    #[error("a count of group {group} does not fit in 32 bits")]
+    Overflow {
+        /// The group.
+        group: u32,
     },
 
     /// It was told to stop, and nothing of it is listed.
@@ -363,9 +398,47 @@ pub(crate) fn group(
         coinjoins += join(&mut groups, &rows);
     }
     let slice = ram_bytes - held(addresses) - BLOCK_BYTES;
-    let files = write(dir, number, groups, slice, stop)?;
+    let counted = match (saved.rollup_mark(), covered(saved, through)?) {
+        (Some(mark), Some(covered)) => Some(Counted {
+            saved,
+            last: mark.height.min(through),
+            covered,
+        }),
+        _ => None,
+    };
+    let files = write(dir, number, groups, counted, slice, stop)?;
 
     Ok(Built { files, coinjoins })
+}
+
+/// The last day a grouping through `through` counts: the one before the day
+/// of the block after the last it can take, which is as far as the days
+/// written and `through` both reach.
+pub(crate) fn covered(saved: &Snapshot, through: Height) -> Result<Option<Day>, GroupsError> {
+    let Some(mark) = saved.rollup_mark() else {
+        return Ok(None);
+    };
+    let next = Height(mark.height.min(through).0 + 1);
+    let day = if let Some(day) = saved.day_of(next) {
+        day
+    } else {
+        // Past the days written: a new day, or a block of the last one.
+        let record = saved
+            .block(next)?
+            .ok_or(LogError::NoBlock { height: next.0 })?;
+        Day::of_block(Some(mark.day), record.header_time)
+    };
+
+    Ok(day.0.checked_sub(1).map(Day))
+}
+
+/// What the days are counted from.
+struct Counted<'a> {
+    saved: &'a Snapshot,
+    /// The last block that can count.
+    last: Height,
+    /// The last day to count.
+    covered: Day,
 }
 
 /// Joins the input addresses of each transaction of a block, and returns how
@@ -410,6 +483,7 @@ fn write(
     dir: &Path,
     number: u64,
     groups: UnionFind,
+    counted: Option<Counted<'_>>,
     slice_bytes: u64,
     stop: &AtomicBool,
 ) -> Result<GroupFiles, GroupsError> {
@@ -430,7 +504,23 @@ fn write(
         file.push(&root.to_be_bytes())?;
     }
     file.finish()?;
-    let members = write_members(&folder, number, &roots, slice_bytes, stop)?;
+    // A root is in a group only if another address has it as root.
+    let mut shared = vec![0_u64; roots.len().div_ceil(64)];
+    for (id, &root) in (0_u32..).zip(&roots) {
+        if id.is_multiple_of(STEP) {
+            go_on(stop)?;
+        }
+        if root != id {
+            shared[root as usize / 64] |= 1 << (root % 64);
+        }
+    }
+    let grouping = Joined {
+        roots: &roots,
+        shared: &shared,
+    };
+    let members = write_members(&folder, number, &grouping, slice_bytes, stop)?;
+    let covered = counted.as_ref().map(|counted| counted.covered);
+    let day_rows = write_days(&folder, number, &grouping, counted, slice_bytes, stop)?;
 
     sync_dir(&folder)?;
     sync_dir(dir)?;
@@ -442,30 +532,39 @@ fn write(
         number,
         addresses,
         members,
+        covered,
+        day_rows,
     })
 }
 
+/// The grouping being written.
+struct Joined<'a> {
+    /// Each address's group.
+    roots: &'a [u32],
+    /// A bit for each group of two or more.
+    shared: &'a [u64],
+}
+
+impl Joined<'_> {
+    /// The group of an address of a group of two or more, else `None`.
+    fn group(&self, id: u32) -> Option<u32> {
+        let root = self.roots[id as usize];
+        let shared = self.shared[id as usize / 64] & (1 << (id % 64)) != 0;
+
+        (root != id || shared).then_some(root)
+    }
+}
+
 /// Writes (root, id) for every id of a group of two or more, in order,
-/// taking the smallest pairs still to write in each pass over `roots`.
+/// taking the smallest pairs still to write in each pass over the addresses.
 fn write_members(
     folder: &Path,
     number: u64,
-    roots: &[u32],
+    grouping: &Joined<'_>,
     slice_bytes: u64,
     stop: &AtomicBool,
 ) -> Result<u32, GroupsError> {
-    // A root is in a group only if another address has it as root.
-    let mut shared = vec![0_u64; roots.len().div_ceil(64)];
-    for (id, &root) in (0_u32..).zip(roots) {
-        if id.is_multiple_of(STEP) {
-            go_on(stop)?;
-        }
-        if root != id {
-            shared[root as usize / 64] |= 1 << (root % 64);
-        }
-    }
-    let grouped =
-        |id: u32, root: u32| root != id || shared[id as usize / 64] & (1 << (id % 64)) != 0;
+    let roots = grouping.roots;
 
     // A pass holds up to twice as many pairs as it writes.
     let most = usize::try_from(slice_bytes / 16)
@@ -486,7 +585,7 @@ fn write_members(
                 go_on(stop)?;
             }
             let pair = (root, id);
-            if !grouped(id, root)
+            if grouping.group(id).is_none()
                 || written.is_some_and(|written| pair <= written)
                 || left.is_some_and(|left| pair >= left)
             {
@@ -535,6 +634,119 @@ fn sort(pairs: &mut [(u32, u32)], stop: &AtomicBool) -> Result<(), GroupsError> 
     sort(after, stop)
 }
 
+/// Writes the counts of every group of two or more for every day counted,
+/// by (day, group), and returns how many there are.
+fn write_days(
+    folder: &Path,
+    number: u64,
+    grouping: &Joined<'_>,
+    counted: Option<Counted<'_>>,
+    slice_bytes: u64,
+    stop: &AtomicBool,
+) -> Result<u64, GroupsError> {
+    let mut file = Pages::create(folder, DAYS, number)?;
+    let mut rows = 0;
+    if let Some(counted) = counted {
+        let most = usize::try_from(slice_bytes / GROUP_BYTES)
+            .unwrap_or(usize::MAX)
+            .max(1);
+        // The day of the blocks from `first` on, not counted yet.
+        let (mut day, mut first) = (None, 0);
+        for height in 0..=counted.last.0 + 1 {
+            go_on(stop)?;
+            let next = if height <= counted.last.0 {
+                let record = counted.saved.block(Height(height))?;
+                let record = record.ok_or(LogError::NoBlock { height })?;
+                Some(Day::of_block(day, record.header_time))
+            } else {
+                None
+            };
+            if next == day {
+                continue;
+            }
+            if let Some(day) = day.filter(|&day| day <= counted.covered) {
+                let blocks = first..height;
+                rows += count_day(&mut file, day, blocks, counted.saved, grouping, most, stop)?;
+            }
+            (day, first) = (next, height);
+        }
+    }
+    file.finish()?;
+
+    Ok(rows)
+}
+
+/// Writes the counts of one day, holding at most `most` groups at a time: a
+/// day with more takes a pass over its blocks for each `most` of them.
+fn count_day(
+    file: &mut Pages,
+    day: Day,
+    blocks: Range<u32>,
+    saved: &Snapshot,
+    grouping: &Joined<'_>,
+    most: usize,
+    stop: &AtomicBool,
+) -> Result<u64, GroupsError> {
+    let mut rows = 0;
+    // The last group written.
+    let mut done = None;
+    let mut side = Vec::new();
+    loop {
+        let mut counts: BTreeMap<u32, DayRollupValue> = BTreeMap::new();
+        // The smallest group left for a later pass.
+        let mut left = None;
+        for height in blocks.clone() {
+            go_on(stop)?;
+            let links = saved
+                .links_block(Height(height))?
+                .ok_or(LogError::NoBlock { height })?;
+            for (tx_index, row) in links.iter().enumerate() {
+                // The inputs of a coinbase are not coins it spent.
+                let inputs: &[LinksEntry] = if tx_index == 0 { &[] } else { &row.inputs };
+                for (as_input, entries) in [(true, inputs), (false, &row.outputs[..])] {
+                    side.clear();
+                    let ids = entries.iter().map(|entry| entry.addr_id.0);
+                    side.extend(ids.filter_map(|id| grouping.group(id)));
+                    side.sort_unstable();
+                    side.dedup();
+                    for &group in &side {
+                        if done.is_some_and(|done| group <= done)
+                            || left.is_some_and(|left| group >= left)
+                        {
+                            continue;
+                        }
+                        let value = counts.entry(group).or_default();
+                        let count = if as_input {
+                            &mut value.as_input
+                        } else {
+                            &mut value.as_output
+                        };
+                        *count = count
+                            .checked_add(1)
+                            .ok_or(GroupsError::Overflow { group })?;
+                        if counts.len() > most {
+                            left = counts.pop_last().map(|(group, _)| group);
+                        }
+                    }
+                }
+            }
+        }
+        for (&group, value) in &counts {
+            let fields = [day.0, group, value.as_input, value.as_output];
+            let mut entry = [0; 16];
+            for (bytes, field) in entry.as_chunks_mut::<4>().0.iter_mut().zip(fields) {
+                bytes.copy_from_slice(&field.to_be_bytes());
+            }
+            file.push(&entry)?;
+            rows += 1;
+        }
+        if left.is_none() {
+            return Ok(rows);
+        }
+        done = counts.keys().next_back().copied();
+    }
+}
+
 fn sync_dir(dir: &Path) -> io::Result<()> {
     File::open(dir)?.sync_all()
 }
@@ -546,6 +758,7 @@ pub struct Groups {
     files: GroupFiles,
     roots: File,
     members: File,
+    days: File,
 }
 
 impl Groups {
@@ -577,8 +790,9 @@ impl Groups {
         };
 
         Ok(Self {
-            roots: open(ROOTS, files.addresses)?,
-            members: open(MEMBERS, files.members)?,
+            roots: open(ROOTS, files.addresses.into())?,
+            members: open(MEMBERS, files.members.into())?,
+            days: open(DAYS, files.day_rows)?,
             files,
         })
     }
@@ -599,15 +813,16 @@ impl Groups {
         if addr_id.0 >= self.files.addresses {
             return Ok(addr_id);
         }
-        let per_page = ROOTS.per_page;
-        let page = self.page(
-            &self.roots,
-            ROOTS,
-            self.files.addresses,
-            addr_id.0 / per_page,
-        )?;
+        let page = self.roots_page(addr_id.0 / ROOTS.per_page)?;
 
-        Ok(AddrId(word(&page, (addr_id.0 % per_page) as usize * 4)))
+        Ok(AddrId(word(
+            &page,
+            (addr_id.0 % ROOTS.per_page) as usize * 4,
+        )))
+    }
+
+    fn roots_page(&self, page: u32) -> Result<Vec<u8>, GroupsError> {
+        self.page(&self.roots, ROOTS, self.files.addresses.into(), page.into())
     }
 
     /// The addresses of the group named `group`, in `addr_id` order, read a
@@ -622,8 +837,8 @@ impl Groups {
         &self,
         group: AddrId,
     ) -> Result<impl Iterator<Item = Result<AddrId, GroupsError>> + '_, GroupsError> {
-        let count = self.files.members;
-        let pages = count.div_ceil(MEMBERS.per_page);
+        let count = u64::from(self.files.members);
+        let pages = count.div_ceil(u64::from(MEMBERS.per_page));
         let pair = |page: &[u8], at: usize| (word(page, at * 8), word(page, at * 8 + 4));
 
         // The first page whose last pair is not before the group.
@@ -670,18 +885,120 @@ impl Groups {
         }))
     }
 
+    /// The counts of the bucket of `level` that holds `day`, by group: a
+    /// group of two or more from this grouping, and an address that is alone,
+    /// named by itself, from `logs`. Both stop at
+    /// [`GroupFiles::covered`], so the bucket is complete only up to there.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a read fails or what is read is damaged, after a
+    /// reorg, or if a sum does not fit in a u32.
+    pub fn bucket(&self, logs: &Snapshot, level: Level, day: Day) -> Result<Bucket, GroupsError> {
+        let (start, next) = (level.start(day), level.next(day));
+        let covered = self.files.covered;
+        // The first day of the bucket that is not counted.
+        let end = covered.map_or(start, |covered| next.min(Day(covered.0.saturating_add(1))));
+
+        let mut rows = Vec::new();
+        if start < end {
+            let grouped = self.day_rows(start..end)?;
+            let mut held: Option<(u32, Vec<u8>)> = None;
+            for record in logs.days(start..end) {
+                let record = record?;
+                for (id, value) in record.rows {
+                    // The rows come by address, so a page is read once.
+                    let alone = if id.0 >= self.files.addresses {
+                        true
+                    } else {
+                        let at = id.0 / ROOTS.per_page;
+                        let page = match held.take() {
+                            Some((held, page)) if held == at => page,
+                            _ => self.roots_page(at)?,
+                        };
+                        let root = word(&page, (id.0 % ROOTS.per_page) as usize * 4);
+                        held = Some((at, page));
+                        // A group's own address is in its counts if it was
+                        // active.
+                        root == id.0
+                            && grouped
+                                .binary_search_by_key(&(record.day, id), |row| (row.0, row.1))
+                                .is_err()
+                    };
+                    if alone {
+                        rows.push((id, value));
+                    }
+                }
+            }
+            rows.extend(grouped.into_iter().map(|(_, group, value)| (group, value)));
+        }
+        let rows = sum_by_id(rows).map_err(|group| GroupsError::Overflow { group: group.0 })?;
+
+        Ok(Bucket {
+            start,
+            next,
+            rows,
+            complete: covered.is_some_and(|covered| next.0 - 1 <= covered.0),
+        })
+    }
+
+    /// The rows of `days` in the days file, in order.
+    fn day_rows(
+        &self,
+        days: Range<Day>,
+    ) -> Result<Vec<(Day, AddrId, DayRollupValue)>, GroupsError> {
+        let count = self.files.day_rows;
+        let pages = count.div_ceil(u64::from(DAYS.per_page));
+        let entry = DAYS.entry as usize;
+
+        // The first page whose last row is not before the days.
+        let (mut low, mut high) = (0, pages);
+        while low < high {
+            let middle = low + (high - low) / 2;
+            let page = self.page(&self.days, DAYS, count, middle)?;
+            if word(&page, page.len() - entry) < days.start.0 {
+                low = middle + 1;
+            } else {
+                high = middle;
+            }
+        }
+
+        let mut rows = Vec::new();
+        for page in low..pages {
+            for row in self
+                .page(&self.days, DAYS, count, page)?
+                .chunks_exact(entry)
+            {
+                let day = Day(word(row, 0));
+                if day >= days.end {
+                    return Ok(rows);
+                }
+                if day >= days.start {
+                    let value = DayRollupValue {
+                        as_input: word(row, 8),
+                        as_output: word(row, 12),
+                    };
+                    rows.push((day, AddrId(word(row, 4)), value));
+                }
+            }
+        }
+
+        Ok(rows)
+    }
+
     /// The entries of page `page` of a file of `entries`, checked.
     fn page(
         &self,
         file: &File,
         kind: Kind,
-        entries: u32,
-        page: u32,
+        entries: u64,
+        page: u64,
     ) -> Result<Vec<u8>, GroupsError> {
-        let held = (entries - page * kind.per_page).min(kind.per_page);
-        let held = (held * kind.entry) as usize;
+        let per_page = u64::from(kind.per_page);
+        let held = (entries - page * per_page).min(per_page);
+        let held = usize::try_from(held * u64::from(kind.entry)).unwrap_or(0);
         let mut bytes = vec![0; held + CHECKSUM];
-        let offset = u64::from(page) * kind.page_bytes();
+        let offset = page * kind.page_bytes();
         let damaged = || GroupsError::Damaged {
             number: self.files.number,
             file: kind.name,
@@ -691,7 +1008,7 @@ impl Groups {
                 io::ErrorKind::UnexpectedEof => damaged(),
                 _ => error.into(),
             })?;
-        if bytes[held..] != kind.sum(self.files.number, u64::from(page), &bytes[..held]) {
+        if bytes[held..] != kind.sum(self.files.number, page, &bytes[..held]) {
             return Err(damaged());
         }
         bytes.truncate(held);
@@ -713,6 +1030,7 @@ mod tests {
     use codec::records::links::LinksEntry;
     use testkit::chain::{Expected, ExpectedBlock, Step, coinjoins, generate};
 
+    use crate::days::Days;
     use crate::{Block, Engine, Error};
 
     use super::*;
@@ -724,7 +1042,14 @@ mod tests {
         groups: UnionFind,
         slice_bytes: u64,
     ) -> Result<GroupFiles, GroupsError> {
-        super::write(dir, number, groups, slice_bytes, &AtomicBool::new(false))
+        super::write(
+            dir,
+            number,
+            groups,
+            None,
+            slice_bytes,
+            &AtomicBool::new(false),
+        )
     }
 
     const ADDRESSES: u32 = 6_000;
@@ -1225,5 +1550,159 @@ mod tests {
             Err(Error::Settled { floor, .. }) if floor == last.0 + 1
         ));
         assert_eq!(engine.next_addr_id().unwrap().0, built.files.addresses);
+    }
+
+    /// [`save`], with the days counted as the blocks come.
+    fn save_with_days(logs: &mut Logs, blocks: &[ExpectedBlock], addresses: &[[u8; 32]]) {
+        let mut days = Days::open(logs).unwrap();
+        for (height, block) in blocks.iter().enumerate() {
+            let first = block.first_addr_id as usize;
+            let next = blocks
+                .get(height + 1)
+                .map_or(addresses.len(), |next| next.first_addr_id as usize);
+            logs.append(logs::Block {
+                hash: block.hash,
+                header_time: block.header_time,
+                bits: 0,
+                links: &block.links,
+                new_addresses: &addresses[first..next],
+                created: &[],
+                spent: &[],
+            })
+            .unwrap();
+            days.follow(logs, block.header_time, &block.links).unwrap();
+        }
+        days.finish(logs).unwrap();
+        let done = logs.start_commit().unwrap().run(&[]).unwrap();
+        logs.finish_commit(done).unwrap();
+    }
+
+    /// (group, as input, as output) of a bucket, counted the plain way: each
+    /// transaction of each block of its days up to `covered`, once per group
+    /// and side. An address that is alone is its own group.
+    fn counted(
+        blocks: &[ExpectedBlock],
+        group: &[u32],
+        covered: u32,
+        days: Range<u32>,
+    ) -> Vec<(u32, u32, u32)> {
+        let mut counts = BTreeMap::<u32, (u32, u32)>::new();
+        for block in blocks {
+            if !days.contains(&block.day) || block.day > covered {
+                continue;
+            }
+            for (tx_index, row) in block.links.iter().enumerate() {
+                let side = |entries: &[LinksEntry]| -> BTreeSet<u32> {
+                    entries
+                        .iter()
+                        .map(|entry| group[entry.addr_id.0 as usize])
+                        .collect()
+                };
+                if tx_index != 0 {
+                    for id in side(&row.inputs) {
+                        counts.entry(id).or_default().0 += 1;
+                    }
+                }
+                for id in side(&row.outputs) {
+                    counts.entry(id).or_default().1 += 1;
+                }
+            }
+        }
+
+        counts
+            .into_iter()
+            .map(|(id, (inputs, outputs))| (id, inputs, outputs))
+            .collect()
+    }
+
+    #[test]
+    fn every_bucket_is_what_counting_the_chain_gives() {
+        let (mut buckets, mut group_rows, mut lone_rows) = (0, 0, 0);
+        for seed in 0..6 {
+            let mut chain = Vec::new();
+            for step in generate(seed).0 {
+                match step {
+                    Step::Block(block) => chain.push(block),
+                    Step::Reorg(depth) => chain.truncate(chain.len() - depth),
+                    Step::Refused(_) => {}
+                }
+            }
+            let expected = Expected::of(&chain);
+            let temp = tempfile::tempdir().unwrap();
+            let mut logs = Logs::create(temp.path().join("logs")).unwrap();
+            save_with_days(&mut logs, &expected.blocks, &expected.addresses);
+            let (Some(through), Some(closed)) = (through(&logs), expected.closed()) else {
+                continue;
+            };
+            let saved = logs.snapshot();
+            let dir = temp.path().join("clusters");
+            let built = build(&saved, through, &dir, 1, 1 << 30).unwrap();
+            let last = closed.min(through.0);
+            let covered = expected.blocks[last as usize + 1].day - 1;
+            assert_eq!(built.files.covered, Some(Day(covered)));
+            let grouped = &expected.blocks[..=through.0 as usize];
+            let addresses = built.files.addresses;
+            let (mut group, _) = searched(grouped, addresses);
+            let mut size = BTreeMap::<u32, u32>::new();
+            for &root in &group {
+                *size.entry(root).or_default() += 1;
+            }
+            // Newer addresses are alone.
+            group.extend(addresses..u32::try_from(expected.addresses.len()).unwrap());
+
+            let groups = Groups::open(&dir, built.files).unwrap();
+            for level in [Level::Day, Level::Week, Level::Month, Level::Year] {
+                let starts: BTreeSet<u32> = expected
+                    .blocks
+                    .iter()
+                    .map(|block| level.start(Day(block.day)).0)
+                    .collect();
+                for start in starts {
+                    let next = level.next(Day(start)).0;
+                    let bucket = groups.bucket(&saved, level, Day(start)).unwrap();
+                    let rows: Vec<_> = bucket
+                        .rows
+                        .iter()
+                        .map(|(id, value)| (id.0, value.as_input, value.as_output))
+                        .collect();
+                    let wanted = counted(&expected.blocks, &group, covered, start..next);
+                    assert_eq!(rows, wanted, "seed {seed}, {level:?} of {start}");
+                    assert_eq!((bucket.start.0, bucket.next.0), (start, next));
+                    assert_eq!(bucket.complete, next - 1 <= covered);
+                    buckets += 1;
+                    for (id, ..) in rows {
+                        if size.get(&id).is_some_and(|&size| size > 1) {
+                            group_rows += 1;
+                        } else {
+                            lone_rows += 1;
+                        }
+                    }
+                }
+            }
+
+            // One group a pass counts the same.
+            let mut again = UnionFind::new(addresses);
+            for (id, &root) in (0..addresses).zip(&group) {
+                again.union(root, id);
+            }
+            let counted = Counted {
+                saved: &saved,
+                last: Height(last),
+                covered: Day(covered),
+            };
+            let other = temp.path().join("other");
+            let go = AtomicBool::new(false);
+            let files = super::write(&other, 1, again, Some(counted), 1, &go).unwrap();
+            assert_eq!(files, built.files);
+            assert_eq!(
+                fs::read(dir.join("1/days")).unwrap(),
+                fs::read(other.join("1/days")).unwrap()
+            );
+        }
+        assert!(buckets > 300, "{buckets} buckets");
+        assert!(
+            group_rows > 500 && lone_rows > 500,
+            "{group_rows} {lone_rows}"
+        );
     }
 }

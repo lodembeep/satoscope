@@ -411,6 +411,15 @@ impl Snapshot {
         })
     }
 
+    /// The written day that holds block `height`, or `None` if the days do
+    /// not reach it.
+    #[must_use]
+    pub fn day_of(&self, height: Height) -> Option<Day> {
+        let at = self.day_index.partition_point(|at| at.last_height < height);
+
+        self.day_index.get(at).map(|at| at.day)
+    }
+
     /// What is written for `day`, or `None` if nothing is.
     ///
     /// # Errors

@@ -2,6 +2,8 @@
 //! of addresses, written by the engine and compared with bytes copied from
 //! the document into this test. So a change of the format in the code fails
 //! here. A change of the document alone goes unnoticed: nothing reads it.
+//! The empty `days` file and the section's last twelve bytes are newer than
+//! the document.
 
 use std::fs;
 
@@ -128,12 +130,16 @@ fn a_grouping_and_its_section_are_the_bytes_of_the_format_document() {
     assert_eq!(members.len(), 44);
     assert_eq!(file("members"), members);
 
+    // No day has closed, so no day is counted.
+    assert_eq!(file("days"), []);
+
     let list = fs::read(dir.path().join("list")).unwrap();
     let sections = sections(&list);
     let of = |part| *sections.iter().find(|section| section[0] == part).unwrap();
-    let mut wanted = hex("04  00 00 00 05  00  00 00 00 00  00 00 00 18
-         00 00 00 00 00 00 00 03  00 00 02 bc  00 00 00 01  00 00 00 06  00 00 00 05");
-    assert_eq!(wanted.len(), 38);
+    let mut wanted = hex("04  00 00 00 05  00  00 00 00 00  00 00 00 24
+         00 00 00 00 00 00 00 03  00 00 02 bc  00 00 00 01  00 00 00 06  00 00 00 05
+         ff ff ff ff  00 00 00 00 00 00 00 00");
+    assert_eq!(wanted.len(), 50);
     // The example's `replay_from` is 5. The engine writes the coins' one,
     // which is not that low here.
     wanted[1..5].copy_from_slice(&of(3)[1..5]);

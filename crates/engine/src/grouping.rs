@@ -19,6 +19,7 @@ use std::time::Duration;
 
 use codec::coinjoin::FILTER_VERSION;
 use codec::primitives::Height;
+use codec::records::rollups::Day;
 use logs::{LogError, Section, Snapshot};
 
 use crate::Error;
@@ -57,6 +58,9 @@ impl Listed {
             &self.rule.to_be_bytes(),
             &files.addresses.to_be_bytes(),
             &files.members.to_be_bytes(),
+            // No day is u32::MAX.
+            &files.covered.map_or(u32::MAX, |day| day.0).to_be_bytes(),
+            &files.day_rows.to_be_bytes(),
         ]
         .concat()
     }
@@ -70,7 +74,7 @@ impl Listed {
             return Err(GroupsError::Entry);
         };
         let (fields, extra) = rest.as_chunks();
-        let ([through, rule, addresses, members], []) = (fields, extra) else {
+        let ([through, rule, addresses, members, covered, high, low], []) = (fields, extra) else {
             return Err(GroupsError::Entry);
         };
 
@@ -81,6 +85,11 @@ impl Listed {
                 number: u64::from_be_bytes(*number),
                 addresses: u32::from_be_bytes(*addresses),
                 members: u32::from_be_bytes(*members),
+                covered: Some(u32::from_be_bytes(*covered))
+                    .filter(|&day| day != u32::MAX)
+                    .map(Day),
+                day_rows: u64::from(u32::from_be_bytes(*high)) << 32
+                    | u64::from(u32::from_be_bytes(*low)),
             },
         }))
     }
@@ -245,7 +254,13 @@ impl Grouping {
         let Some(through) = clusters::highest(saved.blocks()) else {
             return Ok(false);
         };
-        let done = |listed: Listed| listed.through >= through && listed.rule == FILTER_VERSION;
+        // Days written since the grouping was made count too.
+        let covered = clusters::covered(&saved, through)?;
+        let done = |listed: Listed| {
+            listed.through >= through
+                && listed.rule == FILTER_VERSION
+                && listed.files.covered >= covered
+        };
         if self.listed.is_some_and(done) {
             return Ok(false);
         }

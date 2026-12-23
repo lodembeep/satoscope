@@ -317,6 +317,23 @@ impl Reader {
         self.checked(grouping.map(|(listed, groups)| (*listed, &**groups)))
     }
 
+    /// The counts of the bucket of `level` that holds `day`, by group, with
+    /// the addresses that are alone: [`Groups::bucket`] on what this reads.
+    /// `None` if no grouping was saved.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a read fails or what is read is damaged, or after
+    /// a reorg.
+    pub fn group_bucket(&self, level: Level, day: Day) -> Result<Option<Bucket>, Error> {
+        let Some((_, groups)) = &self.grouping else {
+            return Ok(None);
+        };
+        let bucket = groups.bucket(&self.logs, level, day)?;
+
+        self.checked(Some(bucket))
+    }
+
     /// The `addr_id` the next new address gets: all below it are taken.
     ///
     /// # Errors
