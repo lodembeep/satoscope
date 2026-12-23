@@ -1,0 +1,626 @@
+//! The files of one grouping of the addresses spent together (#27): who is
+//! in which group. A group is named by its smallest `addr_id`.
+//!
+//! A grouping has a number, and its own folder under that number, whose two
+//! files are written once by [`write`] and never changed:
+//!
+//! - `roots`: for each address, by `addr_id`, the group it is in, which is
+//!   itself if it is alone.
+//! - `members`: (group, address) for every address of a group of two or
+//!   more, in order.
+//!
+//! Entries are big-endian u32s, in pages of at most 4,096 bytes. A page
+//! ends with the CRC32C of the grouping's number, the file, the page's
+//! number and its entries, so no page is taken for another. [`Groups`]
+//! checks each page it reads.
+//!
+//! Nothing here says which grouping is current: that is the list's, with
+//! the [`GroupFiles`] that reading one takes.
+
+use std::fs::{self, File};
+use std::io::{self, BufWriter, Write};
+use std::os::unix::fs::FileExt;
+use std::path::Path;
+
+use codec::checksum::crc32c;
+use codec::primitives::AddrId;
+use codec::union_find::UnionFind;
+
+/// A file of a grouping.
+#[derive(Debug, Clone, Copy)]
+struct Kind {
+    name: &'static str,
+    /// Sets its checksums apart from the other file's.
+    tag: u8,
+    entry: u32,
+    per_page: u32,
+}
+
+const ROOTS: Kind = Kind {
+    name: "roots",
+    tag: 1,
+    entry: 4,
+    per_page: 1023,
+};
+
+const MEMBERS: Kind = Kind {
+    name: "members",
+    tag: 2,
+    entry: 8,
+    per_page: 511,
+};
+
+const CHECKSUM: usize = 4;
+
+impl Kind {
+    /// The bytes of a full page, its checksum included.
+    fn page_bytes(self) -> u64 {
+        u64::from(self.per_page * self.entry) + CHECKSUM as u64
+    }
+
+    /// The length of a file of `entries`.
+    fn file_bytes(self, entries: u32) -> u64 {
+        let pages = u64::from(entries.div_ceil(self.per_page));
+
+        u64::from(entries) * u64::from(self.entry) + pages * CHECKSUM as u64
+    }
+
+    /// The bytes of the entries of a full page.
+    fn payload(self) -> usize {
+        (self.per_page * self.entry) as usize
+    }
+
+    fn sum(self, number: u64, page: u64, entries: &[u8]) -> [u8; CHECKSUM] {
+        let mut crc = crc32c(0, &number.to_be_bytes());
+        crc = crc32c(crc, &[self.tag]);
+        crc = crc32c(crc, &page.to_be_bytes());
+
+        crc32c(crc, entries).to_be_bytes()
+    }
+}
+
+/// What it takes to read the files of a grouping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GroupFiles {
+    /// The grouping's number.
+    pub number: u64,
+
+    /// Addresses grouped: those with an `addr_id` below this.
+    pub addresses: u32,
+
+    /// Addresses in a group of two or more.
+    pub members: u32,
+}
+
+/// Why the files of a grouping cannot be written or read.
+#[derive(Debug, thiserror::Error)]
+pub enum GroupsError {
+    /// A file is not there. A newer grouping has taken its place, or it was
+    /// lost.
+    #[error("the files of grouping {number} are gone")]
+    Gone {
+        /// The grouping.
+        number: u64,
+    },
+
+    /// A file does not hold what was written.
+    #[error("the {file} file of grouping {number} is damaged")]
+    Damaged {
+        /// The grouping.
+        number: u64,
+        /// The file's name.
+        file: &'static str,
+    },
+
+    /// A file operation failed.
+    #[error(transparent)]
+    Io(#[from] io::Error),
+}
+
+/// A file being written, a page at a time.
+struct Pages {
+    file: BufWriter<File>,
+    kind: Kind,
+    number: u64,
+    page: Vec<u8>,
+    /// Pages written.
+    done: u64,
+}
+
+impl Pages {
+    fn create(folder: &Path, kind: Kind, number: u64) -> io::Result<Self> {
+        Ok(Self {
+            file: BufWriter::new(File::create_new(folder.join(kind.name))?),
+            kind,
+            number,
+            page: Vec::with_capacity(kind.payload()),
+            done: 0,
+        })
+    }
+
+    fn push(&mut self, entry: &[u8]) -> io::Result<()> {
+        self.page.extend_from_slice(entry);
+        if self.page.len() == self.kind.payload() {
+            self.end_page()?;
+        }
+
+        Ok(())
+    }
+
+    fn end_page(&mut self) -> io::Result<()> {
+        let sum = self.kind.sum(self.number, self.done, &self.page);
+        self.file.write_all(&self.page)?;
+        self.file.write_all(&sum)?;
+        self.page.clear();
+        self.done += 1;
+
+        Ok(())
+    }
+
+    fn finish(mut self) -> io::Result<()> {
+        if !self.page.is_empty() {
+            self.end_page()?;
+        }
+        self.file.flush()?;
+
+        self.file.get_ref().sync_all()
+    }
+}
+
+/// Writes the files of grouping `number` in `<dir>/<number>/`, and syncs
+/// them and the folders. `dir` is made if it is not there, but its parent
+/// has to be.
+///
+/// Takes the memory of the union-find, a bit for each address, and up to
+/// `slice_bytes` for a part of the members at a time: a smaller slice means
+/// more passes over the addresses, and the same files.
+///
+/// # Errors
+///
+/// Returns [`GroupsError::Io`] if the folder of the grouping is there
+/// already, which is left as it is, or a write or a sync fails. What was
+/// written stays, for the caller to delete.
+pub fn write(
+    dir: &Path,
+    number: u64,
+    groups: UnionFind,
+    slice_bytes: u64,
+) -> Result<GroupFiles, GroupsError> {
+    let made = !dir.try_exists()?;
+    if made {
+        fs::create_dir(dir)?;
+    }
+    let folder = dir.join(number.to_string());
+    fs::create_dir(&folder)?;
+
+    let addresses = groups.len();
+    let roots = groups.into_roots();
+    let mut file = Pages::create(&folder, ROOTS, number)?;
+    for root in &roots {
+        file.push(&root.to_be_bytes())?;
+    }
+    file.finish()?;
+    let members = write_members(&folder, number, &roots, slice_bytes)?;
+
+    sync_dir(&folder)?;
+    sync_dir(dir)?;
+    if made && let Some(parent) = dir.parent() {
+        sync_dir(parent)?;
+    }
+
+    Ok(GroupFiles {
+        number,
+        addresses,
+        members,
+    })
+}
+
+/// Writes (root, id) for every id of a group of two or more, in order,
+/// taking the smallest pairs still to write in each pass over `roots`.
+fn write_members(folder: &Path, number: u64, roots: &[u32], slice_bytes: u64) -> io::Result<u32> {
+    // A root is in a group only if another address has it as root.
+    let mut shared = vec![0_u64; roots.len().div_ceil(64)];
+    for (id, &root) in (0..).zip(roots) {
+        if root != id {
+            shared[root as usize / 64] |= 1 << (root % 64);
+        }
+    }
+    let grouped =
+        |id: u32, root: u32| root != id || shared[id as usize / 64] & (1 << (id % 64)) != 0;
+
+    // A pass holds up to twice as many pairs as it writes.
+    let most = usize::try_from(slice_bytes / 16)
+        .unwrap_or(usize::MAX)
+        .clamp(1, roots.len().max(1));
+    let mut file = Pages::create(folder, MEMBERS, number)?;
+    let mut pairs: Vec<(u32, u32)> = Vec::new();
+    let mut written = None;
+    let mut members = 0;
+    loop {
+        // The smallest pair this pass has had to leave.
+        let mut left = None;
+        pairs.clear();
+        for (id, &root) in (0..).zip(roots) {
+            let pair = (root, id);
+            if !grouped(id, root)
+                || written.is_some_and(|written| pair <= written)
+                || left.is_some_and(|left| pair >= left)
+            {
+                continue;
+            }
+            pairs.push(pair);
+            if pairs.len() == most * 2 {
+                left = Some(*pairs.select_nth_unstable(most).1);
+                pairs.truncate(most);
+            }
+        }
+        pairs.sort_unstable();
+        let more = left.is_some() || pairs.len() > most;
+        pairs.truncate(most);
+        for &(root, id) in &pairs {
+            let mut entry = [0; 8];
+            entry[..4].copy_from_slice(&root.to_be_bytes());
+            entry[4..].copy_from_slice(&id.to_be_bytes());
+            file.push(&entry)?;
+            members += 1;
+        }
+        if !more {
+            break;
+        }
+        written = pairs.last().copied();
+    }
+    file.finish()?;
+
+    Ok(members)
+}
+
+fn sync_dir(dir: &Path) -> io::Result<()> {
+    File::open(dir)?.sync_all()
+}
+
+/// The files of one grouping, open to read. They stay readable while this is
+/// held, also after they are deleted.
+#[derive(Debug)]
+pub struct Groups {
+    files: GroupFiles,
+    roots: File,
+    members: File,
+}
+
+impl Groups {
+    /// Opens the files of a grouping in `dir`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GroupsError::Gone`] if a file is not there,
+    /// [`GroupsError::Damaged`] if one is not as long as `files` says, or an
+    /// error if one cannot be opened.
+    pub fn open(dir: &Path, files: GroupFiles) -> Result<Self, GroupsError> {
+        let number = files.number;
+        let folder = dir.join(number.to_string());
+        let open = |kind: Kind, entries| {
+            let file = File::open(folder.join(kind.name)).map_err(|error| {
+                if error.kind() == io::ErrorKind::NotFound {
+                    GroupsError::Gone { number }
+                } else {
+                    error.into()
+                }
+            })?;
+            if file.metadata()?.len() != kind.file_bytes(entries) {
+                return Err(GroupsError::Damaged {
+                    number,
+                    file: kind.name,
+                });
+            }
+            Ok(file)
+        };
+
+        Ok(Self {
+            roots: open(ROOTS, files.addresses)?,
+            members: open(MEMBERS, files.members)?,
+            files,
+        })
+    }
+
+    /// What the files were opened with.
+    #[must_use]
+    pub fn files(&self) -> GroupFiles {
+        self.files
+    }
+
+    /// The group of an address: the address itself if it is alone, or newer
+    /// than the grouping.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the page cannot be read or is damaged.
+    pub fn group_of(&self, addr_id: AddrId) -> Result<AddrId, GroupsError> {
+        if addr_id.0 >= self.files.addresses {
+            return Ok(addr_id);
+        }
+        let per_page = ROOTS.per_page;
+        let page = self.page(
+            &self.roots,
+            ROOTS,
+            self.files.addresses,
+            addr_id.0 / per_page,
+        )?;
+
+        Ok(AddrId(word(&page, (addr_id.0 % per_page) as usize * 4)))
+    }
+
+    /// The addresses of the group named `group`, in `addr_id` order, read a
+    /// page at a time. There are none for an id that names no group of two or
+    /// more.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a page cannot be read or is damaged, here or
+    /// from the iterator, which ends after it.
+    pub fn members(
+        &self,
+        group: AddrId,
+    ) -> Result<impl Iterator<Item = Result<AddrId, GroupsError>> + '_, GroupsError> {
+        let count = self.files.members;
+        let pages = count.div_ceil(MEMBERS.per_page);
+        let pair = |page: &[u8], at: usize| (word(page, at * 8), word(page, at * 8 + 4));
+
+        // The first page whose last pair is not before the group.
+        let (mut low, mut high) = (0, pages);
+        while low < high {
+            let middle = low + (high - low) / 2;
+            let page = self.page(&self.members, MEMBERS, count, middle)?;
+            if pair(&page, page.len() / 8 - 1).0 < group.0 {
+                low = middle + 1;
+            } else {
+                high = middle;
+            }
+        }
+
+        let mut next = low;
+        let mut page = Vec::new();
+        let mut at = 0;
+        Ok(std::iter::from_fn(move || {
+            loop {
+                if at * 8 == page.len() {
+                    if next >= pages {
+                        return None;
+                    }
+                    match self.page(&self.members, MEMBERS, count, next) {
+                        Ok(read) => page = read,
+                        Err(error) => {
+                            (next, page, at) = (pages, Vec::new(), 0);
+                            return Some(Err(error));
+                        }
+                    }
+                    next += 1;
+                    at = 0;
+                }
+                let (of, id) = pair(&page, at);
+                at += 1;
+                if of > group.0 {
+                    (next, page, at) = (pages, Vec::new(), 0);
+                    return None;
+                }
+                if of == group.0 {
+                    return Some(Ok(AddrId(id)));
+                }
+            }
+        }))
+    }
+
+    /// The entries of page `page` of a file of `entries`, checked.
+    fn page(
+        &self,
+        file: &File,
+        kind: Kind,
+        entries: u32,
+        page: u32,
+    ) -> Result<Vec<u8>, GroupsError> {
+        let held = (entries - page * kind.per_page).min(kind.per_page);
+        let held = (held * kind.entry) as usize;
+        let mut bytes = vec![0; held + CHECKSUM];
+        let offset = u64::from(page) * kind.page_bytes();
+        let damaged = || GroupsError::Damaged {
+            number: self.files.number,
+            file: kind.name,
+        };
+        file.read_exact_at(&mut bytes, offset)
+            .map_err(|error| match error.kind() {
+                io::ErrorKind::UnexpectedEof => damaged(),
+                _ => error.into(),
+            })?;
+        if bytes[held..] != kind.sum(self.files.number, u64::from(page), &bytes[..held]) {
+            return Err(damaged());
+        }
+        bytes.truncate(held);
+
+        Ok(bytes)
+    }
+}
+
+fn word(bytes: &[u8], at: usize) -> u32 {
+    let mut word = [0; 4];
+    word.copy_from_slice(&bytes[at..at + 4]);
+    u32::from_be_bytes(word)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+
+    const ADDRESSES: u32 = 6_000;
+
+    /// A grouping with one group of 2,000, many small ones and lone
+    /// addresses, their ids spread over the pages.
+    fn grouping() -> UnionFind {
+        let mut groups = UnionFind::new(ADDRESSES);
+        for id in (10..ADDRESSES).step_by(3) {
+            groups.union(7, id);
+        }
+        let mut seed = 1_u64;
+        for _ in 0..1_500 {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            let a = u32::try_from((seed >> 33) % u64::from(ADDRESSES)).unwrap();
+            let b = (a + 1 + u32::try_from(seed % 90).unwrap()) % ADDRESSES;
+            if a % 3 != 1 && b % 3 != 1 {
+                groups.union(a, b);
+            }
+        }
+        groups
+    }
+
+    /// The members of every group of two or more, worked out the plain way.
+    fn expected(mut groups: UnionFind) -> BTreeMap<u32, Vec<u32>> {
+        let mut all = BTreeMap::<u32, Vec<u32>>::new();
+        for id in 0..groups.len() {
+            all.entry(groups.find(id)).or_default().push(id);
+        }
+        all.retain(|_, members| members.len() > 1);
+        all
+    }
+
+    fn members(groups: &Groups, group: u32) -> Vec<u32> {
+        groups
+            .members(AddrId(group))
+            .unwrap()
+            .map(|id| id.unwrap().0)
+            .collect()
+    }
+
+    fn bytes(dir: &Path, number: u64) -> [Vec<u8>; 2] {
+        [ROOTS, MEMBERS].map(|kind| fs::read(dir.join(format!("{number}/{}", kind.name))).unwrap())
+    }
+
+    #[test]
+    fn every_group_and_member_is_read_back() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("clusters");
+        let files = write(&dir, 1, grouping(), 1 << 20).unwrap();
+        let expected = expected(grouping());
+        assert_eq!(files.addresses, ADDRESSES);
+        let held: usize = expected.values().map(Vec::len).sum();
+        assert_eq!(files.members as usize, held);
+        assert!(
+            expected[&7].len() > 2 * MEMBERS.per_page as usize,
+            "no big group"
+        );
+
+        let groups = Groups::open(&dir, files).unwrap();
+        let mut roots = grouping();
+        for id in 0..ADDRESSES + 5 {
+            let group = if id < ADDRESSES { roots.find(id) } else { id };
+            assert_eq!(groups.group_of(AddrId(id)).unwrap(), AddrId(group));
+            let wanted = expected.get(&id).cloned().unwrap_or_default();
+            assert_eq!(members(&groups, id), wanted, "group {id}");
+        }
+    }
+
+    #[test]
+    fn a_small_slice_gives_the_same_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("clusters");
+        write(&dir, 3, grouping(), u64::MAX).unwrap();
+        let whole = bytes(&dir, 3);
+        // A few pairs a pass, about a page of them, and about the big group.
+        for slice in [16 * 7, 16 * 511, 16 * 2_000] {
+            let other = temp.path().join(format!("slice {slice}"));
+            write(&other, 3, grouping(), slice).unwrap();
+            assert_eq!(bytes(&other, 3), whole, "slice {slice}");
+        }
+    }
+
+    #[test]
+    fn one_pair_a_pass_gives_the_files_too() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut groups = UnionFind::new(9);
+        groups.union(8, 2);
+        groups.union(5, 1);
+        groups.union(2, 6);
+        let files = write(temp.path(), 1, groups, 0).unwrap();
+        assert_eq!(files.members, 5);
+        let groups = Groups::open(temp.path(), files).unwrap();
+        assert_eq!(members(&groups, 1), [1, 5]);
+        assert_eq!(members(&groups, 2), [2, 6, 8]);
+    }
+
+    #[test]
+    fn no_address_and_no_group_are_files_too() {
+        let temp = tempfile::tempdir().unwrap();
+        for (number, addresses) in [(1, 0), (2, 5)] {
+            let files = write(temp.path(), number, UnionFind::new(addresses), 1 << 20).unwrap();
+            assert_eq!(files.members, 0);
+            let groups = Groups::open(temp.path(), files).unwrap();
+            assert_eq!(groups.group_of(AddrId(3)).unwrap(), AddrId(3));
+            assert_eq!(members(&groups, 3), [] as [u32; 0]);
+        }
+    }
+
+    #[test]
+    fn a_grouping_is_never_written_over() {
+        let temp = tempfile::tempdir().unwrap();
+        write(temp.path(), 1, grouping(), 1 << 20).unwrap();
+        let before = bytes(temp.path(), 1);
+        assert!(matches!(
+            write(temp.path(), 1, UnionFind::new(3), 1 << 20),
+            Err(GroupsError::Io(_))
+        ));
+        assert_eq!(bytes(temp.path(), 1), before);
+    }
+
+    #[test]
+    fn open_files_are_read_after_they_are_deleted() {
+        let temp = tempfile::tempdir().unwrap();
+        let files = write(temp.path(), 1, grouping(), 1 << 20).unwrap();
+        let groups = Groups::open(temp.path(), files).unwrap();
+        fs::remove_dir_all(temp.path().join("1")).unwrap();
+        assert_eq!(groups.group_of(AddrId(10)).unwrap(), AddrId(7));
+        assert!(members(&groups, 7).len() > 1_000);
+        assert!(matches!(
+            Groups::open(temp.path(), files),
+            Err(GroupsError::Gone { number: 1 })
+        ));
+    }
+
+    #[test]
+    fn damaged_short_and_misplaced_files_are_told() {
+        let temp = tempfile::tempdir().unwrap();
+        let files = write(temp.path(), 1, grouping(), 1 << 20).unwrap();
+        let roots = temp.path().join("1/roots");
+        let good = fs::read(&roots).unwrap();
+
+        // One bit of the second page: that page only.
+        let mut bad = good.clone();
+        bad[5_000] ^= 1;
+        fs::write(&roots, &bad).unwrap();
+        let groups = Groups::open(temp.path(), files).unwrap();
+        assert!(groups.group_of(AddrId(0)).is_ok());
+        assert!(matches!(
+            groups.group_of(AddrId(1_100)),
+            Err(GroupsError::Damaged { file: "roots", .. })
+        ));
+
+        // The first page in the place of the second.
+        let mut moved = good.clone();
+        moved.copy_within(0..4_096, 4_096);
+        fs::write(&roots, &moved).unwrap();
+        let groups = Groups::open(temp.path(), files).unwrap();
+        assert!(groups.group_of(AddrId(1_100)).is_err());
+
+        fs::write(&roots, &good[..good.len() - 1]).unwrap();
+        assert!(matches!(
+            Groups::open(temp.path(), files),
+            Err(GroupsError::Damaged { file: "roots", .. })
+        ));
+        fs::write(&roots, &good).unwrap();
+
+        // The files of one grouping under the number of another.
+        fs::rename(temp.path().join("1"), temp.path().join("2")).unwrap();
+        let other = GroupFiles { number: 2, ..files };
+        let groups = Groups::open(temp.path(), other).unwrap();
+        assert!(groups.group_of(AddrId(0)).is_err());
+        assert!(groups.members(AddrId(7)).is_err());
+    }
+}

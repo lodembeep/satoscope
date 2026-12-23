@@ -5,6 +5,9 @@
 /// CRC32C, for what the storage engine writes.
 pub mod checksum;
 
+/// The likely `CoinJoin` rule, which the clusters leave out.
+pub mod coinjoin;
+
 /// Errors produced by the codec.
 pub mod error;
 
@@ -16,3 +19,6 @@ pub mod traits;
 
 /// Database record definitions.
 pub mod records;
+
+/// The union-find of the clusters.
+pub mod union_find;
