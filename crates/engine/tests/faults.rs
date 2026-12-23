@@ -9,8 +9,15 @@
 //! The days are written on their own thread meanwhile: those saved are whole,
 //! and the others are written again. A reader that stays open through all of
 //! it answers as one save or says it has to be refreshed.
+//!
+//! A second child groups the addresses again while it appends. Whatever stops
+//! it, the folder then lists one whole grouping, the old one or the new.
+//!
+//! The series of faults take every eighth fault number, which takes a few
+//! minutes. With `SATOSCOPE_ENGINE_FAULTS_ALL` set they take every one,
+//! which takes far longer.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -20,8 +27,9 @@ use std::time::Duration;
 
 use bitcoin::Block;
 use bitcoin::hashes::Hash;
+use codec::coinjoin::FILTER_VERSION;
 use codec::primitives::{AddrId, Height, TxIndex};
-use codec::records::links::LinksValue;
+use codec::records::links::{LinksEntry, LinksValue};
 use codec::records::threads::{ThreadsKey, ThreadsValue};
 use codec::records::utxo::{UtxoKey, UtxoValue};
 use engine::days::{Day, Level};
@@ -29,7 +37,7 @@ use engine::{Engine, Error, Reader};
 use faults::{Change, Fault};
 use logs::LogError;
 use tempfile::TempDir;
-use testkit::chain::{Expected, Step, generate};
+use testkit::chain::{Expected, Step, coinjoins, generate};
 
 /// A limit large enough that no buffer fills.
 const AMPLE: u64 = 1 << 30;
@@ -47,6 +55,8 @@ const DIR: &str = "SATOSCOPE_ENGINE_FAULTS_DIR";
 const RAM: &str = "SATOSCOPE_ENGINE_FAULTS_RAM";
 /// Keeps blocks from landing while a save runs.
 const NONE_LATE: &str = "SATOSCOPE_ENGINE_FAULTS_NONE_LATE";
+/// Takes every fault number of each series, not every eighth.
+const ALL: &str = "SATOSCOPE_ENGINE_FAULTS_ALL";
 
 /// One thing the child does.
 enum Op {
@@ -399,8 +409,12 @@ fn run(engine: &mut Engine, scenario: &Scenario, done: &mut usize) -> Result<(),
                 append(engine, &expected.as_ref().unwrap().1, chain.len() - 1)?;
             }
             Op::StartSave => {
-                engine.start_save()?;
-                saving = Some(state);
+                if engine.start_save()? {
+                    saving = Some(state);
+                } else {
+                    // It begins at some later block.
+                    println!("queued");
+                }
             }
             Op::Wait => {
                 engine.wait()?;
@@ -452,18 +466,22 @@ fn check_after(engine: &Engine, chain: &[Block], failed: bool) {
     }
 }
 
+/// Nothing may hang, a paused engine whose save failed least of all.
+fn watch_for_a_hang() {
+    thread::spawn(|| {
+        thread::sleep(Duration::from_secs(120));
+        eprintln!("the child hangs");
+        std::process::exit(99);
+    });
+}
+
 /// Run by the tests below, with faults injected.
 #[test]
 fn child_under_faults() {
     let Some(dir) = std::env::var_os(DIR) else {
         return;
     };
-    // Nothing may hang, a paused engine whose save failed least of all.
-    thread::spawn(|| {
-        thread::sleep(Duration::from_secs(120));
-        eprintln!("the child hangs");
-        std::process::exit(99);
-    });
+    watch_for_a_hang();
     let ram = std::env::var(RAM).unwrap().parse().unwrap();
     let scenario = Scenario::new(std::env::var_os(NONE_LATE).is_none());
     let mut engine = match Engine::open(Path::new(&dir), ram) {
@@ -535,8 +553,13 @@ fn start(scenario: &Scenario) -> BTreeMap<PathBuf, Vec<u8>> {
 
 /// Runs the child on `dir` with a fault.
 fn child(dir: &Path, fault: Fault, ram: u64, late: bool) -> faults::Run {
+    child_of("child_under_faults", dir, fault, ram, late)
+}
+
+/// Runs the child of this name on `dir` with a fault.
+fn child_of(name: &str, dir: &Path, fault: Fault, ram: u64, late: bool) -> faults::Run {
     let mut command = Command::new(std::env::current_exe().unwrap());
-    command.args(["--exact", "child_under_faults", "--nocapture"]);
+    command.args(["--exact", name, "--nocapture"]);
     command.env(DIR, dir).env(RAM, ram.to_string());
     if !late {
         command.env(NONE_LATE, "1");
@@ -602,6 +625,8 @@ fn recover(
     what: Fault,
     watch: &mut dyn FnMut(),
 ) {
+    // A save that was queued can leave any state from the last durable on.
+    let own_saves = own_saves || run.output.lines().any(|line| line.ends_with("queued"));
     let durable = run
         .output
         .lines()
@@ -675,6 +700,15 @@ fn tight(saved: &BTreeMap<PathBuf, Vec<u8>>) -> u64 {
     taken + (1 << 20)
 }
 
+/// How many fault numbers a series moves on by.
+fn stride() -> u64 {
+    if std::env::var_os(ALL).is_some() {
+        1
+    } else {
+        8
+    }
+}
+
 /// Runs `one` with 0, 1, 2 and so on, several at once, until one of them says
 /// its fault came too late to be seen. Gives how many did see theirs. The
 /// tests run beside each other, so each takes a quarter of the cores.
@@ -708,12 +742,12 @@ fn each(own_saves: bool, fault: impl Fn(u64) -> Fault + Sync, seen: fn(&faults::
     let ram = if own_saves { tight(&saved) } else { AMPLE };
 
     let faults = series(|number| {
-        let fault = fault(number + 1);
+        let fault = fault(number * stride() + 1);
         let (dir, run) = faulty(&saved, fault, ram, true);
         recover(dir.path(), &run, &scenario, own_saves, fault, &mut || {});
         seen(&run)
     });
-    assert!(faults > 50, "only {faults} faults");
+    assert!(faults * stride() > 50, "only {faults} faults");
 }
 
 #[test]
@@ -749,7 +783,7 @@ fn a_disk_that_fills_gives_no_wrong_answer() {
         // Every byte near the start, then wider steps.
         let room = |number| (0..number).fold(0, |room: u64, _| room.saturating_add(room / 16 + 13));
         series(|number| {
-            let fault = Fault::DiskFull(room(number));
+            let fault = Fault::DiskFull(room(number * stride()));
             let (dir, run) = faulty(&saved, fault, ram, true);
             recover(dir.path(), &run, &scenario, own_saves, fault, &mut || {});
             run.changes.contains(&Change::Full)
@@ -757,23 +791,40 @@ fn a_disk_that_fills_gives_no_wrong_answer() {
     }
 }
 
+/// Takes `n` bytes off the front, as a number.
+fn number(bytes: &mut &[u8], n: usize) -> u64 {
+    let (first, rest) = bytes.split_at(n);
+    *bytes = rest;
+    first
+        .iter()
+        .fold(0, |sum, &byte| sum << 8 | u64::from(byte))
+}
+
+/// Takes off the front a run of bytes that its length leads.
+fn part<'a>(bytes: &mut &'a [u8]) -> &'a [u8] {
+    let len = usize::try_from(number(bytes, 4)).unwrap();
+    let (first, rest) = bytes.split_at(len);
+    *bytes = rest;
+    first
+}
+
+/// The sections of a list: the part each is of, and its bytes (section 2.1 of
+/// `docs/engine-file-formats.md`).
+fn sections(list: &[u8]) -> Vec<(u64, &[u8])> {
+    let mut list = &list[64..];
+    (0..number(&mut list, 4))
+        .map(|_| {
+            let id = number(&mut list, 1);
+            // replay_from, and whether there is a keep_id, and it.
+            number(&mut list, 9);
+            (id, part(&mut list))
+        })
+        .collect()
+}
+
 /// The table files the list names, as paths from the engine's folder
-/// (sections 2.1, 3.2 and 4 of `docs/engine-file-formats.md`).
+/// (sections 3.2 and 4 of the document).
 fn table_files(list: &[u8]) -> Vec<PathBuf> {
-    /// Takes `n` bytes off the front, as a number.
-    fn number(bytes: &mut &[u8], n: usize) -> u64 {
-        let (first, rest) = bytes.split_at(n);
-        *bytes = rest;
-        first
-            .iter()
-            .fold(0, |sum, &byte| sum << 8 | u64::from(byte))
-    }
-    fn part<'a>(bytes: &mut &'a [u8]) -> &'a [u8] {
-        let len = usize::try_from(number(bytes, 4)).unwrap();
-        let (first, rest) = bytes.split_at(len);
-        *bytes = rest;
-        first
-    }
     fn table(mut section: &[u8], folder: &str, files: &mut Vec<PathBuf>) {
         if section.is_empty() {
             return;
@@ -794,13 +845,8 @@ fn table_files(list: &[u8]) -> Vec<PathBuf> {
         }
     }
 
-    let mut list = &list[64..];
     let mut files = Vec::new();
-    for _ in 0..number(&mut list, 4) {
-        let id = number(&mut list, 1);
-        // replay_from, and whether there is a keep_id, and it.
-        number(&mut list, 9);
-        let mut section = part(&mut list);
+    for (id, mut section) in sections(list) {
         match id {
             1 => table(section, "history", &mut files),
             2 => table(section, "addresses", &mut files),
@@ -808,11 +854,375 @@ fn table_files(list: &[u8]) -> Vec<PathBuf> {
                 table(part(&mut section), "coins", &mut files);
                 table(section, "balances", &mut files);
             }
+            // The grouping has no table.
+            4 => {}
             _ => panic!("part {id}"),
         }
     }
 
     files
+}
+
+/// The number of the grouping the list names, which its section starts with.
+fn grouping_number(list: &[u8]) -> Option<u64> {
+    let (_, mut bytes) = sections(list).into_iter().find(|&(id, _)| id == 4)?;
+
+    Some(number(&mut bytes, 8))
+}
+
+/// The group of each address the blocks up to `through` name, as its
+/// smallest `addr_id`: the inputs of a transaction are one group, except in
+/// coinbases and where 5 or more of them meet 5 or more equal outputs.
+fn model_groups(chain: &Expected, through: usize) -> Vec<u32> {
+    fn root(group: &mut [u32], mut id: u32) -> u32 {
+        while group[id as usize] != id {
+            group[id as usize] = group[group[id as usize] as usize];
+            id = group[id as usize];
+        }
+        id
+    }
+
+    let addresses = u32::try_from(addresses_before(chain, through + 1)).unwrap();
+    let mut group: Vec<u32> = (0..addresses).collect();
+    for block in &chain.blocks[..=through] {
+        for row in &block.links[1..] {
+            let equal = row.outputs.iter().any(|one| {
+                row.outputs
+                    .iter()
+                    .filter(|other| other.amount == one.amount)
+                    .count()
+                    >= 5
+            });
+            if row.inputs.len() >= 5 && equal {
+                continue;
+            }
+            for other in row.inputs.iter().skip(1) {
+                let a = root(&mut group, row.inputs[0].addr_id.0);
+                let b = root(&mut group, other.addr_id.0);
+                group[a.max(b) as usize] = a.min(b);
+            }
+        }
+    }
+
+    (0..addresses).map(|id| root(&mut group, id)).collect()
+}
+
+/// Panics unless the folder lists one grouping, whole and as `chain` has it,
+/// and holds no other. Returns its number and the last block it takes.
+fn check_grouping(dir: &Path, chain: &Expected) -> (u64, u32) {
+    let reader = Reader::open(dir, AMPLE).unwrap();
+    let (listed, groups) = reader.grouping().unwrap().expect("no grouping is listed");
+    let (through, files) = (listed.through.0, listed.files);
+    assert_eq!(listed.rule, FILTER_VERSION);
+
+    let model = model_groups(chain, through as usize);
+    assert_eq!(files.addresses as usize, model.len(), "through {through}");
+    let mut wanted = BTreeMap::<u32, Vec<u32>>::new();
+    for (id, &group) in (0..).zip(&model) {
+        wanted.entry(group).or_default().push(id);
+    }
+    wanted.retain(|_, ids| ids.len() > 1);
+
+    for (id, &group) in (0..).zip(&model) {
+        let got = groups.group_of(AddrId(id)).unwrap();
+        assert_eq!(got.0, group, "address {id}, through {through}");
+        let members: Vec<u32> = groups
+            .members(AddrId(id))
+            .unwrap()
+            .map(|member| member.unwrap().0)
+            .collect();
+        let ids = wanted.get(&id).map_or(&[][..], Vec::as_slice);
+        assert_eq!(members, ids, "group {id}, through {through}");
+    }
+    let held: usize = wanted.values().map(Vec::len).sum();
+    assert_eq!(files.members as usize, held);
+
+    // What each group did each day, up to the last day counted, which is
+    // before the day of the first block left out.
+    let covered = files.covered.expect("no day is counted").0;
+    assert!(covered < chain.blocks[through as usize + 1].day);
+    let group_of = |entry: &LinksEntry| {
+        let id = entry.addr_id.0;
+        model.get(id as usize).copied().unwrap_or(id)
+    };
+    for day in chain.blocks[0].day..=chain.blocks.last().unwrap().day {
+        let mut wanted = BTreeMap::<u32, (u32, u32)>::new();
+        let of_day = chain.blocks.iter().filter(|block| block.day == day);
+        for block in of_day.filter(|_| day <= covered) {
+            for (tx_index, row) in block.links.iter().enumerate() {
+                if tx_index != 0 {
+                    for group in row.inputs.iter().map(group_of).collect::<BTreeSet<_>>() {
+                        wanted.entry(group).or_default().0 += 1;
+                    }
+                }
+                for group in row.outputs.iter().map(group_of).collect::<BTreeSet<_>>() {
+                    wanted.entry(group).or_default().1 += 1;
+                }
+            }
+        }
+        let got = reader.group_bucket(Level::Day, Day(day)).unwrap().unwrap();
+        let got: Vec<_> = got
+            .rows
+            .iter()
+            .map(|&(id, row)| (id.0, (row.as_input, row.as_output)))
+            .collect();
+        let wanted: Vec<_> = wanted.into_iter().collect();
+        assert_eq!(got, wanted, "day {day}, counted up to {covered}");
+    }
+
+    let folders: Vec<_> = fs::read_dir(dir.join("clusters"))
+        .unwrap()
+        .map(|folder| folder.unwrap().file_name())
+        .collect();
+    assert_eq!(folders, [files.number.to_string().as_str()]);
+
+    (files.number, through)
+}
+
+/// The blocks of the folder the grouping child starts from, grouped already,
+/// and those it has once it saves before it groups again.
+const GROUPED: usize = 150;
+const SAVED: usize = 165;
+
+/// Groups what is saved, and returns once the grouping is built.
+fn group(engine: &mut Engine) -> Result<(), Error> {
+    engine.prepare_grouping()?;
+    engine.start_grouping(0)?;
+    engine.finish_grouping()?;
+
+    Ok(())
+}
+
+/// The folder the grouping child starts from.
+fn grouped_start(chain: &Expected) -> BTreeMap<PathBuf, Vec<u8>> {
+    let dir = tempfile::tempdir().unwrap();
+    let mut engine = Engine::open(dir.path(), AMPLE).unwrap();
+    for height in 0..GROUPED {
+        append(&mut engine, chain, height).unwrap();
+    }
+    engine.save().unwrap();
+    group(&mut engine).unwrap();
+    engine.save().unwrap();
+    drop(engine);
+    assert_eq!(check_grouping(dir.path(), chain).0, 1);
+
+    files(dir.path())
+}
+
+/// What the grouping child does: it groups again while blocks come, and saves
+/// to switch over. `blocks` counts the blocks appended.
+fn regroup(engine: &mut Engine, chain: &Expected, blocks: &mut usize) -> Result<(), Error> {
+    for height in *blocks..SAVED {
+        append(engine, chain, height)?;
+        *blocks += 1;
+    }
+    engine.save()?;
+    engine.prepare_grouping()?;
+    engine.start_grouping(0)?;
+    for height in *blocks..chain.blocks.len() {
+        append(engine, chain, height)?;
+        *blocks += 1;
+    }
+    // A rebuild that fails leaves the old grouping, and the blocks go on.
+    let built = match engine.finish_grouping() {
+        Ok(_) => true,
+        Err(error) if injected(&error) => false,
+        Err(error) => return Err(error),
+    };
+    engine.save()?;
+    if built {
+        println!("switched");
+    }
+
+    Ok(())
+}
+
+/// Run by the grouping tests below, with faults injected.
+#[test]
+fn grouping_child_under_faults() {
+    let Some(dir) = std::env::var_os(DIR) else {
+        return;
+    };
+    watch_for_a_hang();
+    let blocks = coinjoins().0;
+    let chain = Expected::of(&blocks);
+    let mut engine = match Engine::open(Path::new(&dir), AMPLE) {
+        Err(error) if injected(&error) => return,
+        engine => engine.unwrap(),
+    };
+    let mut appended = GROUPED;
+    let failed = match regroup(&mut engine, &chain, &mut appended) {
+        Ok(()) => false,
+        Err(error) => {
+            assert!(injected(&error), "{error:?}");
+            true
+        }
+    };
+    check_after(&engine, &blocks[..appended], failed);
+}
+
+/// Opens what the grouping child left: one grouping is listed, the new one if
+/// the switch was said to be done. Then finishes the chain and groups it.
+fn regrouped(dir: &Path, run: &faults::Run, blocks: &[Block], chain: &Expected, what: Fault) {
+    let mut engine = Engine::open(dir, AMPLE).unwrap_or_else(|error| panic!("{what:?}: {error}"));
+    let tip = engine.blocks().unwrap() as usize;
+    assert!(tip >= GROUPED, "{what:?}: {tip} blocks");
+    check_all(&engine, &blocks[..tip]);
+    let (number, through) = check_grouping(dir, chain);
+    assert!(number == 1 || number == 2, "{what:?}: grouping {number}");
+    if run.output.lines().any(|line| line.ends_with("switched")) {
+        assert_eq!(number, 2, "{what:?}: the switch was lost, {through}");
+    }
+
+    for height in tip..blocks.len() {
+        append(&mut engine, chain, height).unwrap();
+    }
+    engine.save().unwrap();
+    group(&mut engine).unwrap();
+    engine.save().unwrap();
+    drop(engine);
+    let through = check_grouping(dir, chain).1;
+    assert_eq!(through as usize, blocks.len() - 102, "{what:?}");
+}
+
+/// Runs the grouping child on a copy of `saved` with a fault, and checks what
+/// it left. Gives the run.
+fn grouping_under(
+    saved: &BTreeMap<PathBuf, Vec<u8>>,
+    blocks: &[Block],
+    chain: &Expected,
+    fault: Fault,
+) -> faults::Run {
+    let dir = copy(saved);
+    let run = child_of(
+        "grouping_child_under_faults",
+        dir.path(),
+        fault,
+        AMPLE,
+        true,
+    );
+    regrouped(dir.path(), &run, blocks, chain, fault);
+
+    run
+}
+
+/// The numbers of the changes to the grouping's files and of the commits, as
+/// a run without faults makes them, and those next to them.
+fn around_the_grouping(changes: &[Change]) -> Vec<u64> {
+    let grouping = |path: &Path| path.components().any(|part| part.as_os_str() == "clusters");
+    let numbers: BTreeSet<u64> = (1..)
+        .zip(changes)
+        .filter(|(_, change)| match change {
+            Change::Create(path)
+            | Change::Mkdir(path)
+            | Change::Write(path)
+            | Change::Truncate(path)
+            | Change::Sync(path)
+            | Change::Delete(path) => grouping(path),
+            Change::Rename(_, to) => to.ends_with("list"),
+            _ => false,
+        })
+        .flat_map(|(number, _)| number - 1..=number + 1)
+        .filter(|&number| number > 0)
+        .collect();
+
+    numbers.into_iter().collect()
+}
+
+#[test]
+fn a_crash_or_a_refused_change_leaves_one_whole_grouping() {
+    let blocks = coinjoins().0;
+    let chain = Expected::of(&blocks);
+    let saved = grouped_start(&chain);
+    let dir = copy(&saved);
+    let run = child_of(
+        "grouping_child_under_faults",
+        dir.path(),
+        Fault::None,
+        AMPLE,
+        true,
+    );
+    let near = around_the_grouping(&run.changes);
+    assert!(near.len() > 10, "only {near:?}");
+
+    for fault in [Fault::StopBefore as fn(u64) -> Fault, Fault::Refuse] {
+        let one = |number| {
+            let fault = fault(number);
+            let run = grouping_under(&saved, &blocks, &chain, fault);
+            run.stopped() || run.changes.contains(&Change::Refused)
+        };
+        let faults = series(|number| one(number * stride() + 1));
+        assert!(faults * stride() > 20, "only {faults} faults");
+        series(|at| {
+            let at = usize::try_from(at).unwrap();
+            near.get(at).map(|&number| one(number)).is_some()
+        });
+    }
+}
+
+#[test]
+fn a_disk_that_fills_leaves_one_whole_grouping() {
+    let blocks = coinjoins().0;
+    let chain = Expected::of(&blocks);
+    let saved = grouped_start(&chain);
+
+    let room = |number| (0..number).fold(0, |room: u64, _| room.saturating_add(room / 16 + 13));
+    series(|number| {
+        let fault = Fault::DiskFull(room(number * stride()));
+        grouping_under(&saved, &blocks, &chain, fault)
+            .changes
+            .contains(&Change::Full)
+    });
+}
+
+#[test]
+fn a_switch_of_grouping_syncs_in_the_order_a_power_cut_needs() {
+    let blocks = coinjoins().0;
+    let chain = Expected::of(&blocks);
+    let dir = copy(&grouped_start(&chain));
+    let run = child_of(
+        "grouping_child_under_faults",
+        dir.path(),
+        Fault::None,
+        AMPLE,
+        true,
+    );
+
+    assert!(
+        run.changes
+            .iter()
+            .any(|change| matches!(change, Change::Delete(path) if path.ends_with("clusters/1"))),
+        "the old grouping was not deleted"
+    );
+    assert_synced(&run);
+    // Through the block 101 below the last one saved before it.
+    let through = u32::try_from(SAVED).unwrap() - 102;
+    assert_eq!(check_grouping(dir.path(), &chain), (2, through));
+}
+
+/// Checks the order of the syncs around each commit of a run: what the list
+/// names is durable before it.
+fn assert_synced(run: &faults::Run) {
+    // A day may be written while a save runs: the list names how much of
+    // `days.log` it holds, at offset 56. A merge or a grouping may be
+    // writing its files too, which are no part of the commit until the list
+    // names them.
+    run.assert_synced_around_listed("list", |list, path| {
+        if path.ends_with("days.log") {
+            return Some(u64::from_be_bytes(list[56..64].try_into().unwrap()));
+        }
+        let end = path.extension();
+        let merged = end.is_some_and(|end| end == "sorted")
+            && !table_files(list).iter().any(|file| path.ends_with(file));
+        let grouping = grouping_number(list).map(|number| number.to_string());
+        // A file or folder of a grouping the list does not name.
+        let other = path
+            .components()
+            .skip_while(|part| part.as_os_str() != "clusters")
+            .nth(1)
+            .is_some_and(|folder| grouping.as_deref() != folder.as_os_str().to_str());
+        (merged || other || end.is_some_and(|end| end == "tmp")).then_some(0)
+    });
 }
 
 #[test]
@@ -826,18 +1236,7 @@ fn a_save_and_a_reorg_sync_in_the_order_a_power_cut_needs() {
             .any(|change| matches!(change, Change::Write(path) if path.ends_with("days.log"))),
         "no day was written"
     );
-    // A day may be written while a save runs: the list names how much of
-    // `days.log` it holds, at offset 56. A merge may be writing its file
-    // too, which is no part of the commit until the list names it.
-    run.assert_synced_around_listed("list", |list, path| {
-        if path.ends_with("days.log") {
-            return Some(u64::from_be_bytes(list[56..64].try_into().unwrap()));
-        }
-        let end = path.extension();
-        let merged = end.is_some_and(|end| end == "sorted")
-            && !table_files(list).iter().any(|file| path.ends_with(file));
-        (merged || end.is_some_and(|end| end == "tmp")).then_some(0)
-    });
+    assert_synced(&run);
     // The names were read right: the last list's files are all there.
     let named = table_files(&fs::read(dir.path().join("list")).unwrap());
     assert!(!named.is_empty(), "the list names no table file");
@@ -892,7 +1291,7 @@ fn a_reader_left_open_shows_a_whole_save_while_the_writer_stops_and_reopens() {
     let strays = Expected::of(scenario.states.last().unwrap()).addresses;
 
     let faults = series(|number| {
-        let fault = Fault::StopBefore(number + 1);
+        let fault = Fault::StopBefore(number * stride() + 1);
         let dir = copy(&saved);
         let mut reader = Reader::open(dir.path(), AMPLE).unwrap();
         // Once as it was, then as the writer has saved since.
@@ -911,5 +1310,5 @@ fn a_reader_left_open_shows_a_whole_save_while_the_writer_stops_and_reopens() {
         recover(dir.path(), &run, &scenario, false, fault, &mut watch);
         run.stopped()
     });
-    assert!(faults > 50, "only {faults} faults");
+    assert!(faults * stride() > 50, "only {faults} faults");
 }
