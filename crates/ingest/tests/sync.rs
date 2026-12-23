@@ -1016,6 +1016,22 @@ fn the_edges_read_the_same_for_any_bound_and_any_slice() {
 }
 
 #[test]
+fn queues_of_one_block_give_the_same_index() {
+    let blocks = chain(300);
+    let stop = AtomicBool::new(false);
+    let index = |memory: Memory, batch_txs| {
+        let dir = tempfile::tempdir().unwrap();
+        sync_with(dir.path(), &blocks, batch_txs, &stop, memory, |_| {});
+        rows(dir.path())
+    };
+
+    let plain = index(Memory::default(), 50);
+    // Every queue lets in one block at a time, and saves are small.
+    assert_eq!(index(Memory::default().with_queue_bytes(1), 3), plain);
+    assert_eq!(index(Memory::default().with_queue_bytes(0), 50), plain);
+}
+
+#[test]
 fn a_sweep_stopped_between_two_slices_is_redone() {
     let blocks = chain(300);
     let dir = tempfile::tempdir().unwrap();

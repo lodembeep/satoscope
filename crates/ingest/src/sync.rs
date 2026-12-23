@@ -26,7 +26,6 @@ use bitcoin::{Block, BlockHash};
 use codec::primitives::{AddrId, Height};
 use codec::records::addr_dict::AddrDictKey;
 use codec::records::utxo::UtxoKey;
-use crossbeam_channel::{Receiver, Sender, bounded};
 use heed::Env;
 use index::IndexError;
 use index::addr_dict::AddrDictDb;
@@ -37,8 +36,9 @@ use index::utxo_cache::UtxoCache;
 use rayon::prelude::*;
 
 use crate::block_source::BlockSource;
+use crate::budget::{self, BudgetReceiver, BudgetSender};
 use crate::indexer::{Indexer, IndexerError};
-use crate::memory::Memory;
+use crate::memory::{DECODED, Memory, PREPARED, Queues};
 use crate::prepare::PreparedBlock;
 use crate::rollback::{self, RollbackError};
 
@@ -221,6 +221,7 @@ pub struct Syncer<'env, 'utxo> {
     threads: ThreadsDb<'env>,
     indexer: Indexer<'env, 'utxo>,
     writing: Arc<Writing>,
+    queues: Queues,
 
     /// Height and hash of the last block in the index.
     tip: Option<(u32, BlockHash)>,
@@ -270,6 +271,7 @@ impl<'env, 'utxo> Syncer<'env, 'utxo> {
         }
 
         Ok(Self {
+            queues: memory.queues,
             env,
             utxo_env,
             utxo,
@@ -332,9 +334,9 @@ impl<'env, 'utxo> Syncer<'env, 'utxo> {
         S::Error: Send,
     {
         thread::scope(|scope| {
-            let (block_tx, block_rx) = bounded(QUEUE_BLOCKS);
-            let (prepared_tx, prepared_rx) = bounded(QUEUE_BLOCKS);
-            let (looked_up_tx, looked_up_rx) = bounded(LOOKUP_LEAD);
+            let (block_tx, block_rx) = budget::channel(QUEUE_BLOCKS, self.queues.downloaded);
+            let (prepared_tx, prepared_rx) = budget::channel(QUEUE_BLOCKS, self.queues.prepared);
+            let (looked_up_tx, looked_up_rx) = budget::channel(LOOKUP_LEAD, self.queues.looked_up);
             let lookups = Lookups {
                 env: self.env,
                 utxo_env: self.utxo_env,
@@ -348,20 +350,20 @@ impl<'env, 'utxo> Syncer<'env, 'utxo> {
             scope.spawn(move || lookups.run(&prepared_rx, &looked_up_tx));
 
             // Returning drops the receiver, which ends the other stages.
-            self.write_blocks(looked_up_rx, batch_txs, stop, on_commit)
+            // The receiver is dropped with this closure, before the
+            // stages are joined.
+            self.write_blocks(&looked_up_rx, batch_txs, stop, on_commit)
         })
     }
 
     /// The writing stage of [`Syncer::run`].
     fn write_blocks<E: std::error::Error>(
         mut self,
-        blocks: Receiver<Result<PreparedBlock, E>>,
+        blocks: &BudgetReceiver<Result<PreparedBlock, E>>,
         batch_txs: usize,
         stop: &AtomicBool,
         mut on_commit: impl FnMut(Height, &UtxoCache<'utxo>),
     ) -> Result<(), SyncError<E>> {
-        let mut blocks = blocks.into_iter();
-
         loop {
             let mut wtxn = self.env.write_txn().map_err(IndexError::Lmdb)?;
             let mut utxo_wtxn = self.utxo_env.write_txn().map_err(IndexError::Lmdb)?;
@@ -370,7 +372,8 @@ impl<'env, 'utxo> Syncer<'env, 'utxo> {
             let mut txs = 0;
 
             while txs < batch_txs && !stop.load(Ordering::Relaxed) {
-                let Some(block) = blocks.next() else {
+                // Its bytes are given back once it is indexed.
+                let Ok((block, _ticket)) = blocks.recv() else {
                     break;
                 };
                 let block = match block {
@@ -435,38 +438,53 @@ impl<'env, 'utxo> Syncer<'env, 'utxo> {
     }
 }
 
+/// Bytes a decoded block takes in memory, at most.
+fn decoded_bytes(block: &Block) -> u64 {
+    block.total_size() as u64 * DECODED
+}
+
 /// Reads blocks until the source ends or fails, or nobody wants more.
-fn read_blocks<S: BlockSource>(source: &mut S, blocks: &Sender<Result<Block, S::Error>>) {
+fn read_blocks<S: BlockSource>(source: &mut S, blocks: &BudgetSender<Result<Block, S::Error>>) {
     while let Some(block) = source.next_block().transpose() {
         let failed = block.is_err();
+        let bytes = block.as_ref().map_or(0, decoded_bytes);
 
-        if blocks.send(block).is_err() || failed {
+        if blocks.send(block, bytes).is_err() || failed {
             return;
         }
     }
 }
 
 /// Prepares blocks on every core and passes them on in the same order.
+/// The batch keeps the bytes of its blocks counted in their queue until
+/// it is passed on.
 fn prepare_blocks<E: Send>(
-    blocks: &Receiver<Result<Block, E>>,
-    prepared: &Sender<Result<PreparedBlock, E>>,
+    blocks: &BudgetReceiver<Result<Block, E>>,
+    prepared: &BudgetSender<Result<PreparedBlock, E>>,
 ) {
     while let Ok(first) = blocks.recv() {
         // Take what is already waiting, without holding back the first one.
-        let batch: Vec<_> = std::iter::once(first)
+        let (batch, tickets): (Vec<_>, Vec<_>) = std::iter::once(first)
             .chain(blocks.try_iter().take(QUEUE_BLOCKS - 1))
-            .collect();
+            .unzip();
 
         let batch: Vec<_> = batch
             .into_par_iter()
-            .map(|block| block.map(|block| PreparedBlock::new(&block)))
+            .map(|block| {
+                let block = block.map(|block| (PreparedBlock::new(&block), block.total_size()));
+                let bytes = block
+                    .as_ref()
+                    .map_or(0, |&(_, size)| size as u64 * PREPARED);
+                (block.map(|(block, _)| block), bytes)
+            })
             .collect();
 
-        for block in batch {
-            if prepared.send(block).is_err() {
+        for (block, bytes) in batch {
+            if prepared.send(block, bytes).is_err() {
                 return;
             }
         }
+        drop(tickets);
     }
 }
 
@@ -484,13 +502,14 @@ impl Lookups<'_, '_> {
     /// core, then passes the blocks on in the same order.
     fn run<E: Send>(
         &self,
-        blocks: &Receiver<Result<PreparedBlock, E>>,
-        looked_up: &Sender<Result<PreparedBlock, E>>,
+        blocks: &BudgetReceiver<Result<PreparedBlock, E>>,
+        looked_up: &BudgetSender<Result<PreparedBlock, E>>,
     ) {
         while let Ok(first) = blocks.recv() {
-            let batch: Vec<_> = std::iter::once(first)
+            // The batch keeps its bytes counted until it is passed on.
+            let (batch, tickets): (Vec<_>, Vec<_>) = std::iter::once(first)
                 .chain(blocks.try_iter().take(LOOKUP_BATCH - 1))
-                .collect();
+                .unzip();
 
             let txs = batch.iter().flatten().flat_map(|block| &block.txs);
             let scripts: Vec<AddrDictKey> = txs
@@ -537,11 +556,12 @@ impl Lookups<'_, '_> {
                 }
             });
 
-            for block in batch {
-                if looked_up.send(block).is_err() {
+            for (block, ticket) in batch.into_iter().zip(&tickets) {
+                if looked_up.send(block, ticket.bytes()).is_err() {
                     return;
                 }
             }
+            drop(tickets);
         }
     }
 }

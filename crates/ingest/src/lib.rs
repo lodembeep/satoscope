@@ -3,6 +3,9 @@
 /// Abstraction over where blocks come from, and a fixture-backed impl of it.
 pub mod block_source;
 
+/// Queues between the stages of the sync that hold at most some bytes.
+pub mod budget;
+
 /// Groups addresses spent together: a batch job after a sync.
 pub mod clusters;
 

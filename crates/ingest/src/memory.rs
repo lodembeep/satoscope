@@ -53,6 +53,9 @@ pub struct Memory {
 
     /// The target, in bytes.
     target: u64,
+
+    /// What each queue of the sync may hold beyond one block.
+    pub(crate) queues: Queues,
 }
 
 /// The share of the memory target that one slice of a day's edges takes:
@@ -79,6 +82,7 @@ impl Default for Memory {
             edge_slice_pairs: edge_slice_pairs(MIN_GB * GB),
             edge_bound: MAX_EDGE_PAIRS,
             target: MIN_GB * GB,
+            queues: CEILING,
         }
     }
 }
@@ -109,6 +113,7 @@ impl Memory {
             edge_slice_pairs: edge_slice_pairs(gb * GB),
             edge_bound: MAX_EDGE_PAIRS,
             target: gb * GB,
+            queues: split(gb * GB, None).map_or(CEILING, |split| split.queues),
         })
     }
 
@@ -134,6 +139,22 @@ impl Memory {
     pub fn with_edge_slice_pairs(self, pairs: usize) -> Self {
         Self {
             edge_slice_pairs: pairs,
+            ..self
+        }
+    }
+
+    /// The same, with queues of at most `bytes` each beyond one block. For
+    /// tests, whose blocks are too small to fill the queues of any limit.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_queue_bytes(self, bytes: u64) -> Self {
+        Self {
+            queues: Queues {
+                ahead: bytes,
+                downloaded: bytes,
+                prepared: bytes,
+                looked_up: bytes,
+            },
             ..self
         }
     }
