@@ -7,6 +7,8 @@
 //! keeps blocks in a batch keeps their bytes counted until it lets them go.
 //! The flow goes one way and no stage waits on one further back, so a
 //! full budget never blocks the line for good.
+//!
+//! A [`Limit`] changes the budget while the queue is in use.
 
 use std::sync::{Arc, Condvar, Mutex};
 
@@ -17,12 +19,13 @@ struct Shared {
     /// Bytes held: queued, or in a stage's hands.
     held: Mutex<Held>,
     freed: Condvar,
-    budget: u64,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct Held {
     bytes: u64,
+    /// The most to hold.
+    budget: u64,
     /// The receiving side is gone: nothing will be given back.
     closed: bool,
 }
@@ -35,6 +38,24 @@ impl Shared {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         held.bytes -= bytes;
         self.freed.notify_all();
+    }
+}
+
+/// The budget of one queue, to change from any thread.
+#[derive(Debug, Clone)]
+pub struct Limit(Arc<Shared>);
+
+impl Limit {
+    /// Makes `budget` bytes the most the queue holds. A sender that waits
+    /// looks again at once. What is held beyond a lowered budget stays.
+    pub fn set(&self, budget: u64) {
+        let mut held = self
+            .0
+            .held
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        held.budget = budget;
+        self.0.freed.notify_all();
     }
 }
 
@@ -78,9 +99,12 @@ impl Drop for Ticket {
 pub fn channel<T>(len: usize, budget: u64) -> (BudgetSender<T>, BudgetReceiver<T>) {
     let (items_tx, items_rx) = bounded(len);
     let shared = Arc::new(Shared {
-        held: Mutex::new(Held::default()),
+        held: Mutex::new(Held {
+            bytes: 0,
+            budget,
+            closed: false,
+        }),
         freed: Condvar::new(),
-        budget,
     });
 
     (
@@ -96,6 +120,12 @@ pub fn channel<T>(len: usize, budget: u64) -> (BudgetSender<T>, BudgetReceiver<T
 }
 
 impl<T> BudgetSender<T> {
+    /// The queue's budget, to change while the sender is at work.
+    #[must_use]
+    pub fn limit(&self) -> Limit {
+        Limit(Arc::clone(&self.shared))
+    }
+
     /// Waits until `bytes` fit the budget, or nothing is held, then sends.
     ///
     /// # Errors
@@ -108,10 +138,7 @@ impl<T> BudgetSender<T> {
                 .held
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            while !held.closed
-                && held.bytes > 0
-                && held.bytes.saturating_add(bytes) > self.shared.budget
-            {
+            while !held.closed && held.bytes > 0 && held.bytes.saturating_add(bytes) > held.budget {
                 held = self
                     .shared
                     .freed
@@ -195,6 +222,41 @@ mod tests {
             sender.join().unwrap().unwrap();
         });
         assert_eq!(rx.recv().unwrap().0, 2);
+    }
+
+    #[test]
+    fn a_raised_budget_lets_a_waiting_sender_go() {
+        let (tx, rx) = channel(4, 10);
+        let limit = tx.limit();
+        tx.send(1, 6).unwrap();
+        let (_, ticket) = rx.recv().unwrap();
+        let (sent, done) = std::sync::mpsc::channel();
+        thread::scope(|scope| {
+            scope.spawn(|| sent.send(tx.send(2, 6)));
+            assert!(
+                done.recv_timeout(Duration::from_millis(50)).is_err(),
+                "6 more do not fit 10"
+            );
+            limit.set(12);
+            // Long: it is only reached if the sender was not woken.
+            let woken = done.recv_timeout(Duration::from_secs(60));
+            // Lets the sender end either way, so that the test does.
+            drop(ticket);
+            woken.expect("the sender waits on").unwrap();
+        });
+
+        // A lowered budget keeps what is held, and takes no more.
+        limit.set(3);
+        let (_, held) = rx.recv().unwrap();
+        assert_eq!(held.bytes(), 6);
+        thread::scope(|scope| {
+            let sender = scope.spawn(|| tx.send(3, 1));
+            thread::sleep(Duration::from_millis(50));
+            assert!(!sender.is_finished(), "6 are held of 3");
+            drop(held);
+            sender.join().unwrap().unwrap();
+        });
+        assert_eq!(rx.recv().unwrap().0, 3);
     }
 
     #[test]

@@ -341,6 +341,14 @@ impl Handle {
         std::mem::take(&mut self.0.lock().replaced)
     }
 
+    /// Changes the memory the blocks handed out ahead may take, as given to
+    /// [`MultiPeerSource::within`]. Workers that wait for room look again at
+    /// once.
+    pub fn set_ahead_bytes(&self, bytes: u64) {
+        self.0.lock().ahead_budget = bytes;
+        self.0.changed.notify_all();
+    }
+
     /// Cuts the connections and makes the download fail.
     pub fn close(&self) {
         self.0.close();
@@ -1133,6 +1141,11 @@ mod tests {
         assert_eq!(shared.take_chunk(), Some((0, false)));
         assert_eq!(shared.lock().chunks[0], 0..1, "nothing held: one block");
         assert_eq!(shared.lock().new_chunk(100), None);
+
+        let handle = Handle(Arc::new(shared));
+        handle.set_ahead_bytes(3 * BLOCK_CHARGE);
+        assert_eq!(handle.0.take_chunk(), Some((1, false)));
+        assert_eq!(handle.0.lock().chunks[1], 1..3, "room for two more");
     }
 
     #[test]
