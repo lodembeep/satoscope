@@ -81,6 +81,25 @@ pub enum Change {
     Refused,
 }
 
+impl Change {
+    /// The word for the call that makes this change (`create`, `mkdir`,
+    /// `write`, `truncate`, `sync`, `rename` or `delete`), and the file, for
+    /// a rename the one renamed. `None` for a fault.
+    #[must_use]
+    pub fn call(&self) -> Option<(&'static str, &Path)> {
+        Some(match self {
+            Self::Create(file) => ("create", file),
+            Self::Mkdir(file) => ("mkdir", file),
+            Self::Write(file) => ("write", file),
+            Self::Truncate(file) => ("truncate", file),
+            Self::Sync(file) => ("sync", file),
+            Self::Rename(from, _) => ("rename", from),
+            Self::Delete(file) => ("delete", file),
+            Self::Stopped | Self::Full | Self::Refused => return None,
+        })
+    }
+}
+
 /// What a run did.
 #[derive(Debug)]
 pub struct Run {
@@ -90,6 +109,9 @@ pub struct Run {
     pub output: String,
     /// The changes made under the folder, in order.
     pub changes: Vec<Change>,
+    /// The change the fault came at first, which was not made: the word of
+    /// its call, as [`Change::call`] gives it, and the file.
+    pub hit: Option<(String, PathBuf)>,
     /// What else the library noted of each change.
     details: Vec<Detail>,
     /// The files that were there before, and their lengths.
@@ -278,10 +300,16 @@ pub fn run(dir: &Path, fault: Fault, command: &mut Command) -> Run {
     let _ = fs::remove_file(&log);
     let printed = [&output.stdout[..], &output.stderr[..]].concat();
     let (changes, details) = noted.lines().map(change).unzip();
+    let hit = noted.lines().find_map(|line| {
+        let mut fields = line.split('\t');
+        matches!(fields.next()?, "stopped" | "full" | "refused").then_some(())?;
+        Some((fields.next()?.to_owned(), PathBuf::from(fields.next()?)))
+    });
     let run = Run {
         status: output.status,
         output: String::from_utf8_lossy(&printed).into_owned(),
         changes,
+        hit,
         details,
         existed,
     };

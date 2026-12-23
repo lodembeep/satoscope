@@ -120,16 +120,17 @@ impl Plan {
     }
 
     /// Counts a change that is about to be made, stops the process here if
-    /// it is the one chosen for that, and says whether it may be made.
-    fn count(&self) -> bool {
+    /// it is the one chosen for that, and says whether it may be made. A
+    /// fault is noted with `what`, the call and the file it came at.
+    fn count(&self, what: &str) -> bool {
         let change = CHANGES.fetch_add(1, Ordering::SeqCst) + 1;
         if self.stop_before != 0 && change >= self.stop_before {
-            self.note("stopped");
+            self.note(&format!("stopped\t{what}"));
             // SAFETY: `_exit` takes any status and does not return.
             unsafe { _exit(STOPPED) }
         }
         if change == self.refuse {
-            self.note("refused");
+            self.note(&format!("refused\t{what}"));
             fail(EIO);
             return false;
         }
@@ -152,7 +153,7 @@ fn length(path: &std::path::Path) -> u64 {
 
 /// Makes a change under the folder and notes it if it was made.
 fn change(plan: &Plan, line: &str, make: impl FnOnce() -> c_int) -> c_int {
-    if !plan.count() {
+    if !plan.count(line) {
         return -1;
     }
     let result = make();
@@ -174,7 +175,8 @@ fn fill(
     count: usize,
     write: impl FnOnce(usize) -> isize,
 ) -> isize {
-    if !plan.count() {
+    let what = format!("write\t{}", path.display());
+    if !plan.count(&what) {
         return -1;
     }
     let wanted = count as u64;
@@ -186,7 +188,7 @@ fn fill(
         .unwrap_or_else(|room| room);
     let granted = usize::try_from(room).map_or(count, |room| room.min(count));
     if granted == 0 {
-        plan.note("full");
+        plan.note(&format!("full\t{what}"));
         fail(ENOSPC);
         return -1;
     }
@@ -466,7 +468,7 @@ unsafe fn open_from(
     let Some(line) = line else {
         return pass();
     };
-    if !plan.count() {
+    if !plan.count(&line) {
         return -1;
     }
     let fd = pass();

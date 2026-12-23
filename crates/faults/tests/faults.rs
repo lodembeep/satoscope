@@ -95,14 +95,33 @@ fn every_change_is_seen_in_order() {
     run.assert_synced_around("list");
 }
 
+/// The call and the file of change number `change` of `whole`, as a run says
+/// a fault hit them: under its own folder.
+fn hit_at(dir: &Path, whole: &(tempfile::TempDir, Run), change: u64) -> (String, PathBuf) {
+    let at = usize::try_from(change).unwrap() - 1;
+    let (call, file) = whole.1.changes[at].call().unwrap();
+    let file = file
+        .strip_prefix(whole.0.path().canonicalize().unwrap())
+        .unwrap();
+
+    (call.to_owned(), dir.canonicalize().unwrap().join(file))
+}
+
 #[test]
 fn a_stop_comes_before_the_change_it_names() {
+    let whole = under(Fault::None, false);
+    assert_eq!(whole.1.hit, None);
     for change in 1..=8 {
         let (dir, run) = under(Fault::StopBefore(change), false);
 
         assert!(run.stopped(), "{change}: {}", run.output);
         assert_eq!(run.changes.len() as u64, change);
         assert_eq!(run.changes.last(), Some(&Change::Stopped));
+        assert_eq!(
+            run.hit,
+            Some(hit_at(dir.path(), &whole, change)),
+            "{change}"
+        );
         assert_eq!(dir.path().join("list").exists(), change > 6, "{change}");
         assert!(dir.path().join("old").exists());
     }
@@ -112,11 +131,17 @@ fn a_stop_comes_before_the_change_it_names() {
 
 #[test]
 fn a_refused_change_is_not_made_and_the_process_hears_of_it() {
+    let whole = under(Fault::None, false);
     for change in 1..=8 {
         let (dir, run) = under(Fault::Refuse(change), false);
 
         assert!(run.status.success(), "{change}: {}", run.output);
         assert!(run.changes.contains(&Change::Refused), "{change}");
+        assert_eq!(
+            run.hit,
+            Some(hit_at(dir.path(), &whole, change)),
+            "{change}"
+        );
         assert_eq!(dir.path().join("list").exists(), change > 6, "{change}");
         assert!(dir.path().join("old").exists(), "{change}");
     }
@@ -129,6 +154,7 @@ fn a_full_disk_takes_the_bytes_it_has_room_for() {
 
         assert!(run.status.success(), "{room}: {}", run.output);
         assert!(run.changes.contains(&Change::Full), "{room}");
+        assert_eq!(run.hit.as_ref().unwrap().0, "write", "{room}");
         let written = fs::read(dir.path().join("list.tmp")).unwrap();
         let first = usize::try_from(room.min(10)).unwrap();
         assert_eq!(written.len(), first, "{room}");
