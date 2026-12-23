@@ -560,7 +560,7 @@ pub(crate) struct List {
 }
 
 const LIST_MAGIC: &[u8; 8] = b"SATOLIST";
-const LIST_FORMAT: u32 = 1;
+const LIST_FORMAT: u32 = 2;
 
 /// Bytes of the list up to the end of its cut counter: magic, format, cuts.
 pub(crate) const LIST_HEAD_LEN: usize = 20;

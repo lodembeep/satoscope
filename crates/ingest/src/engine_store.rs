@@ -90,7 +90,9 @@ impl EngineStore {
         }
         // The grouping borrows from the address cache, which is done with.
         self.cache = ScriptCache::new(0);
-        if self.engine.prepare_grouping()?.is_some() {
+        // With the CoinJoin limit the groups have, or the default.
+        let coinjoin_min = self.engine.coinjoin_min();
+        if self.engine.prepare_grouping(coinjoin_min)?.is_some() {
             self.engine.start_grouping(0)?;
             self.engine.finish_grouping()?;
             self.engine.save()?;

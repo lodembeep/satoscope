@@ -34,7 +34,7 @@ use std::time::Duration;
 
 use bitcoin::Block;
 use bitcoin::hashes::Hash;
-use codec::coinjoin::FILTER_VERSION;
+use codec::coinjoin::{DEFAULT_COINJOIN_MIN, FILTER_VERSION};
 use codec::primitives::{AddrId, Height, TxIndex};
 use codec::records::links::{LinksEntry, LinksValue};
 use codec::records::threads::{ThreadsKey, ThreadsValue};
@@ -1116,7 +1116,7 @@ fn save_days(engine: &mut Engine) -> Result<(), Error> {
 
 /// Groups what is saved, and returns once the grouping is built.
 fn group(engine: &mut Engine) -> Result<(), Error> {
-    engine.prepare_grouping()?;
+    engine.prepare_grouping(DEFAULT_COINJOIN_MIN)?;
     engine.start_grouping(0)?;
     engine.finish_grouping()?;
 
@@ -1163,7 +1163,7 @@ fn regroup(
         *blocks += 1;
     }
     save_days(engine)?;
-    engine.prepare_grouping()?;
+    engine.prepare_grouping(DEFAULT_COINJOIN_MIN)?;
     engine.start_grouping(0)?;
     let early = if late { None } else { Some(built(engine)?) };
     for height in *blocks..chain.blocks.len() {

@@ -6,6 +6,7 @@ use std::path::Path;
 use std::process::Command;
 use std::{env, fs};
 
+use codec::coinjoin::DEFAULT_COINJOIN_MIN;
 use codec::primitives::{AddrId, Height};
 use codec::records::links::{LinksEntry, LinksValue};
 use engine::clusters::{build, ram_needed};
@@ -149,7 +150,15 @@ fn measure(task: &str) {
         assert!(rows.len() > 1);
     } else {
         let groups = dir.join("clusters");
-        build(&saved, through, &groups, 1, ram_needed(addresses)).unwrap();
+        build(
+            &saved,
+            through,
+            DEFAULT_COINJOIN_MIN,
+            &groups,
+            1,
+            ram_needed(addresses),
+        )
+        .unwrap();
     }
 
     let peak = status("VmHWM:") - before;

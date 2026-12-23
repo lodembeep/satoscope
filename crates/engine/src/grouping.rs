@@ -17,14 +17,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 
-use codec::coinjoin::FILTER_VERSION;
+use codec::coinjoin::{DEFAULT_COINJOIN_MIN, FILTER_VERSION};
 use codec::primitives::Height;
 use codec::records::rollups::Day;
 use logs::{LogError, Section, Snapshot};
 
 use crate::Error;
 use crate::background::Job;
-use crate::clusters::{self, Built, GroupFiles, Groups, GroupsError};
+use crate::clusters::{self, Built, GroupFiles, Groups, GroupsError, Target};
 
 /// The part of the grouping in the list.
 pub(crate) const CLUSTERS: u8 = 4;
@@ -45,6 +45,9 @@ pub struct Listed {
     /// The version of the rule that made it.
     pub rule: u32,
 
+    /// The `CoinJoin` limit it was made with.
+    pub coinjoin_min: u32,
+
     /// Its files.
     pub files: GroupFiles,
 }
@@ -56,6 +59,7 @@ impl Listed {
             &files.number.to_be_bytes()[..],
             &self.through.0.to_be_bytes(),
             &self.rule.to_be_bytes(),
+            &self.coinjoin_min.to_be_bytes(),
             &files.addresses.to_be_bytes(),
             &files.members.to_be_bytes(),
             // No day is u32::MAX.
@@ -74,13 +78,15 @@ impl Listed {
             return Err(GroupsError::Entry);
         };
         let (fields, extra) = rest.as_chunks();
-        let ([through, rule, addresses, members, covered, high, low], []) = (fields, extra) else {
+        let ([through, rule, limit, addresses, members, covered, high, low], []) = (fields, extra)
+        else {
             return Err(GroupsError::Entry);
         };
 
         Ok(Some(Self {
             through: Height(u32::from_be_bytes(*through)),
             rule: u32::from_be_bytes(*rule),
+            coinjoin_min: u32::from_be_bytes(*limit),
             files: GroupFiles {
                 number: u64::from_be_bytes(*number),
                 addresses: u32::from_be_bytes(*addresses),
@@ -129,8 +135,7 @@ impl Named {
 /// A rebuild that has its memory set aside and is not started.
 struct Plan {
     saved: Snapshot,
-    through: Height,
-    addresses: u32,
+    target: Target,
     ram_bytes: u64,
 }
 
@@ -154,7 +159,7 @@ struct Rebuild {
     // Before the job, whose drop waits for the thread.
     stop: Stop,
     job: Job<Result<Built, GroupsError>>,
-    through: Height,
+    target: Target,
     ram_bytes: u64,
 }
 
@@ -240,12 +245,26 @@ impl Grouping {
         self.planned.is_some()
     }
 
+    /// The `CoinJoin` limit of the groups made last, those waiting for a
+    /// save included, or the default if there are none.
+    pub(crate) fn coinjoin_min(&self) -> u32 {
+        self.ready
+            .or(self.listed)
+            .map_or(DEFAULT_COINJOIN_MIN, |listed| listed.coinjoin_min)
+    }
+
     /// Prepares to group what is `saved`, taking half of the `cache` bytes
     /// there are, or what it needs if that is more. Says whether one is
     /// prepared: not if there is nothing to do, or one is under way or not
     /// yet named by a save.
-    pub(crate) fn plan(&mut self, saved: Snapshot, cache: u64) -> Result<bool, Error> {
-        if self.planned.is_some() {
+    pub(crate) fn plan(
+        &mut self,
+        saved: Snapshot,
+        cache: u64,
+        coinjoin_min: u32,
+    ) -> Result<bool, Error> {
+        if let Some(plan) = &mut self.planned {
+            plan.target.coinjoin_min = coinjoin_min;
             return Ok(true);
         }
         if self.running.is_some() || self.ready.is_some() {
@@ -259,6 +278,7 @@ impl Grouping {
         let done = |listed: Listed| {
             listed.through >= through
                 && listed.rule == FILTER_VERSION
+                && listed.coinjoin_min == coinjoin_min
                 && listed.files.covered >= covered
         };
         if self.listed.is_some_and(done) {
@@ -276,8 +296,11 @@ impl Grouping {
         }
         self.planned = Some(Plan {
             saved,
-            through,
-            addresses,
+            target: Target {
+                through,
+                addresses,
+                coinjoin_min,
+            },
             ram_bytes: (cache / 2).max(needed),
         });
 
@@ -288,8 +311,7 @@ impl Grouping {
     pub(crate) fn start(&mut self) -> Option<Height> {
         let Plan {
             saved,
-            through,
-            addresses,
+            target,
             ram_bytes,
         } = self.planned.take()?;
         let (dir, number) = (self.dir.clone(), self.next);
@@ -307,7 +329,7 @@ impl Grouping {
                     thread::yield_now();
                 }
             }
-            let written = build_through(saved, &dir, through, addresses, number, ram_bytes, &told);
+            let written = build_through(saved, &dir, target, number, ram_bytes, &told);
             #[cfg(test)]
             if let Some((there, go)) = end {
                 let _ = there.send(());
@@ -318,12 +340,12 @@ impl Grouping {
         self.running = Some(Rebuild {
             stop: Stop(stop),
             job,
-            through,
+            target,
             ram_bytes,
         });
         self.next += 1;
 
-        Some(through)
+        Some(target.through)
     }
 
     /// Gives up what is prepared, and says whether there was something.
@@ -360,14 +382,15 @@ impl Grouping {
         let Rebuild {
             stop: _stop,
             job,
-            through,
+            target,
             ..
         } = running;
         let built = job.wait().and_then(|built| built.map_err(Error::from));
         if let Ok(built) = &built {
             self.ready = Some(Listed {
-                through,
+                through: target.through,
                 rule: FILTER_VERSION,
+                coinjoin_min: target.coinjoin_min,
                 files: built.files,
             });
         }
@@ -413,21 +436,20 @@ impl Grouping {
     }
 }
 
-/// Writes grouping `number` through `through`, which no reorg reaches: one
+/// Writes grouping `number` of `target`, whose last block no reorg reaches: one
 /// that cuts the logs meanwhile only makes it start over on what is saved
 /// then.
 fn build_through(
     mut saved: Snapshot,
     dir: &Path,
-    through: Height,
-    addresses: u32,
+    target: Target,
     number: u64,
     ram_bytes: u64,
     stop: &AtomicBool,
 ) -> Result<Built, GroupsError> {
     let folder = dir.join(FOLDER);
     loop {
-        let built = clusters::group(&saved, through, addresses, &folder, number, ram_bytes, stop);
+        let built = clusters::group(&saved, target, &folder, number, ram_bytes, stop);
         match built {
             Err(GroupsError::Logs(LogError::Reorged)) => {
                 thread::sleep(RETRY);
@@ -573,7 +595,7 @@ mod tests {
 
     /// Both calls, the cache shrunk as asked.
     fn start(engine: &mut Engine) -> Option<Height> {
-        let most = engine.prepare_grouping().unwrap()?;
+        let most = engine.prepare_grouping(engine.coinjoin_min()).unwrap()?;
         engine.start_grouping(most).unwrap()
     }
 
@@ -672,7 +694,7 @@ mod tests {
         engine.save().unwrap();
 
         assert!(matches!(
-            engine.prepare_grouping(),
+            engine.prepare_grouping(DEFAULT_COINJOIN_MIN),
             Err(Error::Grouping(GroupsError::TooLittle { .. }))
         ));
         assert!(engine.finish_grouping().unwrap().is_none());
@@ -721,7 +743,10 @@ mod tests {
         engine.save().unwrap();
         let before = *engine.shares();
 
-        let most = engine.prepare_grouping().unwrap().unwrap();
+        let most = engine
+            .prepare_grouping(DEFAULT_COINJOIN_MIN)
+            .unwrap()
+            .unwrap();
         assert_eq!(engine.shares().address_cache, most);
         assert!(most < before.address_cache);
         // What a day being written may grow into is left alone.
@@ -838,7 +863,7 @@ mod tests {
         engine.save().unwrap();
         check(&named(dir.path()).unwrap(), 48);
         assert!(matches!(
-            engine.prepare_grouping(),
+            engine.prepare_grouping(DEFAULT_COINJOIN_MIN),
             Err(Error::Grouping(GroupsError::Gone { number: 2 }))
         ));
     }
@@ -935,5 +960,99 @@ mod tests {
         held(&other, 48);
         reader.refresh().unwrap();
         held(&reader, 78);
+    }
+
+    /// The group of each of the addresses 0, 1 and 2.
+    fn first_three(dir: &Path) -> [u32; 3] {
+        let (_, groups) = named(dir).unwrap();
+
+        [0, 1, 2].map(|id| groups.group_of(AddrId(id)).unwrap().0)
+    }
+
+    #[test]
+    fn another_limit_groups_the_same_blocks_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut engine = Engine::open(dir.path(), 1 << 30).unwrap();
+        // Three addresses are spent together into three outputs of one
+        // value: a likely CoinJoin at a limit of 3, and not at 5.
+        let coinbase = |id| LinksValue {
+            inputs: Vec::new(),
+            outputs: vec![entry(id, 50)],
+        };
+        let mixed = LinksValue {
+            inputs: vec![entry(0, 10), entry(1, 10), entry(2, 10)],
+            outputs: vec![entry(3, 10), entry(4, 10), entry(5, 10)],
+        };
+        for height in 0..110 {
+            let links = match height {
+                0 => vec![LinksValue {
+                    inputs: Vec::new(),
+                    outputs: vec![entry(0, 10), entry(1, 10), entry(2, 10)],
+                }],
+                1 => vec![coinbase(3), mixed.clone()],
+                _ => vec![coinbase(3)],
+            };
+            let new: &[[u8; 32]] = match height {
+                0 => &[[1; 32], [2; 32], [3; 32]],
+                1 => &[[4; 32], [5; 32], [6; 32]],
+                _ => &[],
+            };
+            let mut hash = [0; 32];
+            hash[..4].copy_from_slice(&u32::to_be_bytes(height));
+            engine
+                .append(Block {
+                    hash,
+                    header_time: height,
+                    bits: 0,
+                    links: &links,
+                    new_addresses: new,
+                    created: &[],
+                    spent: &[],
+                })
+                .unwrap();
+        }
+        engine.save().unwrap();
+
+        assert_eq!(engine.coinjoin_min(), DEFAULT_COINJOIN_MIN);
+        group(&mut engine).unwrap();
+        assert_eq!(first_three(dir.path()), [0, 0, 0]);
+
+        // Nothing new is saved: the limit alone makes it group again. It is
+        // the one to keep from the moment the groups are made.
+        let most = engine.prepare_grouping(3).unwrap().unwrap();
+        engine.start_grouping(most).unwrap().unwrap();
+        engine.finish_grouping().unwrap().unwrap();
+        assert_eq!(engine.coinjoin_min(), 3);
+        assert_eq!(first_three(dir.path()), [0, 0, 0]);
+        engine.save().unwrap();
+        assert_eq!(first_three(dir.path()), [0, 1, 2]);
+        assert_eq!(named(dir.path()).unwrap().0.coinjoin_min, 3);
+        assert_eq!(engine.prepare_grouping(3).unwrap(), None);
+
+        for limit in [0, 1] {
+            assert!(matches!(
+                engine.prepare_grouping(limit),
+                Err(Error::Grouping(GroupsError::CoinJoinMinTooSmall(found))) if found == limit
+            ));
+        }
+        engine.save().unwrap();
+        assert_eq!(engine.coinjoin_min(), 3);
+        assert_eq!(folders(dir.path()), ["2"]);
+
+        // A rebuild that stops before a save names it changes nothing.
+        let most = engine.prepare_grouping(5).unwrap().unwrap();
+        engine.start_grouping(most).unwrap().unwrap();
+        drop(engine);
+        let mut engine = Engine::open(dir.path(), 1 << 30).unwrap();
+        assert_eq!(engine.coinjoin_min(), 3);
+        assert_eq!(folders(dir.path()), ["2"]);
+        assert_eq!(first_three(dir.path()), [0, 1, 2]);
+
+        // And back.
+        let most = engine.prepare_grouping(5).unwrap().unwrap();
+        engine.start_grouping(most).unwrap().unwrap();
+        engine.finish_grouping().unwrap().unwrap();
+        engine.save().unwrap();
+        assert_eq!(first_three(dir.path()), [0, 0, 0]);
     }
 }

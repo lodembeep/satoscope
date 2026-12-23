@@ -1549,7 +1549,7 @@ fn the_list_of_the_format_document() {
             bytes: table.clone(),
         }],
     };
-    let mut wanted = hex("5341544f4c495354 00000001 0000000000000001
+    let mut wanted = hex("5341544f4c495354 00000002 0000000000000001
                           00000008
                           000000000000003e
                           0000000000000000
@@ -1559,21 +1559,39 @@ fn the_list_of_the_format_document() {
                           00000001
                           01 00000003 00 00000000 00000035");
     wanted.extend(table);
-    wanted.extend(hex("9e10c95b"));
+    wanted.extend(hex("0229f61a"));
 
     assert_eq!(list.encode().unwrap(), wanted);
 }
 
 #[test]
 fn the_list_of_empty_logs_of_the_format_document() {
-    let mut wanted = hex("5341544f4c495354 00000001");
+    let mut wanted = hex("5341544f4c495354 00000002");
     wanted.resize(68, 0);
-    wanted.extend(hex("f2882e8c"));
+    wanted.extend(hex("79f3a925"));
 
     let dir = tempfile::tempdir().unwrap();
     drop(Logs::create(dir.path()).unwrap());
 
     assert_eq!(fs::read(dir.path().join("list")).unwrap(), wanted);
+}
+
+#[test]
+fn a_list_of_the_format_before_is_refused_by_name() {
+    // The empty list of format 1, whole and with its checksum right.
+    let mut old = hex("5341544f4c495354 00000001");
+    old.resize(68, 0);
+    old.extend(hex("f2882e8c"));
+
+    let dir = tempfile::tempdir().unwrap();
+    drop(Logs::create(dir.path()).unwrap());
+    fs::write(dir.path().join("list"), old).unwrap();
+
+    let Err(error) = Snapshot::open(dir.path()) else {
+        panic!("an old list was read");
+    };
+    let told = error.to_string();
+    assert!(told.contains("a list of another format"), "{told}");
 }
 
 #[test]

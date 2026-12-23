@@ -36,7 +36,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use codec::checksum::crc32c;
-use codec::coinjoin::{DEFAULT_COINJOIN_MIN, is_likely_coinjoin};
+use codec::coinjoin::{LEAST_COINJOIN_MIN, is_likely_coinjoin};
 use codec::primitives::{AddrId, Height};
 use codec::records::links::{LinksEntry, LinksValue};
 use codec::records::rollups::{Day, DayRollupValue, Level};
@@ -186,6 +186,14 @@ pub enum GroupsError {
     #[error("the list's entry for the grouping of addresses is damaged")]
     Entry,
 
+    /// The `CoinJoin` limit is under the smallest allowed. Nothing was
+    /// changed.
+    #[error(
+        "a CoinJoin limit of {0} would leave every transaction out: it must be \
+         {LEAST_COINJOIN_MIN} or more"
+    )]
+    CoinJoinMinTooSmall(u32),
+
     /// A file operation failed.
     #[error(transparent)]
     Io(#[from] io::Error),
@@ -318,7 +326,9 @@ pub struct Built {
 }
 
 /// Groups the addresses of the blocks up to `through` and writes grouping
-/// `number` in `dir`, taking at most about `ram_bytes` of memory.
+/// `number` in `dir`, taking at most about `ram_bytes` of memory. A
+/// transaction with at least `coinjoin_min` input addresses and outputs of
+/// one value is a likely `CoinJoin` and joins nothing.
 ///
 /// `saved` is what is saved ([`Logs::snapshot`] or [`Snapshot::open`]), never
 /// the writer's [`Logs`] with its unsaved blocks, and `through` is what
@@ -326,16 +336,19 @@ pub struct Built {
 ///
 /// # Errors
 ///
-/// Returns [`GroupsError::TooHigh`] or [`GroupsError::TooLittle`] before
-/// anything is read or written, [`GroupsError::Logs`] if a block cannot be
+/// Returns [`GroupsError::CoinJoinMinTooSmall`], [`GroupsError::TooHigh`] or
+/// [`GroupsError::TooLittle`] before anything is read or written,
+/// [`GroupsError::Logs`] if a block cannot be
 /// read, and what writing the files can fail with.
 pub fn build(
     saved: &Snapshot,
     through: Height,
+    coinjoin_min: u32,
     dir: &Path,
     number: u64,
     ram_bytes: u64,
 ) -> Result<Built, GroupsError> {
+    check_limit(coinjoin_min)?;
     let addresses = addresses_through(saved, through)?;
     let needed = ram_needed(addresses);
     if ram_bytes < needed {
@@ -347,7 +360,20 @@ pub fn build(
     }
 
     let go = AtomicBool::new(false);
-    group(saved, through, addresses, dir, number, ram_bytes, &go)
+    let target = Target {
+        through,
+        addresses,
+        coinjoin_min,
+    };
+    group(saved, target, dir, number, ram_bytes, &go)
+}
+
+/// Refuses a `CoinJoin` limit that is too small.
+pub(crate) fn check_limit(coinjoin_min: u32) -> Result<(), GroupsError> {
+    if coinjoin_min < LEAST_COINJOIN_MIN {
+        return Err(GroupsError::CoinJoinMinTooSmall(coinjoin_min));
+    }
+    Ok(())
 }
 
 /// An error if `stop` was set.
@@ -377,17 +403,32 @@ pub(crate) fn addresses_through(saved: &Snapshot, through: Height) -> Result<u32
     Ok(record.first_addr_id.0)
 }
 
+/// What one grouping is made of.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Target {
+    /// The last block to group.
+    pub(crate) through: Height,
+    /// The addresses up to it ([`addresses_through`]).
+    pub(crate) addresses: u32,
+    /// The `CoinJoin` limit, checked.
+    pub(crate) coinjoin_min: u32,
+}
+
 /// [`build`] once it is known that it can be. It reads no block above
 /// `through`, so a snapshot that a reorg has cut down to it serves.
 pub(crate) fn group(
     saved: &Snapshot,
-    through: Height,
-    addresses: u32,
+    target: Target,
     dir: &Path,
     number: u64,
     ram_bytes: u64,
     stop: &AtomicBool,
 ) -> Result<Built, GroupsError> {
+    let Target {
+        through,
+        addresses,
+        coinjoin_min,
+    } = target;
     let mut groups = UnionFind::new(addresses);
     let mut coinjoins = 0;
     for height in 0..=through.0 {
@@ -395,7 +436,7 @@ pub(crate) fn group(
         let rows = saved
             .links_block(Height(height))?
             .ok_or(LogError::NoBlock { height })?;
-        coinjoins += join(&mut groups, &rows);
+        coinjoins += join(&mut groups, &rows, coinjoin_min);
     }
     let slice = ram_bytes - held(addresses) - BLOCK_BYTES;
     let counted = match (saved.rollup_mark(), covered(saved, through)?) {
@@ -444,13 +485,14 @@ struct Counted<'a> {
 /// Joins the input addresses of each transaction of a block, and returns how
 /// many likely `CoinJoin`s it left out. The first is the coinbase, whose
 /// inputs are coins it made unspendable, not ones spent together.
-fn join(groups: &mut UnionFind, rows: &[LinksValue]) -> u64 {
+fn join(groups: &mut UnionFind, rows: &[LinksValue], coinjoin_min: u32) -> u64 {
+    let least_inputs = usize::try_from(coinjoin_min).unwrap_or(usize::MAX);
     let mut coinjoins = 0;
     for row in rows.iter().skip(1) {
         // One entry per address: the inputs are distinct.
-        if row.inputs.len() >= DEFAULT_COINJOIN_MIN as usize {
+        if row.inputs.len() >= least_inputs {
             let amounts: Vec<u64> = row.outputs.iter().map(|entry| entry.amount).collect();
-            if is_likely_coinjoin(row.inputs.len(), &amounts, DEFAULT_COINJOIN_MIN) {
+            if is_likely_coinjoin(row.inputs.len(), &amounts, coinjoin_min) {
                 coinjoins += 1;
                 continue;
             }
@@ -1114,6 +1156,7 @@ fn word(bytes: &[u8], at: usize) -> u32 {
 
 #[cfg(test)]
 mod tests {
+    use codec::coinjoin::DEFAULT_COINJOIN_MIN;
     use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
     use codec::records::links::LinksEntry;
@@ -1428,13 +1471,29 @@ mod tests {
             for (number, last) in (1..).zip([last, Height(last.0 / 2), Height(0)]) {
                 let addresses = expected.blocks[last.0 as usize + 1].first_addr_id;
                 let blocks = &expected.blocks[..=last.0 as usize];
-                let built = build(&logs.snapshot(), last, &dir, number, 1 << 30).unwrap();
+                let built = build(
+                    &logs.snapshot(),
+                    last,
+                    DEFAULT_COINJOIN_MIN,
+                    &dir,
+                    number,
+                    1 << 30,
+                )
+                .unwrap();
                 found += check(&dir, built, blocks, addresses);
 
                 // With the least memory, the same files.
                 let tight = temp.path().join(format!("tight {number}"));
                 let ram = ram_needed(addresses);
-                let again = build(&logs.snapshot(), last, &tight, number, ram).unwrap();
+                let again = build(
+                    &logs.snapshot(),
+                    last,
+                    DEFAULT_COINJOIN_MIN,
+                    &tight,
+                    number,
+                    ram,
+                )
+                .unwrap();
                 assert_eq!(again, built);
                 assert_eq!(bytes(&tight, number), bytes(&dir, number));
             }
@@ -1453,7 +1512,15 @@ mod tests {
         assert!(shapes.iter().all(|shape| shape.height <= last.0 as usize));
 
         let dir = temp.path().join("clusters");
-        let built = build(&logs.snapshot(), last, &dir, 1, 1 << 30).unwrap();
+        let built = build(
+            &logs.snapshot(),
+            last,
+            DEFAULT_COINJOIN_MIN,
+            &dir,
+            1,
+            1 << 30,
+        )
+        .unwrap();
         let addresses = expected.blocks[last.0 as usize + 1].first_addr_id;
         check(&dir, built, &expected.blocks[..=last.0 as usize], addresses);
 
@@ -1542,7 +1609,15 @@ mod tests {
         assert_eq!(through(&logs), Some(Height(0)));
 
         let dir = temp.path().join("clusters");
-        let built = build(&logs.snapshot(), Height(0), &dir, 1, 1 << 30).unwrap();
+        let built = build(
+            &logs.snapshot(),
+            Height(0),
+            DEFAULT_COINJOIN_MIN,
+            &dir,
+            1,
+            1 << 30,
+        )
+        .unwrap();
         // Block 0 has all the addresses, and the first block is its own
         // coinbase.
         assert_eq!(built.coinjoins, 1);
@@ -1559,14 +1634,15 @@ mod tests {
         let saved = logs.snapshot();
 
         assert!(matches!(
-            build(&saved, Height(1), &dir, 1, 1 << 30),
+            build(&saved, Height(1), DEFAULT_COINJOIN_MIN, &dir, 1, 1 << 30),
             Err(GroupsError::TooHigh {
                 through: 1,
                 blocks: 102
             })
         ));
         let needed = ram_needed(60);
-        let refused = build(&saved, Height(0), &dir, 1, needed - 1).unwrap_err();
+        let refused =
+            build(&saved, Height(0), DEFAULT_COINJOIN_MIN, &dir, 1, needed - 1).unwrap_err();
         assert_eq!(
             refused.to_string(),
             format!(
@@ -1576,7 +1652,7 @@ mod tests {
             )
         );
         assert!(!dir.exists());
-        build(&saved, Height(0), &dir, 1, needed).unwrap();
+        build(&saved, Height(0), DEFAULT_COINJOIN_MIN, &dir, 1, needed).unwrap();
     }
 
     const RAM: u64 = 1 << 30;
@@ -1621,10 +1697,25 @@ mod tests {
         let last = through(&engine.logs).unwrap();
         assert_eq!(last, Height(249 - 101));
         assert!(matches!(
-            build(&engine.logs.snapshot(), Height(last.0 + 1), &dir, 1, RAM),
+            build(
+                &engine.logs.snapshot(),
+                Height(last.0 + 1),
+                DEFAULT_COINJOIN_MIN,
+                &dir,
+                1,
+                RAM
+            ),
             Err(GroupsError::TooHigh { .. })
         ));
-        let built = build(&engine.logs.snapshot(), last, &dir, 1, RAM).unwrap();
+        let built = build(
+            &engine.logs.snapshot(),
+            last,
+            DEFAULT_COINJOIN_MIN,
+            &dir,
+            1,
+            RAM,
+        )
+        .unwrap();
         drop(engine);
 
         // After the restart, the floor is one block above the grouping: a
@@ -1725,7 +1816,7 @@ mod tests {
             };
             let saved = logs.snapshot();
             let dir = temp.path().join("clusters");
-            let built = build(&saved, through, &dir, 1, 1 << 30).unwrap();
+            let built = build(&saved, through, DEFAULT_COINJOIN_MIN, &dir, 1, 1 << 30).unwrap();
             let last = closed.min(through.0);
             let covered = expected.blocks[last as usize + 1].day - 1;
             assert_eq!(built.files.covered, Some(Day(covered)));
