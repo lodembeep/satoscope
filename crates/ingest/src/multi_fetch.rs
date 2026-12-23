@@ -109,7 +109,7 @@ const MIN_SLOW_AFTER: Duration = Duration::from_secs(3);
 /// Pause of a worker whose peer failed, before it tries the next one.
 const RETRY_DELAY: Duration = Duration::from_millis(500);
 
-/// Without a new block for this long, no peer works.
+/// Without a block from any peer for this long, no peer works.
 const STALL_LIMIT: Duration = Duration::from_mins(2);
 
 /// Downloads a fixed list of blocks from several peers.
@@ -165,6 +165,9 @@ struct State {
 
     /// The most [`State::held_bytes`] has been.
     most_held: u64,
+
+    /// When a block last arrived, from any peer.
+    last_block: Option<Instant>,
 
     /// The chunk each worker is downloading, by worker.
     receiving: HashMap<usize, Receiving>,
@@ -425,7 +428,7 @@ impl Shared {
 
     /// Waits for the next chunk in order, or returns `None` after the last.
     fn wait_for_next_chunk(&self) -> Result<Option<Vec<Block>>, FetchError> {
-        let deadline = Instant::now() + STALL_LIMIT;
+        let start = Instant::now();
         let mut state = self.lock();
 
         loop {
@@ -443,7 +446,9 @@ impl Shared {
 
             let now = Instant::now();
             state.reader_waited = Some(now);
-            let left = deadline.saturating_duration_since(now);
+            // A chunk of many peers on a slow line can take longer than
+            // the limit, while blocks keep arriving.
+            let left = state.stalls_at(start).saturating_duration_since(now);
             if state.closed || left.is_zero() {
                 return Err(FetchError::NoPeer);
             }
@@ -785,8 +790,15 @@ impl State {
         fits
     }
 
+    /// When the download counts as stalled, for a reader waiting since
+    /// `start`.
+    fn stalls_at(&self, start: Instant) -> Instant {
+        self.last_block.map_or(start, |at| at.max(start)) + STALL_LIMIT
+    }
+
     /// Counts the block of `bytes` that `worker` was receiving as arrived.
     fn arrived(&mut self, worker: usize, bytes: usize) {
+        self.last_block = Some(Instant::now());
         if let Some(receiving) = self.receiving.get_mut(&worker) {
             receiving.arrived += bytes as u64 * crate::memory::DECODED;
             receiving.incoming = 0;
@@ -1520,6 +1532,21 @@ mod tests {
         state.block_size = Some(250_000.0);
         state.new_chunk(1000);
         assert_eq!(state.chunks[3], 33..37, "in between: about 1 MB");
+    }
+
+    #[test]
+    fn a_download_stalls_only_without_any_block() {
+        let start = Instant::now();
+        let mut state = State::default();
+        assert_eq!(state.stalls_at(start), start + STALL_LIMIT);
+
+        // A block of any chunk, the last one too, puts it off.
+        state.arrived(0, 100);
+        assert!(state.stalls_at(start) > start + STALL_LIMIT);
+
+        // With none after it, the download is dead that long after it.
+        let last = state.last_block.expect("a block");
+        assert_eq!(state.stalls_at(start), last + STALL_LIMIT);
     }
 
     #[test]
