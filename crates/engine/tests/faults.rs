@@ -11,16 +11,23 @@
 //! it answers as one save or says it has to be refreshed.
 //!
 //! A second child groups the addresses again while it appends. Whatever stops
-//! it, the folder then lists one whole grouping, the old one or the new.
+//! it, the folder then lists one whole grouping, the old one or the new. One
+//! pass groups while blocks come, another finishes the grouping first, so that
+//! its faults come at the same changes every time.
+//!
+//! An address or a coin that any chain of a scenario had, and that the chain
+//! now checked lacks or has spent, must answer nothing.
 //!
 //! The series of faults take every eighth fault number, which takes a few
 //! minutes. With `SATOSCOPE_ENGINE_FAULTS_ALL` set they take every one,
-//! which takes far longer.
+//! which takes far longer, and fails if a kind of change that a run without
+//! faults makes was never hit. Each series prints what it hit.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::thread;
 use std::time::Duration;
@@ -133,6 +140,22 @@ impl Scenario {
 
         Self { start, ops, states }
     }
+
+    /// What any of its chains had: a chain that the next one does not extend
+    /// has blocks no other may have.
+    fn ever(&self) -> Ever {
+        let taken_off = self
+            .states
+            .windows(2)
+            .filter(|two| !two[1].starts_with(&two[0]));
+        let last = self.states.last().unwrap();
+
+        Ever::of(
+            taken_off
+                .map(|two| two[0].as_slice())
+                .chain([last.as_slice()]),
+        )
+    }
 }
 
 /// The id of the first new address of block `height`, which is also the
@@ -217,8 +240,32 @@ macro_rules! reads {
 reads!(Engine);
 reads!(Reader);
 
-/// Every read answers as `chain`, or with an error that `may` allows.
-fn check(engine: &impl Reads, chain: &[Block], may: impl Fn(&Error) -> bool) {
+/// Every address and coin that any chain of a scenario had.
+struct Ever {
+    addresses: HashSet<[u8; 32]>,
+    coins: HashSet<UtxoKey>,
+}
+
+impl Ever {
+    fn of<'a>(chains: impl IntoIterator<Item = &'a [Block]>) -> Self {
+        let mut ever = Self {
+            addresses: HashSet::new(),
+            coins: HashSet::new(),
+        };
+        for chain in chains {
+            let chain = Expected::of(chain);
+            ever.addresses.extend(chain.addresses.iter().copied());
+            let coins = chain.block_coins.iter().flat_map(|block| &block.created);
+            ever.coins.extend(coins.map(|&(key, _)| key));
+        }
+
+        ever
+    }
+}
+
+/// Every read answers as `chain`, or with an error that `may` allows. What of
+/// `ever` the chain lacks, or has spent, answers nothing.
+fn check(engine: &impl Reads, chain: &[Block], ever: &Ever, may: impl Fn(&Error) -> bool) {
     macro_rules! read {
         ($read:expr, $wanted:expr, $($what:tt)*) => {
             match $read {
@@ -257,16 +304,25 @@ fn check(engine: &impl Reads, chain: &[Block], may: impl Fn(&Error) -> bool) {
         );
     }
 
+    // Those a reorg or a cut took off the chain.
+    let known: HashSet<_> = chain_of.addresses.iter().collect();
+    for script_hash in ever.addresses.iter().filter(|hash| !known.contains(hash)) {
+        read!(
+            engine.id_of(script_hash),
+            None,
+            "an address that is gone at {blocks}"
+        );
+    }
+
     let mut unspent = HashMap::new();
-    let mut made = Vec::new();
     for coins in &chain_of.block_coins {
         unspent.extend(coins.created.iter().copied());
-        made.extend(coins.created.iter().map(|&(key, _)| key));
         for (key, _) in &coins.spent {
             unspent.remove(key);
         }
     }
-    for key in &made {
+    // The spent ones and those that are gone answer nothing.
+    for key in &ever.coins {
         read!(
             engine.coin_of(key),
             unspent.get(key).copied(),
@@ -300,8 +356,8 @@ fn check_counts(engine: &impl Reads, chain: &[Block]) {
 }
 
 /// Every read answers as `chain`.
-fn check_all(engine: &impl Reads, chain: &[Block]) {
-    check(engine, chain, |_| false);
+fn check_all(engine: &impl Reads, chain: &[Block], ever: &Ever) {
+    check(engine, chain, ever, |_| false);
     check_counts(engine, chain);
 }
 
@@ -453,8 +509,8 @@ fn injected(error: &Error) -> bool {
 /// What the engine answers once a child's ops are done, or one of its writes
 /// `failed`: then every read refuses, the tip and the next `addr_id` too,
 /// which would otherwise count a block half added.
-fn check_after(engine: &Engine, chain: &[Block], failed: bool) {
-    check(engine, chain, |_| failed);
+fn check_after(engine: &Engine, chain: &[Block], ever: &Ever, failed: bool) {
+    check(engine, chain, ever, |_| failed);
     if failed {
         assert!(matches!(engine.tip(), Err(Error::Failed)), "the tip");
         assert!(
@@ -499,7 +555,7 @@ fn child_under_faults() {
     };
     // Right after the failure, before anything is opened again. What was
     // refused is in no answer.
-    check_after(&engine, &scenario.states[done], failed);
+    check_after(&engine, &scenario.states[done], &scenario.ever(), failed);
 }
 
 /// Every file under `dir`, with its path from there.
@@ -640,7 +696,8 @@ fn recover(
             engine.tip().unwrap()
         )
     });
-    check_all(&engine, chain);
+    let ever = scenario.ever();
+    check_all(&engine, chain, &ever);
     check_days(dir, chain, false);
     watch();
 
@@ -659,7 +716,7 @@ fn recover(
     let mut chain = chain.to_vec();
     match engine.cut_to(last_without(kept, 0)) {
         Ok(()) => {
-            check_all(&engine, &chain[..kept]);
+            check_all(&engine, &chain[..kept], &ever);
             watch();
             if common < chain.len() {
                 chain.clone_from(last);
@@ -679,7 +736,7 @@ fn recover(
     engine.save().unwrap();
     drop(engine);
     watch();
-    check_all(&Engine::open(dir, AMPLE).unwrap(), &chain);
+    check_all(&Engine::open(dir, AMPLE).unwrap(), &chain, &ever);
     check_days(dir, &chain, true);
 }
 
@@ -734,20 +791,82 @@ fn series(one: impl Fn(u64) -> bool + Sync) -> u64 {
     past.into_inner()
 }
 
+/// A call and the kind of file it changes: the file's path from the folder,
+/// its number as `*`.
+type Kind = (String, String);
+
+fn kind(dir: &Path, call: &str, file: &Path) -> Kind {
+    let dir = dir.canonicalize().unwrap();
+    let parts: Vec<_> = file
+        .strip_prefix(dir)
+        .unwrap_or(file)
+        .components()
+        .map(|part| {
+            let part = part.as_os_str().to_str().unwrap();
+            let (stem, rest) = part.split_at(part.find('.').unwrap_or(part.len()));
+            if !stem.is_empty() && stem.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                format!("*{rest}")
+            } else {
+                part.to_owned()
+            }
+        })
+        .collect();
+
+    (call.to_owned(), parts.join("/"))
+}
+
+/// What the faults of a series came at.
+#[derive(Default)]
+struct Hits(Mutex<BTreeMap<Kind, u32>>);
+
+impl Hits {
+    fn add(&self, dir: &Path, run: &faults::Run) {
+        if let Some((call, file)) = &run.hit {
+            let mut hits = self.0.lock().unwrap();
+            *hits.entry(kind(dir, call, file)).or_default() += 1;
+        }
+    }
+
+    /// Prints what was hit. With every fault number taken, panics unless each
+    /// kind of change of `whole`, a run of the same child without faults in
+    /// `dir`, was hit: of its writes only, if `writes`.
+    fn check(self, series: &str, dir: &Path, whole: &faults::Run, writes: bool) {
+        let hits = self.0.into_inner().unwrap();
+        println!("{series} hit: {hits:?}");
+        if std::env::var_os(ALL).is_none() {
+            return;
+        }
+        let missed: BTreeSet<Kind> = whole
+            .changes
+            .iter()
+            .filter_map(faults::Change::call)
+            .filter(|&(call, _)| !writes || call == "write")
+            .map(|(call, file)| kind(dir, call, file))
+            .filter(|kind| !hits.contains_key(kind))
+            .collect();
+        assert!(missed.is_empty(), "{series} never hit {missed:?}");
+    }
+}
+
 /// Injects each fault of a series in turn, until one comes too late to be
 /// seen.
 fn each(own_saves: bool, fault: impl Fn(u64) -> Fault + Sync, seen: fn(&faults::Run) -> bool) {
     let scenario = Scenario::new(true);
     let saved = start(&scenario);
     let ram = if own_saves { tight(&saved) } else { AMPLE };
+    let (whole_dir, whole) = faulty(&saved, Fault::None, ram, true);
+    let hits = Hits::default();
 
     let faults = series(|number| {
         let fault = fault(number * stride() + 1);
         let (dir, run) = faulty(&saved, fault, ram, true);
+        hits.add(dir.path(), &run);
         recover(dir.path(), &run, &scenario, own_saves, fault, &mut || {});
         seen(&run)
     });
     assert!(faults * stride() > 50, "only {faults} faults");
+    let name = format!("{:?}, own saves {own_saves}", fault(1));
+    hits.check(&name, whole_dir.path(), &whole, false);
 }
 
 #[test]
@@ -782,12 +901,17 @@ fn a_disk_that_fills_gives_no_wrong_answer() {
     for (ram, own_saves) in [(AMPLE, false), (tight(&saved), true)] {
         // Every byte near the start, then wider steps.
         let room = |number| (0..number).fold(0, |room: u64, _| room.saturating_add(room / 16 + 13));
+        let (whole_dir, whole) = faulty(&saved, Fault::None, ram, true);
+        let hits = Hits::default();
         series(|number| {
             let fault = Fault::DiskFull(room(number * stride()));
             let (dir, run) = faulty(&saved, fault, ram, true);
+            hits.add(dir.path(), &run);
             recover(dir.path(), &run, &scenario, own_saves, fault, &mut || {});
             run.changes.contains(&Change::Full)
         });
+        let name = format!("a full disk, own saves {own_saves}");
+        hits.check(&name, whole_dir.path(), &whole, true);
     }
 }
 
@@ -937,10 +1061,12 @@ fn check_grouping(dir: &Path, chain: &Expected) -> (u64, u32) {
     let held: usize = wanted.values().map(Vec::len).sum();
     assert_eq!(files.members as usize, held);
 
-    // What each group did each day, up to the last day counted, which is
-    // before the day of the first block left out.
+    // What each group did each day, up to the last day counted: the one
+    // before the day of the first block left out, as every day that had
+    // closed was written when the grouping was made.
     let covered = files.covered.expect("no day is counted").0;
-    assert!(covered < chain.blocks[through as usize + 1].day);
+    let left_out = chain.blocks[through as usize + 1].day;
+    assert_eq!(covered, left_out - 1, "through {through}");
     let group_of = |entry: &LinksEntry| {
         let id = entry.addr_id.0;
         model.get(id as usize).copied().unwrap_or(id)
@@ -984,6 +1110,12 @@ fn check_grouping(dir: &Path, chain: &Expected) -> (u64, u32) {
 const GROUPED: usize = 150;
 const SAVED: usize = 165;
 
+/// Saves, with every day that has closed, which a grouping counts.
+fn save_days(engine: &mut Engine) -> Result<(), Error> {
+    engine.finish_days()?;
+    engine.save()
+}
+
 /// Groups what is saved, and returns once the grouping is built.
 fn group(engine: &mut Engine) -> Result<(), Error> {
     engine.prepare_grouping()?;
@@ -1000,7 +1132,7 @@ fn grouped_start(chain: &Expected) -> BTreeMap<PathBuf, Vec<u8>> {
     for height in 0..GROUPED {
         append(&mut engine, chain, height).unwrap();
     }
-    engine.save().unwrap();
+    save_days(&mut engine).unwrap();
     group(&mut engine).unwrap();
     engine.save().unwrap();
     drop(engine);
@@ -1009,28 +1141,43 @@ fn grouped_start(chain: &Expected) -> BTreeMap<PathBuf, Vec<u8>> {
     files(dir.path())
 }
 
-/// What the grouping child does: it groups again while blocks come, and saves
-/// to switch over. `blocks` counts the blocks appended.
-fn regroup(engine: &mut Engine, chain: &Expected, blocks: &mut usize) -> Result<(), Error> {
+/// Waits for the grouping that is being built. One that fails leaves the old
+/// grouping, and the blocks go on. Says whether it was built.
+fn built(engine: &mut Engine) -> Result<bool, Error> {
+    match engine.finish_grouping() {
+        Ok(_) => Ok(true),
+        Err(error) if injected(&error) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// What the grouping child does: it groups again, and saves to switch over.
+/// With `late`, blocks come while it groups; without, after. `blocks` counts
+/// the blocks appended.
+fn regroup(
+    engine: &mut Engine,
+    chain: &Expected,
+    blocks: &mut usize,
+    late: bool,
+) -> Result<(), Error> {
     for height in *blocks..SAVED {
         append(engine, chain, height)?;
         *blocks += 1;
     }
-    engine.save()?;
+    save_days(engine)?;
     engine.prepare_grouping()?;
     engine.start_grouping(0)?;
+    let early = if late { None } else { Some(built(engine)?) };
     for height in *blocks..chain.blocks.len() {
         append(engine, chain, height)?;
         *blocks += 1;
     }
-    // A rebuild that fails leaves the old grouping, and the blocks go on.
-    let built = match engine.finish_grouping() {
-        Ok(_) => true,
-        Err(error) if injected(&error) => false,
-        Err(error) => return Err(error),
+    let switched = match early {
+        Some(switched) => switched,
+        None => built(engine)?,
     };
     engine.save()?;
-    if built {
+    if switched {
         println!("switched");
     }
 
@@ -1051,14 +1198,16 @@ fn grouping_child_under_faults() {
         engine => engine.unwrap(),
     };
     let mut appended = GROUPED;
-    let failed = match regroup(&mut engine, &chain, &mut appended) {
+    let late = std::env::var_os(NONE_LATE).is_none();
+    let failed = match regroup(&mut engine, &chain, &mut appended, late) {
         Ok(()) => false,
         Err(error) => {
             assert!(injected(&error), "{error:?}");
             true
         }
     };
-    check_after(&engine, &blocks[..appended], failed);
+    let ever = Ever::of([&blocks[..]]);
+    check_after(&engine, &blocks[..appended], &ever, failed);
 }
 
 /// Opens what the grouping child left: one grouping is listed, the new one if
@@ -1067,7 +1216,7 @@ fn regrouped(dir: &Path, run: &faults::Run, blocks: &[Block], chain: &Expected, 
     let mut engine = Engine::open(dir, AMPLE).unwrap_or_else(|error| panic!("{what:?}: {error}"));
     let tip = engine.blocks().unwrap() as usize;
     assert!(tip >= GROUPED, "{what:?}: {tip} blocks");
-    check_all(&engine, &blocks[..tip]);
+    check_all(&engine, &blocks[..tip], &Ever::of([blocks]));
     let (number, through) = check_grouping(dir, chain);
     assert!(number == 1 || number == 2, "{what:?}: grouping {number}");
     if run.output.lines().any(|line| line.ends_with("switched")) {
@@ -1077,7 +1226,7 @@ fn regrouped(dir: &Path, run: &faults::Run, blocks: &[Block], chain: &Expected, 
     for height in tip..blocks.len() {
         append(&mut engine, chain, height).unwrap();
     }
-    engine.save().unwrap();
+    save_days(&mut engine).unwrap();
     group(&mut engine).unwrap();
     engine.save().unwrap();
     drop(engine);
@@ -1085,25 +1234,22 @@ fn regrouped(dir: &Path, run: &faults::Run, blocks: &[Block], chain: &Expected, 
     assert_eq!(through as usize, blocks.len() - 102, "{what:?}");
 }
 
-/// Runs the grouping child on a copy of `saved` with a fault, and checks what
-/// it left. Gives the run.
-fn grouping_under(
+/// Runs the grouping child on a copy of `saved` with a fault.
+fn grouping_child(
     saved: &BTreeMap<PathBuf, Vec<u8>>,
-    blocks: &[Block],
-    chain: &Expected,
     fault: Fault,
-) -> faults::Run {
+    late: bool,
+) -> (TempDir, faults::Run) {
     let dir = copy(saved);
     let run = child_of(
         "grouping_child_under_faults",
         dir.path(),
         fault,
         AMPLE,
-        true,
+        late,
     );
-    regrouped(dir.path(), &run, blocks, chain, fault);
 
-    run
+    (dir, run)
 }
 
 /// The numbers of the changes to the grouping's files and of the commits, as
@@ -1134,29 +1280,31 @@ fn a_crash_or_a_refused_change_leaves_one_whole_grouping() {
     let blocks = coinjoins().0;
     let chain = Expected::of(&blocks);
     let saved = grouped_start(&chain);
-    let dir = copy(&saved);
-    let run = child_of(
-        "grouping_child_under_faults",
-        dir.path(),
-        Fault::None,
-        AMPLE,
-        true,
-    );
-    let near = around_the_grouping(&run.changes);
-    assert!(near.len() > 10, "only {near:?}");
 
-    for fault in [Fault::StopBefore as fn(u64) -> Fault, Fault::Refuse] {
-        let one = |number| {
-            let fault = fault(number);
-            let run = grouping_under(&saved, &blocks, &chain, fault);
-            run.stopped() || run.changes.contains(&Change::Refused)
-        };
-        let faults = series(|number| one(number * stride() + 1));
-        assert!(faults * stride() > 20, "only {faults} faults");
-        series(|at| {
-            let at = usize::try_from(at).unwrap();
-            near.get(at).map(|&number| one(number)).is_some()
-        });
+    // Blocks beside the grouping, then none until it is built.
+    for late in [true, false] {
+        let (whole_dir, whole) = grouping_child(&saved, Fault::None, late);
+        let near = around_the_grouping(&whole.changes);
+        assert!(near.len() > 10, "only {near:?}");
+
+        for fault in [Fault::StopBefore as fn(u64) -> Fault, Fault::Refuse] {
+            let hits = Hits::default();
+            let one = |number| {
+                let fault = fault(number);
+                let (dir, run) = grouping_child(&saved, fault, late);
+                hits.add(dir.path(), &run);
+                regrouped(dir.path(), &run, &blocks, &chain, fault);
+                run.stopped() || run.changes.contains(&Change::Refused)
+            };
+            let faults = series(|number| one(number * stride() + 1));
+            assert!(faults * stride() > 20, "only {faults} faults");
+            series(|at| {
+                let at = usize::try_from(at).unwrap();
+                near.get(at).map(|&number| one(number)).is_some()
+            });
+            let name = format!("a grouping, {:?}, blocks beside it {late}", fault(1));
+            hits.check(&name, whole_dir.path(), &whole, false);
+        }
     }
 }
 
@@ -1165,14 +1313,18 @@ fn a_disk_that_fills_leaves_one_whole_grouping() {
     let blocks = coinjoins().0;
     let chain = Expected::of(&blocks);
     let saved = grouped_start(&chain);
+    let (whole_dir, whole) = grouping_child(&saved, Fault::None, true);
+    let hits = Hits::default();
 
     let room = |number| (0..number).fold(0, |room: u64, _| room.saturating_add(room / 16 + 13));
     series(|number| {
         let fault = Fault::DiskFull(room(number * stride()));
-        grouping_under(&saved, &blocks, &chain, fault)
-            .changes
-            .contains(&Change::Full)
+        let (dir, run) = grouping_child(&saved, fault, true);
+        hits.add(dir.path(), &run);
+        regrouped(dir.path(), &run, &blocks, &chain, fault);
+        run.changes.contains(&Change::Full)
     });
+    hits.check("a grouping, a full disk", whole_dir.path(), &whole, true);
 }
 
 #[test]
@@ -1248,7 +1400,7 @@ fn a_save_and_a_reorg_sync_in_the_order_a_power_cut_needs() {
 
 /// What a reader has to answer as: a chain that was saved, or nothing that
 /// is wrong until it is refreshed.
-fn check_reader(reader: &Reader, scenario: &Scenario, strays: &[[u8; 32]]) {
+fn check_reader(reader: &Reader, scenario: &Scenario, ever: &Ever) {
     let stale = |error: &Error| matches!(error, Error::Logs(LogError::Reorged));
     let tip = reader.tip().and_then(|tip| match tip {
         Some(tip) => Ok((tip.0 as usize, reader.block(tip)?.unwrap().hash)),
@@ -1268,19 +1420,10 @@ fn check_reader(reader: &Reader, scenario: &Scenario, strays: &[[u8; 32]]) {
         })
         .unwrap_or_else(|| panic!("no chain has this block at {tip}"));
     let chain = &chain[..=tip];
-    check(reader, chain, stale);
+    check(reader, chain, ever, stale);
     match reader.next_addr_id() {
         Ok(got) => assert_eq!(got.0 as usize, Expected::of(chain).addresses.len()),
         Err(error) => assert!(stale(&error), "{error:?}"),
-    }
-
-    // Nothing from after its save.
-    let known = Expected::of(chain).addresses;
-    for script_hash in strays.iter().filter(|hash| !known.contains(hash)) {
-        match reader.addr_id(script_hash) {
-            Ok(got) => assert_eq!(got, None, "an address from after block {tip}"),
-            Err(error) => assert!(stale(&error), "{error:?}"),
-        }
     }
 }
 
@@ -1288,7 +1431,7 @@ fn check_reader(reader: &Reader, scenario: &Scenario, strays: &[[u8; 32]]) {
 fn a_reader_left_open_shows_a_whole_save_while_the_writer_stops_and_reopens() {
     let scenario = Scenario::new(true);
     let saved = start(&scenario);
-    let strays = Expected::of(scenario.states.last().unwrap()).addresses;
+    let ever = scenario.ever();
 
     let faults = series(|number| {
         let fault = Fault::StopBefore(number * stride() + 1);
@@ -1296,9 +1439,9 @@ fn a_reader_left_open_shows_a_whole_save_while_the_writer_stops_and_reopens() {
         let mut reader = Reader::open(dir.path(), AMPLE).unwrap();
         // Once as it was, then as the writer has saved since.
         let mut watch = || {
-            check_reader(&reader, &scenario, &strays);
+            check_reader(&reader, &scenario, &ever);
             reader.refresh().unwrap();
-            check_reader(&reader, &scenario, &strays);
+            check_reader(&reader, &scenario, &ever);
         };
         let run = thread::scope(|scope| {
             let writer = scope.spawn(|| child(dir.path(), fault, AMPLE, true));

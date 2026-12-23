@@ -1,6 +1,6 @@
 //! The logs against a model kept in memory, with small segment files.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -1421,13 +1421,38 @@ fn a_save_and_a_reorg_sync_in_the_order_a_power_cut_needs() {
     assert_eq!(commit_held(dir.path()), 4);
 }
 
+/// Notes the call a fault came at, and the folder or file it was under.
+fn note_hit(hits: &mut BTreeSet<(String, String)>, dir: &Path, run: &faults::Run) {
+    if let Some((call, file)) = &run.hit {
+        let file = file.strip_prefix(dir.canonicalize().unwrap()).unwrap();
+        // Nothing is first of the logs' own folder, which is synced too.
+        let first = file.components().next().map_or(".".into(), |part| {
+            part.as_os_str().to_string_lossy().into_owned()
+        });
+        hits.insert((call.clone(), first));
+    }
+}
+
+/// The segments of 256 bytes roll and are deleted in the scenario, and a
+/// fault came at both.
+fn assert_segments_hit(hits: &BTreeSet<(String, String)>) {
+    for folder in ["addrs", "coins"] {
+        for call in ["create", "delete"] {
+            let hit = (call.to_owned(), folder.to_owned());
+            assert!(hits.contains(&hit), "{hit:?} is not in {hits:?}");
+        }
+    }
+}
+
 #[test]
 fn stopped_before_any_disk_change_the_logs_hold_a_commit() {
     let saved = saved_start();
     let mut held = 0;
+    let mut hits = BTreeSet::new();
 
     for change in 1.. {
         let (dir, run) = faulty(&saved, Fault::StopBefore(change), true);
+        note_hit(&mut hits, dir.path(), &run);
         let commit = commit_held(dir.path());
         // Later stops never leave an earlier commit.
         assert!(commit >= held, "change {change}");
@@ -1438,15 +1463,18 @@ fn stopped_before_any_disk_change_the_logs_hold_a_commit() {
     }
 
     assert_eq!(held, 4);
+    assert_segments_hit(&hits);
 }
 
 #[test]
 fn a_refused_disk_change_leaves_a_commit_and_no_wrong_answer() {
     let saved = saved_start();
     let mut held = 0;
+    let mut hits = BTreeSet::new();
 
     for change in 1.. {
         let (dir, run) = faulty(&saved, Fault::Refuse(change), true);
+        note_hit(&mut hits, dir.path(), &run);
         let commit = commit_held(dir.path());
         assert!(commit >= held, "change {change}");
         held = commit;
@@ -1456,6 +1484,7 @@ fn a_refused_disk_change_leaves_a_commit_and_no_wrong_answer() {
     }
 
     assert_eq!(held, 4);
+    assert_segments_hit(&hits);
 }
 
 #[test]
