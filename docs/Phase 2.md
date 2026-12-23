@@ -108,8 +108,8 @@ target:
   entered is used as it is. The day rollups' catch-up in `Syncer::open`
   commits a tenth of what the limit leaves after the first four parts, over
   `TYPICAL_TX`, between 1 and a million transactions.
-- **Refusals,** waiting for the person's yes (the code is built and
-  reviewed, the person has not confirmed them): the smallest limit is
+- **Refusals,** approved by the person on 2026-12-23, like the early save
+  above and the memory line of section 7: the smallest limit is
   `smallest_limit()`, the first four parts and a save of one heaviest block,
   under 0.7 GB (the message prints the exact bytes), so `MIN_GB` is 1. A
   target below it is refused with

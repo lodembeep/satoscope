@@ -217,10 +217,9 @@ document in the same change.
     (`crates/index/src/clusters.rs`, `crates/ingest/src/clusters.rs`,
     `crates/codec/src/records/rollups.rs`).
 
-  From #60 (the sync follows the entered RAM limit), waiting for the
-  person's yes: the code is built on `m3` and reviewed, but the person has
-  not confirmed these four points yet, so they are not approved. Do not
-  treat them as settled until they are:
+  From #60 (the sync follows the entered RAM limit), approved on
+  2026-12-23, when the person answered "Okay" to the four points as the
+  coordinator listed them (the code is built on `m3` and reviewed):
   - the smallest limit is 1 GB (`MIN_GB`, from `smallest_limit()` in
     `crates/ingest/src/memory.rs`), where it was 10 GB, and a target under
     it is refused with `MemoryError::TooSmall`,
