@@ -218,8 +218,7 @@ document in the same change.
     `crates/codec/src/records/rollups.rs`).
 
   From #60 (the sync follows the entered RAM limit), approved on
-  2026-12-23, when the person answered "Okay" to the four points as the
-  coordinator listed them (the code is built on `m3` and reviewed):
+  2026-12-23 (the code is built on `m3` and reviewed):
   - the smallest limit is 1 GB (`MIN_GB`, from `smallest_limit()` in
     `crates/ingest/src/memory.rs`), where it was 10 GB, and a target under
     it is refused with `MemoryError::TooSmall`,
