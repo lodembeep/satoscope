@@ -644,6 +644,7 @@ dependencies = [
  "bitcoin",
  "codec",
  "crossbeam-channel",
+ "engine",
  "heed",
  "index",
  "indicatif",

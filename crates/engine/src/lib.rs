@@ -1511,7 +1511,7 @@ mod tests {
         // Room for some blocks beside a save, and not for many.
         let least = ram::split(0, &ram::Sizes::default()).unwrap_err().needed;
         let dir = tempfile::tempdir().unwrap();
-        let mut engine = Engine::open(dir.path(), least + (40 << 20)).unwrap();
+        let mut engine = Engine::open(dir.path(), least + (48 << 20)).unwrap();
         for _ in 0..110 {
             busy(&mut engine);
         }

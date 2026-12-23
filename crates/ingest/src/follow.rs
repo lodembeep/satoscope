@@ -11,6 +11,7 @@
 //! peer is left for another one.
 
 use std::net::{Shutdown, SocketAddr, TcpStream};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -29,6 +30,7 @@ use tokio::task::{JoinSet, spawn_blocking};
 use tokio::time::{sleep, timeout};
 
 use crate::block_source::BlockSource;
+use crate::engine_store::EngineStore;
 use crate::fetch::{FetchError, P2pBlockSource};
 use crate::handshake::{self, HandshakeError};
 use crate::header_sync::{HeaderSyncError, sync_headers};
@@ -88,6 +90,10 @@ pub enum FollowError {
     /// Fetching or indexing blocks failed.
     #[error(transparent)]
     Sync(#[from] SyncError<FetchError>),
+
+    /// The engine's folder could not be opened, read or written.
+    #[error(transparent)]
+    Engine(#[from] engine::Error),
 }
 
 impl FollowError {
@@ -99,7 +105,7 @@ impl FollowError {
             | Self::LessWork
             | Self::Sync(SyncError::Source(_)) => true,
             Self::Headers(error) => !matches!(error, HeaderSyncError::NotOnChain { .. }),
-            Self::Resume(_) | Self::Rollback(_) | Self::Sync(_) => false,
+            Self::Resume(_) | Self::Rollback(_) | Self::Sync(_) | Self::Engine(_) => false,
         }
     }
 }
@@ -229,16 +235,55 @@ pub async fn follow(
         utxo_env,
         memory: config.memory,
     };
-    follow_in(config, store, shutdown, on_event).await
+    follow_in(config, store, shutdown, on_event)
+        .await
+        .1
+        .map(drop)
 }
 
-/// [`follow`], whatever holds the index.
+/// [`follow`] into the engine's folder at `dir`, made if it is not there,
+/// instead of the LMDB index. The limit entered, of [`Config::memory`], is
+/// shared by the engine ([`engine::ram::split`]), and nothing else of
+/// `config.memory` is used.
+///
+/// However it ends, what was appended is saved. A run that reached its
+/// last height also waits for the days that have closed and groups the
+/// addresses.
+///
+/// # Errors
+///
+/// As [`follow`], and [`FollowError::Engine`] if the folder cannot be
+/// opened, read or written, or the limit is too small for it.
+///
+/// # Panics
+///
+/// As [`follow`].
+pub async fn follow_engine(
+    config: Config,
+    dir: &Path,
+    shutdown: impl Future<Output = ()>,
+    on_event: impl FnMut(Event<'_>) + Send + 'static,
+) -> Result<(), FollowError> {
+    let store = EngineStore::open(dir, config.memory.target_bytes())?;
+    let (store, result) = follow_in(config, store, shutdown, on_event).await;
+    match result {
+        Ok(reached) => store.end(reached),
+        Err(error) => {
+            // The first error is the one to tell.
+            let _ = store.end(false);
+            Err(error)
+        }
+    }
+}
+
+/// [`follow`], whatever holds the index. It gives the store back, and says
+/// whether the run reached its last height.
 async fn follow_in<S: Store>(
     config: Config,
     mut store: S,
     shutdown: impl Future<Output = ()>,
     on_event: impl FnMut(Event<'_>) + Send + 'static,
-) -> Result<(), FollowError> {
+) -> (S, Result<bool, FollowError>) {
     assert!(!config.peers.is_empty(), "there is no peer to follow");
 
     let stop = Arc::new(Stop::default());
@@ -247,7 +292,10 @@ async fn follow_in<S: Store>(
     let mut peers = peers.iter().copied().cycle();
     let mut peer = config.peers[0];
     let several = config.peers.len() > 1;
-    let hashes = store.indexed_chain(config.genesis)?;
+    let hashes = match store.indexed_chain(config.genesis) {
+        Ok(hashes) => hashes,
+        Err(error) => return (store, Err(error)),
+    };
     let mut follower = Follower {
         store,
         bits: vec![0; hashes.len()],
@@ -262,7 +310,10 @@ async fn follow_in<S: Store>(
     let mut listener = if several {
         None
     } else {
-        Some(Listener::connect(peer, magic).await?)
+        match Listener::connect(peer, magic).await {
+            Ok(listener) => Some(listener),
+            Err(error) => return (follower.store, Err(error)),
+        }
     };
 
     loop {
@@ -282,14 +333,14 @@ async fn follow_in<S: Store>(
             (follower, result) = done.expect("indexing panicked");
 
             if stop.is_set() {
-                return result;
+                return (follower.store, result.map(|()| false));
             }
 
             match result {
-                Ok(()) if last_height.is_some() => return Ok(()),
+                Ok(()) if last_height.is_some() => return (follower.store, Ok(true)),
                 Ok(()) => tokio::select! {
                     result = listener.announcement() => result,
-                    () = &mut shutdown => return Ok(()),
+                    () = &mut shutdown => return (follower.store, Ok(false)),
                 },
                 Err(error) => Err(error),
             }
@@ -297,13 +348,13 @@ async fn follow_in<S: Store>(
             peer = peers.next().expect("there is a peer");
             tokio::select! {
                 connected = Listener::connect(peer, magic) => connected.map(|new| listener = Some(new)),
-                () = &mut shutdown => return Ok(()),
+                () = &mut shutdown => return (follower.store, Ok(false)),
             }
         };
 
         if let Err(error) = result {
             if !error.is_connection() {
-                return Err(error);
+                return (follower.store, Err(error));
             }
 
             (follower.on_event)(Event::Retrying(&error));
@@ -311,7 +362,7 @@ async fn follow_in<S: Store>(
 
             tokio::select! {
                 () = sleep(RETRY_DELAY) => {}
-                () = &mut shutdown => return Ok(()),
+                () = &mut shutdown => return (follower.store, Ok(false)),
             }
         }
     }
@@ -437,7 +488,7 @@ impl<S: Store, F: FnMut(Event<'_>) + Send> Follower<S, F> {
         stream.set_read_timeout(Some(handshake::READ_TIMEOUT))?;
 
         self.drop_left_blocks()?;
-        let writer = self.store.writer()?;
+        let writer = self.store.writer(self.hashes.len())?;
 
         let tip = self.hashes.len() - 1;
         let last = self.config.last_height.map_or(tip, |last| last.min(tip));
@@ -446,6 +497,8 @@ impl<S: Store, F: FnMut(Event<'_>) + Send> Follower<S, F> {
         missing.truncate(missing.len().saturating_sub(tip - last));
         let first_height = last + 1 - missing.len();
         let mut handle = None;
+        // To change what the download holds ahead while it runs.
+        let mut download = None;
         let source: Box<dyn BlockSource<Error = FetchError> + Send> = if self.config.peers.len() > 1
         {
             let source = MultiPeerSource::within(
@@ -457,6 +510,7 @@ impl<S: Store, F: FnMut(Event<'_>) + Send> Follower<S, F> {
             let stop_handle = source.handle();
             self.stop.cut_on_stop(move || stop_handle.close());
             handle = Some(source.handle());
+            download = Some(source.handle());
             Box::new(source)
         } else {
             let window = self.config.window;
@@ -503,6 +557,11 @@ impl<S: Store, F: FnMut(Event<'_>) + Send> Follower<S, F> {
                 &mut source,
                 self.config.batch_txs,
                 &self.stop.flag,
+                |bytes| {
+                    if let Some(download) = &download {
+                        download.set_ahead_bytes(bytes);
+                    }
+                },
                 |saved| {
                     send(Event::Committed {
                         height: saved.height,

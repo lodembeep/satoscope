@@ -713,7 +713,10 @@ impl<'env, 'utxo> Indexer<'env, 'utxo> {
 
 /// Lists each address of `coins` once, in order of first appearance, with
 /// the sum of its coins.
-fn summed(coins: Vec<UtxoValue>, height: Height) -> Result<Vec<LinksEntry>, IndexerError> {
+pub(crate) fn summed(
+    coins: Vec<UtxoValue>,
+    height: Height,
+) -> Result<Vec<LinksEntry>, IndexerError> {
     let mut entries: Vec<LinksEntry> = Vec::with_capacity(coins.len());
     let mut positions = HashMap::new();
 

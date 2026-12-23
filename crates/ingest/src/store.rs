@@ -43,8 +43,9 @@ pub(crate) trait Store: Send + 'static {
     /// Takes the blocks above `to` out of the index.
     fn roll_back(&mut self, to: Height) -> Result<(), FollowError>;
 
-    /// Gets ready to write the blocks of a catch-up.
-    fn writer(&mut self) -> Result<Self::Writer<'_>, FollowError>;
+    /// Gets ready to write the blocks of a catch-up, on a chain of
+    /// `headers` block headers.
+    fn writer(&mut self, headers: usize) -> Result<Self::Writer<'_>, FollowError>;
 }
 
 /// Writes the blocks of one catch-up.
@@ -60,12 +61,14 @@ pub(crate) trait Writer {
     fn writing(&self) -> Arc<Writing>;
 
     /// Indexes every block of `source`, saving every `batch_txs`
-    /// transactions, until the last one or until `stop` is set.
+    /// transactions, until the last one or until `stop` is set. `on_ahead`
+    /// is told when [`Writer::ahead_bytes`] changes on the way.
     fn run<S>(
         self,
         source: &mut S,
         batch_txs: usize,
         stop: &AtomicBool,
+        on_ahead: impl FnMut(u64),
         on_save: impl FnMut(Saved),
     ) -> Result<(), SyncError<S::Error>>
     where
@@ -115,7 +118,7 @@ impl Store for Lmdb {
         Ok(rollback::roll_back(&self.env, &self.utxo_env, to)?)
     }
 
-    fn writer(&mut self) -> Result<Self::Writer<'_>, FollowError> {
+    fn writer(&mut self, _headers: usize) -> Result<Self::Writer<'_>, FollowError> {
         Ok(LmdbWriter {
             syncer: Syncer::open(&self.env, &self.utxo_env, self.memory)?,
             ahead_bytes: self.memory.queues.ahead,
@@ -151,6 +154,7 @@ impl Writer for LmdbWriter<'_> {
         source: &mut S,
         batch_txs: usize,
         stop: &AtomicBool,
+        _on_ahead: impl FnMut(u64),
         mut on_save: impl FnMut(Saved),
     ) -> Result<(), SyncError<S::Error>>
     where

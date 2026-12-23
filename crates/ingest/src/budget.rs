@@ -11,8 +11,11 @@
 //! A [`Limit`] changes the budget while the queue is in use.
 
 use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 
-use crossbeam_channel::{Receiver, RecvError, SendError, Sender, TryIter, bounded};
+use crossbeam_channel::{
+    Receiver, RecvError, RecvTimeoutError, SendError, Sender, TryIter, bounded,
+};
 
 #[derive(Debug)]
 struct Shared {
@@ -169,6 +172,16 @@ impl<T> BudgetReceiver<T> {
     /// Returns an error once the sending side is gone and nothing is left.
     pub fn recv(&self) -> Result<(T, Ticket), RecvError> {
         self.items.recv()
+    }
+
+    /// Waits for the next item, but no longer than `wait`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if none came in that time, or once the sending side
+    /// is gone and nothing is left.
+    pub fn recv_timeout(&self, wait: Duration) -> Result<(T, Ticket), RecvTimeoutError> {
+        self.items.recv_timeout(wait)
     }
 
     /// The items already waiting, without waiting for more.

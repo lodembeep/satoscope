@@ -324,20 +324,9 @@ impl fmt::Display for Size {
     }
 }
 
-/// The largest serialized block the protocol allows.
-pub const MAX_BLOCK: u64 = 4_000_000;
-
-/// Bytes of memory per serialized byte of a decoded block, at most. Measured
-/// on 2026-12-23 (`tests/memory_use.rs`, each shape in a fresh process):
-/// 1.94 to 2.12 for transactions of 215 to 811 bytes, 3.12 for the smallest
-/// valid ones, 3.73 in the review's run, and up to 4.64 for blocks made only
-/// of transactions of 61 to 64 bytes, which only a lying peer would send.
-pub const DECODED: u64 = 5;
-
-/// Bytes of memory per serialized byte of a block prepared for the writer,
-/// at most. Measured as [`DECODED`]: 1.06 to 2.12 for transactions of 215
-/// to 811 bytes, 4.21 for the smallest valid ones, 5.59 in the review's run.
-pub const PREPARED: u64 = 6;
+/// The sizes of blocks in memory and what follows from them have one copy,
+/// the engine's, so that both splits of a RAM limit count the same.
+pub use engine::ram::{DECODED, MAX_BLOCK, PREPARED, SYNC_FLOOR};
 
 /// Bytes of memory a save takes per transaction, besides its inputs and
 /// outputs. Measured on 2026-12-23 (`tests/memory_use.rs`, the process's
@@ -380,30 +369,15 @@ const BASE: u64 = 64_000_000;
 const HEADERS: u64 = 1_000_000;
 const HEADER_BYTES: u64 = 80 + 3 * 32;
 
-/// The least the sync's queues can be: one largest block in each place.
-/// Six decoded (the next download, a helper's copy of it, the chunk being
-/// read, the reader's hand, the block queue and the prepare batch), four
-/// prepared (their queue, the lookup batch, the looked up queue and the
-/// writer), and the bytes two peers are receiving. Each stage waits only
-/// for the one before or for room in the one after, so one block in each
-/// place keeps the line moving.
-///
-/// The helper's copy and the chunk being read are chunks, not blocks: a
-/// chunk is cut to about 1 MB by the average size of the blocks before it,
-/// so on the chain it holds less than one largest block. A peer that sends
-/// a block of 4 MB for every header, which the missing merkle check lets
-/// through, can make each of them up to 16 such blocks, 192 MB more.
-pub const SYNC_FLOOR: u64 = (6 * DECODED + 4 * PREPARED + 2) * MAX_BLOCK;
-
 /// The most each queue holds beyond [`SYNC_FLOOR`], from the lengths today:
 /// 250 blocks ahead with chunks of up to 16 for a helper and the reader,
 /// and 50 peers receiving; 64 blocks in each of two queues; a lookup batch
 /// of 8; 24 blocks looked up ahead.
 pub const CEILING: Queues = Queues {
-    ahead: ((250 + 2 * 16) * DECODED + 50) * MAX_BLOCK,
-    downloaded: 2 * 64 * DECODED * MAX_BLOCK,
-    prepared: (64 + 8) * PREPARED * MAX_BLOCK,
-    looked_up: 24 * PREPARED * MAX_BLOCK,
+    ahead: engine::ram::CEILING.ahead,
+    downloaded: engine::ram::CEILING.downloaded,
+    prepared: engine::ram::CEILING.prepared,
+    looked_up: engine::ram::CEILING.looked_up,
 };
 
 /// Transactions per save when none is entered, at most.

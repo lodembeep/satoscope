@@ -45,5 +45,7 @@ mod script_cache;
 /// The index the follower writes to.
 mod store;
 
+mod engine_store;
+
 /// Checkpointed, resumable indexing of a block source.
 pub mod sync;

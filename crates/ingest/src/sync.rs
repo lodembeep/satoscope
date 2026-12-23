@@ -43,17 +43,17 @@ use crate::prepare::PreparedBlock;
 use crate::rollback::{self, RollbackError};
 
 /// Most blocks waiting in each queue. Full blocks take several MB each.
-const QUEUE_BLOCKS: usize = 64;
+pub(crate) const QUEUE_BLOCKS: usize = 64;
 
 /// Most blocks whose lookups are done before the writer takes them.
-const LOOKUP_LEAD: usize = 24;
+pub(crate) const LOOKUP_LEAD: usize = 24;
 
 /// Most blocks looked up together.
-const LOOKUP_BATCH: usize = 8;
+pub(crate) const LOOKUP_BATCH: usize = 8;
 
 /// Keys looked up in each read transaction. Kept short, since pages that a
 /// reader still sees cannot be reused, which makes the files grow.
-const LOOKUP_KEYS: usize = 256;
+pub(crate) const LOOKUP_KEYS: usize = 256;
 
 /// What the writer is doing, updated as it goes, for others to read at
 /// any time.
@@ -131,18 +131,18 @@ impl Writing {
             .store(u32::try_from(done).unwrap_or(u32::MAX), Ordering::Relaxed);
     }
 
-    fn start_block(&self, height: u32, txs: usize) {
+    pub(crate) fn start_block(&self, height: u32, txs: usize) {
         self.height.store(height, Ordering::Relaxed);
         self.txs
             .store(u32::try_from(txs).unwrap_or(u32::MAX), Ordering::Relaxed);
         self.done.store(0, Ordering::Relaxed);
     }
 
-    fn set_saving(&self, saving: bool) {
+    pub(crate) fn set_saving(&self, saving: bool) {
         self.saving.store(saving, Ordering::Relaxed);
     }
 
-    fn saved(&self, times: &SaveTimes) {
+    pub(crate) fn saved(&self, times: &SaveTimes) {
         let parts = [
             times.threads,
             times.coins,
@@ -206,6 +206,10 @@ pub enum SyncError<E: std::error::Error> {
     /// A database operation failed.
     #[error("database error: {0}")]
     Db(#[from] IndexError),
+
+    /// The engine could not take a block or save.
+    #[error(transparent)]
+    Engine(#[from] engine::Error),
 }
 
 /// Indexes blocks into the main index env and the UTXO map.
@@ -496,7 +500,10 @@ fn decoded_bytes(block: &Block) -> u64 {
 }
 
 /// Reads blocks until the source ends or fails, or nobody wants more.
-fn read_blocks<S: BlockSource>(source: &mut S, blocks: &BudgetSender<Result<Block, S::Error>>) {
+pub(crate) fn read_blocks<S: BlockSource>(
+    source: &mut S,
+    blocks: &BudgetSender<Result<Block, S::Error>>,
+) {
     while let Some(block) = source.next_block().transpose() {
         let failed = block.is_err();
         let bytes = block.as_ref().map_or(0, decoded_bytes);
@@ -510,7 +517,7 @@ fn read_blocks<S: BlockSource>(source: &mut S, blocks: &BudgetSender<Result<Bloc
 /// Prepares blocks on every core and passes them on in the same order.
 /// The batch keeps the bytes of its blocks counted in their queue until
 /// it is passed on.
-fn prepare_blocks<E: Send>(
+pub(crate) fn prepare_blocks<E: Send>(
     blocks: &BudgetReceiver<Result<Block, E>>,
     prepared: &BudgetSender<Result<PreparedBlock, E>>,
 ) {

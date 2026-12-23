@@ -30,8 +30,9 @@
 //! - [`Queues::downloaded`] counts the batch prepare holds while its queue
 //!   refills, so the queue itself gets half of it.
 //!
-//! `ingest` does this with its own split (issue #60). It does not take these
-//! shares until it feeds the engine.
+//! When `ingest` feeds the engine, this split is the one that leads: the
+//! queues, the download and the address cache take their sizes from it. Its
+//! own split (issue #60) is for the LMDB index alone.
 //!
 //! # Assumptions
 //!
@@ -44,19 +45,25 @@
 //! - The process with nothing queued and nothing cached takes [`PROCESS`].
 //!   The sockets' buffers and the few blocks of a file in use are not
 //!   counted.
-//! - [`DECODED`] and [`PREPARED`] were measured under them, at 1.95 and 0.45
-//!   (`ingest`, `tests/memory_use.rs`). The peak of a whole sync into the
-//!   engine is still to be measured at the smallest limit.
+//! - The peak of a whole sync into the engine is still to be measured at
+//!   the smallest limit.
 
 use codec::records::edges::MAX_EDGE_PAIRS;
 use coins::{BalancesOnDisk, CoinStore, CoinsOnDisk};
 use sorted::{AddrDict, History, Options, Store};
 
-/// Bytes of memory per serialized byte of a decoded block.
-pub const DECODED: u64 = 3;
+/// Bytes of memory per serialized byte of a decoded block, at most.
+/// Measured on 2026-12-23 (`ingest`, `tests/memory_use.rs`, each shape in a
+/// fresh process): 1.94 to 2.12 for transactions of 215 to 811 bytes, 3.12
+/// for the smallest valid ones, 3.73 in the review's run, and up to 4.64
+/// for blocks made only of transactions of 61 to 64 bytes, which only a
+/// lying peer would send.
+pub const DECODED: u64 = 5;
 
-/// Bytes of memory per serialized byte of a block prepared for the writer.
-pub const PREPARED: u64 = 2;
+/// Bytes of memory per serialized byte of a block prepared for the writer,
+/// at most. Measured as [`DECODED`]: 1.06 to 2.12 for transactions of 215
+/// to 811 bytes, 4.21 for the smallest valid ones, 5.59 in the review's run.
+pub const PREPARED: u64 = 6;
 
 /// Bytes a change takes in the history and address write buffers.
 pub const ROW_BYTES: u64 = 64;
@@ -102,7 +109,7 @@ pub const SYNC_FLOOR: u64 = (6 * DECODED + 4 * PREPARED + 2) * MAX_BLOCK;
 /// `BLOCKS_AHEAD` 250 with chunks of up to 16 blocks for a helper and the
 /// reader, and 50 peers receiving; `QUEUE_BLOCKS` 64 twice;
 /// `LOOKUP_BATCH` 8; `LOOKUP_LEAD` 24.
-const CEILING: Queues = Queues {
+pub const CEILING: Queues = Queues {
     ahead: ((250 + 2 * 16) * DECODED + 50) * MAX_BLOCK,
     downloaded: 2 * 64 * DECODED * MAX_BLOCK,
     prepared: (64 + 8) * PREPARED * MAX_BLOCK,
@@ -470,11 +477,11 @@ mod tests {
                 Queues::default()
             )
         );
-        assert_eq!(SYNC_FLOOR, 112_000_000);
+        assert_eq!(SYNC_FLOOR, 224_000_000);
 
         let most = split(needed + 1000 * GB, &sizes).unwrap();
         assert_eq!(most.queues, CEILING);
-        assert!((5 * GB..7 * GB).contains(&most.sync));
+        assert!((10 * GB..12 * GB).contains(&most.sync));
     }
 
     #[test]

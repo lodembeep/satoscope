@@ -667,7 +667,7 @@ mod tests {
     fn too_little_spare_memory_refuses_the_grouping_and_not_the_blocks() {
         let dir = tempfile::tempdir().unwrap();
         // Barely more than the engine takes by itself.
-        let mut engine = Engine::open(dir.path(), 305_000_000).unwrap();
+        let mut engine = Engine::open(dir.path(), 417_000_000).unwrap();
         grow(&mut engine, 150);
         engine.save().unwrap();
 
