@@ -44,14 +44,16 @@ fn group_clusters(main: &heed::Env, last: usize, target: u64) -> anyhow::Result<
     if tip.is_none_or(|tip| (tip as usize) < last) {
         return Ok(());
     }
-    match ingest::clusters::regroup(main, target).context("grouping the clusters")? {
+    let coinjoin_min = ingest::clusters::current_coinjoin_min(main)?;
+    match ingest::clusters::regroup(main, target, coinjoin_min).context("grouping the clusters")? {
         Regrouped::TooShort => println!("Clusters: the chain is too short to group"),
         Regrouped::Unchanged(state) => {
             println!("Clusters: already grouped up to block {}", state.through.0);
         }
         Regrouped::New(state, skipped) => println!(
-            "Clusters: grouped up to block {}, {skipped} likely CoinJoins left out",
-            state.through.0
+            "Clusters: grouped up to block {}, {skipped} likely CoinJoins left out \
+             (at least {} input addresses and outputs of one value)",
+            state.through.0, state.coinjoin_min
         ),
     }
     Ok(())

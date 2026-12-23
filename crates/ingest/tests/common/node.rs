@@ -39,13 +39,16 @@ fn send(stream: &mut TcpStream, message: NetworkMessage) {
 }
 
 /// Sends at 200 kB/s.
-fn send_slowly(stream: &mut TcpStream, message: NetworkMessage) {
+/// Sends 20,000 bytes every 100 ms, the rest at once when `released`.
+fn send_slowly(stream: &mut TcpStream, message: NetworkMessage, released: &AtomicBool) {
     let mut bytes = Vec::new();
     RawNetworkMessage::new(MAGIC, message)
         .consensus_encode(&mut bytes)
         .unwrap();
     for piece in bytes.chunks(20_000) {
-        thread::sleep(Duration::from_millis(100));
+        if !released.load(Ordering::Relaxed) {
+            thread::sleep(Duration::from_millis(100));
+        }
         if stream.write_all(piece).is_err() {
             return;
         }
@@ -225,10 +228,8 @@ impl FakeNode {
                             thread::sleep(Duration::from_millis(millis));
                         }
                         let message = NetworkMessage::Block(block);
-                        if self.behavior == Behavior::Throttled
-                            && !self.released.load(Ordering::Relaxed)
-                        {
-                            send_slowly(&mut stream, message);
+                        if self.behavior == Behavior::Throttled {
+                            send_slowly(&mut stream, message, &self.released);
                         } else {
                             send(&mut stream, message);
                         }

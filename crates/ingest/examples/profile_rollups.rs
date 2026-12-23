@@ -29,6 +29,7 @@ use heed::types::Bytes;
 use heed::{CommitOrAbort, Env};
 use ingest::block_source::BlockSource;
 use ingest::clusters::{Regrouped, regroup_timed};
+use ingest::coinjoin::DEFAULT_COINJOIN_MIN;
 use ingest::memory::Memory;
 use ingest::sync::Syncer;
 
@@ -201,7 +202,7 @@ fn run(dir: &Path, len: u32, txs: usize) -> anyhow::Result<()> {
         start.elapsed().as_secs_f64()
     );
 
-    let (regrouped, times) = regroup_timed(&main, memory.target_bytes())?;
+    let (regrouped, times) = regroup_timed(&main, memory.target_bytes(), DEFAULT_COINJOIN_MIN)?;
     ensure!(
         matches!(regrouped, Regrouped::New(..)),
         "the chain is too short to group"

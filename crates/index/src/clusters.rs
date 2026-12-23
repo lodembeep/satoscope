@@ -26,7 +26,8 @@ use std::ops::Bound;
 
 use codec::primitives::{AddrId, Height};
 use codec::records::clusters::{
-    AddrClusterKey, ClusterDayKey, ClusterId, ClusterMemberKey, ClustersState,
+    AddrClusterKey, CLUSTERS_STATE_BEFORE_22, ClusterDayKey, ClusterId, ClusterMemberKey,
+    ClustersState,
 };
 use codec::records::rollups::{Day, DayRollupKey, DayRollupValue, Level, sum_by_id};
 use codec::traits::{Decode, Encode};
@@ -105,10 +106,13 @@ impl<'env> ClustersDb<'env> {
     ///
     /// Returns an error if the LMDB read fails or the state cannot be
     /// decoded.
+    /// A state from before the `CoinJoin` limit was stored with it reads
+    /// as none, so the next grouping starts over.
     pub fn state(&self, txn: &RoTxn<'env>) -> Result<Option<ClustersState>, IndexError> {
         self.metadata
             .get(txn, STATE_KEY)
             .map_err(IndexError::Lmdb)?
+            .filter(|bytes| bytes.len() != CLUSTERS_STATE_BEFORE_22)
             .map(ClustersState::decode)
             .transpose()
             .map_err(IndexError::Codec)

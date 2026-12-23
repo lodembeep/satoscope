@@ -29,11 +29,11 @@ use index::clusters::{ClustersDb, through_for};
 use index::links::LinksDb;
 use index::rollups::RollupsDb;
 
-use crate::coinjoin::{MIN_EQUAL_OUTPUTS, is_likely_coinjoin};
+use crate::coinjoin::{DEFAULT_COINJOIN_MIN, LEAST_COINJOIN_MIN, is_likely_coinjoin};
 
 /// The version of the filter that keeps a transaction from grouping its
-/// inputs. 0 was none, 1 is [`is_likely_coinjoin`] with five equal
-/// outputs. Raise it with any change to the rule or its constant.
+/// inputs. 0 was none, 1 is [`is_likely_coinjoin`], whose limit is stored
+/// on its own. Raise it with any change to the rule.
 pub const FILTER_VERSION: u32 = 1;
 
 /// Memory a grouping takes per address, at most: the union-find's parent
@@ -83,6 +83,14 @@ pub enum ClusterError {
         limit: u64,
     },
 
+    /// The `CoinJoin` limit is under the smallest allowed. Nothing was
+    /// changed.
+    #[error(
+        "a CoinJoin limit of {0} would leave every transaction out: it must be \
+         {LEAST_COINJOIN_MIN} or more"
+    )]
+    CoinJoinMinTooSmall(u32),
+
     /// A group's count of a day does not fit in a u32.
     #[error("cluster {cluster} has more transactions on day {day} than a u32 holds")]
     RollupOverflow {
@@ -105,7 +113,8 @@ pub enum ClusterError {
 pub enum Regrouped {
     /// The chain is too short for any block to be out of reach of a reorg.
     TooShort,
-    /// The current grouping already covers that height, with this filter.
+    /// The current grouping already covers that height, with this filter
+    /// and `CoinJoin` limit.
     Unchanged(ClustersState),
     /// A new grouping is current. It left out this many likely
     /// `CoinJoin`s.
@@ -254,15 +263,34 @@ fn plan(env: &Env, clusters: &ClustersDb<'_>) -> Result<Option<Plan>, ClusterErr
 
 /// Groups the input addresses of every transaction up to the highest block
 /// no reorg reaches, if the current grouping does not already, within
-/// `limit` bytes of memory, and counts what each group did each day. The
-/// old grouping stays readable until the new one is complete.
+/// `limit` bytes of memory, and counts what each group did each day. A
+/// transaction with at least `coinjoin_min` input addresses and outputs of
+/// one value is a likely `CoinJoin` and joins nothing. A grouping made with
+/// another limit is replaced. The old grouping stays readable until the new
+/// one is complete.
 ///
 /// # Errors
 ///
-/// Returns an error if a database operation fails or the memory needed is
-/// over `limit`, in which case nothing was changed.
-pub fn regroup(env: &Env, limit: u64) -> Result<Regrouped, ClusterError> {
-    regroup_timed(env, limit).map(|(regrouped, _)| regrouped)
+/// Returns an error if a database operation fails, `coinjoin_min` is under
+/// [`LEAST_COINJOIN_MIN`] or the memory needed is over `limit`, in the last
+/// two cases with nothing changed.
+pub fn regroup(env: &Env, limit: u64, coinjoin_min: u32) -> Result<Regrouped, ClusterError> {
+    regroup_timed(env, limit, coinjoin_min).map(|(regrouped, _)| regrouped)
+}
+
+/// The `CoinJoin` limit of the current grouping, or
+/// [`DEFAULT_COINJOIN_MIN`] when there is none: what a run regroups with,
+/// so it keeps the limit last chosen.
+///
+/// # Errors
+///
+/// Returns an error if a database operation fails.
+pub fn current_coinjoin_min(env: &Env) -> Result<u32, ClusterError> {
+    let clusters = ClustersDb::open(env)?;
+    let rtxn = env.read_txn().map_err(IndexError::Lmdb)?;
+    Ok(clusters
+        .state(&rtxn)?
+        .map_or(DEFAULT_COINJOIN_MIN, |state| state.coinjoin_min))
 }
 
 /// How long the parts of a [`regroup`] took.
@@ -279,7 +307,14 @@ pub struct RegroupTimes {
 /// # Errors
 ///
 /// As [`regroup`].
-pub fn regroup_timed(env: &Env, limit: u64) -> Result<(Regrouped, RegroupTimes), ClusterError> {
+pub fn regroup_timed(
+    env: &Env,
+    limit: u64,
+    coinjoin_min: u32,
+) -> Result<(Regrouped, RegroupTimes), ClusterError> {
+    if coinjoin_min < LEAST_COINJOIN_MIN {
+        return Err(ClusterError::CoinJoinMinTooSmall(coinjoin_min));
+    }
     let mut times = RegroupTimes::default();
     let started = Instant::now();
     let clusters = ClustersDb::open(env)?;
@@ -291,6 +326,7 @@ pub fn regroup_timed(env: &Env, limit: u64) -> Result<(Regrouped, RegroupTimes),
     if let Some(old) = plan.old
         && old.through == plan.through
         && old.filter == FILTER_VERSION
+        && old.coinjoin_min == coinjoin_min
         && old.covered == plan.covered
     {
         // What a grouping that stopped part way, or the one before the
@@ -309,12 +345,13 @@ pub fn regroup_timed(env: &Env, limit: u64) -> Result<(Regrouped, RegroupTimes),
     }
 
     let mut groups = UnionFind::new(plan.addresses);
-    let skipped = join(env, &links, plan.through, &mut groups)?;
+    let skipped = join(env, &links, plan.through, coinjoin_min, &mut groups)?;
     let generation = plan.old.map_or(0, |old| old.generation ^ 1);
     let state = ClustersState {
         generation,
         through: plan.through,
         filter: FILTER_VERSION,
+        coinjoin_min,
         covered: plan.covered,
     };
 
@@ -356,8 +393,10 @@ fn join(
     env: &Env,
     links: &LinksDb<'_>,
     through: Height,
+    coinjoin_min: u32,
     groups: &mut UnionFind,
 ) -> Result<u64, ClusterError> {
+    let least_inputs = usize::try_from(coinjoin_min).unwrap_or(usize::MAX);
     let mut skipped = 0;
     let mut from = 0;
     while from <= through.0 {
@@ -369,10 +408,10 @@ fn join(
                     continue;
                 }
                 // One entry per address: the inputs are distinct.
-                if value.inputs.len() >= MIN_EQUAL_OUTPUTS {
+                if value.inputs.len() >= least_inputs {
                     let amounts: Vec<u64> =
                         value.outputs.iter().map(|entry| entry.amount).collect();
-                    if is_likely_coinjoin(value.inputs.len(), &amounts) {
+                    if is_likely_coinjoin(value.inputs.len(), &amounts, coinjoin_min) {
                         skipped += 1;
                         continue;
                     }
