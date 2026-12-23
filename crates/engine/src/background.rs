@@ -34,7 +34,10 @@ fn save(
     tip: Option<Height>,
 ) -> Result<Saving, Error> {
     #[cfg(test)]
-    thread::sleep(merger.slow_save);
+    {
+        thread::sleep(merger.slow_save);
+        pass(merger.save_gate.as_deref());
+    }
     let mut start = Instant::now();
     let mut lap = || {
         let part = start.elapsed();
@@ -92,6 +95,23 @@ fn save(
             waits: Waits::default(),
         },
     })
+}
+
+/// Shut until a test sets it.
+#[cfg(test)]
+pub(crate) type Gate = std::sync::Arc<std::sync::atomic::AtomicBool>;
+
+/// Holds a thread until the gate is opened, and after a minute without
+/// that lets it go, so that a failing test ends.
+#[cfg(test)]
+fn pass(gate: Option<&std::sync::atomic::AtomicBool>) {
+    let Some(gate) = gate else {
+        return;
+    };
+    let from = Instant::now();
+    while !gate.load(std::sync::atomic::Ordering::Acquire) && from.elapsed().as_secs() < 60 {
+        thread::sleep(std::time::Duration::from_millis(1));
+    }
 }
 
 /// The most merges that run at once: one a core.
@@ -232,6 +252,11 @@ pub(crate) struct Merger {
     /// Makes each save take this much longer.
     #[cfg(test)]
     pub(crate) slow_save: std::time::Duration,
+    /// Holds each merge started, and each save, until its gate is opened.
+    #[cfg(test)]
+    pub(crate) merge_gate: Option<Gate>,
+    #[cfg(test)]
+    pub(crate) save_gate: Option<Gate>,
     /// Starts no merge unless asked to.
     #[cfg(test)]
     pub(crate) hold: bool,
@@ -256,6 +281,10 @@ impl Merger {
             slow: std::time::Duration::ZERO,
             #[cfg(test)]
             slow_save: std::time::Duration::ZERO,
+            #[cfg(test)]
+            merge_gate: None,
+            #[cfg(test)]
+            save_gate: None,
             #[cfg(test)]
             hold: false,
             #[cfg(test)]
@@ -293,6 +322,10 @@ impl Merger {
         Self {
             running: std::mem::take(&mut self.running),
             dir: self.dir.clone(),
+            #[cfg(test)]
+            merge_gate: self.merge_gate.clone(),
+            #[cfg(test)]
+            save_gate: self.save_gate.clone(),
             ..*self
         }
     }
@@ -359,9 +392,14 @@ impl Merger {
             spare = spare.saturating_sub(bytes);
             #[cfg(test)]
             let slow = self.slow;
+            #[cfg(test)]
+            let gate = self.merge_gate.clone();
             let job = Job::start(move || {
                 #[cfg(test)]
-                thread::sleep(slow);
+                {
+                    thread::sleep(slow);
+                    pass(gate.as_deref());
+                }
                 merge.run()
             });
             self.running.push((job, bytes));

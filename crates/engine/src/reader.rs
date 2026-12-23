@@ -2,7 +2,6 @@
 
 use crate::clusters::{Groups, GroupsError};
 use crate::grouping::{FOLDER, Listed};
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -15,6 +14,7 @@ use logs::{BlockRecord, LogError, Snapshot};
 use sorted::{AddrDict, Fixed, History, Options, Table};
 
 use crate::days::{self, Bucket, BucketError, Day, EdgeBucket, Level};
+use crate::ram::TooLittle;
 use crate::tables::{ADDRESSES, HISTORY, Tables};
 use crate::unspent::COINS;
 use crate::{Error, rows_in};
@@ -26,6 +26,22 @@ const TRIES: u32 = 100;
 /// The names of the four tables' folders.
 const TABLES: [&str; 4] = ["history", "addresses", "coins", "balances"];
 
+/// The bytes, at most, that a history row, a new address and a change of a
+/// coin of the newest blocks take in a reader. The maps of the first two have
+/// nodes that are half empty at worst.
+const ROW_HELD: u64 = 64;
+const ADDRESS_HELD: u64 = 112;
+const COIN_HELD: u64 = size_of::<Newer>() as u64;
+
+/// What a block of the newest did to a coin.
+#[derive(Debug, Clone, Copy)]
+struct Newer {
+    key: UtxoKey,
+    /// Which change it was: the last of a coin's counts.
+    order: u32,
+    coin: Option<UtxoValue>,
+}
+
 /// The engine's folder as last saved, to read while a writer goes on, in
 /// this process or another. It locks, creates, changes and deletes nothing.
 ///
@@ -33,11 +49,12 @@ const TABLES: [&str; 4] = ["history", "addresses", "coins", "balances"];
 /// answer is [`logs::LogError::Reorged`] until then. The files the writer
 /// deletes meanwhile take disk space for as long as the reader holds them.
 ///
-/// The block indexes and filters of the tables stay within the RAM given,
-/// also while it takes in a save. The newest blocks, which are in no table
-/// yet, are read from the logs into memory beside that, and are there twice
-/// while it takes in a save. The grouping of addresses keeps nothing in
-/// memory: each question reads the pages it needs.
+/// What it holds stays within the RAM given, also while it takes in a save:
+/// the block indexes and filters of the tables, and the newest blocks, which
+/// are in no table yet and are read from the logs. There are at most 101 of
+/// those, and while it takes in a save it holds them twice. The grouping of
+/// addresses keeps nothing in memory: each question reads the pages it
+/// needs.
 pub struct Reader {
     dir: PathBuf,
     ram_bytes: u64,
@@ -45,21 +62,25 @@ pub struct Reader {
     tables: Tables,
     coins: sorted::Snapshot<Fixed<36, 12>>,
     balances: sorted::Snapshot<Fixed<4, 8>>,
-    /// What the blocks past the coin tables did to each coin they name.
-    newer: HashMap<UtxoKey, Option<UtxoValue>>,
+    /// What the blocks past the coin tables did to each coin they name, by
+    /// coin.
+    newer: Vec<Newer>,
+    /// The bytes the newest blocks and the logs' day index and miners take,
+    /// at most.
+    newest_bytes: u64,
     /// The grouping of addresses the list names, its files held open.
     grouping: Option<(Listed, Arc<Groups>)>,
 }
 
 impl Reader {
-    /// Opens the folder to read, keeping the block indexes and filters of
-    /// the tables within `ram_bytes`.
+    /// Opens the folder to read, keeping what it holds within `ram_bytes`.
     ///
     /// # Errors
     ///
     /// Returns [`Error::Logs`] if the logs are not there, are damaged, or
     /// kept changing, and an error if the tables are damaged or their
-    /// indexes do not fit.
+    /// indexes do not fit. [`Error::Ram`] says that the newest blocks do
+    /// not, and how much memory they need with the indexes.
     pub fn open(dir: impl AsRef<Path>, ram_bytes: u64) -> Result<Self, Error> {
         let reader = Self::at(dir.as_ref(), ram_bytes, None)?;
         reader.share_out()?;
@@ -70,18 +91,22 @@ impl Reader {
     /// Takes in what the writer has saved since, opening only the files it
     /// does not have open. On an error it stays on the save it was on.
     ///
-    /// The new block indexes are read while the old save is still open, so
-    /// the old filters are dropped first where the two do not fit together.
+    /// The new block indexes and newest blocks are read while the old save
+    /// is still open, so the old filters are dropped first where the two do
+    /// not fit together.
     ///
     /// # Errors
     ///
-    /// As [`Reader::open`]. [`sorted::Error::Share`] here means that the
-    /// new indexes do not fit beside the old ones: drop this reader and open
-    /// another to take the save in. If only a filter of the new save cannot
+    /// As [`Reader::open`]. [`sorted::Error::Share`] and [`Error::Ram`] here
+    /// mean that the new save does not fit beside the old one: drop this
+    /// reader and open another to take it in. If only a filter of the new save cannot
     /// be read, the save is taken in all the same, and the error returned.
     pub fn refresh(&mut self) -> Result<(), Error> {
         let mut loaded = Self::at(&self.dir, self.ram_bytes, Some(self));
-        if matches!(loaded, Err(Error::Tables(sorted::Error::Share { .. }))) {
+        if matches!(
+            loaded,
+            Err(Error::Tables(sorted::Error::Share { .. }) | Error::Ram(_))
+        ) {
             self.drop_filters()?;
             loaded = Self::at(&self.dir, self.ram_bytes, Some(self));
         }
@@ -130,7 +155,7 @@ impl Reader {
         };
 
         // What the old save holds stays until the new one takes its place.
-        let held = old.map_or(0, Self::loaded_bytes);
+        let held = old.map_or(0, Self::held_bytes);
         let mut room = ram_bytes.saturating_sub(held);
         let first_room = room;
         let folder = dir.join("tables");
@@ -185,12 +210,20 @@ impl Reader {
             tables,
             coins: coins_table,
             balances: balances_table,
-            newer: HashMap::new(),
+            newer: Vec::new(),
+            newest_bytes: 0,
             grouping,
         };
-        reader.replay(coins.replay_from.0)?;
+        let taken = held + first_room - room;
+        reader.replay(coins.replay_from.0, taken)?;
+        count(taken + reader.newest_bytes);
 
         Ok(reader)
+    }
+
+    /// The bytes of what it holds: indexes, filters and newest blocks.
+    fn held_bytes(&self) -> u64 {
+        self.loaded_bytes() + self.newest_bytes
     }
 
     /// The bytes of the block indexes and loaded filters of the tables.
@@ -209,7 +242,7 @@ impl Reader {
         addresses.fit(addresses.index_bytes())?;
         self.coins.fit(self.coins.index_bytes())?;
         self.balances.fit(self.balances.index_bytes())?;
-        count(self.loaded_bytes());
+        count(self.held_bytes());
 
         Ok(())
     }
@@ -225,7 +258,8 @@ impl Reader {
             self.coins.index_bytes(),
             self.balances.index_bytes(),
         ];
-        let rest = self.ram_bytes.saturating_sub(indexes.iter().sum());
+        let taken = indexes.iter().sum::<u64>() + self.newest_bytes;
+        let rest = self.ram_bytes.saturating_sub(taken);
         let folder = self.dir.join("tables");
         let sizes = TABLES.map(|table| rows_in(&folder.join(table), 1) + 1);
         let total: u128 = sizes.iter().map(|&size| u128::from(size)).sum();
@@ -237,54 +271,109 @@ impl Reader {
         // Dropped first, then loaded, so that no step takes more than the
         // limit.
         history.fit(share(0).min(history.loaded_bytes()))?;
-        count(self.loaded_bytes());
+        count(self.held_bytes());
         addresses.fit(share(1).min(addresses.loaded_bytes()))?;
-        count(self.loaded_bytes());
+        count(self.held_bytes());
         self.coins.fit(share(2).min(self.coins.loaded_bytes()))?;
-        count(self.loaded_bytes());
+        count(self.held_bytes());
         self.balances
             .fit(share(3).min(self.balances.loaded_bytes()))?;
-        count(self.loaded_bytes());
+        count(self.held_bytes());
         history.fit(share(0))?;
-        count(self.loaded_bytes());
+        count(self.held_bytes());
         addresses.fit(share(1))?;
-        count(self.loaded_bytes());
+        count(self.held_bytes());
         self.coins.fit(share(2))?;
-        count(self.loaded_bytes());
+        count(self.held_bytes());
         self.balances.fit(share(3))?;
-        count(self.loaded_bytes());
+        count(self.held_bytes());
 
         Ok(())
     }
 
-    /// Reads the blocks that are not in the tables.
-    fn replay(&mut self, coins_from: u32) -> Result<(), Error> {
+    /// Reads the blocks that are not in the tables, if they fit in the RAM
+    /// that `taken` leaves. It reads them twice: once to see that, so that
+    /// nothing is kept of blocks that do not.
+    fn replay(&mut self, coins_from: u32, taken: u64) -> Result<(), Error> {
         let (history_from, addresses_from) = self.tables.replay_from();
         let from = history_from.min(addresses_from).min(coins_from);
+        let missing = |height: Height| Error::Missing(height.0);
 
-        for height in from..self.logs.blocks() {
-            let height = Height(height);
-            let missing = || Error::Missing(height.0);
+        let (mut total, mut largest, mut changes) = (0, 0_u64, 0);
+        for height in (from..self.logs.blocks()).map(Height) {
+            let mut block = 0;
             if height.0 >= addresses_from {
-                let record = self.logs.block(height)?.ok_or_else(missing)?;
-                let new = self.logs.new_addresses(height)?.ok_or_else(missing)?;
+                let new = self.logs.new_addresses(height)?;
+                let new = new.ok_or_else(|| missing(height))?;
+                block += new.len() as u64 * ADDRESS_HELD;
+            }
+            if height.0 >= history_from {
+                let links = self.logs.links_block(height)?;
+                let links = links.ok_or_else(|| missing(height))?;
+                // A row for each address of a transaction, at most.
+                let rows = links.iter().map(|tx| tx.inputs.len() + tx.outputs.len());
+                block += rows.sum::<usize>() as u64 * ROW_HELD;
+            }
+            if height.0 >= coins_from {
+                let coins = self.logs.coins(height)?;
+                let coins = coins.ok_or_else(|| missing(height))?;
+                let named = coins.created.len() + coins.spent.len();
+                changes += named;
+                block += named as u64 * COIN_HELD;
+            }
+            total += block;
+            largest = largest.max(block);
+        }
+        // Room for the largest block once more, as it is read.
+        // What the logs keep counts a writer's two copies.
+        let newest = total + largest + self.logs.ram_bytes() / 2;
+        let needed = taken.saturating_add(newest);
+        if needed > self.ram_bytes {
+            return Err(TooLittle {
+                limit: self.ram_bytes,
+                needed,
+            }
+            .into());
+        }
+        self.newest_bytes = newest;
+
+        self.newer.reserve_exact(changes);
+        for height in (from..self.logs.blocks()).map(Height) {
+            if height.0 >= addresses_from {
+                let record = self.logs.block(height)?;
+                let record = record.ok_or_else(|| missing(height))?;
+                let new = self.logs.new_addresses(height)?;
+                let new = new.ok_or_else(|| missing(height))?;
                 self.tables.add_addresses(record.first_addr_id, &new);
             }
             if height.0 >= history_from {
-                let links = self.logs.links_block(height)?.ok_or_else(missing)?;
+                let links = self.logs.links_block(height)?;
+                let links = links.ok_or_else(|| missing(height))?;
                 let rows = self.tables.rows_of(height, &links)?;
                 self.tables.add_rows(rows);
             }
             if height.0 >= coins_from {
-                let coins = self.logs.coins(height)?.ok_or_else(missing)?;
-                for (key, coin) in coins.created {
-                    self.newer.insert(key, Some(coin));
-                }
-                for (key, _) in coins.spent {
-                    self.newer.insert(key, None);
+                let coins = self.logs.coins(height)?;
+                let coins = coins.ok_or_else(|| missing(height))?;
+                let created = coins.created.into_iter();
+                let created = created.map(|(key, coin)| (key, Some(coin)));
+                let spent = coins.spent.into_iter().map(|(key, _)| (key, None));
+                for (key, coin) in created.chain(spent) {
+                    let order = u32::try_from(self.newer.len()).map_err(|_| Error::Failed)?;
+                    self.newer.push(Newer { key, order, coin });
                 }
             }
         }
+        // By coin, and of a coin only the last change. It sorts in place.
+        self.newer
+            .sort_unstable_by_key(|newer| (newer.key.encode(), newer.order));
+        self.newer.dedup_by(|later, kept| {
+            let same = later.key == kept.key;
+            if same {
+                *kept = *later;
+            }
+            same
+        });
 
         Ok(())
     }
@@ -388,10 +477,14 @@ impl Reader {
     ///
     /// Returns an error if the coins cannot be read, or after a reorg.
     pub fn coin(&self, key: &UtxoKey) -> Result<Option<UtxoValue>, Error> {
-        let coin = if let Some(&coin) = self.newer.get(key) {
-            coin
+        let encoded = key.encode();
+        let newer = self
+            .newer
+            .binary_search_by_key(&encoded, |newer| newer.key.encode());
+        let coin = if let Ok(at) = newer {
+            self.newer[at].coin
         } else {
-            let row = self.coins.get(&key.encode())?;
+            let row = self.coins.get(&encoded)?;
             row.map(|row| UtxoValue::decode(&row))
                 .transpose()
                 .map_err(coins::Error::from)?
@@ -563,8 +656,9 @@ mod tests {
         }
         engine.save().unwrap();
         let big = Reader::open(dir.path(), 1 << 30).unwrap();
-        let (least, full) = (indexes(&big), big.loaded_bytes());
-        assert!(full > 2 * least, "filters are most of it");
+        let least = indexes(&big) + big.newest_bytes;
+        let full = big.loaded_bytes();
+        assert!(full > 2 * indexes(&big), "filters are most of it");
 
         // Opened on the first save, and given its limits below.
         let mut readers: Vec<Reader> = (0..15)
@@ -592,16 +686,16 @@ mod tests {
             big.tables.addresses_view().index_bytes()
         );
 
-        let need = least + new_indexes;
+        let need = least + new_indexes + new.newest_bytes;
         // A limit the new save fits only once the old filters are gone.
-        let tight = (need..full).step_by(32).find(|&limit| {
+        let tight = (need..need + full).step_by(32).find(|&limit| {
             readers[0].ram_bytes = limit;
             readers[0].share_out().unwrap();
-            readers[0].loaded_bytes() + new_indexes > limit
+            readers[0].held_bytes() + new_indexes + new.newest_bytes > limit
         });
         let tight = tight.expect("some limit is filled by filters");
         let close = [least, need - 1, need, tight, need + 1024];
-        let apart = (1..=10).map(|step| least + (3 * full - least) * step / 10);
+        let apart = (1..=10).map(|step| least + (3 * full + new.newest_bytes) * step / 10);
         let (mut refused, mut taken) = (0, 0);
         for (reader, limit) in readers.iter_mut().zip(close.into_iter().chain(apart)) {
             reader.ram_bytes = limit;
@@ -620,7 +714,7 @@ mod tests {
                     assert!(limit >= need);
                     assert_eq!(reader.tip().unwrap(), Some(Height(280)));
                 }
-                Err(Error::Tables(sorted::Error::Share { .. })) => {
+                Err(Error::Tables(sorted::Error::Share { .. }) | Error::Ram(_)) => {
                     refused += 1;
                     assert!(limit < need);
                     assert_eq!(reader.tip().unwrap(), Some(Height(250)));
@@ -632,7 +726,7 @@ mod tests {
             let paid = 1 + (blocks - 150) * u64::from(PAID);
             assert_eq!(reader.balance(AddrId(0)).unwrap(), paid);
             assert_eq!(reader.balance(AddrId(2000)).unwrap(), 1);
-            assert!(reader.loaded_bytes() <= limit);
+            assert!(reader.held_bytes() <= limit);
         }
         assert!(refused > 0 && taken > 0, "{refused} and {taken}");
     }

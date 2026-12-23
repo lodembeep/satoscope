@@ -376,6 +376,9 @@ pub struct Engine {
     /// What has to be free on the disk, as of the last save that began.
     disk_needed: u64,
     failed: bool,
+    /// What the pause said at each wait that had something to wait for.
+    #[cfg(test)]
+    waited: Vec<Option<Reason>>,
     /// A save was asked for while one ran: it begins when that one is done.
     save_due: bool,
     /// The waits of the appends, days apart, and what of them was told.
@@ -464,6 +467,8 @@ impl Engine {
             headers,
             disk_needed: 0,
             failed: false,
+            #[cfg(test)]
+            waited: Vec::new(),
             save_due: false,
             waits: Waits::default(),
             told: Waits::default(),
@@ -543,8 +548,12 @@ impl Engine {
     /// save that begins after it.
     ///
     /// Its new addresses get the ids from [`Engine::next_addr_id`] on, in
-    /// order. If a buffer is full after it, a save begins, and the call
-    /// first waits for the save before, if that is not done.
+    /// order. A save that [`Engine::start_save`] only noted begins here once
+    /// the one before is done, with no wait. If a buffer is full after the
+    /// block, a save begins too. A full buffer is the RAM limit being full,
+    /// so if the save before still runs, the call waits for it. It can also
+    /// wait for merges that have fallen behind and for the day being
+    /// written. [`Engine::pause`] says which wait it is in.
     ///
     /// # Errors
     ///
@@ -975,6 +984,10 @@ impl Engine {
         let Some(save) = self.save.take() else {
             return Ok(());
         };
+        #[cfg(test)]
+        if !save.is_done() {
+            self.waiting(self.merger.save_gate.clone());
+        }
         let done = save.wait()?;
         self.logs.finish_commit(done.committed)?;
         self.tables.finish(done.tables);
@@ -1104,11 +1117,23 @@ impl Engine {
     /// Waits for one merge and puts it in place. No save may have the
     /// tables.
     fn wait_for_a_merge(&mut self) -> Result<(), Error> {
+        #[cfg(test)]
+        self.waiting(self.merger.merge_gate.clone());
         let stores = self.tables.stores().ok_or(Error::Failed)?;
         self.merger.wait_one(stores, &mut self.unspent.store)?;
         self.tables.refresh();
 
         Ok(())
+    }
+
+    /// Notes what a test reads of a wait, from inside it, and only then
+    /// lets what is waited for go on.
+    #[cfg(test)]
+    fn waiting(&mut self, gate: Option<background::Gate>) {
+        self.waited.push(self.pause.now().map(|(reason, _)| reason));
+        if let Some(gate) = gate {
+            gate.store(true, std::sync::atomic::Ordering::Release);
+        }
     }
 
     /// Waits for merges while a slice has too many runs.
@@ -1269,6 +1294,7 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::background::Gate;
 
     #[test]
     fn the_last_addr_id_is_never_handed_out() {
@@ -1431,33 +1457,23 @@ mod tests {
         let limit = least + (64 << 20);
         let dir = tempfile::tempdir().unwrap();
         let mut engine = Engine::open(dir.path(), limit).unwrap();
-        // Still running when the next save is due.
-        engine.merger.slow = Duration::from_secs(3);
+        // Held back until a wait for them begins.
+        engine.merger.merge_gate = Some(Gate::default());
         while engine.merger.is_idle() {
             busy(&mut engine);
             engine.save().unwrap();
         }
         assert_eq!(engine.waits(), Waits::default());
         engine.take_saved().unwrap();
+        engine.waited.clear();
 
         // As if the merges that run had started when the coins had more than
         // the limit can leave them now. No data this small makes a merge
         // hold that much.
         engine.shares.coins = limit;
         busy(&mut engine);
-        let pause = engine.pause();
-        let (going, done) = std::sync::mpsc::channel();
-        let watcher = std::thread::spawn(move || {
-            let mut seen = None;
-            while done.recv_timeout(Duration::from_millis(5)).is_err() {
-                seen = seen.or_else(|| pause.now());
-            }
-            seen
-        });
         engine.start_save().unwrap();
-        going.send(()).unwrap();
-        let seen = watcher.join().unwrap().map(|(reason, _)| reason);
-        assert_eq!(seen, Some(Reason::Memory));
+        assert_eq!(engine.waited.first(), Some(&Some(Reason::Memory)));
         assert_eq!(engine.pause().now(), None);
         assert!(engine.save.is_some(), "it did not go on by itself");
 
@@ -1480,7 +1496,7 @@ mod tests {
         engine.wait().unwrap();
         let told = engine.take_saved().unwrap().unwrap().waits;
         assert_eq!(told.memory.count, 1);
-        assert!(told.memory.time > Duration::from_millis(100), "{told:?}");
+        assert!(told.memory.time > Duration::ZERO, "{told:?}");
         assert_eq!(engine.waits().memory, told.memory);
 
         // Told once.
@@ -1492,53 +1508,34 @@ mod tests {
 
     #[test]
     fn a_slow_save_pauses_the_blocks_only_once_the_ram_is_full() {
-        const SLOW: Duration = Duration::from_secs(2);
-        const QUICK: Duration = Duration::from_secs(1);
-        // Little room: a few blocks fill a buffer.
+        // Room for some blocks beside a save, and not for many.
         let least = ram::split(0, &ram::Sizes::default()).unwrap_err().needed;
         let dir = tempfile::tempdir().unwrap();
-        let mut engine = Engine::open(dir.path(), least + (16 << 20)).unwrap();
+        let mut engine = Engine::open(dir.path(), least + (40 << 20)).unwrap();
         for _ in 0..110 {
             busy(&mut engine);
         }
         engine.save().unwrap();
         let before = engine.waits();
-        engine.merger.slow_save = SLOW;
-        let began = Instant::now();
+        // The save is not done before something waits for it.
+        engine.merger.save_gate = Some(Gate::default());
+        engine.waited.clear();
         assert!(engine.start_save().unwrap());
-        assert!(began.elapsed() < QUICK);
 
-        let pause = engine.pause();
-        let (going, done) = std::sync::mpsc::channel();
-        let watcher = std::thread::spawn(move || {
-            let mut seen = None;
-            while done.recv_timeout(Duration::from_millis(5)).is_err() {
-                seen = seen.or_else(|| pause.now());
-            }
-            seen
-        });
-        let (mut taken, mut queued) = (0, 0);
+        let mut taken = 0;
         while engine.waits().memory == before.memory {
+            assert!(engine.waited.is_empty(), "block {taken} waited unsaid");
             // Neither waits for the save that runs.
-            let asked = Instant::now();
-            if engine.save.as_ref().is_some_and(|save| !save.is_done()) {
-                assert!(!engine.start_save().unwrap());
-                queued += 1;
-            }
-            assert!(asked.elapsed() < QUICK);
-            // Nor does an append, until the RAM is full.
-            let asked = Instant::now();
+            assert!(!engine.start_save().unwrap());
+            assert!(engine.waited.is_empty(), "start_save waited");
             busy(&mut engine);
-            let paused = engine.waits().memory != before.memory;
-            assert_eq!(asked.elapsed() >= QUICK, paused, "block {taken}");
             taken += 1;
             assert!(taken < 100, "the RAM never filled");
         }
-        going.send(()).unwrap();
-        // The blocks went on by themselves, and the pause was told.
-        assert!(queued > 0, "no block came in beside the save");
-        let seen = watcher.join().unwrap().map(|(reason, _)| reason);
-        assert_eq!(seen, Some(Reason::Memory));
+        // The blocks went on by themselves, and the pause was told while it
+        // lasted.
+        assert!(taken > 10, "{taken} blocks came in beside the save");
+        assert_eq!(engine.waited.first(), Some(&Some(Reason::Memory)));
         assert_eq!(engine.pause().now(), None);
         let waits = engine.waits();
         assert_eq!(waits.memory.count, before.memory.count + 1);
@@ -1546,7 +1543,6 @@ mod tests {
 
         // What was asked for is made.
         let tip = engine.tip().unwrap();
-        engine.merger.slow_save = Duration::ZERO;
         engine.start_save().unwrap();
         engine.wait().unwrap();
         assert_eq!(engine.take_saved().unwrap().unwrap().tip, tip);
@@ -1557,10 +1553,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut engine = Engine::open(dir.path(), 1 << 30).unwrap();
         pay(&mut engine).unwrap();
-        engine.merger.slow_save = Duration::from_millis(500);
+        let gate = Gate::default();
+        engine.merger.save_gate = Some(gate.clone());
         assert!(engine.start_save().unwrap());
         pay(&mut engine).unwrap();
         assert!(!engine.start_save().unwrap());
+        gate.store(true, std::sync::atomic::Ordering::Release);
 
         // Nobody waits, and the second save is made all the same.
         let mut tips = Vec::new();
