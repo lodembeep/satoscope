@@ -148,7 +148,7 @@ fn append(engine: &mut Engine, number: u32) {
             created: &created,
             spent: &spent,
         })
-        .unwrap();
+        .unwrap_or_else(|error| panic!("block {number}: {error}"));
     engine.take_saved().unwrap();
 }
 
@@ -203,6 +203,9 @@ impl Phase {
             self.own,
             self.started.elapsed().as_secs()
         );
+        // All the waits so far: what a phase added shows against the one
+        // before.
+        println!("waits={:?} after {}", engine.waits(), self.name);
     }
 }
 
@@ -253,7 +256,6 @@ fn run_engine(dir: &str, limit: u64) {
     let running = reader.try_wait().unwrap().is_none();
     println!("reader-still-reading-after-the-blocks={running}");
     print!("{}", finished(reader));
-    println!("waits={:?}", engine.waits());
 }
 
 fn run_reader(dir: &str, limit: u64) {
