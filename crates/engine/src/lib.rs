@@ -18,7 +18,6 @@ mod reader;
 mod tables;
 mod unspent;
 
-pub mod clusters;
 pub mod days;
 pub mod ram;
 pub use reader::Reader;
@@ -26,6 +25,7 @@ pub use reader::Reader;
 use days::Days;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 pub use codec::primitives::{AddrId, Height, TxIndex};
 use codec::records::links::LinksValue;
@@ -249,6 +249,20 @@ fn sizes(tables: &Path, logs: &Logs, load: Load) -> ram::Sizes {
     }
 }
 
+/// A save that is done: what it made durable and how long its parts took.
+/// Merges looked after between the parts count in them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Saved {
+    /// The last block it made durable, or `None` if there was none.
+    pub tip: Option<Height>,
+    /// Writing the history and address rows.
+    pub tables: Duration,
+    /// Writing the coins and balances.
+    pub coins: Duration,
+    /// Making it all durable and deleting what it replaced.
+    pub commit: Duration,
+}
+
 /// The one writer of a folder.
 ///
 /// It holds the folder until it is dropped, so a second writer is refused at
@@ -259,6 +273,8 @@ pub struct Engine {
     // The threads first: dropping them waits for them, while the folder is
     // still held.
     save: Option<Job<Saving>>,
+    /// The last save that is done and was not asked about.
+    saved: Option<Saved>,
     /// The merges that run, or nothing while a save has them.
     merger: Merger,
     logs: Logs,
@@ -349,6 +365,7 @@ impl Engine {
 
         let mut engine = Self {
             save: None,
+            saved: None,
             merger: Merger::new(dir.clone()),
             unspent: Unspent::new(store, section.replay_from.0),
             logs,
@@ -544,6 +561,33 @@ impl Engine {
         self.write(Self::finish_save)
     }
 
+    /// The last save that is done since this was asked, or `None` if none
+    /// is. It does not wait for one that runs.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error, and takes no more blocks, if the save failed.
+    pub fn take_saved(&mut self) -> Result<Option<Saved>, Error> {
+        self.write(|engine| {
+            if engine.save.as_ref().is_some_and(Job::is_done) {
+                engine.finish_save()?;
+            }
+            Ok(engine.saved.take())
+        })
+    }
+
+    /// Waits until the counts, edges and miner tags of every day that has
+    /// closed are in what the next save makes durable: a save alone does
+    /// not wait for a day that is still being written. For the end of a run.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error, and takes no more blocks, if a day cannot be
+    /// written.
+    pub fn finish_days(&mut self) -> Result<(), Error> {
+        self.write(|engine| Ok(engine.days.finish(&mut engine.logs)?))
+    }
+
     /// Removes the blocks above `last`, for a reorg: what follows is
     /// appended as before. It is durable when it returns, with everything
     /// appended up to `last`. A save that runs is waited for first. With
@@ -702,7 +746,8 @@ impl Engine {
             coins
         };
         let merger = self.merger.take();
-        self.save = Some(background::start_save(tables, coins, merger, commit));
+        let tip = self.tip();
+        self.save = Some(background::start_save(tables, coins, merger, commit, tip));
         self.last_load = std::mem::take(&mut self.load);
 
         Ok(())
@@ -718,6 +763,7 @@ impl Engine {
         self.tables.finish(done.tables);
         self.unspent.store.finish(done.coins);
         self.merger = done.merger;
+        self.saved = Some(done.saved);
         #[cfg(test)]
         if let Some(free) = self.freed_by_save {
             self.merger.free_disk = Some(free);
@@ -1152,7 +1198,7 @@ mod tests {
         for block in 0..150 {
             pay_at(&mut engine, block * 3600).unwrap();
         }
-        engine.days.finish(&mut engine.logs).unwrap();
+        engine.finish_days().unwrap();
         engine.save().unwrap();
         drop(engine);
 
@@ -1168,11 +1214,34 @@ mod tests {
         for block in 150..180 {
             pay_at(&mut engine, block * 3600).unwrap();
         }
-        engine.days.finish(&mut engine.logs).unwrap();
+        engine.finish_days().unwrap();
         engine.save().unwrap();
         let logs = logs::Snapshot::open(dir.path()).unwrap();
         assert!(logs.day(days::Day(2)).unwrap().is_some());
         assert!(tags(&logs, 71) && !tags(&logs, 72));
+    }
+
+    #[test]
+    fn a_save_that_is_done_is_told_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut engine = Engine::open(dir.path(), 1 << 30).unwrap();
+        assert_eq!(engine.take_saved().unwrap(), None);
+        pay(&mut engine).unwrap();
+        engine.slow_saves = Duration::from_millis(50);
+        engine.start_save().unwrap();
+        // Appended after the save began, so it does not hold it.
+        pay(&mut engine).unwrap();
+
+        let saved = loop {
+            if let Some(saved) = engine.take_saved().unwrap() {
+                break saved;
+            }
+        };
+        assert_eq!(saved.tip, Some(Height(0)));
+        assert_eq!(engine.take_saved().unwrap(), None);
+
+        engine.save().unwrap();
+        assert_eq!(engine.take_saved().unwrap().unwrap().tip, Some(Height(1)));
     }
 
     #[test]

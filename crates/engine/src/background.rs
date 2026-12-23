@@ -3,13 +3,14 @@
 
 use std::path::PathBuf;
 use std::thread::{self, JoinHandle};
+use std::time::Instant;
 
 use logs::{Commit, Committed, Section};
 use sorted::{AddrDict, History};
 
-use crate::Error;
 use crate::tables::{Stores, Write};
 use crate::unspent::{self, COINS};
+use crate::{Error, Height, Saved};
 
 /// A save under way, which the thread gives back written and committed.
 pub(crate) struct Saving {
@@ -17,6 +18,7 @@ pub(crate) struct Saving {
     pub(crate) coins: unspent::Save,
     pub(crate) merger: Merger,
     pub(crate) committed: Committed,
+    pub(crate) saved: Saved,
 }
 
 /// Writes every part, renames the list, then deletes what was replaced.
@@ -27,14 +29,23 @@ fn save(
     mut coins: unspent::Save,
     mut merger: Merger,
     commit: Commit,
+    tip: Option<Height>,
 ) -> Result<Saving, Error> {
+    let mut start = Instant::now();
+    let mut lap = || {
+        let part = start.elapsed();
+        start = Instant::now();
+        part
+    };
     merger.step(tables.stores(), &mut coins)?;
     tables.flush_history()?;
     merger.step(tables.stores(), &mut coins)?;
     tables.flush_addresses()?;
     merger.step(tables.stores(), &mut coins)?;
+    let table_time = lap();
     coins.write()?;
     merger.step(tables.stores(), &mut coins)?;
+    let coin_time = lap();
 
     // Taken after the last merge went in, so that they name its files.
     let [history, addresses] = tables.sections();
@@ -58,6 +69,12 @@ fn save(
         coins,
         merger,
         committed,
+        saved: Saved {
+            tip,
+            tables: table_time,
+            coins: coin_time,
+            commit: lap(),
+        },
     })
 }
 
@@ -362,6 +379,7 @@ pub(crate) fn start_save(
     coins: unspent::Save,
     merger: Merger,
     commit: Commit,
+    tip: Option<Height>,
 ) -> Job<Saving> {
-    Job::start(move || save(tables, coins, merger, commit))
+    Job::start(move || save(tables, coins, merger, commit, tip))
 }
