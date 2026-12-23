@@ -1087,10 +1087,12 @@ fn check_grouping(dir: &Path, chain: &Expected, limits: &[u32]) -> (u64, u32) {
 
     // What each group did each day, up to the last day counted: the one
     // before the day of the first block left out, as every day that had
-    // closed was written when the grouping was made.
-    let covered = files.covered.expect("no day is counted").0;
+    // closed was written when the grouping was made. None is counted while
+    // that block is of the first day.
+    let covered = files.covered.map(|day| day.0);
     let left_out = chain.blocks[through as usize + 1].day;
-    assert_eq!(covered, left_out - 1, "through {through}");
+    let closed = (left_out > chain.blocks[0].day).then(|| left_out - 1);
+    assert_eq!(covered, closed, "through {through}");
     let group_of = |entry: &LinksEntry| {
         let id = entry.addr_id.0;
         model.get(id as usize).copied().unwrap_or(id)
@@ -1098,7 +1100,7 @@ fn check_grouping(dir: &Path, chain: &Expected, limits: &[u32]) -> (u64, u32) {
     for day in chain.blocks[0].day..=chain.blocks.last().unwrap().day {
         let mut wanted = BTreeMap::<u32, (u32, u32)>::new();
         let of_day = chain.blocks.iter().filter(|block| block.day == day);
-        for block in of_day.filter(|_| day <= covered) {
+        for block in of_day.filter(|_| covered.is_some_and(|covered| day <= covered)) {
             for (tx_index, row) in block.links.iter().enumerate() {
                 if tx_index != 0 {
                     for group in row.inputs.iter().map(group_of).collect::<BTreeSet<_>>() {
@@ -1116,7 +1118,7 @@ fn check_grouping(dir: &Path, chain: &Expected, limits: &[u32]) -> (u64, u32) {
             .map(|(id, row)| (id.0, (row.as_input, row.as_output)))
             .collect();
         let wanted: Vec<_> = wanted.into_iter().collect();
-        assert_eq!(got, wanted, "day {day}, counted up to {covered}");
+        assert_eq!(got, wanted, "day {day}, counted up to {covered:?}");
     }
 
     let folders: Vec<_> = fs::read_dir(dir.join("clusters"))
