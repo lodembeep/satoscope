@@ -137,6 +137,12 @@ impl<T: Table> Snapshot<T> {
         self.slices.values().map(Vec::len).max().unwrap_or(0)
     }
 
+    /// The number of files, each of which is held open.
+    #[must_use]
+    pub fn files(&self) -> usize {
+        self.readers().count()
+    }
+
     pub(crate) fn readers(&self) -> impl Iterator<Item = &Arc<Reader<T>>> {
         self.slices.values().flatten().flat_map(|run| &run.files)
     }

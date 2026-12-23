@@ -9,8 +9,9 @@
 //! The files hold the blocks that no reorg can reach: all but the newest
 //! 101. A save runs on a thread of its own, and so does a merge, while
 //! blocks go on being appended. The blocks wait only when a buffer is full
-//! and the save before it is not done, or when merges are too far behind or
-//! hold memory that the next save needs. [`Engine::waits`] counts which,
+//! and the save before it is not done, when merges hold memory that the next
+//! save needs, or, as a last resort, when the tables have as many files as
+//! the open file limit allows and merges have to bring them down. [`Engine::waits`] counts which,
 //! and [`Engine::pause`] tells another thread while it happens.
 //! When the disk runs low, fewer merges run at once, and if not even one
 //! fits, what is appended is saved and no more is taken.
@@ -53,10 +54,6 @@ use unspent::{COINS, Unspent};
 
 /// The open files a full index needs at most, rounded up.
 const OPEN_FILES: u64 = 2048;
-
-/// The most runs a slice of a table may have before the blocks wait for
-/// merges.
-const MOST_RUNS: usize = 32;
 
 /// Free disk space kept beyond what a save and a merge write.
 const DISK_MARGIN: u64 = 256 << 20;
@@ -201,16 +198,22 @@ fn open_files_allowed(limits: &str) -> Option<u64> {
         .ok()
 }
 
-/// Refuses to start where the tables could run out of open files later.
-fn check_open_files() -> Result<(), Error> {
+/// The most files the tables may have under the open file limit of the
+/// process: half of it. Each file is held open, a merged one for a moment
+/// longer by what still reads it, and the logs, the peers and the files
+/// being written need the rest. A limit so low that they could run out later
+/// is refused at the start.
+fn files_for_tables() -> Result<usize, Error> {
     let limits = fs::read_to_string("/proc/self/limits").unwrap_or_default();
-    match open_files_allowed(&limits) {
-        Some(limit) if limit < OPEN_FILES => Err(Error::OpenFiles {
+    let limit = open_files_allowed(&limits).unwrap_or(OPEN_FILES);
+    if limit < OPEN_FILES {
+        return Err(Error::OpenFiles {
             limit,
             needed: OPEN_FILES,
-        }),
-        _ => Ok(()),
+        });
     }
+
+    Ok(usize::try_from(limit / 2).unwrap_or(usize::MAX))
 }
 
 /// The rows the files of a table's folder hold, about.
@@ -324,7 +327,8 @@ pub struct Waits {
     /// The disk was low, and what there was got saved before more was
     /// taken.
     pub save: Wait,
-    /// A table had too many runs: the merges are behind.
+    /// The tables had as many files as the open file limit allows, and the
+    /// merges had to bring them down.
     pub merges: Wait,
     /// Days that had closed were still being written, when their memory or
     /// the days themselves were needed.
@@ -395,8 +399,8 @@ pub struct Engine {
     load: Load,
     /// What that was when the last save began.
     last_load: Load,
-    /// The most runs a slice may have: [`MOST_RUNS`], but in tests.
-    most_runs: usize,
+    /// The most files the tables may have before the blocks wait for merges.
+    most_files: usize,
     /// The share the coin buffers were made for.
     coins_floor: u64,
     /// Block headers on the chain, if the sync said.
@@ -449,7 +453,7 @@ impl Engine {
         ram_bytes: u64,
         headers: u64,
     ) -> Result<Self, Error> {
-        check_open_files()?;
+        let most_files = files_for_tables()?;
         let dir = dir.as_ref();
         folder::claim(dir)?;
         let mut logs = match Logs::create(dir) {
@@ -495,7 +499,7 @@ impl Engine {
             blocks: from,
             load: Load::default(),
             last_load: Load::default(),
-            most_runs: MOST_RUNS,
+            most_files,
             coins_floor: shares.coins,
             headers,
             disk_needed: 0,
@@ -633,7 +637,7 @@ impl Engine {
     /// The disk space of a merge that the sync cannot go on without, if a
     /// slice has too many runs and no merge at all fits.
     fn stuck_merge(&mut self) -> Result<Option<u64>, Error> {
-        if self.save.is_some() || !self.too_many_runs() {
+        if self.save.is_some() || !self.too_many_files() {
             return Ok(None);
         }
         self.merge()?;
@@ -1082,7 +1086,10 @@ impl Engine {
 
     /// Shares the RAM limit again, as large as everything is now.
     fn share(&mut self) -> Result<(), Error> {
-        // The days that wait to be written give their memory back first.
+        // If the limit cannot be shared, the days that wait to be written
+        // give their memory back first. Then the merges, which drop the
+        // rows that take room in the indexes until they run.
+        let mut paused = None;
         let (load, mut shares) = loop {
             let (load, sizes) = self.sizes_now();
             let days = self.days.ram_bytes();
@@ -1095,15 +1102,22 @@ impl Engine {
                     break (load, shares);
                 }
                 Err(error) => {
-                    if !self.days.make_room(&mut self.logs)? {
+                    if self.days.make_room(&mut self.logs)? {
+                        continue;
+                    }
+                    if let Some(stores) = self.tables.stores() {
+                        self.merger.start(stores, &mut self.unspent.store)?;
+                    }
+                    if self.merger.is_idle() {
                         return Err(error);
                     }
+                    paused.get_or_insert_with(|| self.pause.begin(Reason::Memory));
+                    self.wait_for_a_merge()?;
                 }
             }
         };
         // Merges that run hold memory of the shares as they were, and the
         // coins do not say how much.
-        let mut paused = None;
         while !self.merger.is_idle() {
             match keep_coins(shares, self.shares.coins, self.ram_bytes) {
                 Ok(kept) if self.tables.fits(kept.history, kept.addresses) => {
@@ -1210,10 +1224,11 @@ impl Engine {
         }
     }
 
-    /// Waits for merges while a slice has too many runs.
+    /// Waits for merges while the tables have more files than the open file
+    /// limit leaves them.
     fn catch_up(&mut self) -> Result<(), Error> {
         let mut paused = None;
-        while self.too_many_runs() {
+        while self.too_many_files() {
             if let Some(stores) = self.tables.stores() {
                 self.merger.start(stores, &mut self.unspent.store)?;
             }
@@ -1230,11 +1245,15 @@ impl Engine {
         Ok(())
     }
 
-    fn too_many_runs(&self) -> bool {
-        let (coins, balances) = self.unspent.store.snapshots();
-        let runs = self.tables.most_runs();
+    fn too_many_files(&self) -> bool {
+        self.table_files() > self.most_files
+    }
 
-        runs.max(coins.most_runs()).max(balances.most_runs()) > self.most_runs
+    /// The files of every table, each of which is held open.
+    fn table_files(&self) -> usize {
+        let (coins, balances) = self.unspent.store.snapshots();
+
+        self.tables.files() + coins.files() + balances.files()
     }
 
     /// Waits for merges until the save of the tables has the memory it
@@ -1424,20 +1443,20 @@ mod tests {
         let mut engine = Engine::open(dir.path(), 1 << 30).unwrap();
         // Only waiting for merges gets them done here.
         engine.merger.hold = true;
-        engine.most_runs = 3;
+        engine.most_files = 100;
         for _ in 0..150 {
             pay(&mut engine).unwrap();
         }
 
-        for _ in 0..40 {
+        let mut most = 0;
+        for _ in 0..200 {
             pay(&mut engine).unwrap();
             engine.save().unwrap();
-            let (coins, balances) = engine.unspent.store.snapshots();
-            let runs = engine.tables.most_runs();
-            let runs = runs.max(coins.most_runs()).max(balances.most_runs());
-            // Fewer than a merge takes at each level, past the cap.
-            assert!(runs <= 9, "{runs} runs in a slice");
+            most = most.max(engine.table_files());
         }
+        // Past the cap by no more than a save adds.
+        assert!(most <= 110, "{most} files");
+        assert!(engine.waits().merges.count > 0);
         assert_eq!(engine.balance(AddrId(0)).unwrap(), 50);
         assert_eq!(engine.history(AddrId(60)).unwrap().len(), 1);
     }
@@ -1712,7 +1731,7 @@ mod tests {
     fn a_disk_with_no_room_for_a_merge_stops_the_blocks_once_one_is_needed() {
         let dir = tempfile::tempdir().unwrap();
         let mut engine = Engine::open(dir.path(), 1 << 30).unwrap();
-        engine.most_runs = 3;
+        engine.most_files = 12;
         pay(&mut engine).unwrap();
         engine.save().unwrap();
         // Room for the saves of so little, and for no merge.
@@ -1737,7 +1756,7 @@ mod tests {
         assert!(engine.tip().unwrap() > tip);
         engine.save().unwrap();
         engine.catch_up().unwrap();
-        assert!(!engine.too_many_runs());
+        assert!(!engine.too_many_files());
     }
 
     #[test]

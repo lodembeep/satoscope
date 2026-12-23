@@ -13,7 +13,8 @@ pub enum Reason {
     Memory,
     /// The disk is low: a save is made before more is taken.
     Save,
-    /// A table has too many runs: the merges are behind.
+    /// The tables have as many files as the open file limit allows, and
+    /// merges have to bring them down.
     Merges,
     /// A day is still being written.
     Days,

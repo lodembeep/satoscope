@@ -222,7 +222,7 @@ impl Display {
                 let why = match reason {
                     PauseReason::Memory => "the memory limit is full",
                     PauseReason::Save => "the disk is low, saving",
-                    PauseReason::Merges => "the merges are behind",
+                    PauseReason::Merges => "too many files are open, the merges are behind",
                     PauseReason::Days => "a day is still being written",
                 };
                 let height = grouped(u64::from(now.height));

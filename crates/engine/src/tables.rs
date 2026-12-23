@@ -366,7 +366,13 @@ impl Tables {
         }
     }
 
+    /// The files of both tables.
+    pub(crate) fn files(&self) -> usize {
+        self.history.files() + self.addresses.files()
+    }
+
     /// The most runs a slice of either table has.
+    #[cfg(test)]
     pub(crate) fn most_runs(&self) -> usize {
         self.history.most_runs().max(self.addresses.most_runs())
     }
