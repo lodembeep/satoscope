@@ -2,17 +2,17 @@
 //! (issue #59, step 5, and #25).
 //!
 //! [`Days::follow`] takes every appended block. It counts a block once no
-//! reorg can reach it, and writes a day as soon as a block of a later day is
+//! reorg can reach it, and closes a day as soon as a block of a later day is
 //! counted.
 //!
-//! A day is written on a thread of its own, from memory, so blocks go on
-//! being appended. It is in the logs, whole, only once [`Days::follow`] or
+//! A closed day is written on a thread of its own, from memory, so blocks go
+//! on being appended. Days that close while it writes wait in a queue, in
+//! memory. A day is in the logs, whole, only once [`Days::follow`] or
 //! [`Days::collect`] finds it done, and the save after that commits it. A
 //! save never waits for it: one that begins before leaves it out, and after
-//! a crash or a close it is counted again from the blocks. The blocks wait
-//! for the thread in two cases, both in [`Days::waits`]: the next day closes
-//! before it is done, or the days take more memory than
-//! [`Days::set_room_bytes`] gave them.
+//! a crash or a close the days not written are counted again from the
+//! blocks. The blocks wait for the thread only while the days take more
+//! memory than [`Days::set_room_bytes`] gave them.
 //!
 //! The blocks still within reach of a reorg and those of the open day are
 //! held in memory, as the ids each transaction names, so nothing is read
@@ -224,9 +224,6 @@ struct Writing {
 /// The times the blocks waited for a day to be written.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DayWaits {
-    /// The next day closed before the one before it was written.
-    pub next_day: u64,
-
     /// The days took more memory than they had room for.
     pub ram: u64,
 
@@ -244,6 +241,9 @@ pub struct Days {
     open: Option<Open>,
     /// The day being written, if one is.
     writing: Option<Writing>,
+    /// The closed days that wait for it, oldest first, each with the height
+    /// of its last block.
+    queued: VecDeque<(Open, Height)>,
     /// The most bytes a day has taken.
     most: u64,
     /// The most addresses a day has had. The map of the next one starts
@@ -290,8 +290,8 @@ fn pairs_in(bytes: u64) -> usize {
 }
 
 impl Days {
-    /// Reads the blocks of `logs` past the last day written, and starts
-    /// writing the days they close. It waits for all but the last of them.
+    /// Reads the blocks of `logs` past the last day written, and writes the
+    /// days they close. It waits for all but the last of them.
     ///
     /// # Errors
     ///
@@ -303,6 +303,7 @@ impl Days {
             newest: VecDeque::new(),
             open: None,
             writing: None,
+            queued: VecDeque::new(),
             most: 0,
             most_addresses: 0,
             slice_pairs: pairs_in(DAY_SLICE_MIN),
@@ -331,8 +332,8 @@ impl Days {
     }
 
     /// The most memory the days may take, by [`Days::ram_bytes`], while one
-    /// is being written. Past it, [`Days::follow`] waits for that day.
-    /// Without a call, there is no limit.
+    /// is being written. Past it, [`Days::follow`] waits for days to be
+    /// written until they fit. Without a call, there is no limit.
     pub fn set_room_bytes(&mut self, bytes: u64) {
         self.room = bytes;
     }
@@ -356,7 +357,8 @@ impl Days {
     }
 
     /// Adds the day being written to the logs if its thread is done, and
-    /// does not wait. Call it before a save begins.
+    /// starts the next one that waits. It does not wait. Call it before a
+    /// save begins.
     ///
     /// # Errors
     ///
@@ -367,24 +369,38 @@ impl Days {
             .as_ref()
             .is_some_and(|writing| writing.thread.is_finished())
         {
-            self.finish(logs)?;
+            self.join(logs, Reason::Days)?;
+        }
+
+        self.write_next(logs)
+    }
+
+    /// Waits for every closed day to be written and adds them to the logs.
+    /// Only for when all of them have to be there: a save does not wait. A
+    /// day that a reorg has brought back within reach is left for later.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error that kept a day from being written. Neither it nor
+    /// the ones after it are in the logs then, and the next call of
+    /// [`Days::follow`] counts them again.
+    pub fn finish(&mut self, logs: &mut Logs) -> Result<(), LogError> {
+        self.write_next(logs)?;
+        while self.writing.is_some() {
+            self.join(logs, Reason::Days)?;
+            self.write_next(logs)?;
         }
 
         Ok(())
     }
 
     /// Waits for the day being written, if one is, and adds it to the logs.
-    /// Only for when every closed day has to be there: a save does not.
-    ///
-    /// # Errors
-    ///
-    /// Returns the error that kept the day from being written. It is not in
-    /// the logs then, and the next call of [`Days::follow`] counts it again.
-    pub fn finish(&mut self, logs: &mut Logs) -> Result<(), LogError> {
+    /// `why` is told while it waits.
+    fn join(&mut self, logs: &mut Logs, why: Reason) -> Result<(), LogError> {
         let Some(writing) = self.writing.take() else {
             return Ok(());
         };
-        let paused = (!writing.thread.is_finished()).then(|| self.pause.begin(Reason::Days));
+        let paused = (!writing.thread.is_finished()).then(|| self.pause.begin(why));
         #[cfg(test)]
         self.tell_waiting();
         let start = Instant::now();
@@ -394,7 +410,11 @@ impl Days {
         self.waits.time += start.elapsed();
         drop(paused);
         let added = written.and_then(|day| logs.finish_day(day));
-        self.stale |= added.is_err();
+        if added.is_err() {
+            self.stale = true;
+            // A later day must not be written without this one.
+            self.queued.clear();
+        }
 
         added
     }
@@ -435,21 +455,31 @@ impl Days {
         self.newest.push_back(Sides::new(header_time, links));
         self.settle(logs)?;
 
-        if self.writing.is_some() && self.ram_bytes() > self.room {
-            self.waits.ram += 1;
-            self.finish(logs)?;
-        }
+        // The memory is full: days are written until what is left fits.
+        while self.ram_bytes() > self.room && self.make_room(logs)? {}
 
         Ok(())
+    }
+
+    /// Waits for the day being written, for the memory it holds, and starts
+    /// the next one. Says whether there was one to wait for.
+    pub(crate) fn make_room(&mut self, logs: &mut Logs) -> Result<bool, LogError> {
+        if self.writing.is_none() {
+            return Ok(false);
+        }
+        self.waits.ram += 1;
+        self.join(logs, Reason::Memory)?;
+        self.write_next(logs)?;
+
+        Ok(true)
     }
 
     /// Starts again from the last day written.
     fn load(&mut self, logs: &mut Logs) -> Result<(), LogError> {
         // The day being written first: what is read starts after it. One
-        // that failed is read again here.
-        if self.writing.is_some() {
-            self.finish(logs)?;
-        }
+        // that failed is read again here, as are those that waited.
+        self.queued.clear();
+        self.join(logs, Reason::Days)?;
         self.stale = true;
         self.next = logs.rollup_mark().map_or(0, |mark| mark.height.0 + 1);
         self.newest.clear();
@@ -464,6 +494,11 @@ impl Days {
             self.newest
                 .push_back(Sides::new(record.header_time, &links));
             self.settle(logs)?;
+            // Read back one day at a time, however many are not written.
+            while !self.queued.is_empty() && self.writing.is_some() {
+                self.join(logs, Reason::Days)?;
+                self.write_next(logs)?;
+            }
         }
         self.stale = false;
 
@@ -497,7 +532,7 @@ impl Days {
         let day = Day::of_block(previous, sides.header_time);
 
         if self.open.as_ref().is_some_and(|open| open.day < day) {
-            self.start_writing(logs)?;
+            self.close(logs)?;
         }
 
         let first = self.next;
@@ -517,24 +552,45 @@ impl Days {
         Ok(())
     }
 
-    /// Starts the thread that writes the open day, whose last block is the
-    /// one before `next`. Waits first for the day before, if that one is
-    /// still being written.
-    fn start_writing(&mut self, logs: &mut Logs) -> Result<(), LogError> {
-        if let Some(writing) = &self.writing {
-            self.waits.next_day += u64::from(!writing.thread.is_finished());
-            self.finish(logs)?;
+    /// Queues the open day, whose last block is the one before `next`, and
+    /// starts writing it if no day is being written.
+    fn close(&mut self, logs: &mut Logs) -> Result<(), LogError> {
+        if let Some(open) = self.open.take() {
+            self.most = self.most.max(open.ram_bytes());
+            self.most_addresses = self.most_addresses.max(open.rows.len());
+            self.queued.push_back((open, Height(self.next - 1)));
         }
-        let Some(day) = self.open.as_ref().map(|open| open.day) else {
+        self.collect(logs)?;
+        self.write_next(logs)
+    }
+
+    /// Starts the thread that writes the oldest day queued, if no day is
+    /// being written. A day that closed out of a reorg's reach can be within
+    /// it again once a reorg has shortened the chain: it waits until the
+    /// chain has grown, and is read again if the reorg went into it.
+    fn write_next(&mut self, logs: &mut Logs) -> Result<(), LogError> {
+        let blocks = u64::from(logs.blocks());
+        let out_of_reach = |last: Height| u64::from(last.0) + u64::from(UNDO_BLOCKS) + 1 < blocks;
+        if self.writing.is_some()
+            || !self
+                .queued
+                .front()
+                .is_some_and(|&(_, last)| out_of_reach(last))
+        {
+            return Ok(());
+        }
+        let Some((open, last_height)) = self.queued.pop_front() else {
             return Ok(());
         };
-        let writer = logs.start_day(day, Height(self.next - 1))?;
-        let Some(open) = self.open.take() else {
-            return Ok(());
+        let writer = match logs.start_day(open.day, last_height) {
+            Ok(writer) => writer,
+            Err(error) => {
+                self.stale = true;
+                self.queued.clear();
+                return Err(error);
+            }
         };
         let bytes = open.ram_bytes();
-        self.most = self.most.max(bytes);
-        self.most_addresses = self.most_addresses.max(open.rows.len());
 
         let max_pairs = self.slice_pairs;
         #[cfg(test)]
@@ -559,9 +615,10 @@ impl Days {
         Ok(())
     }
 
-    /// The RAM counting takes, in bytes: the day being written, the open
-    /// day, or the largest one so far if that was more, and the blocks a
-    /// reorg can still reach. The slice being written is not in it.
+    /// The RAM counting takes, in bytes: the day being written, those that
+    /// wait for it, the open day, or the largest one so far if that was
+    /// more, and the blocks a reorg can still reach. The slice being written
+    /// is not in it.
     #[must_use]
     pub fn ram_bytes(&self) -> u64 {
         let newest: u64 = self.newest.iter().map(Sides::bytes).sum();
@@ -569,7 +626,13 @@ impl Days {
 
         let writing = self.writing.as_ref().map_or(0, |writing| writing.bytes);
 
-        writing + self.most.max(open) + newest
+        writing + self.queued_bytes() + self.most.max(open) + newest
+    }
+
+    /// The part of [`Days::ram_bytes`] that the queued days take.
+    #[must_use]
+    pub fn queued_bytes(&self) -> u64 {
+        self.queued.iter().map(|(open, _)| open.ram_bytes()).sum()
     }
 }
 
@@ -1004,7 +1067,7 @@ mod tests {
         assert!(!written(&logs.snapshot(), 10));
         save(&mut logs);
         assert!(written(&logs.snapshot(), 10));
-        assert_eq!((days.waits().next_day, days.waits().ram), (0, 0));
+        assert_eq!(days.waits().ram, 0);
     }
 
     #[test]
@@ -1057,23 +1120,78 @@ mod tests {
         assert!(written(&logs, 10));
     }
 
+    /// Appends the blocks that close days 11 to 13 after day 10.
+    fn close_more_days(logs: &mut Logs, days: &mut Days) {
+        for day in [12, 13, 14] {
+            for _ in 0..101 {
+                mine(logs, days, day).unwrap();
+            }
+        }
+    }
+
     #[test]
-    fn the_next_day_waits_for_the_one_before() {
+    fn days_that_close_while_one_is_written_wait_in_a_queue() {
         let dir = tempfile::tempdir().unwrap();
         let (mut logs, mut days) = open(dir.path());
         let go = hold(&mut days);
         close_a_day(&mut logs, &mut days);
-        // The last of these closes day 11.
-        for _ in 0..100 {
+        // No block waits, however many days close.
+        close_more_days(&mut logs, &mut days);
+        assert_eq!(days.queued.len(), 3);
+        assert!(days.queued_bytes() > 0);
+        assert_eq!(days.waits(), DayWaits::default());
+        assert!(!written(&logs, 10) && !written(&logs, 11));
+
+        go.send(()).unwrap();
+        days.finish(&mut logs).unwrap();
+        assert!(days.queued.is_empty());
+        let counts = [10, 11, 12, 13].map(|day| counted(&logs, day));
+        assert_eq!(counts, [1, 101, 101, 101]);
+    }
+
+    #[test]
+    fn a_queued_day_that_a_reorg_nears_waits_until_the_chain_grows() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut logs, mut days) = open(dir.path());
+        let go = hold(&mut days);
+        close_a_day(&mut logs, &mut days);
+        for _ in 0..101 {
             mine(&mut logs, &mut days, 12).unwrap();
         }
-        days.on_wait = Some(go);
-        mine(&mut logs, &mut days, 12).unwrap();
-        assert_eq!(days.waits().next_day, 1);
-        assert!(days.waits().time > Duration::ZERO);
-        assert!(written(&logs, 10) && !written(&logs, 11));
+        assert_eq!(days.queued.len(), 1);
+        // The reorg leaves day 11 whole, but near the tip.
+        logs.cut_to(Height(110), &[]).unwrap();
+        go.send(()).unwrap();
         days.finish(&mut logs).unwrap();
-        assert!(written(&logs, 11));
+        assert!(written(&logs, 10) && !written(&logs, 11));
+        assert_eq!(days.queued.len(), 1);
+
+        for _ in 0..101 {
+            mine(&mut logs, &mut days, 12).unwrap();
+        }
+        days.finish(&mut logs).unwrap();
+        assert_eq!(counted(&logs, 11), 101);
+    }
+
+    #[test]
+    fn days_queued_at_a_stop_are_written_after_the_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut logs, mut days) = open(dir.path());
+        let go = hold(&mut days);
+        close_a_day(&mut logs, &mut days);
+        close_more_days(&mut logs, &mut days);
+        assert_eq!(days.queued.len(), 3);
+        // Everything is saved while four days are not written.
+        save(&mut logs);
+        drop(logs);
+        days.on_wait = Some(go);
+        drop(days);
+
+        let (mut logs, mut days) = open(dir.path());
+        assert!(days.queued.is_empty());
+        days.finish(&mut logs).unwrap();
+        let counts = [10, 11, 12, 13].map(|day| counted(&logs, day));
+        assert_eq!(counts, [1, 101, 101, 101]);
     }
 
     #[test]
@@ -1122,18 +1240,21 @@ mod tests {
         days.fail = true;
         let go = hold(&mut days);
         close_a_day(&mut logs, &mut days);
-        for _ in 0..100 {
+        for _ in 0..101 {
             mine(&mut logs, &mut days, 12).unwrap();
         }
-        days.on_wait = Some(go);
-        // Closing day 11 waits for day 10, which failed: the block being
-        // counted then is not lost.
+        assert_eq!(days.queued.len(), 1);
+        // Day 10 fails with day 11 in the queue: neither is written, and no
+        // block is lost.
+        go.send(()).unwrap();
+        done(&days);
         assert!(mine(&mut logs, &mut days, 12).is_err());
+        assert!(days.queued.is_empty());
         for _ in 0..101 {
             mine(&mut logs, &mut days, 13).unwrap();
         }
         days.finish(&mut logs).unwrap();
-        assert_eq!([10, 11, 12].map(|day| counted(&logs, day)), [1, 101, 101]);
+        assert_eq!([10, 11, 12].map(|day| counted(&logs, day)), [1, 101, 102]);
     }
 
     /// Appends a block of `day` that pays `ids`.

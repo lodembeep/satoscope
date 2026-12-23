@@ -326,7 +326,8 @@ pub struct Waits {
     pub save: Wait,
     /// A table had too many runs: the merges are behind.
     pub merges: Wait,
-    /// A day was still being written.
+    /// Days that had closed were still being written, when their memory or
+    /// the days themselves were needed.
     pub days: DayWaits,
 }
 
@@ -337,7 +338,6 @@ impl Waits {
             save: self.save.since(earlier.save),
             merges: self.merges.since(earlier.merges),
             days: DayWaits {
-                next_day: self.days.next_day - earlier.days.next_day,
                 ram: self.days.ram - earlier.days.ram,
                 time: self.days.time.saturating_sub(earlier.days.time),
             },
@@ -378,6 +378,8 @@ pub struct Engine {
     merger: Merger,
     logs: Logs,
     days: Days,
+    /// The bytes of the days that the last split of the limit counted.
+    days_sized: u64,
     tables: Tables,
     unspent: Unspent,
     /// The folder of the tables.
@@ -468,7 +470,8 @@ impl Engine {
         };
         let mut first = sizes(&dir, &logs, Load::default());
         first.chain_blocks = first.chain_blocks.max(headers);
-        first.logs += days.ram_bytes();
+        let days_sized = days.ram_bytes();
+        first.logs += days_sized;
         let shares = ram::split(ram_bytes, &first)?;
         // Each of the two buffers takes a quarter of the share.
         let store = unspent::Coins::open(&dir, &section, shares.coins, usize::MAX)?;
@@ -483,6 +486,7 @@ impl Engine {
             unspent: Unspent::new(store, section.replay_from.0),
             logs,
             days,
+            days_sized,
             tables,
             dir,
             ram_bytes,
@@ -1078,9 +1082,25 @@ impl Engine {
 
     /// Shares the RAM limit again, as large as everything is now.
     fn share(&mut self) -> Result<(), Error> {
-        let (load, sizes) = self.sizes_now();
-        let shares = ram::split(self.ram_bytes, &sizes)?;
-        let mut shares = keep_coins(shares, self.coins_floor, self.ram_bytes)?;
+        // The days that wait to be written give their memory back first.
+        let (load, mut shares) = loop {
+            let (load, sizes) = self.sizes_now();
+            let days = self.days.ram_bytes();
+            let split = ram::split(self.ram_bytes, &sizes)
+                .map_err(Error::from)
+                .and_then(|shares| keep_coins(shares, self.coins_floor, self.ram_bytes));
+            match split {
+                Ok(shares) => {
+                    self.days_sized = days;
+                    break (load, shares);
+                }
+                Err(error) => {
+                    if !self.days.make_room(&mut self.logs)? {
+                        return Err(error);
+                    }
+                }
+            }
+        };
         // Merges that run hold memory of the shares as they were, and the
         // coins do not say how much.
         let mut paused = None;
@@ -1150,8 +1170,8 @@ impl Engine {
         let rest = self.grouping.bytes() - from_cache;
         shares.system = shares.system.saturating_sub(rest);
         self.shares = shares;
-        // A day being written may also take what the system was left.
-        let room = self.days.ram_bytes().saturating_add(shares.system);
+        // The days may also take what the system was left.
+        let room = self.days_sized.saturating_add(shares.system);
         self.days.set_room_bytes(room);
     }
 
