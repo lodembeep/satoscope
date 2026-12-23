@@ -628,8 +628,8 @@ With several, `follow` downloads blocks from many at once. The code is in
   chunks of consecutive ones. A chunk aims at about 1 MB, going by a moving
   average of the size of recent blocks: up to 16 small blocks (16 is Bitcoin
   Core's limit per peer), or a single big one, so that a big block does not
-  wait behind 15 others on one slow peer. Before any block was seen, a
-  chunk has 16. Each worker has one peer and one chunk at a time. Blocks are
+  wait behind 15 others on one slow peer. Until a block has arrived and
+  said how large blocks are (`1795e00`), a chunk is one block. Each worker has one peer and one chunk at a time. Blocks are
   handed out ahead of the next block the indexer needs up to a window of 250,
   or two chunks of 16 for each peer if that is more (`BLOCKS_AHEAD`), so that
   every peer has work, and `follow` also gives the download a share of bytes
@@ -682,7 +682,7 @@ With several, `follow` downloads blocks from many at once. The code is in
   is the code's design, in `multi_fetch.rs`:
   - The download starts with the number of peers asked for, 100 by default
     (`DEFAULT_PEERS`, an optional argument of `index_chain` and
-    `engine_sync`), never goes below it, and adds at most as many again, so
+    `index_chain`'s engine form), never goes below it, and adds at most as many again, so
     at most 200 with the default. It never uses more than the known peers or
     chunks to fetch. The person asked for at least 100 on 2026-12-23. The
     cap of twice that number, and the argument, wait for their yes.
@@ -869,6 +869,31 @@ sync on mainnet, are in `README.md`.
   rebuilt next to a running sync) is approved, on 2026-12-23. See
   `CLAUDE.md`.
 
+**Comparing the engine with the LMDB index (#59).**
+`crates/ingest/examples/hash_store.rs` prints a SHA-256 of each table of an
+LMDB index or of an engine folder, hashed alike, or compares the two and
+names each table that differs, with the first key that does. It is built on
+`engine` and waits for the person's yes (see `CLAUDE.md`). Both stores are
+opened for reading only. Run it with the `profiling` profile, on two stores
+that end at the same block and that no sync is writing to:
+
+```
+cargo run --profile profiling -p ingest --example hash_store -- lmdb <main-db-dir> <utxo-db-dir> <GB>
+cargo run --profile profiling -p ingest --example hash_store -- engine <engine-dir> <GB>
+cargo run --profile profiling -p ingest --example hash_store -- compare <main-db-dir> <utxo-db-dir> <engine-dir> <GB>
+```
+
+`<GB>` is the memory limit given to the engine's reader, in units of 10^9
+bytes, and it reads a day of a table at a time within it. `compare` refuses
+two stores that end at other blocks. It prints each store's last block, the
+last day its counts cover and its grouping, a line for each table with its
+number of rows and hash, and then `The stores hold the same data.` or a
+`DIFFERS <table>` line with both stores' rows and hashes and the first key
+that differs. The exit code is 0 if the stores are the same, 1 if they
+differ and 2 if it was refused or a store could not be read. The details,
+which tables are compared and how, are in `docs/engine-file-formats.md`,
+section 9.1.
+
 **Commit size.** `index_chain` commits every 200,000 transactions by default
 (`SAVE_TXS` in `crates/ingest/src/memory.rs`, fewer when the memory is small),
 or earlier when the priced bytes of a save would pass its share of the limit
@@ -909,6 +934,25 @@ downloads from many of them (section 6, "Several peers"). It works on
 give the later arguments their position: `seeds 128 ./db ./utxo bitcoin
 10000`.
 
+**The engine form (#59).** With `engine` as the first argument, `index_chain`
+indexes into an engine folder instead of the LMDB index (`6e448f9`, built on
+`engine`, waiting for the person's yes, see `CLAUDE.md`). It replaced the
+`engine_sync` example:
+
+```
+cargo run --release -p ingest --example index_chain -- engine <addr> <window> <folder> <network> <last-height|tip> <memory-gb> [batch-txs] [peers]
+```
+
+The arguments are those above, in the same order, with one folder for the
+two, and all but the batch and the peers are required. With `tip` as the last
+height it follows the chain. Any other first argument is the command above,
+unchanged. `Engine` or `engines` is answered with a "did you mean `engine`?".
+A folder given for an LMDB index is opened as before if it holds `data.mdb`,
+made if it is missing or empty (a lone `lock.mdb` counts as empty), and
+refused, before anything is written, if it holds other files, such as an
+engine folder. The engine's own folder is described in
+`docs/engine-file-formats.md`, section 9.1.
+
 **Progress** comes from `follow` as events, and `index_chain` shows it on
 stderr. On a terminal (stdout is one and stderr can draw) it draws
 `indicatif` bars. Anywhere else, such as `| tee run.log`, it prints plain
@@ -932,14 +976,17 @@ stage.
 - **Headers**, until the target is reached. On mainnet this phase took
   about 75 seconds in the first run, and nothing is stored yet, so stopping
   with Ctrl+C then is safe.
-- **Blocks**, from the first block to fetch up to the target. The speed is
-  that of the whole run so far, with the megabytes per second of the data
-  received, and the peers: `<connected>/<wanted> peers`. Wanted is the
-  number of workers, between the number of peers asked for and twice that as
-  the connection allows (see "Peer speed"), and fewer if there are fewer
-  known peers or fewer chunks left.
-  Connected is how many of them have a connection now, so it drops while peers are being replaced. A single address shows
-  `1/1 peers`.
+- Blocks**, from the first block to fetch up to the target. The speed is what
+  arrived from all peers in the last 5 seconds (`SPEED_WINDOW`), in megabytes
+  per second, and the blocks a second and the time left go by the last minute
+  (`PACE_WINDOW`, as the headers a second does), so they follow the run and
+  not its whole average (`1795e00`, built on `engine`, waiting for the
+  person's yes, see `CLAUDE.md`). The peers are shown as `<connected>/<wanted>
+  peers`. Wanted is the number of workers, between the number of peers asked
+  for and twice that as the connection allows (see "Peer speed"), and fewer if
+  there are fewer known peers or fewer chunks left. Connected is how many of
+  them have a connection now, so it drops while peers are being replaced. A
+  single address shows `1/1 peers`.
 - `Peer <address> replaced: <reason>`, one line for each peer that was
   connected and gave up its place. The reason is `too slow`, which is the
   slow chunk rule (section 6), or the error that made it fail, such as

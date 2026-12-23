@@ -272,11 +272,11 @@ document in the same change.
   From the 100 peers, built on `engine` and reviewed, but the person has not
   confirmed these mechanics yet, so they are not approved. Do not treat
   them as settled until they are:
-  - the number of peers as an argument of `index_chain` (the ninth) and of
-    `engine_sync` (the eighth), 100 by default, and a download that adds at
-    most as many peers again as that number (`crates/ingest/src/follow.rs`,
-    `multi_fetch.rs`, `crates/ingest/examples/index_chain.rs` and
-    `engine_sync.rs`),
+  - the number of peers as an argument of `index_chain` (the ninth, and the
+    eighth of its `engine` form), 100 by default, and a download that adds
+    at most as many peers again as that number
+    (`crates/ingest/src/follow.rs`, `multi_fetch.rs` and
+    `crates/ingest/examples/index_chain.rs`),
   - the blocks handed out ahead following the number of peers (250 or two
     chunks a peer, whichever is more), a block on its way counted at the
     size of the recent ones and at its own size once the peer says it,
@@ -287,9 +287,34 @@ document in the same change.
   - the `FewerPeers` event and the `Memory:` line that says the limit holds
     fewer downloads of large blocks than the peers asked for
     (`crates/ingest/src/follow.rs`, `crates/ingest/examples/progress/mod.rs`),
-  - `engine_sync` taking the arguments of `index_chain` in its order and
-    showing the same progress display from one shared module
-    (`crates/ingest/examples/engine_sync.rs` and `progress/mod.rs`).
+  - the display that the LMDB index and the engine share, from one module
+    (`crates/ingest/examples/progress/mod.rs`).
+
+  From the engine (#59), built on `engine`. Reviews of the newest of these
+  had not been reported when this was written, and the person has not
+  confirmed these mechanics yet, so they are not approved. Do not treat
+  them as settled until they are:
+  - `index_chain engine <addr> <window> <folder> <network> <last-height|tip>
+    <memory-gb> [batch-txs] [peers]`, which indexes into an engine folder
+    and replaced the `engine_sync` example. The LMDB command is unchanged
+    and is any command that does not start with `engine`. A folder given
+    for an LMDB index that holds other files, such as an engine folder, is
+    refused and left as it is, and one with only a `lock.mdb` counts as
+    empty (`crates/ingest/src/command.rs`,
+    `crates/ingest/examples/index_chain.rs`),
+  - the speed shown in the block progress: the MB/s received from all peers
+    in the last 5 seconds, and the blocks and headers a second and the time
+    left over the last minute, where they were taken over the whole run, and
+    chunks of one block until a block has said how large they are
+    (`crates/ingest/examples/progress/mod.rs`, `crates/ingest/src/follow.rs`
+    and `multi_fetch.rs`),
+  - the `hash_store` example, which prints a SHA-256 of each table of an LMDB
+    index or an engine folder, or compares the two and names each table
+    that differs, with the first key that does
+    (`crates/ingest/examples/hash_store.rs` and
+    `crates/ingest/src/store_digest.rs`), run with the `profiling` profile
+    on two stores that end at the same block and that no sync is writing
+    to.
 
   From #15, approved on 2026-12-22:
   - the `Reorg: rolled back N block(s), now at height H` line that

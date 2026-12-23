@@ -1283,42 +1283,95 @@ it. It moves with the rest of this section.
   made while no block comes, and that what a run did not save is indexed
   again. The comparison passed on test blocks, as the coordinator reported; it
   was not run against real peers, and the Scribe did not run it.
-- **`engine_sync`** (`crates/ingest/examples/engine_sync.rs`). `cargo run
-  --release -p ingest --example engine_sync -- <addr> <window> <folder>
-  <network> <last-height|tip> <memory-gb> [batch-txs] [peers]` takes the
-  arguments of `index_chain` in its order, with one folder for its two folders
-  (`489b486`, reviewed). The old order, `<folder> <last-height> <memory-gb>`,
-  no longer works, and the memory is required. With `seeds` as the address it
-  syncs from the peers of the DNS seeds, on `bitcoin` only, into the engine's
-  folder, so that its speed can be compared with `index_chain` without
-  touching that build or its databases. Any other address is a single peer,
-  and the window is how many blocks to ask it for at once. With `tip` as the
-  last height it follows the chain. The batch is the save size, as for
-  `index_chain` (`7ef8188`, reviewed): by default 200,000 transactions or
-  fewer if the limit is too small for them, and a batch the limit cannot hold
-  is refused. The peers are how many to download from at once, at least: 100
-  if the argument is left out (the download is described in `docs/Phase 2.md`,
-  section 6). It shows the same progress display as `index_chain`, from one
-  module they share (`crates/ingest/examples/progress`, `73a5ec2`, reviewed):
-  the bars, the `Peer <address> replaced` lines, the memory line that says how
-  the engine shares the limit, and a save line that names the engine's own
-  parts and shows how many spent coins were found in memory and how many were
-  read from its files. It leaves out the coin commit time, which the engine
-  has no counterpart of. It also prints what the engine's appends are paused
-  for, which comes from `Writing::pausing` and `WritingNow::paused`, with the
+- **`index_chain engine`** (`crates/ingest/examples/index_chain.rs`,
+  `crates/ingest/src/command.rs`, `6e448f9`, no review of it reported to the
+  Scribe yet). `cargo run --release -p ingest --example index_chain -- engine
+  <addr> <window> <folder> <network> <last-height|tip> <memory-gb> [batch-txs]
+  [peers]` indexes into an engine folder. It replaced the example
+  `engine_sync` (`ac67833`, reviewed), whose arguments `489b486` (reviewed)
+  had made those of `index_chain`, in its order, with one folder for its two
+  folders. Any first argument but `engine` is the LMDB command, unchanged.
+  `Engine` or `engines` is answered with a "did you mean `engine`?", and a
+  missing required argument is named. An LMDB folder that holds `data.mdb`
+  opens as before, a missing or empty one (a lone `lock.mdb` counts as empty)
+  is made, and one with other files in it, such as an engine folder, is
+  refused before anything is written. The engine's folder, for its part, is
+  refused if it is not one an engine made and is not empty (section 1). With
+  `seeds` as the address it syncs from the peers of the DNS seeds, on
+  `bitcoin` only. Any other address is a single peer, and the window is how
+  many blocks to ask it for at once. With `tip` as the last height it follows
+  the chain. The batch is the save size, as for the LMDB command (`7ef8188`,
+  reviewed): by default 200,000 transactions or fewer if the limit is too
+  small for them, and a batch the limit cannot hold is refused. The peers are
+  how many to download from at once, at least: 100 if the argument is left out
+  (the download is described in `docs/Phase 2.md`, section 6). It shows the
+  same progress display as the LMDB command, from one module they share
+  (`crates/ingest/examples/progress`, `73a5ec2`, reviewed): the bars, the
+  `Peer <address> replaced` lines, the memory line that says how the engine
+  shares the limit, and a save line that names the engine's own parts and
+  shows how many spent coins were found in memory and how many were read from
+  its files. It leaves out the coin commit time, which the engine has no
+  counterpart of. It also prints what the engine's appends are paused for,
+  which comes from `Writing::pausing` and `WritingNow::paused`, with the
   reasons of section 5.1 (`PauseReason`). The engine refuses to open if the
   process may open fewer than 2048 files, and its error says which `ulimit -n`
   to use. That is advice for a limit that is too low, not a step every run
   needs. Ctrl+C saves what is done and exits.
   One run of it was measured, by the person, on 2026-12-23 (the coordinator
-  reported it, and the Scribe did not run it): `engine_sync` at `489b486`,
-  blocks 0 to 250,000 from public peers, with 8 GB and 100 peers, took 5,094 s
-  in all (about 85 minutes), the grouping of the addresses included. Its saves
-  took 0.5 to 0.6 s. Of the spent coins, 84% were found in memory (38,373,288
-  found, 7,206,144 read from the files). That is one run on one machine. It is
-  not compared with `index_chain`: no run of the LMDB index on the same blocks
-  has been measured, so nothing here says which is faster. The person runs
-  every sync, and nobody else syncs from real peers.
+  reported it, and the Scribe did not run it), as the example `engine_sync` at
+  `489b486`: blocks 0 to 250,000 from public peers, with 8 GB and 100 peers,
+  took 5,094 s in all (about 85 minutes), the grouping of the addresses
+  included. Its saves took 0.5 to 0.6 s. Of the spent coins, 84% were found in
+  memory (38,373,288 found, 7,206,144 read from the files). That is one run on
+  one machine. It is not compared with the LMDB command: no run of the LMDB
+  index on the same blocks has been measured, so nothing here says which is
+  faster. The person runs every sync, and nobody else syncs from real peers.
+- **`hash_store`** (`crates/ingest/examples/hash_store.rs`,
+  `crates/ingest/src/store_digest.rs`, `63c23b4` and `29f3127`, no review of
+  them reported to the Scribe yet) prints a SHA-256 of every table of an LMDB
+  index or of an engine folder, or compares the two and names each table that
+  differs, with the first key that does, so that one can tell whether both
+  hold the same chain. Both are opened for reading only. It is run with the
+  `profiling` profile, on two stores that end at the same block and that no
+  sync is writing to:
+
+  ```
+  cargo run --profile profiling -p ingest --example hash_store -- lmdb <main-db-dir> <utxo-db-dir> <GB>
+  cargo run --profile profiling -p ingest --example hash_store -- engine <engine-dir> <GB>
+  cargo run --profile profiling -p ingest --example hash_store -- compare <main-db-dir> <utxo-db-dir> <engine-dir> <GB>
+  ```
+
+  `<GB>` is the memory limit given to the engine's reader, in units of 10^9
+  bytes (not GiB), and the reader takes a day of a table at a time within it.
+  Each table is a list of rows in key order, laid out as the LMDB index lays
+  them out and hashed as `index::digest` hashes a table. Where the engine
+  keeps a table in another form, its rows are made again in that layout, and
+  where the LMDB index keeps one in a form that is only a way to store it,
+  both sides give the rows it stands for. Both stores give an address the same
+  id (the order addresses are first seen), and name a group by its smallest
+  id, so nothing is renumbered: a different id is a difference. Thirteen
+  tables are compared: `blocks`, `addr_dict`, `links`, `threads`, `undo`,
+  `utxo`, `balances`, `day_rollups`, `addr_flags`, `edges`, `groups`,
+  `group_members` and `group_days`. `undo` is compared over the last 100
+  blocks, `day_rollups` up to the last day both have, `addr_flags` only when
+  both have the same last day, and the groups, which are those of the current
+  grouping only, as `groups` (`addr_clusters`), `group_members`
+  (`cluster_members`) and `group_days` (`cluster_day_rollups`, with the
+  addresses that are alone). `day_edges` and `big_edge_txs` are compared
+  together as `edges`, the second worked out into links. `metadata` and the
+  coin map's `state` are not compared: each store's own bookkeeping, of which
+  the states are printed. The run prints a line naming each table of the LMDB
+  index and what becomes of it. `compare` is refused if the two stores end at
+  other blocks, and groups made at another block or with another rule are a
+  difference of `groups`. It prints each store's last block, the last day its
+  counts cover and its grouping, a line for each table with its rows and hash,
+  and then `The stores hold the same data.` or, for each table that differs, a
+  `DIFFERS <table>` line with both stores' rows and hashes and the first key
+  that differs, in hex, and how. The total it prints covers the compared
+  tables only, not the whole LMDB index, so it is not the total of
+  `hash_index`. The exit code is 0 if the stores are the same, 1 if they
+  differ and 2 if it was refused or a store could not be read. Nobody has
+  reported a run of it on a real chain, and the Scribe ran none.
 
 ## 10. Where the code and its comments disagree
 
