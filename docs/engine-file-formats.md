@@ -8,16 +8,14 @@ after that. After it, only the files of the grouping of addresses (section
 and `start_save` (section 5.1) and the few lines of the join that these touch
 were read. Since then, the commits `bee7528` (what a reader's memory counts,
 section 6.1) and, in `crates/ingest`, `fe08b70`, `8666a30`, `481c6ba`,
-`17b18f3` and `ac67833` (the sync into the engine, section 9.1) were read, the
-last of them still in review. After those, `1952e91` (the mark of the engine's
-folder, section 1), `ae6e589` (buckets read in passes, section 6.1) and
-`ac8cbc4` (the CoinJoin limit in the list, which is format 2, sections 2.1 and
-4.1) were read, with no review of them reported to the Scribe. Not covered:
-work that is not committed. Nothing here is on `m3` or `main`, and the person
-has not merged the engine. Where this document and the code differ, the code
-wins, and the document is wrong. The joining layer (`crates/engine`) is still
-changing: see section 9.
-
+`17b18f3` and `ac67833` (the sync into the engine, section 9.1) were read.
+After those, `1952e91` (the mark of the engine's folder, section 1, reviewed
+and approved), `ae6e589` (buckets read in passes, section 6.1) and `ac8cbc4`
+(the CoinJoin limit in the list, which is format 2, sections 2.1 and 4.1) were
+read, the last two still in review. Not covered: work that is not committed.
+Nothing here is on `m3` or `main`, and the person has not merged the engine.
+Where this document and the code differ, the code wins, and the document is
+wrong. The joining layer (`crates/engine`) is still changing: see section 9.
 
 The examples are worked out from the code by hand (a script that follows
 the encoders). Tests write them with the real code and compare them with
@@ -1147,8 +1145,9 @@ reader, the pauses and the days of the join at `d90bb1b`):
 ### 9.1 The sync into the engine (`crates/ingest`)
 
 Read at `ac67833` (the commits `fe08b70`, `8666a30`, `481c6ba`, `17b18f3` and
-`ac67833`). The first three were reviewed, and the example `engine_sync`
-(`ac67833`) was still in review when this was written. The Scribe ran none of
+`ac67833`). `8666a30`, `481c6ba`, `17b18f3` and `ac67833` (the example
+`engine_sync`) were reviewed and approved. No review of `fe08b70` was reported
+to the Scribe: it only moves what `481c6ba` builds on. The Scribe ran none of
 it. It moves with the rest of this section.
 
 - **A store behind the follower.** `follow` asked the LMDB index for the
@@ -1229,7 +1228,7 @@ it. It moves with the rest of this section.
   made while no block comes, and that what a run did not save is indexed
   again. The comparison passed on test blocks, as the coordinator reported; it
   was not run against real peers, and the Scribe did not run it.
-- **`engine_sync`** (`crates/ingest/examples/engine_sync.rs`, in review).
+- **`engine_sync`** (`crates/ingest/examples/engine_sync.rs`).
   `cargo run --release -p ingest --example engine_sync -- <folder>
   <last-height> <memory-gb>` syncs mainnet from the peers of the DNS seeds
   into the engine's folder, so that its speed can be compared with
