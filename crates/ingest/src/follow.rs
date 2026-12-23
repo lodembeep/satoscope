@@ -10,9 +10,10 @@
 //! headers' `bits`, the blocks that left it are rolled back. Otherwise the
 //! peer is left for another one.
 
+use std::collections::VecDeque;
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -38,7 +39,7 @@ use crate::memory::{EngineMemory, Memory};
 use crate::multi_fetch::{Handle, MultiPeerSource, Replaced, peers_that_fit};
 use crate::rollback::{RollbackError, work_of};
 use crate::store::{Lmdb, Store, Writer};
-use crate::sync::{ResumeError, SaveTimes, SyncError, WritingNow};
+use crate::sync::{ResumeError, SaveTimes, SyncError, Writing, WritingNow};
 
 /// Longest time a peer may take to answer a `getheaders` when there are other
 /// peers. A good one answers with 2,000 headers in well under a second.
@@ -53,6 +54,9 @@ const SILENCE_LIMIT: Duration = Duration::from_mins(5);
 
 /// Time between two [`Event::Fetched`].
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(200);
+
+/// Time the download speed is taken over.
+const SPEED_WINDOW: Duration = Duration::from_secs(5);
 
 /// Magic, command, payload length and checksum.
 const MESSAGE_HEADER_SIZE: usize = 24;
@@ -172,6 +176,9 @@ pub enum Event<'a> {
         now: WritingNow,
         /// Height of the last block to index.
         target: usize,
+        /// Bytes per second received from all peers, over the last few
+        /// seconds.
+        download: u64,
     },
 
     /// Blocks were committed.
@@ -571,7 +578,10 @@ impl<S: Store, F: FnMut(Event<'_>) + Send> Follower<S, F> {
         };
 
         let start = Instant::now();
+        // What one peer sent: several count their own.
+        let single = Arc::new(AtomicU64::new(0));
         let mut source = Progress {
+            single: Arc::clone(&single),
             first_height,
             last_height: last,
             source,
@@ -586,16 +596,7 @@ impl<S: Store, F: FnMut(Event<'_>) + Send> Follower<S, F> {
         let writing = writer.writing();
         let done = AtomicBool::new(false);
         std::thread::scope(|scope| {
-            // Reports the writer even while nothing arrives, during a save.
-            scope.spawn(|| {
-                while !done.load(Ordering::Relaxed) {
-                    send(Event::Indexing {
-                        now: writing.now(),
-                        target: last,
-                    });
-                    std::thread::sleep(PROGRESS_INTERVAL);
-                }
-            });
+            scope.spawn(|| report(send, &writing, last, &done, download.as_ref(), &single));
 
             // Set even if `run` panics, since the scope waits for the
             // reporter before passing the panic on.
@@ -628,6 +629,29 @@ impl<S: Store, F: FnMut(Event<'_>) + Send> Follower<S, F> {
     }
 }
 
+/// Reports the writer and the download speed until `done`, also while nothing
+/// arrives, during a save. The bytes come from `several` peers, or else are
+/// what `single` counts of one.
+fn report(
+    send: impl Fn(Event<'_>),
+    writing: &Writing,
+    target: usize,
+    done: &AtomicBool,
+    several: Option<&Handle>,
+    single: &AtomicU64,
+) {
+    let mut speed = Speed::default();
+    while !done.load(Ordering::Relaxed) {
+        let total = several.map_or_else(|| single.load(Ordering::Relaxed), Handle::downloaded);
+        send(Event::Indexing {
+            now: writing.now(),
+            target,
+            download: speed.at(Instant::now(), total),
+        });
+        std::thread::sleep(PROGRESS_INTERVAL);
+    }
+}
+
 /// Reports how fast blocks arrive from `source`.
 struct Progress<S, F> {
     source: S,
@@ -640,6 +664,9 @@ struct Progress<S, F> {
 
     /// Height of the first block of `source`.
     first_height: usize,
+
+    /// Bytes of the blocks handed out, for the speed from one peer.
+    single: Arc<AtomicU64>,
 
     blocks: usize,
     bytes: usize,
@@ -662,6 +689,8 @@ where
 
         self.blocks += 1;
         self.bytes += block.total_size();
+        self.single
+            .fetch_add(block.total_size() as u64, Ordering::Relaxed);
 
         if self.last_event.elapsed() >= PROGRESS_INTERVAL {
             self.last_event = Instant::now();
@@ -686,6 +715,34 @@ where
         }
 
         Ok(Some(block))
+    }
+}
+
+/// Bytes per second over the last [`SPEED_WINDOW`], from the total
+/// downloaded, read now and then.
+#[derive(Default)]
+struct Speed {
+    /// When the total was read, and what it was.
+    seen: VecDeque<(Instant, u64)>,
+}
+
+impl Speed {
+    /// Takes the total `bytes` at `now`, and returns the speed.
+    fn at(&mut self, now: Instant, bytes: u64) -> u64 {
+        self.seen.push_back((now, bytes));
+        // The oldest kept is the last from before the window.
+        while self
+            .seen
+            .get(1)
+            .is_some_and(|&(at, _)| now.duration_since(at) >= SPEED_WINDOW)
+        {
+            self.seen.pop_front();
+        }
+        let &(since, before) = self.seen.front().expect("just pushed");
+        let millis = now.duration_since(since).as_millis().max(1);
+        let speed = u128::from(bytes - before) * 1000 / millis;
+
+        u64::try_from(speed).unwrap_or(u64::MAX)
     }
 }
 
@@ -844,6 +901,19 @@ mod tests {
     }
 
     #[test]
+    fn the_speed_is_that_of_the_last_seconds() {
+        let start = Instant::now();
+        let at = |secs| start + Duration::from_secs(secs);
+        let mut speed = Speed::default();
+        assert_eq!(speed.at(at(0), 0), 0);
+        assert_eq!(speed.at(at(2), 4_000_000), 2_000_000);
+        assert_eq!(speed.at(at(5), 10_000_000), 2_000_000);
+        // What came before the window does not count.
+        assert_eq!(speed.at(at(10), 10_500_000), 100_000);
+        assert_eq!(speed.at(at(15), 10_500_000), 0, "nothing arrives");
+    }
+
+    #[test]
     fn progress_counts_blocks_from_the_first_height() {
         let mut events = Vec::new();
         let long_ago = Instant::now()
@@ -852,6 +922,7 @@ mod tests {
         let mut source = Progress {
             source: Box::new(Blocks(3)),
             handle: None,
+            single: Arc::default(),
             first_height: 100,
             last_height: 102,
             blocks: 0,

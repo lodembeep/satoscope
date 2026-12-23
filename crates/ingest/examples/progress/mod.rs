@@ -1,6 +1,7 @@
 //! The progress display of the sync examples: one for `index_chain` and
 //! `engine_sync`, so that they cannot drift apart.
 
+use std::collections::VecDeque;
 use std::io::IsTerminal;
 use std::time::{Duration, Instant};
 
@@ -11,6 +12,55 @@ use ingest::sync::{PauseReason, WritingNow};
 
 /// Time between two progress lines, when there is no progress bar.
 const LINE_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Time the rate of blocks and headers is taken over: long enough that a big
+/// block or a save does not make it jump.
+const PACE_WINDOW: Duration = Duration::from_secs(60);
+
+/// The heights of the last [`PACE_WINDOW`], for the rate they came at.
+#[derive(Default)]
+pub struct Pace {
+    /// Heights and when each was seen, at most one a second, oldest first.
+    seen: VecDeque<(Instant, usize)>,
+
+    /// The last height seen.
+    height: usize,
+}
+
+impl Pace {
+    pub fn saw(&mut self, now: Instant, height: usize) {
+        self.height = height;
+        if self
+            .seen
+            .back()
+            .is_none_or(|&(at, _)| now.duration_since(at) >= Duration::from_secs(1))
+        {
+            self.seen.push_back((now, height));
+        }
+        // The oldest kept is the last from before the window.
+        while self
+            .seen
+            .get(1)
+            .is_some_and(|&(at, _)| now.duration_since(at) >= PACE_WINDOW)
+        {
+            self.seen.pop_front();
+        }
+    }
+
+    /// Heights a second over the window up to `now`, which falls while no
+    /// height arrives.
+    pub fn per_second(&self, now: Instant) -> f64 {
+        let before = |&&(at, _): &&(Instant, usize)| now.duration_since(at) >= PACE_WINDOW;
+        let Some(&(since, first)) = self.seen.iter().rev().find(before).or(self.seen.front())
+        else {
+            return 0.0;
+        };
+        #[expect(clippy::cast_precision_loss, reason = "shown rounded")]
+        let done = self.height.saturating_sub(first) as f64;
+
+        done / now.duration_since(since).as_secs_f64().max(0.001)
+    }
+}
 
 /// Printed for a chain too short to group.
 pub fn clusters_too_short() -> String {
@@ -47,16 +97,25 @@ pub struct Display {
     /// The bar on screen, for headers or for blocks.
     bar: Option<ProgressBar>,
 
-    /// Height and time at which the current stage began.
-    start: Option<(usize, Instant)>,
+    /// The heights of the current stage.
+    pace: Pace,
 
     last_line: Option<Instant>,
 
     /// What the writer does, shown under the bar.
     indexing: String,
 
-    /// The bar's own details, shown above what the writer does.
-    details: String,
+    /// The download speed last told, as the block bar and lines show it.
+    speed: String,
+
+    /// The peers, as the block bar and lines show them.
+    peers: String,
+
+    /// Where the count of the bar or line ends.
+    target: usize,
+
+    /// What the bar or line counts.
+    name: &'static str,
 
     /// When the writer was last shown as a plain line.
     last_indexing_line: Option<Instant>,
@@ -82,10 +141,13 @@ impl Display {
             print: Box::new(print),
             paused: None,
             bar: None,
-            start: None,
+            pace: Pace::default(),
             last_line: None,
             indexing: String::new(),
-            details: String::new(),
+            speed: speed_text(0),
+            peers: String::new(),
+            target: 0,
+            name: "",
             last_indexing_line: None,
         }
     }
@@ -117,17 +179,10 @@ impl Display {
                 target,
                 connected_peers,
                 wanted_peers,
-                bytes,
-                elapsed,
                 ..
             } => {
-                let kb_per_second = *bytes as u128 / elapsed.as_millis().max(1);
-                let speed = format!(
-                    "{}.{} MB/s, {connected_peers}/{wanted_peers} peers, ",
-                    kb_per_second / 1000,
-                    kb_per_second % 1000 / 100
-                );
-                self.progress("Blocks", *height, *target, &speed);
+                let peers = format!("{connected_peers}/{wanted_peers} peers, ");
+                self.progress("Blocks", *height, *target, &peers);
             }
             Event::RolledBack { height, blocks } => {
                 self.finish_bar();
@@ -138,7 +193,15 @@ impl Display {
             Event::PeerReplaced(Replaced { peer, reason }) => {
                 self.line(&format!("Peer {peer} replaced: {reason}"));
             }
-            Event::Indexing { now, target } => self.indexing(now, *target),
+            Event::Indexing {
+                now,
+                target,
+                download,
+            } => {
+                self.speed = speed_text(*download);
+                self.indexing(now, *target);
+                self.redraw();
+            }
             Event::Committed {
                 height,
                 hits,
@@ -185,37 +248,64 @@ impl Display {
         }
     }
 
-    fn progress(&mut self, name: &'static str, height: usize, target: usize, speed: &str) {
-        // Counted from where this run began, so that a resumed sync does not
+    fn progress(&mut self, name: &'static str, height: usize, target: usize, peers: &str) {
+        // Counted from what this stage saw, so that a resumed sync does not
         // count the blocks it already had.
-        let (first, since) = *self.start.get_or_insert_with(|| (height, Instant::now()));
-        let millis = since.elapsed().as_millis().max(1);
-        let done = (height - first) as u128;
-        let rate = done * 1000 / millis;
-        let left = ((target - height) as u128 * millis)
-            .checked_div(done)
-            .and_then(|millis| u64::try_from(millis).ok())
-            .map_or("?".to_string(), |millis| {
-                FormattedDuration(Duration::from_millis(millis)).to_string()
-            });
-        let details = format!("{rate}/s {speed}{left} left");
+        if name != self.name {
+            self.pace = Pace::default();
+        }
+        self.pace.saw(Instant::now(), height);
+        self.name = name;
+        self.peers = peers.to_string();
+        self.target = target;
 
         if self.has_bars {
             let bar = self.bar.get_or_insert_with(|| new_bar(name, target));
-            if self.indexing.is_empty() || name != "Blocks" {
-                bar.set_message(details.clone());
-            } else {
-                bar.set_message(format!("{details}\n{}", self.indexing));
-            }
-            self.details = details;
             bar.set_position(height as u64);
+            self.redraw();
         } else if height == target
             || self
                 .last_line
                 .is_none_or(|last| last.elapsed() >= LINE_INTERVAL)
         {
             self.last_line = Some(Instant::now());
+            let details = self.details();
             (self.print)(&format!("{name}: {height} of {target}, {details}"));
+        }
+    }
+
+    /// What is said beside the count: its recent rate, for blocks the
+    /// download speed and the peers, and the time left at that rate.
+    fn details(&self) -> String {
+        let rate = self.pace.per_second(Instant::now());
+        #[expect(
+            clippy::cast_precision_loss,
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "a count of blocks, shown rounded"
+        )]
+        let left = (rate > 0.0)
+            .then(|| self.target.saturating_sub(self.pace.height) as f64 / rate)
+            .map_or("?".to_string(), |seconds| {
+                FormattedDuration(Duration::from_secs(seconds as u64)).to_string()
+            });
+        let speed = if self.name == "Blocks" {
+            self.speed.as_str()
+        } else {
+            ""
+        };
+        format!("{rate:.0}/s {speed}{}{left} left", self.peers)
+    }
+
+    /// Writes the bar's message again, with what is new.
+    fn redraw(&self) {
+        let Some(bar) = &self.bar else {
+            return;
+        };
+        if self.indexing.is_empty() || self.name != "Blocks" {
+            bar.set_message(self.details());
+        } else {
+            bar.set_message(format!("{}\n{}", self.details(), self.indexing));
         }
     }
 
@@ -256,9 +346,7 @@ impl Display {
             )
         };
 
-        if let Some(bar) = &self.bar {
-            bar.set_message(format!("{}\n{}", self.details, self.indexing));
-        } else if !self.has_bars
+        if !self.has_bars
             && self
                 .last_indexing_line
                 .is_none_or(|last| last.elapsed() >= LINE_INTERVAL)
@@ -279,11 +367,17 @@ impl Display {
 
     fn finish_bar(&mut self) {
         self.last_line = None;
-        self.start = None;
+        self.pace = Pace::default();
         if let Some(bar) = self.bar.take() {
             bar.finish_and_clear();
         }
     }
+}
+
+/// `bytes` a second, in MB.
+fn speed_text(bytes: u64) -> String {
+    let kb = bytes / 1000;
+    format!("{}.{} MB/s, ", kb / 1000, kb % 1000 / 100)
 }
 
 /// `n` with a comma between each group of three digits.

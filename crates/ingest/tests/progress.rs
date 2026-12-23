@@ -6,7 +6,7 @@
 mod progress;
 
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use codec::primitives::Height;
 use ingest::follow::Event;
@@ -49,6 +49,20 @@ fn fetched() -> Event<'static> {
     }
 }
 
+/// Told before the writer has a block: the speed of the download only.
+fn downloading(bytes_per_second: u64) -> Event<'static> {
+    Event::Indexing {
+        now: WritingNow {
+            height: 0,
+            txs: 0,
+            done: 0,
+            ..writing(false, None)
+        },
+        target: 100_000,
+        download: bytes_per_second,
+    }
+}
+
 fn committed() -> Event<'static> {
     let millis = Duration::from_millis;
     Event::Committed {
@@ -78,11 +92,13 @@ fn run(display: &mut Display) {
         height: 100,
         target: 100,
     });
+    display.show(&downloading(1_500_000));
     display.show(&fetched());
     display.show(&Event::PeerReplaced(&replaced));
     display.show(&Event::Indexing {
         now: writing(false, None),
         target: 100_000,
+        download: 1_500_000,
     });
     display.show(&committed());
     display.show(&Event::RolledBack {
@@ -176,6 +192,7 @@ fn a_wait_is_said_once_when_it_starts() {
         display.show(&Event::Indexing {
             now: writing(true, paused),
             target: 100_000,
+            download: 0,
         });
     }
 
@@ -195,6 +212,7 @@ fn a_bar_has_the_rate_above_the_block_being_indexed() {
     display.show(&Event::Indexing {
         now: writing(false, None),
         target: 100_000,
+        download: 1_500_000,
     });
 
     assert_eq!(
@@ -203,6 +221,31 @@ fn a_bar_has_the_rate_above_the_block_being_indexed() {
          Indexing block 12,345/100,000 (12.35%): 1,500/2,000 txs"
     );
     assert_eq!(lines(), Vec::<String>::new());
+
+    // The speed follows the download while no block is handed over.
+    display.show(&downloading(12_300_000));
+    assert_eq!(
+        display.bar_message().unwrap(),
+        "0/s 12.3 MB/s, 3/8 peers, ? left\n\
+         Indexing block 12,345/100,000 (12.35%): 1,500/2,000 txs"
+    );
+}
+
+#[test]
+fn the_rate_is_that_of_the_last_minute() {
+    let start = Instant::now();
+    let at = |secs| start + Duration::from_secs(secs);
+    let mut pace = progress::Pace::default();
+    pace.saw(at(0), 100);
+    assert!(pace.per_second(at(0)) < 1.0);
+    pace.saw(at(30), 1900);
+    assert!((pace.per_second(at(30)) - 60.0).abs() < 0.1);
+    // Slower from here: the fast start no longer counts.
+    pace.saw(at(100), 3090);
+    assert!((pace.per_second(at(100)) - 17.0).abs() < 0.1);
+    // Nothing arrives: the rate falls, to nothing after a minute.
+    assert!(pace.per_second(at(130)) < 14.0);
+    assert!(pace.per_second(at(160)) < 0.1);
 }
 
 #[test]

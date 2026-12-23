@@ -62,8 +62,8 @@ pub enum Behavior {
     Mute,
     DropsOnGetData,
     SendsWrongBlocks,
-    /// Honest, but takes 250 ms per block for a request that starts at
-    /// genesis, and 40 ms from height 512 on.
+    /// Honest, but takes 4 seconds for a request that starts at genesis,
+    /// shared over its blocks, and 40 ms per block from height 512 on.
     SlowAtGenesis,
     /// Honest, but takes 30 seconds to answer `getheaders`.
     SlowHeaders,
@@ -207,6 +207,7 @@ impl FakeNode {
                     if at_genesis {
                         self.genesis_requests.fetch_add(1, Ordering::Relaxed);
                     }
+                    let asked = items.len() as u64;
                     for item in items {
                         let Inventory::WitnessBlock(hash) = item else {
                             panic!("unexpected request: {item:?}");
@@ -223,7 +224,7 @@ impl FakeNode {
                         };
                         if self.behavior == Behavior::SlowAtGenesis {
                             let millis = match height {
-                                _ if at_genesis => 250,
+                                _ if at_genesis => 4_000 / asked,
                                 512.. => 40,
                                 _ => 0,
                             };

@@ -4,9 +4,10 @@
 //! blocks at a time, and [`MultiPeerSource::next_block`] puts the blocks
 //! back in order. A chunk holds about [`CHUNK_BYTES`] going by the recent
 //! blocks: up to [`CHUNK_BLOCKS`] small ones, or a single big one, which
-//! then holds up nothing but itself. Blocks are only handed out up to a
-//! window ahead of the next one, of [`BLOCKS_AHEAD`] or two chunks a peer,
-//! whichever is more, so that every peer can have work.
+//! then holds up nothing but itself, and one until a block has said how
+//! large they are. Blocks are only handed out up to a window ahead of the
+//! next one, of [`BLOCKS_AHEAD`] or two chunks a peer, whichever is more,
+//! so that every peer can have work.
 //!
 //! The memory is bounded by a budget. A peer at work counts as its chunk at
 //! the size expected from the recent blocks, so with more peers, or a
@@ -168,6 +169,10 @@ struct State {
 
     /// When a block last arrived, from any peer.
     last_block: Option<Instant>,
+
+    /// Bytes of the blocks received from all peers, copies and blocks
+    /// dropped later included.
+    downloaded: u64,
 
     /// The chunk each worker is downloading, by worker.
     receiving: HashMap<usize, Receiving>,
@@ -381,6 +386,12 @@ impl Handle {
     #[must_use]
     pub fn wanted(&self) -> usize {
         self.0.lock().workers
+    }
+
+    /// Bytes of the blocks received from all peers so far.
+    #[must_use]
+    pub fn downloaded(&self) -> u64 {
+        self.0.lock().downloaded
     }
 
     /// Returns the peers replaced since the last call.
@@ -709,7 +720,8 @@ impl State {
         )]
         let len = self
             .block_size
-            .map_or(CHUNK_BLOCKS, |size| (CHUNK_BYTES / size) as usize)
+            // One until a block says how large they are.
+            .map_or(1, |size| (CHUNK_BYTES / size) as usize)
             .clamp(1, CHUNK_BLOCKS)
             .min(blocks - start);
         // Half the budget among all the peers, the other half for what
@@ -799,6 +811,10 @@ impl State {
     /// Counts the block of `bytes` that `worker` was receiving as arrived.
     fn arrived(&mut self, worker: usize, bytes: usize) {
         self.last_block = Some(Instant::now());
+        self.downloaded += bytes as u64;
+        // Or the chunks handed out before one is finished are too long.
+        #[expect(clippy::cast_precision_loss, reason = "a size needs no precision")]
+        self.block_size.get_or_insert(bytes as f64);
         if let Some(receiving) = self.receiving.get_mut(&worker) {
             receiving.arrived += bytes as u64 * crate::memory::DECODED;
             receiving.incoming = 0;
@@ -1515,23 +1531,33 @@ mod tests {
             ahead_budget: crate::memory::CEILING.ahead,
             ..State::default()
         };
-        assert_eq!(state.new_chunk(1000), Some(0), "unknown size: 16 blocks");
-        assert_eq!(state.chunks[0], 0..16);
+        assert_eq!(state.new_chunk(1000), Some(0), "unknown size: one block");
+        assert_eq!(state.chunks[0], 0..1);
 
         state.add_size(16 * 200, 16);
         state.new_chunk(1000);
-        assert_eq!(state.chunks[1], 16..32, "small blocks: 16");
+        assert_eq!(state.chunks[1], 1..17, "small blocks: 16");
 
         for _ in 0..50 {
             state.add_size(1_500_000, 1);
         }
         state.new_chunk(1000);
-        assert_eq!(state.chunks[2], 32..33, "big blocks: one");
+        assert_eq!(state.chunks[2], 17..18, "big blocks: one");
 
         state.add_size(250_000, 1);
         state.block_size = Some(250_000.0);
         state.new_chunk(1000);
-        assert_eq!(state.chunks[3], 33..37, "in between: about 1 MB");
+        assert_eq!(state.chunks[3], 18..22, "in between: about 1 MB");
+    }
+
+    #[test]
+    fn the_first_block_tells_the_size_and_every_block_counts() {
+        let mut state = State::default();
+        state.arrived(0, 1_500_000);
+        // A copy of the same block, from a helper.
+        state.arrived(1, 1_500_000);
+        assert_eq!(state.downloaded, 3_000_000);
+        assert_eq!(state.block_size, Some(1_500_000.0));
     }
 
     #[test]
