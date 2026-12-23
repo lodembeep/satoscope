@@ -1,8 +1,11 @@
 //! The files of one grouping of the addresses spent together (#27): who is
 //! in which group. A group is named by its smallest `addr_id`.
 //!
-//! A grouping has a number, and its own folder under that number, whose two
-//! files are written once by [`write`] and never changed:
+//! [`build`] makes a grouping from the saved blocks: the input addresses of
+//! each transaction are joined, except those of coinbases and of likely
+//! `CoinJoin`s ([`codec::coinjoin`]). A grouping has a number, and its own
+//! folder under that number, whose two files are written once and never
+//! changed:
 //!
 //! - `roots`: for each address, by `addr_id`, the group it is in, which is
 //!   itself if it is alone.
@@ -23,8 +26,12 @@ use std::os::unix::fs::FileExt;
 use std::path::Path;
 
 use codec::checksum::crc32c;
-use codec::primitives::AddrId;
+use codec::coinjoin::{MIN_EQUAL_OUTPUTS, is_likely_coinjoin};
+use codec::primitives::{AddrId, Height};
+use codec::records::links::LinksValue;
+use codec::records::undo::UNDO_BLOCKS;
 use codec::union_find::UnionFind;
+use logs::{LogError, Logs, Snapshot};
 
 /// A file of a grouping.
 #[derive(Debug, Clone, Copy)]
@@ -51,6 +58,13 @@ const MEMBERS: Kind = Kind {
 };
 
 const CHECKSUM: usize = 4;
+
+/// Room for the rows of one block as they are read: an estimate, well over
+/// the largest block.
+const BLOCK_BYTES: u64 = 8_000_000;
+
+/// The least memory for the members, which are written a slice at a time.
+const SLICE_MIN: u64 = 1_000_000;
 
 impl Kind {
     /// The bytes of a full page, its checksum included.
@@ -115,6 +129,34 @@ pub enum GroupsError {
     /// A file operation failed.
     #[error(transparent)]
     Io(#[from] io::Error),
+
+    /// The logs failed. [`LogError::Reorged`] means: take a new snapshot.
+    #[error(transparent)]
+    Logs(#[from] LogError),
+
+    /// The memory given does not hold what has to be.
+    #[error(
+        "grouping {addresses} addresses needs {needed} bytes of memory, {} more than \
+         the {ram} given: nothing was written",
+        needed - ram
+    )]
+    TooLittle {
+        /// The addresses to group.
+        addresses: u32,
+        /// The bytes needed.
+        needed: u64,
+        /// The bytes given.
+        ram: u64,
+    },
+
+    /// A reorg could still reach the block the grouping was to go through.
+    #[error("{blocks} saved blocks are too few to group through block {through}")]
+    TooHigh {
+        /// The block asked for.
+        through: u32,
+        /// The blocks saved.
+        blocks: u32,
+    },
 }
 
 /// A file being written, a page at a time.
@@ -167,6 +209,120 @@ impl Pages {
     }
 }
 
+/// The highest block a grouping of `blocks` blocks may go through: 101
+/// below the last one.
+fn highest(blocks: u32) -> Option<Height> {
+    blocks.checked_sub(UNDO_BLOCKS + 2).map(Height)
+}
+
+/// The block a grouping made now goes through, `None` while the chain is too
+/// short. It comes from what is saved, never from the blocks appended since:
+/// after a crash, reorgs may cut back to 100 below the saved tip.
+#[must_use]
+pub fn through(logs: &Logs) -> Option<Height> {
+    highest(logs.snapshot().blocks())
+}
+
+/// The least memory [`build`] takes to group `addresses`.
+#[must_use]
+pub fn ram_needed(addresses: u32) -> u64 {
+    held(addresses) + BLOCK_BYTES.max(SLICE_MIN)
+}
+
+/// What a grouping holds all along: each address's parent, and a bit.
+fn held(addresses: u32) -> u64 {
+    u64::from(addresses) * 4 + u64::from(addresses.div_ceil(64)) * 8
+}
+
+/// A grouping that [`build`] made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Built {
+    /// What it takes to read its files.
+    pub files: GroupFiles,
+
+    /// The likely `CoinJoin`s it left out.
+    pub coinjoins: u64,
+}
+
+/// Groups the addresses of the blocks up to `through` and writes grouping
+/// `number` in `dir`, taking at most about `ram_bytes` of memory.
+///
+/// `saved` is what is saved ([`Logs::snapshot`] or [`Snapshot::open`]), never
+/// the writer's [`Logs`] with its unsaved blocks, and `through` is what
+/// [`through`] gives for it, or lower.
+///
+/// # Errors
+///
+/// Returns [`GroupsError::TooHigh`] or [`GroupsError::TooLittle`] before
+/// anything is read or written, [`GroupsError::Logs`] if a block cannot be
+/// read, and what writing the files can fail with.
+pub fn build(
+    saved: &Snapshot,
+    through: Height,
+    dir: &Path,
+    number: u64,
+    ram_bytes: u64,
+) -> Result<Built, GroupsError> {
+    let blocks = saved.blocks();
+    let next = Height(through.0.saturating_add(1));
+    let record = match highest(blocks) {
+        Some(highest) if through <= highest => saved.block(next)?,
+        _ => None,
+    };
+    let Some(record) = record else {
+        return Err(GroupsError::TooHigh {
+            through: through.0,
+            blocks,
+        });
+    };
+    let addresses = record.first_addr_id.0;
+    let needed = ram_needed(addresses);
+    if ram_bytes < needed {
+        return Err(GroupsError::TooLittle {
+            addresses,
+            needed,
+            ram: ram_bytes,
+        });
+    }
+
+    let mut groups = UnionFind::new(addresses);
+    let mut coinjoins = 0;
+    for height in 0..=through.0 {
+        let rows = saved
+            .links_block(Height(height))?
+            .ok_or(LogError::NoBlock { height })?;
+        coinjoins += join(&mut groups, &rows);
+    }
+    let files = write(dir, number, groups, ram_bytes - held(addresses))?;
+
+    Ok(Built { files, coinjoins })
+}
+
+/// Joins the input addresses of each transaction of a block, and returns how
+/// many likely `CoinJoin`s it left out. The first is the coinbase, whose
+/// inputs are coins it made unspendable, not ones spent together.
+fn join(groups: &mut UnionFind, rows: &[LinksValue]) -> u64 {
+    let mut coinjoins = 0;
+    for row in rows.iter().skip(1) {
+        // One entry per address: the inputs are distinct.
+        if row.inputs.len() >= MIN_EQUAL_OUTPUTS {
+            let amounts: Vec<u64> = row.outputs.iter().map(|entry| entry.amount).collect();
+            if is_likely_coinjoin(row.inputs.len(), &amounts) {
+                coinjoins += 1;
+                continue;
+            }
+        }
+        let mut inputs = row.inputs.iter().map(|entry| entry.addr_id.0);
+        if let Some(first) = inputs.next() {
+            for other in inputs {
+                groups.union(first, other);
+            }
+        }
+    }
+
+    coinjoins
+}
+
 /// Writes the files of grouping `number` in `<dir>/<number>/`, and syncs
 /// them and the folders. `dir` is made if it is not there, but its parent
 /// has to be.
@@ -180,7 +336,7 @@ impl Pages {
 /// Returns [`GroupsError::Io`] if the folder of the grouping is there
 /// already, which is left as it is, or a write or a sync fails. What was
 /// written stays, for the caller to delete.
-pub fn write(
+fn write(
     dir: &Path,
     number: u64,
     groups: UnionFind,
@@ -233,7 +389,8 @@ fn write_members(folder: &Path, number: u64, roots: &[u32], slice_bytes: u64) ->
         .unwrap_or(usize::MAX)
         .clamp(1, roots.len().max(1));
     let mut file = Pages::create(folder, MEMBERS, number)?;
-    let mut pairs: Vec<(u32, u32)> = Vec::new();
+    // At its full size from the start, so that growing does not take more.
+    let mut pairs: Vec<(u32, u32)> = Vec::with_capacity((most * 2).min(roots.len()));
     let mut written = None;
     let mut members = 0;
     loop {
@@ -447,7 +604,12 @@ fn word(bytes: &[u8], at: usize) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+    use codec::records::links::LinksEntry;
+    use testkit::chain::{Expected, ExpectedBlock, Step, coinjoins, generate};
+
+    use crate::{Block, Engine, Error};
 
     use super::*;
 
@@ -622,5 +784,332 @@ mod tests {
         let groups = Groups::open(temp.path(), other).unwrap();
         assert!(groups.group_of(AddrId(0)).is_err());
         assert!(groups.members(AddrId(7)).is_err());
+    }
+
+    /// Appends blocks to `logs` as they are, and saves them.
+    fn save(logs: &mut Logs, blocks: &[ExpectedBlock], addresses: &[[u8; 32]]) {
+        for (height, block) in blocks.iter().enumerate() {
+            let first = block.first_addr_id as usize;
+            let next = blocks
+                .get(height + 1)
+                .map_or(addresses.len(), |next| next.first_addr_id as usize);
+            logs.append(logs::Block {
+                hash: block.hash,
+                header_time: block.header_time,
+                bits: 0,
+                links: &block.links,
+                new_addresses: &addresses[first..next],
+                created: &[],
+                spent: &[],
+            })
+            .unwrap();
+        }
+        let done = logs.start_commit().unwrap().run(&[]).unwrap();
+        logs.finish_commit(done).unwrap();
+    }
+
+    /// The groups worked out the plain way, by a search of the graph whose
+    /// edges are the inputs spent together: the group of each of the first
+    /// `addresses`, and the `CoinJoin`s left out, told by a rule of its own.
+    fn searched(blocks: &[ExpectedBlock], addresses: u32) -> (Vec<u32>, u64) {
+        let mut edges = vec![Vec::new(); addresses as usize];
+        let mut coinjoins = 0;
+        for block in blocks {
+            for row in &block.links[1..] {
+                let mut values = BTreeMap::<u64, u32>::new();
+                for output in &row.outputs {
+                    *values.entry(output.amount).or_default() += 1;
+                }
+                if row.inputs.len() >= 5 && values.values().any(|&count| count >= 5) {
+                    coinjoins += 1;
+                    continue;
+                }
+                for other in row.inputs.iter().skip(1) {
+                    let (a, b) = (row.inputs[0].addr_id.0, other.addr_id.0);
+                    edges[a as usize].push(b);
+                    edges[b as usize].push(a);
+                }
+            }
+        }
+
+        let mut group = vec![None; addresses as usize];
+        for start in 0..addresses {
+            if group[start as usize].is_some() {
+                continue;
+            }
+            group[start as usize] = Some(start);
+            let mut queue = VecDeque::from([start]);
+            while let Some(id) = queue.pop_front() {
+                for &next in &edges[id as usize] {
+                    if group[next as usize].is_none() {
+                        group[next as usize] = Some(start);
+                        queue.push_back(next);
+                    }
+                }
+            }
+        }
+
+        (group.into_iter().map(Option::unwrap).collect(), coinjoins)
+    }
+
+    /// Panics unless the grouping is what the search finds. Returns how many
+    /// groups of two or more there are.
+    fn check(dir: &Path, built: Built, blocks: &[ExpectedBlock], addresses: u32) -> usize {
+        let (group, coinjoins) = searched(blocks, addresses);
+        assert_eq!(built.coinjoins, coinjoins);
+        assert_eq!(built.files.addresses, addresses);
+        let groups = Groups::open(dir, built.files).unwrap();
+        let mut wanted = BTreeMap::<u32, Vec<u32>>::new();
+        for (id, &root) in (0..).zip(&group) {
+            assert_eq!(groups.group_of(AddrId(id)).unwrap(), AddrId(root), "{id}");
+            wanted.entry(root).or_default().push(id);
+        }
+        wanted.retain(|_, ids| ids.len() > 1);
+        for id in 0..addresses {
+            let ids = wanted.get(&id).cloned().unwrap_or_default();
+            assert_eq!(members(&groups, id), ids, "group {id}");
+        }
+        let held: usize = wanted.values().map(Vec::len).sum();
+        assert_eq!(built.files.members as usize, held);
+
+        wanted.len()
+    }
+
+    #[test]
+    fn the_grouping_of_a_chain_is_what_a_search_finds() {
+        let mut found = 0;
+        for seed in 0..6 {
+            let mut chain = Vec::new();
+            for step in generate(seed).0 {
+                match step {
+                    Step::Block(block) => chain.push(block),
+                    Step::Reorg(depth) => chain.truncate(chain.len() - depth),
+                    Step::Refused(_) => {}
+                }
+            }
+            let expected = Expected::of(&chain);
+            let temp = tempfile::tempdir().unwrap();
+            let mut logs = Logs::create(temp.path().join("logs")).unwrap();
+            save(&mut logs, &expected.blocks, &expected.addresses);
+            let Some(last) = through(&logs) else {
+                continue;
+            };
+            assert_eq!(last.0 as usize, chain.len() - 102);
+
+            let dir = temp.path().join("clusters");
+            for (number, last) in (1..).zip([last, Height(last.0 / 2), Height(0)]) {
+                let addresses = expected.blocks[last.0 as usize + 1].first_addr_id;
+                let blocks = &expected.blocks[..=last.0 as usize];
+                let built = build(&logs.snapshot(), last, &dir, number, 1 << 30).unwrap();
+                found += check(&dir, built, blocks, addresses);
+
+                // With the least memory, the same files.
+                let tight = temp.path().join(format!("tight {number}"));
+                let ram = ram_needed(addresses);
+                let again = build(&logs.snapshot(), last, &tight, number, ram).unwrap();
+                assert_eq!(again, built);
+                assert_eq!(bytes(&tight, number), bytes(&dir, number));
+            }
+        }
+        assert!(found > 20, "the chains group too little: {found}");
+    }
+
+    #[test]
+    fn every_shape_of_the_coinjoin_chain_is_grouped_by_the_rule() {
+        let (chain, shapes) = coinjoins();
+        let expected = Expected::of(&chain);
+        let temp = tempfile::tempdir().unwrap();
+        let mut logs = Logs::create(temp.path().join("logs")).unwrap();
+        save(&mut logs, &expected.blocks, &expected.addresses);
+        let last = through(&logs).unwrap();
+        assert!(shapes.iter().all(|shape| shape.height <= last.0 as usize));
+
+        let dir = temp.path().join("clusters");
+        let built = build(&logs.snapshot(), last, &dir, 1, 1 << 30).unwrap();
+        let addresses = expected.blocks[last.0 as usize + 1].first_addr_id;
+        check(&dir, built, &expected.blocks[..=last.0 as usize], addresses);
+
+        let groups = Groups::open(&dir, built.files).unwrap();
+        let skipped = shapes.iter().filter(|shape| shape.skipped).count();
+        assert_eq!(built.coinjoins, skipped as u64);
+        assert!(skipped > 0);
+        for shape in &shapes {
+            let row = &expected.blocks[shape.height].links[shape.tx_index];
+            let amounts: Vec<u64> = row.outputs.iter().map(|entry| entry.amount).collect();
+            assert_eq!(
+                is_likely_coinjoin(row.inputs.len(), &amounts),
+                shape.skipped,
+                "{}",
+                shape.what
+            );
+            // Its addresses are its own: joined by it, or not at all.
+            let of: BTreeSet<u32> = row
+                .inputs
+                .iter()
+                .map(|entry| groups.group_of(entry.addr_id).unwrap().0)
+                .collect();
+            if shape.skipped {
+                assert_eq!(of.len(), row.inputs.len(), "{}", shape.what);
+            } else {
+                assert!(of.len() <= 1, "{}", shape.what);
+            }
+        }
+        let largest = (0..addresses).map(|id| members(&groups, id).len()).max();
+        assert!(largest > Some(MEMBERS.per_page as usize), "{largest:?}");
+    }
+
+    fn row(inputs: &[u32], outputs: &[u64]) -> LinksValue {
+        LinksValue {
+            inputs: inputs
+                .iter()
+                .map(|&id| LinksEntry {
+                    addr_id: AddrId(id),
+                    amount: 1,
+                })
+                .collect(),
+            outputs: (50..)
+                .zip(outputs)
+                .map(|(id, &amount)| LinksEntry {
+                    addr_id: AddrId(id),
+                    amount,
+                })
+                .collect(),
+        }
+    }
+
+    /// Blocks 0 to 101, block 0 with `rows`, over 60 addresses.
+    fn chain_of(rows: &[LinksValue]) -> (Vec<ExpectedBlock>, Vec<[u8; 32]>) {
+        let addresses: Vec<[u8; 32]> = (0..60).map(|id| [id; 32]).collect();
+        let blocks = (0..102_u8)
+            .map(|height| ExpectedBlock {
+                hash: [height; 32],
+                header_time: u32::from(height),
+                day: 0,
+                links: if height == 0 {
+                    rows.to_vec()
+                } else {
+                    vec![row(&[], &[1])]
+                },
+                first_addr_id: if height == 0 { 0 } else { 60 },
+            })
+            .collect();
+
+        (blocks, addresses)
+    }
+
+    #[test]
+    fn coinjoins_and_coinbases_join_nothing() {
+        let (blocks, addresses) = chain_of(&[
+            // A coinbase that lists coins it made unspendable.
+            row(&[40, 41], &[7]),
+            // Five inputs and five equal outputs.
+            row(&[10, 11, 12, 13, 14], &[9; 5]),
+            // One input short, and one equal output short.
+            row(&[20, 21, 22, 23], &[9; 5]),
+            row(&[30, 31, 32, 33, 34], &[9, 9, 9, 9, 8]),
+        ]);
+        let temp = tempfile::tempdir().unwrap();
+        let mut logs = Logs::create(temp.path().join("logs")).unwrap();
+        save(&mut logs, &blocks, &addresses);
+        assert_eq!(through(&logs), Some(Height(0)));
+
+        let dir = temp.path().join("clusters");
+        let built = build(&logs.snapshot(), Height(0), &dir, 1, 1 << 30).unwrap();
+        // Block 0 has all the addresses, and the first block is its own
+        // coinbase.
+        assert_eq!(built.coinjoins, 1);
+        assert_eq!(check(&dir, built, &blocks[..1], 60), 2);
+    }
+
+    #[test]
+    fn a_build_that_cannot_be_is_refused_and_writes_nothing() {
+        let (blocks, addresses) = chain_of(&[row(&[], &[7])]);
+        let temp = tempfile::tempdir().unwrap();
+        let mut logs = Logs::create(temp.path().join("logs")).unwrap();
+        save(&mut logs, &blocks, &addresses);
+        let dir = temp.path().join("clusters");
+        let saved = logs.snapshot();
+
+        assert!(matches!(
+            build(&saved, Height(1), &dir, 1, 1 << 30),
+            Err(GroupsError::TooHigh {
+                through: 1,
+                blocks: 102
+            })
+        ));
+        let needed = ram_needed(60);
+        let refused = build(&saved, Height(0), &dir, 1, needed - 1).unwrap_err();
+        assert_eq!(
+            refused.to_string(),
+            format!(
+                "grouping 60 addresses needs {needed} bytes of memory, 1 more than the {} \
+                 given: nothing was written",
+                needed - 1
+            )
+        );
+        assert!(!dir.exists());
+        build(&saved, Height(0), &dir, 1, needed).unwrap();
+    }
+
+    const RAM: u64 = 1 << 30;
+
+    /// Appends a block whose coinbase pays one new address.
+    fn append(engine: &mut Engine) {
+        let height = engine.tip().map_or(0, |tip| tip.0 + 1);
+        let mut hash = [0; 32];
+        hash[..4].copy_from_slice(&height.to_be_bytes());
+        let addr_id = engine.next_addr_id();
+        engine
+            .append(Block {
+                hash,
+                header_time: height,
+                bits: 0,
+                links: &[LinksValue {
+                    inputs: Vec::new(),
+                    outputs: vec![LinksEntry { addr_id, amount: 1 }],
+                }],
+                new_addresses: &[hash],
+                created: &[],
+                spent: &[],
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn a_grouping_stops_below_the_floor_that_a_restart_leaves() {
+        let temp = tempfile::tempdir().unwrap();
+        let folder = temp.path().join("engine");
+        let dir = temp.path().join("clusters");
+        let mut engine = Engine::open(&folder, RAM).unwrap();
+        for _ in 0..250 {
+            append(&mut engine);
+        }
+        engine.save().unwrap();
+        // 50 blocks that are in memory only: a tip of 299, and a saved one
+        // of 249.
+        for _ in 0..50 {
+            append(&mut engine);
+        }
+        let last = through(&engine.logs).unwrap();
+        assert_eq!(last, Height(249 - 101));
+        assert!(matches!(
+            build(&engine.logs.snapshot(), Height(last.0 + 1), &dir, 1, RAM),
+            Err(GroupsError::TooHigh { .. })
+        ));
+        let built = build(&engine.logs.snapshot(), last, &dir, 1, RAM).unwrap();
+        drop(engine);
+
+        // After the restart, the floor is one block above the grouping: a
+        // reorg can take that block and no more, and no id of the grouping
+        // is given out again.
+        let mut engine = Engine::open(&folder, RAM).unwrap();
+        assert_eq!(through(&engine.logs), Some(last));
+        engine.cut_to(Height(200)).unwrap();
+        engine.cut_to(last).unwrap();
+        assert!(matches!(
+            engine.cut_to(Height(last.0 - 1)),
+            Err(Error::Settled { floor, .. }) if floor == last.0 + 1
+        ));
+        assert_eq!(engine.next_addr_id().0, built.files.addresses);
     }
 }
