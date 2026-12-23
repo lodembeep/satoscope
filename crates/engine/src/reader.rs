@@ -1,7 +1,10 @@
 //! The engine as another program reads it: a [`Reader`] beside the writer.
 
+use crate::clusters::{Groups, GroupsError};
+use crate::grouping::{FOLDER, Listed};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use codec::primitives::{AddrId, Height, TxIndex};
 use codec::records::links::LinksValue;
@@ -33,7 +36,8 @@ const TABLES: [&str; 4] = ["history", "addresses", "coins", "balances"];
 /// The block indexes and filters of the tables stay within the RAM given,
 /// also while it takes in a save. The newest blocks, which are in no table
 /// yet, are read from the logs into memory beside that, and are there twice
-/// while it takes in a save.
+/// while it takes in a save. The grouping of addresses keeps nothing in
+/// memory: each question reads the pages it needs.
 pub struct Reader {
     dir: PathBuf,
     ram_bytes: u64,
@@ -43,6 +47,8 @@ pub struct Reader {
     balances: sorted::Snapshot<Fixed<4, 8>>,
     /// What the blocks past the coin tables did to each coin they name.
     newer: HashMap<UtxoKey, Option<UtxoValue>>,
+    /// The grouping of addresses the list names, its files held open.
+    grouping: Option<(Listed, Arc<Groups>)>,
 }
 
 impl Reader {
@@ -96,7 +102,11 @@ impl Reader {
         for _ in 0..TRIES {
             match Self::load(dir, ram_bytes, old) {
                 // The writer committed or cut in between.
-                Err(Error::Tables(sorted::Error::Gone(_)) | Error::Logs(LogError::Reorged)) => {}
+                Err(
+                    Error::Tables(sorted::Error::Gone(_))
+                    | Error::Grouping(GroupsError::Gone { .. })
+                    | Error::Logs(LogError::Reorged),
+                ) => {}
                 loaded => return loaded,
             }
         }
@@ -156,6 +166,16 @@ impl Reader {
             &mut room,
         )?;
         count(held + first_room - room);
+        let grouping = match Listed::of(logs.sections())? {
+            Some(listed) => {
+                let groups = match old.and_then(|old| old.grouping.as_ref()) {
+                    Some((before, groups)) if before.files == listed.files => Arc::clone(groups),
+                    _ => Arc::new(Groups::open(&dir.join(FOLDER), listed.files)?),
+                };
+                Some((listed, groups))
+            }
+            None => None,
+        };
 
         let tables = Tables::reader(history_table, addresses_table, history_from, addresses_from);
         let mut reader = Self {
@@ -166,6 +186,7 @@ impl Reader {
             coins: coins_table,
             balances: balances_table,
             newer: HashMap::new(),
+            grouping,
         };
         reader.replay(coins.replay_from.0)?;
 
@@ -282,6 +303,18 @@ impl Reader {
     /// Returns [`Error::Logs`] after a reorg, as every answer below does.
     pub fn tip(&self) -> Result<Option<Height>, Error> {
         self.checked(self.logs.blocks().checked_sub(1).map(Height))
+    }
+
+    /// The grouping of the addresses spent together, with what it takes in,
+    /// or `None` if none was saved.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Logs`] after a reorg.
+    pub fn grouping(&self) -> Result<Option<(Listed, &Groups)>, Error> {
+        let grouping = self.grouping.as_ref();
+
+        self.checked(grouping.map(|(listed, groups)| (*listed, &**groups)))
     }
 
     /// The `addr_id` the next new address gets: all below it are taken.

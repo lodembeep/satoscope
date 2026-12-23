@@ -445,7 +445,7 @@ mod tests {
     use codec::records::links::{LinksEntry, LinksValue};
 
     use crate::clusters::Groups;
-    use crate::{AddrId, Block, Engine};
+    use crate::{AddrId, Block, Engine, Reader};
 
     use super::*;
 
@@ -511,7 +511,11 @@ mod tests {
     /// Says that a grouping goes through `through` and is what [`grow`]
     /// makes.
     fn check((listed, groups): &(Listed, Groups), through: u32) {
-        let listed = *listed;
+        check_groups(*listed, groups, through);
+    }
+
+    /// [`check`] of a grouping held elsewhere.
+    fn check_groups(listed: Listed, groups: &Groups, through: u32) {
         assert_eq!(listed.through, Height(through));
         assert_eq!(listed.rule, FILTER_VERSION);
         assert_eq!(listed.files.addresses, 2 * (through + 1));
@@ -878,5 +882,35 @@ mod tests {
         engine.refit();
         assert_eq!(engine.grouping.bytes(), 0);
         ends.join().unwrap();
+    }
+
+    /// Says that the reader's grouping is what [`grow`] makes.
+    fn held(reader: &Reader, through: u32) {
+        let (listed, groups) = reader.grouping().unwrap().unwrap();
+        check_groups(listed, groups, through);
+    }
+
+    #[test]
+    fn a_reader_holds_the_grouping_it_opened_until_it_refreshes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut engine = Engine::open(dir.path(), RAM).unwrap();
+        grow(&mut engine, 150);
+        engine.save().unwrap();
+        let mut reader = Reader::open(dir.path(), RAM).unwrap();
+        assert!(reader.grouping().unwrap().is_none());
+
+        group(&mut engine);
+        reader.refresh().unwrap();
+        held(&reader, 48);
+        let other = Reader::open(dir.path(), RAM).unwrap();
+
+        grow(&mut engine, 180);
+        engine.save().unwrap();
+        group(&mut engine);
+        // The files are deleted, and still read.
+        assert_eq!(folders(dir.path()), ["2"]);
+        held(&other, 48);
+        reader.refresh().unwrap();
+        held(&reader, 78);
     }
 }
