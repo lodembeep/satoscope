@@ -1087,12 +1087,15 @@ fn check_grouping(dir: &Path, chain: &Expected, limits: &[u32]) -> (u64, u32) {
 
     // What each group did each day, up to the last day counted: the one
     // before the day of the first block left out, as every day that had
-    // closed was written when the grouping was made. None is counted while
-    // that block is of the first day.
+    // closed was written when the grouping was made. While that block is of
+    // the first day, no day is counted, and none may be named: before any
+    // day is written there is no day to go by.
     let covered = files.covered.map(|day| day.0);
     let left_out = chain.blocks[through as usize + 1].day;
-    let closed = (left_out > chain.blocks[0].day).then(|| left_out - 1);
-    assert_eq!(covered, closed, "through {through}");
+    match covered {
+        Some(covered) => assert_eq!(covered, left_out - 1, "through {through}"),
+        None => assert_eq!(left_out, chain.blocks[0].day, "through {through}"),
+    }
     let group_of = |entry: &LinksEntry| {
         let id = entry.addr_id.0;
         model.get(id as usize).copied().unwrap_or(id)
