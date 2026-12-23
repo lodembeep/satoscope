@@ -13,7 +13,14 @@
 //! A second child groups the addresses again while it appends. Whatever stops
 //! it, the folder then lists one whole grouping, the old one or the new. One
 //! pass groups while blocks come, another finishes the grouping first, so that
-//! its faults come at the same changes every time.
+//! no block lands beside it. The days are still written on their own thread,
+//! so a fault number may come at another change from one run to the next.
+//!
+//! A third child does appends, reorgs, saves, groupings and reopens in an
+//! order drawn from a printed seed, under a fault drawn from it too, session
+//! after session on one folder. `cargo test` takes two seeds; with
+//! `--ignored` it takes many more, from a seed of the clock.
+//! `SATOSCOPE_ENGINE_RANDOM_SEED` sets the first seed of either.
 //!
 //! An address or a coin that any chain of a scenario had, and that the chain
 //! now checked lacks or has spent, must answer nothing.
@@ -30,10 +37,10 @@ use std::process::Command;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use bitcoin::Block;
 use bitcoin::hashes::Hash;
+use bitcoin::{Block, BlockHash};
 use codec::coinjoin::{DEFAULT_COINJOIN_MIN, FILTER_VERSION};
 use codec::primitives::{AddrId, Height, TxIndex};
 use codec::records::links::{LinksEntry, LinksValue};
@@ -814,6 +821,17 @@ fn kind(dir: &Path, call: &str, file: &Path) -> Kind {
     (call.to_owned(), parts.join("/"))
 }
 
+/// Says which fault a check failed under, on the way out of it.
+struct Under(Fault);
+
+impl Drop for Under {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            eprintln!("failed under {:?}", self.0);
+        }
+    }
+}
+
 /// What the faults of a series came at.
 #[derive(Default)]
 struct Hits(Mutex<BTreeMap<Kind, u32>>);
@@ -858,6 +876,7 @@ fn each(own_saves: bool, fault: impl Fn(u64) -> Fault + Sync, seen: fn(&faults::
 
     let faults = series(|number| {
         let fault = fault(number * stride() + 1);
+        let _under = Under(fault);
         let (dir, run) = faulty(&saved, fault, ram, true);
         hits.add(dir.path(), &run);
         recover(dir.path(), &run, &scenario, own_saves, fault, &mut || {});
@@ -904,6 +923,7 @@ fn a_disk_that_fills_gives_no_wrong_answer() {
         let hits = Hits::default();
         series(|number| {
             let fault = Fault::DiskFull(room(number * stride()));
+            let _under = Under(fault);
             let (dir, run) = faulty(&saved, fault, ram, true);
             hits.add(dir.path(), &run);
             recover(dir.path(), &run, &scenario, own_saves, fault, &mut || {});
@@ -1289,6 +1309,7 @@ fn a_crash_or_a_refused_change_leaves_one_whole_grouping() {
             let hits = Hits::default();
             let one = |number| {
                 let fault = fault(number);
+                let _under = Under(fault);
                 let (dir, run) = grouping_child(&saved, fault, late);
                 hits.add(dir.path(), &run);
                 regrouped(dir.path(), &run, &blocks, &chain, fault);
@@ -1317,6 +1338,7 @@ fn a_disk_that_fills_leaves_one_whole_grouping() {
     let room = |number| (0..number).fold(0, |room: u64, _| room.saturating_add(room / 16 + 13));
     series(|number| {
         let fault = Fault::DiskFull(room(number * stride()));
+        let _under = Under(fault);
         let (dir, run) = grouping_child(&saved, fault, true);
         hits.add(dir.path(), &run);
         regrouped(dir.path(), &run, &blocks, &chain, fault);
@@ -1433,6 +1455,7 @@ fn a_reader_left_open_shows_a_whole_save_while_the_writer_stops_and_reopens() {
 
     let faults = series(|number| {
         let fault = Fault::StopBefore(number * stride() + 1);
+        let _under = Under(fault);
         let dir = copy(&saved);
         let mut reader = Reader::open(dir.path(), AMPLE).unwrap();
         // Once as it was, then as the writer has saved since.
@@ -1452,4 +1475,537 @@ fn a_reader_left_open_shows_a_whole_save_while_the_writer_stops_and_reopens() {
         run.stopped()
     });
     assert!(faults * stride() > 50, "only {faults} faults");
+}
+
+/// The random child's seed, session and step, with commas between.
+const SESSION: &str = "SATOSCOPE_ENGINE_RANDOM_SESSION";
+/// The first seed of the random tests.
+const FIRST_SEED: &str = "SATOSCOPE_ENGINE_RANDOM_SEED";
+
+/// `SplitMix64`.
+struct Rng(u64);
+
+impl Rng {
+    fn below(&mut self, limit: u64) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+
+        (z ^ (z >> 31)) % limit
+    }
+}
+
+/// The chain of a seed, step by step: what a random child follows.
+struct Story {
+    steps: Vec<Step>,
+    /// The steps that make the chain the folder starts with, long enough to
+    /// group.
+    first: usize,
+    /// Every block of every step, by its hash.
+    blocks: HashMap<BlockHash, Block>,
+}
+
+impl Story {
+    fn of(seed: u64) -> Self {
+        let steps = generate(seed).0;
+        let blocks = steps.iter().filter_map(|step| match step {
+            Step::Block(block) => Some((block.block_hash(), block.clone())),
+            _ => None,
+        });
+        let blocks = blocks.collect();
+        let mut story = Self {
+            steps,
+            first: 0,
+            blocks,
+        };
+        while story.target(0).len() < 105 {
+            story.first += 1;
+        }
+
+        story
+    }
+
+    /// How many steps there are after the first chain.
+    fn len(&self) -> usize {
+        self.steps.len() - self.first
+    }
+
+    /// The chain after `step` steps past the first.
+    fn target(&self, step: usize) -> Vec<Block> {
+        let mut chain = Vec::new();
+        for next in &self.steps[..self.first + step] {
+            match next {
+                Step::Block(block) => chain.push(block.clone()),
+                Step::Reorg(depth) => chain.truncate(chain.len() - depth),
+                Step::Refused(_) => {}
+            }
+        }
+
+        chain
+    }
+
+    /// The chain after the last step from `step` on that only adds blocks to
+    /// the one there.
+    fn ahead(&self, step: usize) -> Vec<Block> {
+        let more = self.steps[self.first + step..]
+            .iter()
+            .take_while(|next| !matches!(next, Step::Reorg(_)))
+            .count();
+
+        self.target(step + more)
+    }
+
+    /// The chain that ends with the block of this hash.
+    fn chain_to(&self, mut tip: BlockHash) -> Vec<Block> {
+        let mut chain = Vec::new();
+        while let Some(block) = self.blocks.get(&tip) {
+            chain.push(block.clone());
+            tip = block.header.prev_blockhash;
+        }
+        chain.reverse();
+
+        chain
+    }
+
+    /// The chain the engine holds.
+    fn held(&self, engine: &Engine) -> Vec<Block> {
+        let tip = engine.tip().unwrap().expect("a block");
+        let hash = engine.block(tip).unwrap().unwrap().hash;
+        let chain = self.chain_to(BlockHash::from_byte_array(hash));
+        assert_eq!(chain.len(), tip.0 as usize + 1, "no chain ends so");
+
+        chain
+    }
+
+    fn ever(&self) -> Ever {
+        let mut chains = Vec::new();
+        for step in 0..self.len() {
+            if let Step::Reorg(_) = self.steps[self.first + step] {
+                chains.push(self.target(step));
+            }
+        }
+        chains.push(self.target(self.len()));
+
+        Ever::of(chains.iter().map(Vec::as_slice))
+    }
+}
+
+/// The tips the engine was about to have, in order, and the first of them
+/// that it may still come back to. A child prints what it notes, and its
+/// parent reads it.
+#[derive(Default)]
+struct Trail {
+    tips: Vec<BlockHash>,
+    durable: usize,
+    /// The number of the last grouping that was saved.
+    grouping: u64,
+    step: usize,
+}
+
+impl Trail {
+    fn tip(&mut self, chain: &[Block]) {
+        let tip = chain.last().unwrap().block_hash();
+        println!("tip {tip}");
+        self.tips.push(tip);
+    }
+
+    fn durable(&mut self, at: usize) {
+        println!("durable {at}");
+        self.durable = self.durable.max(at);
+    }
+
+    fn now(&self) -> usize {
+        self.tips.len() - 1
+    }
+
+    fn read(&mut self, output: &str) {
+        let from = self.tips.len();
+        for line in output.lines() {
+            // The harness may print the test's name on the same line.
+            let mut words = line.split_whitespace().rev();
+            let (Some(value), Some(what)) = (words.next(), words.next()) else {
+                continue;
+            };
+            match what {
+                "tip" => self.tips.push(value.parse().unwrap()),
+                "durable" => {
+                    let at: usize = value.parse().unwrap();
+                    self.durable = self.durable.max(from + at);
+                }
+                "grouped" => self.grouping = value.parse().unwrap(),
+                "step" => self.step = value.parse().unwrap(),
+                _ => {}
+            }
+        }
+    }
+
+    /// Panics unless `chain` is one the engine may have come back to.
+    fn has(&self, chain: &[Block]) {
+        let tip = chain.last().unwrap().block_hash();
+        assert!(
+            self.tips[self.durable..].contains(&tip),
+            "{} blocks are no state from the last durable one on",
+            chain.len()
+        );
+    }
+}
+
+/// What a random child has in hand.
+struct Wander<'a> {
+    story: &'a Story,
+    ever: &'a Ever,
+    dir: &'a Path,
+    ram: u64,
+    have: Vec<Block>,
+    /// Made from a longer chain than `have`, or `have` itself.
+    expected: Option<(Vec<Block>, Expected)>,
+    trail: Trail,
+    /// The tip when a save was last asked for.
+    asked: Option<usize>,
+    grouping: bool,
+}
+
+impl Wander<'_> {
+    /// One step towards the target: a cut off what it lacks, a block, or the
+    /// next step of the story.
+    fn follow(&mut self, engine: &mut Engine) -> Result<(), Error> {
+        let target = self.story.target(self.trail.step);
+        let common = self
+            .have
+            .iter()
+            .zip(&target)
+            .take_while(|(one, other)| one == other)
+            .count();
+        if common < self.have.len() {
+            self.have.truncate(common);
+            self.trail.tip(&self.have);
+            engine.cut_to(last_without(common, 0))?;
+            self.trail.durable(self.trail.now());
+        } else if common < target.len() {
+            if self
+                .expected
+                .as_ref()
+                .is_none_or(|(chain, _)| !chain.starts_with(&target))
+            {
+                let ahead = self.story.ahead(self.trail.step);
+                let expected = Expected::of(&ahead);
+                self.expected = Some((ahead, expected));
+            }
+            self.have.push(target[common].clone());
+            self.trail.tip(&self.have);
+            append(engine, &self.expected.as_ref().unwrap().1, common)?;
+        } else if self.trail.step < self.story.len() {
+            self.trail.step += 1;
+            println!("step {}", self.trail.step);
+            if let Step::Refused(depth) = self.story.steps[self.story.first + self.trail.step - 1] {
+                match engine.cut_to(last_without(self.have.len(), depth)) {
+                    Ok(()) => panic!("a reorg of {depth} was taken"),
+                    Err(error) if injected(&error) => return Err(error),
+                    Err(_) => {}
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    fn save(&mut self, engine: &mut Engine) -> Result<(), Error> {
+        engine.save()?;
+        self.trail.durable(self.trail.now());
+
+        Ok(())
+    }
+
+    /// Switches to a grouping that was started, if it can be built.
+    fn switch(&mut self, engine: &mut Engine) -> Result<(), Error> {
+        self.grouping = false;
+        match engine.finish_grouping() {
+            Ok(built) => {
+                self.save(engine)?;
+                if let Some(built) = built {
+                    println!("grouped {}", built.files.number);
+                }
+            }
+            Err(error) => self.no_grouping(error)?,
+        }
+
+        Ok(())
+    }
+
+    /// A grouping that a fault or a small RAM limit kept from being made
+    /// leaves the engine as it was. Any other error is one.
+    fn no_grouping(&self, error: Error) -> Result<(), Error> {
+        let expected = injected(&error) || self.ram < AMPLE;
+        match error {
+            Error::Grouping(_) if expected => Ok(()),
+            error => Err(error),
+        }
+    }
+
+    /// Does one thing drawn from `rng`. Gives the engine back, which a reopen
+    /// replaces.
+    fn one(&mut self, mut engine: Engine, rng: &mut Rng) -> Result<Engine, Error> {
+        match rng.below(100) {
+            0..60 => {
+                for _ in 0..=rng.below(12) {
+                    self.follow(&mut engine)?;
+                }
+            }
+            60..68 => self.save(&mut engine)?,
+            68..76 => {
+                engine.start_save()?;
+                self.asked = Some(self.trail.now());
+            }
+            76..81 => {
+                engine.wait()?;
+                if let Some(asked) = self.asked.take() {
+                    self.trail.durable(asked);
+                }
+            }
+            81..85 => engine.finish_days()?,
+            85..90 => {
+                engine.finish_days()?;
+                self.save(&mut engine)?;
+                let started = engine
+                    .prepare_grouping(DEFAULT_COINJOIN_MIN)
+                    .and_then(|_| engine.start_grouping(0));
+                match started {
+                    // One may be running from before.
+                    Ok(started) => self.grouping |= started.is_some(),
+                    Err(error) => self.no_grouping(error)?,
+                }
+                if self.grouping && rng.below(2) == 0 {
+                    self.switch(&mut engine)?;
+                }
+            }
+            90..94 if self.grouping => self.switch(&mut engine)?,
+            94..97 => {
+                drop(engine);
+                (self.asked, self.grouping) = (None, false);
+                engine = Engine::open(self.dir, self.ram)?;
+                let held = self.story.held(&engine);
+                self.trail.has(&held);
+                self.have = held;
+                self.trail.tip(&self.have);
+                self.trail.durable(self.trail.now());
+            }
+            _ => {
+                let may = |error: &Error| injected(error) || matches!(error, Error::Failed);
+                check(&engine, &self.have, self.ever, may);
+            }
+        }
+
+        Ok(engine)
+    }
+}
+
+/// Run by the random tests below, with faults injected.
+#[test]
+fn random_child_under_faults() {
+    let Some(dir) = std::env::var_os(DIR) else {
+        return;
+    };
+    watch_for_a_hang();
+    let dir = PathBuf::from(dir);
+    let ram = std::env::var(RAM).unwrap().parse().unwrap();
+    let numbers: Vec<u64> = std::env::var(SESSION)
+        .unwrap()
+        .split(',')
+        .map(|number| number.parse().unwrap())
+        .collect();
+    let &[seed, session, step] = numbers.as_slice() else {
+        panic!("{numbers:?}");
+    };
+
+    let mut engine = match Engine::open(&dir, ram) {
+        Err(error) if injected(&error) => return,
+        engine => engine.unwrap(),
+    };
+    let story = Story::of(seed);
+    let ever = story.ever();
+    let mut wander = Wander {
+        story: &story,
+        ever: &ever,
+        dir: &dir,
+        ram,
+        have: story.held(&engine),
+        expected: None,
+        trail: Trail {
+            step: usize::try_from(step).unwrap(),
+            ..Trail::default()
+        },
+        asked: None,
+        grouping: false,
+    };
+    wander.trail.tip(&wander.have);
+
+    let mut rng = Rng(seed << 32 | session);
+    for _ in 0..30 {
+        engine = match wander.one(engine, &mut rng) {
+            Ok(engine) => engine,
+            // The engine is gone with the error: what it answered before is
+            // checked by the other children.
+            Err(error) => {
+                assert!(
+                    injected(&error) || matches!(error, Error::Ram(_)),
+                    "{error:?}"
+                );
+                return;
+            }
+        };
+    }
+    let ended = if wander.grouping {
+        wander.switch(&mut engine)
+    } else {
+        Ok(())
+    };
+    if let Err(error) = ended.and_then(|()| wander.save(&mut engine)) {
+        assert!(
+            injected(&error) || matches!(error, Error::Ram(_)),
+            "{error:?}"
+        );
+        check(&engine, &wander.have, &ever, |_| true);
+    }
+}
+
+/// Opens the folder after a session and checks all of it against the chain it
+/// holds, which it gives.
+fn check_session(dir: &Path, story: &Story, ever: &Ever, trail: &Trail) -> Vec<Block> {
+    let engine = Engine::open(dir, AMPLE).unwrap_or_else(|error| panic!("{error}"));
+    let chain = story.held(&engine);
+    trail.has(&chain);
+    check_all(&engine, &chain, ever);
+    check_days(dir, &chain, false);
+    let listed = Reader::open(dir, AMPLE)
+        .unwrap()
+        .grouping()
+        .unwrap()
+        .map_or(0, |(listed, _)| listed.files.number);
+    assert!(
+        listed >= trail.grouping,
+        "grouping {} was saved, {listed} is listed",
+        trail.grouping
+    );
+    if listed > 0 {
+        check_grouping(dir, &Expected::of(&chain));
+    }
+
+    chain
+}
+
+/// Says which seed and session a check failed in.
+struct Within {
+    seed: u64,
+    session: u64,
+    fault: Fault,
+}
+
+impl Drop for Within {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            eprintln!(
+                "failed with seed {}, session {}, {:?}",
+                self.seed, self.session, self.fault
+            );
+        }
+    }
+}
+
+/// The sessions of one seed on one folder, then the rest of its chain without
+/// faults.
+fn random(seed: u64, sessions: u64) {
+    println!("seed {seed}");
+    let story = Story::of(seed);
+    let ever = story.ever();
+    let dir = tempfile::tempdir().unwrap();
+    let mut chain = story.target(0);
+    let mut engine = Engine::open(dir.path(), AMPLE).unwrap();
+    extend(&mut engine, &chain, 0).unwrap();
+    engine.save().unwrap();
+    drop(engine);
+
+    let mut rng = Rng(!seed);
+    let mut step = 0;
+    let mut grouping = 0;
+    for session in 0..sessions {
+        let fault = match rng.below(5) {
+            0 => Fault::None,
+            1 => Fault::Refuse(1 + rng.below(400)),
+            2 => Fault::DiskFull(rng.below(1 << 18)),
+            _ => Fault::StopBefore(1 + rng.below(400)),
+        };
+        let _within = Within {
+            seed,
+            session,
+            fault,
+        };
+        let ram = if rng.below(3) == 0 {
+            tight(&files(dir.path()))
+        } else {
+            AMPLE
+        };
+
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command.args(["--exact", "random_child_under_faults", "--nocapture"]);
+        command.env(DIR, dir.path()).env(RAM, ram.to_string());
+        command.env(SESSION, format!("{seed},{session},{step}"));
+        let run = faults::run(dir.path(), fault, &mut command);
+        assert!(run.status.success() || run.stopped(), "{}", run.output);
+
+        let mut trail = Trail {
+            tips: vec![chain.last().unwrap().block_hash()],
+            durable: 0,
+            grouping,
+            step,
+        };
+        trail.read(&run.output);
+        chain = check_session(dir.path(), &story, &ever, &trail);
+        (step, grouping) = (trail.step, trail.grouping);
+    }
+
+    let _within = Within {
+        seed,
+        session: sessions,
+        fault: Fault::None,
+    };
+    let last = story.target(story.len());
+    let common = chain
+        .iter()
+        .zip(&last)
+        .take_while(|(one, other)| one == other)
+        .count();
+    let mut engine = Engine::open(dir.path(), AMPLE).unwrap();
+    engine.cut_to(last_without(common, 0)).unwrap();
+    extend(&mut engine, &last, common).unwrap();
+    save_days(&mut engine).unwrap();
+    group(&mut engine).unwrap();
+    engine.save().unwrap();
+    drop(engine);
+    check_all(&Engine::open(dir.path(), AMPLE).unwrap(), &last, &ever);
+    check_days(dir.path(), &last, true);
+    check_grouping(dir.path(), &Expected::of(&last));
+}
+
+/// The first seed: the one set, or `otherwise`.
+fn first_seed(otherwise: u64) -> u64 {
+    std::env::var(FIRST_SEED).map_or(otherwise, |seed| seed.parse().unwrap())
+}
+
+#[test]
+fn random_sessions_of_a_few_seeds_match_the_model() {
+    let first = first_seed(1);
+    for seed in first..first + 2 {
+        random(seed, 8);
+    }
+}
+
+#[test]
+#[ignore = "takes hours"]
+fn random_sessions_of_many_seeds_match_the_model() {
+    let clock = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    let first = first_seed(clock.as_secs());
+    for seed in first..first + 200 {
+        random(seed, 12);
+    }
 }
