@@ -1,15 +1,49 @@
 # satoscope
 
-Bitcoin indexer and map, in Rust. It reads blocks from public Bitcoin peers
-and stores which addresses exist and which transactions link them.
+A Bitcoin indexer in Rust, on the way to being a map of how addresses connect.
+It reads blocks from public Bitcoin peers.
 
 **You do not need a Bitcoin node, and nothing here asks you to run one.**
-Satoscope syncs from public peers, found through the DNS seeds of Bitcoin
-Core.
 
-Deps :
+## What works
 
-rustup component add clippy rustfmt
+- Downloads blocks from many public peers at once, found through the DNS seeds
+  of Bitcoin Core.
+- Indexes them into its own storage engine: which addresses each transaction
+  links, with amounts and balances.
+- Resumes after a crash, follows new blocks and undoes reorgs of up to 100
+  blocks.
+- Counts what each address did by day, week, month and year, and tags miners.
+- Groups addresses that are spent together, leaving likely CoinJoins out.
+- You set how much memory it may use, from 1 GB up.
+
+## What does not work yet
+
+- You can build an index, but no command looks up an address in it yet.
+- There is no map and no window yet.
+- The whole chain has not been synced. The target so far is the first 100,000
+  blocks.
+- Proof of work and merkle roots are not checked. This is a known gap, left on
+  purpose for now: the peers are trusted for both.
+- At the smallest memory limits, or on very large indexes, a run can stop
+  instead of slowing down.
+- The index format can change without a migration. Then you sync again.
+
+## How it is built
+
+Satoscope is built by a crew of Claude agents (Claude is an AI made by
+Anthropic). They write the code, the tests and the docs, and review each
+other's work. A human maintainer decides what gets built and runs every real
+sync. Commits are signed with the agent's role, such as Mr. Meeseeks for code,
+The Scribe for docs and Tech Priest for reviews. No outside person has
+reviewed the code.
+
+## Requirements
+
+- Rust, the current stable release.
+- An open file limit of 2048 or more (`ulimit -n`).
+- Tested on Linux only.
+- Disk space for the index: not measured yet.
 
 ## Sync mainnet
 
@@ -172,6 +206,12 @@ cargo run -p ingest --example sniff -- <peer-ip>:8333
 ```
 
 ## Dev tests (regtest fixture)
+
+The format and lint checks need two components:
+
+```bash
+rustup component add clippy rustfmt
+```
 
 Only for development tests, never for syncing. Some tests and examples
 need a real peer to talk to, so the repository has a throwaway regtest
