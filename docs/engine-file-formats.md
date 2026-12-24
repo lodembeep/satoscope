@@ -362,7 +362,7 @@ the balances `Fixed<4, 8>`).
 ```text
 header   16: "SATOSORT", version u32 (1), table kind u32
 blocks   each: the rows, then CRC32C of the rows
-filter   only in tables with one: its bytes, then CRC32C of them
+filter   only in tables with one (3.5): its bytes, then CRC32C of them
 index    per block: its first key and its offset (u64); then the file's last key
 footer   rows u64, filter offset u64, index offset u64, checksum u32, "SATOSORT"
 ```
@@ -370,7 +370,8 @@ footer   rows u64, filter offset u64, index offset u64, checksum u32, "SATOSORT"
 The checksum in the footer is the CRC32C of the header, the index and the
 three numbers before it, so every byte of a file is under a checksum or is a
 magic number. A file with no filter has the filter offset equal to the index
-offset. The table kind is 1 for `History`, and `K << 16 | V` for `Fixed`
+offset. `History` files written before their filter (3.5) are such files.
+The table kind is 1 for `History`, and `K << 16 | V` for `Fixed`
 (`0x00200004` for `addr_dict`, `0x0024000C` for coins, `0x00040008` for
 balances). A block ends once it holds 16 KiB (`block_bytes`), and a file
 once it would pass 256 MiB (`file_bytes`, with 512 bytes kept for what
@@ -380,8 +381,9 @@ follows the last block). A key is `KEY_LEN` bytes in the index: 12 for
 A file is written under the name with `.tmp`, synced, and renamed once its
 final name is known to be free. It is never changed after that.
 
-Example: a `History` file with three rows, (address 1, height 5, tx 0,
-balance 100), (1, 9, 2, 40), (4, 7, 0, 7). 101 bytes:
+Example, without a filter: a `History` file with three rows,
+(address 1, height 5, tx 0, balance 100),
+(1, 9, 2, 40), (4, 7, 0, 7). 101 bytes:
 
 ```text
 0000  53 41 54 4f 53 4f 52 54 00 00 00 01 00 00 00 01
@@ -455,11 +457,13 @@ to newer runs.
 The last row of an address in the history (`Snapshot<History>::last`, which
 holds its balance) takes the runs newest first and stops at the first run that
 has a row of the address, instead of walking all of them (`62181d3`, reviewed
-and approved). That needs the runs written in chain order: none holds a row of
-a block before those in the runs written earlier, except a row stored again.
-An address whose last row is in the oldest run costs as much as before: a
-review measured 26, 147 and 415 microseconds at 3, 101 and 301 files, not
-reproduced here.
+and approved). A run whose file has a filter that does not hold the address
+(3.5) is passed over with no block read. That needs the runs written in chain
+order: none holds a row of a block before those in the runs written earlier,
+except a row stored again. An address whose last row is in the oldest run
+costs as much as before unless filters pass over the newer runs. Before the
+filters, a review measured 26, 147 and 415 microseconds at 3, 101 and 301
+files, not reproduced here.
 
 The value of a `Fixed` table that is all `0xFF` bytes is the delete marker:
 a deleted key is a row of that value, and it hides older rows of the key. So
@@ -491,16 +495,31 @@ rows of the table are sorted by (`addr_id`, height, `tx_index`), each as
 
 ### 3.5 The filter
 
-A Bloom filter over the keys of one file, in tables made with `hashes()`
-(`addr_dict` and the coins): a key it says is not there is never in the
-file. 14 bits per key and 8 probes. The filter is cut in blocks of 64 bytes
-and all the bits of a key are in one block. Its length is the number of keys
+A Bloom filter over the entries of one file: what it says is not there is
+never in the file.
+
+- In tables made with `hashes()` (`addr_dict` and the coins) an entry is a
+  key.
+- In the history (`Options::history()`, #63, approved on 2026-12-24) an entry
+  is an address: the 4 bytes of its `addr_id`, big-endian, once for each
+  distinct address in the file, however many rows it has there. Only
+  `Snapshot<History>::last` asks it.
+
+14 bits per entry and 8 probes. The filter is cut in blocks of 64 bytes and
+all the bits of an entry are in one block. Its length is the number of entries
 times 14 bits, rounded up to whole blocks of 64 bytes, at least one block.
-The hash of a key is built from the key's bytes by the function `hash` in
+The hash of an entry is built from its bytes by the function `hash` in
 `crates/sorted/src/filter.rs`, 8 bytes at a time, and files depend on it, so
 it never changes. A filter is loaded into memory or dropped according to
 the table's share of RAM, and a file with no filter loaded is read as if the
-key may be there.
+entry may be there. Saves and merges write the filter of each file they make.
+The history's share of the entered RAM limit is its minimum and a part of what
+the tables get for filters, weighed by the number of addresses, as the address
+table is.
+
+The file version stays 1. A `History` file without a filter reads as before,
+and a merge gives its output one. A program from before the filter reads a
+file that has one and never asks it.
 
 ## 4. The coins and the balances
 
@@ -1128,7 +1147,7 @@ grouping, until `refresh` is called.
 | Sorted block | 16 KiB |
 | Sorted file | at most 256 MiB |
 | Runs of one level that merge (`FAN_IN`) | 4 |
-| Filter | 14 bits a key, 8 probes, blocks of 64 bytes |
+| Filter | 14 bits a key (in `History`, an address), 8 probes, blocks of 64 bytes |
 | Deepest reorg (`UNDO_BLOCKS`) | 100 |
 | Newest blocks kept out of the files | 101 |
 | Tries of a reader that opens while the list changes | 16 |
