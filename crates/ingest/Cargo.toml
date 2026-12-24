@@ -12,8 +12,6 @@ bitcoin = "0.32.103"
 codec = { path = "../codec" }
 crossbeam-channel = "0.5.17"
 engine = { path = "../engine" }
-heed = "0.23.1"
-index = { path = "../index" }
 rayon = "1.12.0"
 serde = { version = "1.0.230", features = ["derive"] }
 thiserror = "2.0.21"

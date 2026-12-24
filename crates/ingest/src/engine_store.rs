@@ -6,7 +6,7 @@
 //! it changes. Nothing of [`crate::memory::Memory`] but the limit is used.
 //!
 //! The engine stays open for the whole run, since opening it replays
-//! blocks. Blocks go through the same stages as into the LMDB index: one
+//! blocks. Blocks go through stages joined by queues: one
 //! thread reads them, one hashes them, one reads ahead what the writer will
 //! need, and the writer, on the caller's thread, turns each into one
 //! [`Engine::append`]. What the reading ahead finds is thrown away: it only
@@ -232,7 +232,7 @@ impl Store for EngineStore {
                     too_deep,
                 }));
             }
-            // As far as the LMDB index can be rolled back, and no further.
+            // As far as the undo records reach, and no further.
             if tip.0 - height < UNDO_BLOCKS {
                 work = work + work_of(record.bits);
             } else if too_deep.is_none() {

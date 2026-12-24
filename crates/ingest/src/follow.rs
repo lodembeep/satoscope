@@ -24,7 +24,6 @@ use bitcoin::p2p::message_blockdata::Inventory;
 use bitcoin::pow::Work;
 use bitcoin::{Block, BlockHash};
 use codec::primitives::Height;
-use heed::Env;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Notify;
 use tokio::task::{JoinSet, spawn_blocking};
@@ -38,7 +37,7 @@ use crate::header_sync::{HeaderSyncError, sync_headers};
 use crate::memory::{EngineMemory, Memory};
 use crate::multi_fetch::{Handle, MultiPeerSource, Replaced, peers_that_fit};
 use crate::rollback::{RollbackError, work_of};
-use crate::store::{Lmdb, Store, Writer};
+use crate::store::{Store, Writer};
 use crate::sync::{ResumeError, SaveTimes, SyncError, Writing, WritingNow};
 
 /// Longest time a peer may take to answer a `getheaders` when there are other
@@ -235,39 +234,6 @@ pub struct Config {
     pub memory: Memory,
 }
 
-/// Indexes every block the peers have, then each new one, until `shutdown`
-/// completes. What was indexed by then is committed. With a `last_height`,
-/// it returns once that block, or the tip if it is lower, is indexed.
-///
-/// A lost connection is retried, with the next peer if there are several.
-/// With a single one, the first connection has to succeed.
-///
-/// # Errors
-///
-/// Returns an error if a single peer refuses the first connection, a database operation
-/// fails, or the peer's chain no longer holds the last indexed block.
-///
-/// # Panics
-///
-/// Panics if there is no peer, or if indexing a block panics.
-pub async fn follow(
-    config: Config,
-    env: Env,
-    utxo_env: Env,
-    shutdown: impl Future<Output = ()>,
-    on_event: impl FnMut(Event<'_>) + Send + 'static,
-) -> Result<(), FollowError> {
-    let store = Lmdb {
-        env,
-        utxo_env,
-        memory: config.memory,
-    };
-    follow_in(config, store, shutdown, on_event)
-        .await
-        .1
-        .map(drop)
-}
-
 /// What the end of a run into the engine did with the clusters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Grouped {
@@ -288,10 +254,16 @@ pub enum Grouped {
     },
 }
 
-/// [`follow`] into the engine's folder at `dir`, made if it is not there,
-/// instead of the LMDB index. The limit entered, of [`Config::memory`], is
-/// shared by the engine ([`engine::ram::split`]), and nothing else of
-/// `config.memory` is used.
+/// Indexes every block the peers have into the engine's folder at `dir`,
+/// made if it is not there, then each new one, until `shutdown` completes.
+/// With a `last_height`, it returns once that block, or the tip if it is
+/// lower, is indexed.
+///
+/// A lost connection is retried, with the next peer if there are several.
+/// With a single one, the first connection has to succeed.
+///
+/// The limit entered, of [`Config::memory`], is shared by the engine
+/// ([`engine::ram::split`]), and nothing else of `config.memory` is used.
 ///
 /// `coinjoin_min` is the `CoinJoin` limit asked for, if one is: it is used
 /// for a folder with no groups yet. A folder with groups keeps its own, which
@@ -303,12 +275,13 @@ pub enum Grouped {
 ///
 /// # Errors
 ///
-/// As [`follow`], and [`FollowError::Engine`] if the folder cannot be
+/// Returns an error if a single peer refuses the first connection, the peer's
+/// chain no longer holds the last indexed block, the folder cannot be
 /// opened, read or written, or the limit is too small for it.
 ///
 /// # Panics
 ///
-/// As [`follow`].
+/// Panics if there is no peer, or if indexing a block panics.
 pub async fn follow_engine(
     config: Config,
     dir: &Path,
@@ -353,7 +326,7 @@ pub fn regroup_engine(
     EngineStore::open(dir, memory.target_bytes(), coinjoin_min)?.regroup()
 }
 
-/// [`follow`], whatever holds the index. It gives the store back, and says
+/// The loop of [`follow_engine`]. It gives the store back, and says
 /// whether the run reached its last height.
 async fn follow_in<S: Store>(
     config: Config,

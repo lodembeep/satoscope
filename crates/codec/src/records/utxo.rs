@@ -2,8 +2,7 @@
 //! and its amount.
 //!
 //! This is working state the ingest path uses to resolve an input to the
-//! address of the coin it spends. It is not part of the index, and lives
-//! in its own LMDB environment.
+//! address of the coin it spends. It is not part of the index.
 
 use crate::error::CodecError;
 use crate::primitives::AddrId;

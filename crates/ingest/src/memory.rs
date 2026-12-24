@@ -1,14 +1,10 @@
-//! How much memory the sync is given, and how it is shared.
+//! How much memory the sync is given.
 //!
-//! The amount is a target for satoscope as a whole, not a hard limit. The
-//! sync's own buffers take about [`BUFFERS_GB`]. Of what is left, a third
-//! goes to the address cache, which is reserved up front, and the rest is
-//! left to the system, which caches the database files in it. That cache
-//! belongs to the system, which may give it more or less.
+//! The limit entered is shared by the engine ([`engine::ram::split`]). What
+//! is here decides first: which limits are refused and how many transactions
+//! go in a save when none is entered ([`split`]).
 
 use std::fmt;
-
-use codec::records::edges::MAX_EDGE_PAIRS;
 
 use crate::script_cache::ScriptCache;
 
@@ -20,8 +16,7 @@ pub const BUFFERS_GB: u64 = 6;
 /// [`smallest_limit`], about 0.66 GB, rounded up to a whole GB.
 pub const MIN_GB: u64 = 1;
 
-/// What the sync assumes without a target, in GB: the edge slices and the
-/// jobs that run once the caches are freed are sized from it, as before.
+/// What the sync assumes without a target, in GB.
 pub const DEFAULT_GB: u64 = 10;
 
 const GB: u64 = 1_000_000_000;
@@ -65,73 +60,21 @@ pub enum MemoryError {
     },
 }
 
-/// How the memory is shared.
+/// The memory the sync was given.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Memory {
-    /// Scripts in each of the address cache's two generations.
-    pub(crate) generation: usize,
-
-    /// The most links one slice of a day's edges holds while it is counted.
-    pub(crate) edge_slice_pairs: usize,
-
-    /// The most links a transaction gets `day_edges` rows for.
-    pub(crate) edge_bound: usize,
-
     /// The target, in bytes.
     target: u64,
 
-    /// What each queue of the sync may hold beyond one block.
-    pub(crate) queues: Queues,
-
     /// Transactions per save.
     save_txs: u64,
-
-    /// Bytes a save may take, priced by [`save_price`]: a save ends before
-    /// a block that would take it past them. It is what the split reserves
-    /// for a save and all it leaves to the system. LMDB's changed pages are
-    /// in the price: they are held in the process's own memory until the
-    /// commit, and the measurement counts them.
-    pub(crate) save_bytes: u64,
-
-    /// Transactions counted into day rollups per commit when an index
-    /// catches up on them.
-    pub(crate) catch_up_txs: u64,
-
-    /// For tests: the process aborts after this many rounds of the
-    /// catch-up, each a few days committed.
-    pub(crate) abort_after_catch_up: Option<u32>,
-}
-
-/// The share of the memory target that one slice of a day's edges takes:
-/// a fiftieth. The address cache takes a third of what [`BUFFERS_GB`]
-/// leaves, and the rest is left to the system, so the slice sits in that
-/// part and the total stays under the target at every allowed value. Each
-/// slice also rebuilds the day's rollup counts and miner set, one entry per
-/// address active that day, which this share does not count: tens of MB on
-/// a busy day.
-const EDGE_SLICE_SHARE: u64 = 50;
-
-/// Bytes a link takes while a slice of edges is counted, in a `BTreeMap`.
-const EDGE_PAIR_BYTES: u64 = 64;
-
-fn edge_slice_pairs(target: u64) -> usize {
-    usize::try_from(target / EDGE_SLICE_SHARE / EDGE_PAIR_BYTES).unwrap_or(usize::MAX)
 }
 
 impl Default for Memory {
-    /// Without a target: an address cache of about 1.2 GB.
     fn default() -> Self {
         Self {
-            generation: ScriptCache::generation_for(13 * GB / 10),
-            edge_slice_pairs: edge_slice_pairs(DEFAULT_GB * GB),
-            edge_bound: MAX_EDGE_PAIRS,
             target: DEFAULT_GB * GB,
-            queues: CEILING,
             save_txs: SAVE_TXS,
-            // Without a target, saves end by their count only.
-            save_bytes: u64::MAX,
-            catch_up_txs: CATCH_UP_TXS,
-            abort_after_catch_up: None,
         }
     }
 }
@@ -171,17 +114,8 @@ impl Memory {
         };
 
         Ok(Self {
-            generation: ScriptCache::generation_for(shares.address_cache),
-            edge_slice_pairs: edge_slice_pairs(gb * GB),
-            edge_bound: MAX_EDGE_PAIRS,
             target: gb * GB,
-            queues: shares.queues,
             save_txs: shares.save_txs,
-            // Everything the limit leaves: the count entered decides when
-            // to save, and the bytes only when memory runs out.
-            save_bytes: shares.save + shares.system,
-            catch_up_txs: shares.catch_up_txs,
-            abort_after_catch_up: None,
         })
     }
 
@@ -196,116 +130,6 @@ impl Memory {
     #[must_use]
     pub fn save_txs(&self) -> u64 {
         self.save_txs
-    }
-
-    /// Bytes the address cache takes once full.
-    #[must_use]
-    pub fn address_cache_bytes(&self) -> u64 {
-        ScriptCache::bytes(self.generation)
-    }
-}
-
-impl Memory {
-    /// The same, with slices of edges of at most `pairs` links. For tests,
-    /// which need many slices on small days.
-    #[doc(hidden)]
-    #[must_use]
-    pub fn with_edge_slice_pairs(self, pairs: usize) -> Self {
-        Self {
-            edge_slice_pairs: pairs,
-            ..self
-        }
-    }
-
-    /// The same, with queues of at most `bytes` each beyond one block. For
-    /// tests, whose blocks are too small to fill the queues of any limit.
-    #[doc(hidden)]
-    #[must_use]
-    pub fn with_queue_bytes(self, bytes: u64) -> Self {
-        Self {
-            queues: Queues {
-                ahead: bytes,
-                downloaded: bytes,
-                prepared: bytes,
-                looked_up: bytes,
-            },
-            ..self
-        }
-    }
-
-    /// The same, with saves of at most `bytes`, priced by [`save_price`].
-    /// For tests, whose blocks are too small to reach the share of any
-    /// limit.
-    #[doc(hidden)]
-    #[must_use]
-    pub fn with_save_bytes(self, bytes: u64) -> Self {
-        Self {
-            save_bytes: bytes,
-            ..self
-        }
-    }
-
-    /// The same, with generations of `scripts` scripts in the address
-    /// cache. For tests, whose chains are too short to fill the cache of
-    /// any limit.
-    #[doc(hidden)]
-    #[must_use]
-    pub fn with_cache_generation(self, scripts: usize) -> Self {
-        Self {
-            generation: scripts,
-            ..self
-        }
-    }
-
-    /// The same, with `txs` transactions per commit when the day rollups
-    /// catch up. For tests, whose chains are too short to need more than
-    /// one commit at any limit.
-    #[doc(hidden)]
-    #[must_use]
-    pub fn with_catch_up_txs(self, txs: u64) -> Self {
-        Self {
-            catch_up_txs: txs,
-            ..self
-        }
-    }
-
-    /// The same, aborting the process after `rounds` rounds of the
-    /// catch-up of the day rollups, each a few days committed. For tests of
-    /// a catch-up stopped part way.
-    #[doc(hidden)]
-    #[must_use]
-    pub fn abort_after_catch_up(self, rounds: u32) -> Self {
-        Self {
-            abort_after_catch_up: Some(rounds),
-            ..self
-        }
-    }
-
-    /// The same, with transactions of more than `bound` links kept as big
-    /// ones. For tests: the fixtures have no transaction near
-    /// [`MAX_EDGE_PAIRS`], and the edges must read the same for any bound.
-    #[doc(hidden)]
-    #[must_use]
-    pub fn with_edge_bound(self, bound: usize) -> Self {
-        Self {
-            edge_bound: bound,
-            ..self
-        }
-    }
-}
-
-impl fmt::Display for Memory {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "address cache {}", Size(self.address_cache_bytes()))?;
-        if self.save_bytes != u64::MAX {
-            write!(
-                f,
-                ", blocks in flight up to {}, a save up to {}",
-                Size(SYNC_FLOOR + self.queues.total()),
-                Size(self.save_bytes)
-            )?;
-        }
-        Ok(())
     }
 }
 
@@ -354,13 +178,10 @@ impl fmt::Display for Size {
 /// the engine's, so that both splits of a RAM limit count the same.
 pub use engine::ram::{DECODED, MAX_BLOCK, PREPARED, SYNC_FLOOR};
 
-/// Bytes of memory a save takes per transaction, besides its inputs and
-/// outputs. Measured on 2026-12-23 (`tests/memory_use.rs`, the process's
-/// own memory with LMDB's changed pages and what the allocator keeps): 1,235
-/// bytes per transaction of 2 inputs and 2 outputs, 9,076 of 2 and 20,
-/// 3,300 of 10 and 2. So about 436 bytes an output and 258 an input, and
-/// nothing left for the transaction itself. The prices below keep a margin
-/// of 15 to 45 % on all three.
+/// Bytes of memory a save is priced at per transaction, besides its inputs
+/// and outputs. The three prices decide the refusals and the default number
+/// of transactions per save. They were measured on 2026-12-23 on the index
+/// the engine replaced, with a margin of 15 to 45 %.
 pub const SAVE_TX: u64 = 200;
 
 /// Bytes of memory a save takes per input.
@@ -408,10 +229,6 @@ pub const CEILING: Queues = Queues {
 
 /// Transactions per save when none is entered, at most.
 pub const SAVE_TXS: u64 = 200_000;
-
-/// Transactions counted into day rollups per commit when an index catches
-/// up on them, at most.
-pub const CATCH_UP_TXS: u64 = 1_000_000;
 
 /// What the address cache got before the split: a third of what a fixed
 /// [`BUFFERS_GB`] left. Kept wherever the rest still fits, so the usual
@@ -469,12 +286,9 @@ pub struct Split {
     pub save: u64,
     /// What each queue may hold beyond the floor.
     pub queues: Queues,
-    /// Transactions per commit when the day rollups catch up.
-    pub catch_up_txs: u64,
     /// The address cache.
     pub address_cache: u64,
-    /// Left to the system, which caches the database files in it. The
-    /// slices of a day's edges sit in it too, a fiftieth of the limit.
+    /// Left to the system, which caches the database files in it.
     pub system: u64,
 }
 
@@ -554,15 +368,11 @@ pub fn split(limit: u64, save_txs: Option<u64>) -> Result<Split, TooLittle> {
     } else {
         left / 3
     };
-    // Catching up runs before the queues and the cache fill.
-    let catch_up_txs = (limit - fixed) / 10 / TYPICAL_TX;
-
     Ok(Split {
         needed,
         save_txs,
         save,
         queues,
-        catch_up_txs: catch_up_txs.clamp(1, CATCH_UP_TXS),
         address_cache,
         system: limit - needed - queues.total() - address_cache,
     })
@@ -582,22 +392,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_default_is_the_old_cache() {
-        let memory = Memory::default();
-        assert_eq!(memory.generation, (1 << 24) / 8 * 7);
-        assert!((1_200_000_000..1_300_000_000).contains(&memory.address_cache_bytes()));
-    }
-
-    #[test]
     fn a_third_of_what_the_buffers_leave_goes_to_the_addresses() {
-        let memory = Memory::new(42, Some(64 * GB), None).unwrap();
-        assert!(memory.address_cache_bytes() <= 12 * GB);
-        assert!(memory.address_cache_bytes() > 6 * GB);
+        let cache = split(42 * GB, None).unwrap().address_cache;
+        assert_eq!(cache, 12 * GB);
 
-        // A target as large as the one assumed without one gets at least
-        // its cache; a smaller one may get less.
-        let assumed = Memory::new(DEFAULT_GB, None, None).unwrap();
-        assert!(assumed.address_cache_bytes() >= Memory::default().address_cache_bytes());
+        // A target as large as the one assumed without one gets a cache of
+        // about 1.3 GB.
+        let assumed = split(DEFAULT_GB * GB, None).unwrap().address_cache;
+        assert!(assumed >= 13 * GB / 10, "{assumed}");
     }
 
     #[test]
@@ -606,53 +408,16 @@ mod tests {
         let split = split(42 * GB, Some(1_000_000)).unwrap();
         assert_eq!(split.queues, CEILING);
         assert_eq!(split.save_txs, 1_000_000);
-        assert_eq!(split.catch_up_txs, CATCH_UP_TXS);
         assert_eq!(split.address_cache, cache_before(42 * GB));
 
-        // Through the memory the sync is given: the cache of before, and
-        // every share within the limit.
         assert_eq!(split.address_cache, 12 * GB);
         let memory = Memory::new(42, None, Some(1_000_000)).unwrap();
-        assert_eq!(memory.generation, ScriptCache::generation_for(12 * GB));
-        let line = memory.to_string();
-        assert!(
-            line.starts_with(
-                "address cache 9.9 GB, blocks in flight up to 11.1 GB, a save up to 1"
-            ),
-            "{line}"
-        );
-        assert!(memory.address_cache_bytes() <= 12 * GB);
         assert_eq!(memory.save_txs(), 1_000_000);
-        assert_eq!(memory.queues, CEILING);
-        let others = split.needed - split.save + memory.queues.total();
-        assert!(others + memory.address_cache_bytes() + memory.save_bytes <= 42 * GB);
+        assert_eq!(memory.target_bytes(), 42 * GB);
 
         // A stretch of 2 inputs and 20 outputs per transaction still saves
         // at the count entered.
-        assert!(memory.save_bytes >= 1_000_000 * save_price(2, 20));
-    }
-
-    #[test]
-    fn the_memory_given_never_exceeds_the_limit() {
-        for gb in MIN_GB..=64 {
-            let largest = largest_save(gb * GB);
-            for save in [None, Some(1), Some(1_000_000), Some(largest)] {
-                let memory = match Memory::new(gb, None, save) {
-                    Ok(memory) => memory,
-                    Err(MemoryError::SaveTooLarge { .. }) => continue,
-                    Err(error) => panic!("{gb} GB: {error}"),
-                };
-                let split = split(gb * GB, save).unwrap();
-                // The smallest cache in what the sync needs is the cache.
-                let smallest = ScriptCache::bytes(ScriptCache::generation_for(0));
-                // A save may take what the system is left.
-                let used = split.needed - smallest - split.save
-                    + memory.queues.total()
-                    + memory.address_cache_bytes()
-                    + memory.save_bytes;
-                assert!(used <= gb * GB, "{gb} GB, save {save:?}: {used}");
-            }
-        }
+        assert!(split.save + split.system >= 1_000_000 * save_price(2, 20));
     }
 
     /// The smallest limit whose queues get today's lengths.
@@ -670,8 +435,8 @@ mod tests {
             assert_eq!(split.queues, CEILING, "{gb} GB");
             assert_eq!(split.save_txs, SAVE_TXS, "{gb} GB");
             assert_eq!(
-                Memory::new(gb, None, None).unwrap().generation,
-                ScriptCache::generation_for((gb - BUFFERS_GB) * GB / 3),
+                split.address_cache,
+                (gb - BUFFERS_GB) * GB / 3,
                 "{gb} GB: the cache of before"
             );
         }
@@ -694,7 +459,6 @@ mod tests {
                 let sum = split.needed + split.queues.total() + split.address_cache + split.system;
                 assert_eq!(sum, limit, "{mb} MB, {save:?}");
                 assert!(split.queues.ahead <= CEILING.ahead);
-                assert!(split.catch_up_txs >= 1);
             }
         }
     }
@@ -709,20 +473,6 @@ mod tests {
         assert!(error.to_string().contains(", 1 more"), "{error}");
         let split = split(needed, None).unwrap();
         assert_eq!(split.queues.total(), 0);
-    }
-
-    #[test]
-    fn the_catch_up_follows_the_limit() {
-        assert_eq!(Memory::default().catch_up_txs, CATCH_UP_TXS);
-        assert_eq!(
-            Memory::new(42, None, None).unwrap().catch_up_txs,
-            CATCH_UP_TXS
-        );
-        let small = Memory::new(MIN_GB, None, None).unwrap();
-        assert_eq!(
-            small.catch_up_txs,
-            split(MIN_GB * GB, None).unwrap().catch_up_txs
-        );
     }
 
     #[test]
@@ -750,13 +500,9 @@ mod tests {
     }
 
     #[test]
-    fn a_small_limit_is_shown_in_megabytes() {
-        let line = Memory::new(MIN_GB, None, None).unwrap().to_string();
-        assert!(
-            line.starts_with("address cache ") && line.contains(" MB,"),
-            "{line}"
-        );
-        assert!(!line.contains("0.0 GB"), "{line}");
+    fn a_small_size_is_shown_in_megabytes() {
+        assert_eq!(Size(GB - 1_000_000).to_string(), "999 MB");
+        assert_eq!(Size(GB + GB / 2).to_string(), "1.5 GB");
     }
 
     #[test]

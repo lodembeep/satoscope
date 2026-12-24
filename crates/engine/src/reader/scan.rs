@@ -16,7 +16,7 @@ use logs::Snapshot;
 use super::Reader;
 use crate::Error;
 
-/// A coin as an LMDB index keeps it: its encoded key and value.
+/// A coin as the index's table keeps it: its encoded key and value.
 type CoinRow = ([u8; 36], [u8; 12]);
 
 /// The last balance of an address of the newest blocks, by encoded
@@ -83,7 +83,7 @@ impl Reader {
     }
 
     /// Every history row, the newest blocks' included, in key order: the
-    /// `threads` table of an LMDB index.
+    /// `threads` table of the index.
     ///
     /// # Errors
     ///
@@ -102,7 +102,7 @@ impl Reader {
     }
 
     /// Every address with its id, the newest blocks' included, by script
-    /// hash: the `addr_dict` table of an LMDB index.
+    /// hash: the `addr_dict` table of the index.
     ///
     /// # Errors
     ///
@@ -124,7 +124,7 @@ impl Reader {
     }
 
     /// Every unspent coin as of the last block, by key, each key and value
-    /// as an LMDB index encodes them: its `utxo` table.
+    /// as the index's table encodes them: its `utxo` table.
     ///
     /// # Errors
     ///

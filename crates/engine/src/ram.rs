@@ -33,8 +33,9 @@
 //!   refills, so the queue itself gets half of it.
 //!
 //! When `ingest` feeds the engine, this split is the one that leads: the
-//! queues, the download and the address cache take their sizes from it. Its
-//! own split (issue #60) is for the LMDB index alone.
+//! queues, the download and the address cache take their sizes from it.
+//! `ingest`'s own split (issue #60) only decides which limits are refused and
+//! how many transactions go in a save.
 //!
 //! # Assumptions
 //!
