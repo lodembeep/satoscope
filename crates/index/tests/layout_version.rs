@@ -105,3 +105,66 @@ fn utxo_map_checks_its_layout_version_too() {
     assert_eq!(mismatch(true, None), Some(0), "a map with no marker");
     assert_eq!(mismatch(true, Some(999)), Some(999));
 }
+
+/// A v3 index or UTXO map is refused, and not a byte of it changes.
+#[test]
+fn a_layout_3_database_is_refused_and_left_unchanged() {
+    let dir = tempdir().unwrap();
+    {
+        let env = open_env(dir.path()).unwrap();
+        let metadata = open_metadata(&env);
+        let mut wtxn = env.write_txn().unwrap();
+        metadata
+            .put(&mut wtxn, b"layout_version", &3_u32.to_be_bytes())
+            .unwrap();
+        wtxn.commit().unwrap();
+    }
+    let utxo_dir = tempdir().unwrap();
+    {
+        let env = index::utxo::open_env(utxo_dir.path()).unwrap();
+        let wtxn = env.write_txn().unwrap();
+        let (utxo, state) = env
+            .create_databases_and_commit(wtxn, |opener, wtxn| {
+                let utxo = opener.create_database::<Bytes, Bytes>(wtxn, Some("utxo"))?;
+                let state = opener.create_database::<Bytes, Bytes>(wtxn, Some("state"))?;
+
+                Ok::<_, heed::Error>(CommitOrAbort::<_, ()>::Commit((utxo, state)))
+            })
+            .unwrap()
+            .unwrap_commit();
+        let mut wtxn = env.write_txn().unwrap();
+        utxo.put(&mut wtxn, &[1; 36], &[2; 4]).unwrap();
+        state
+            .put(&mut wtxn, b"layout_version", &3_u32.to_be_bytes())
+            .unwrap();
+        wtxn.commit().unwrap();
+    }
+    let bytes = |dir: &tempfile::TempDir| std::fs::read(dir.path().join("data.mdb")).unwrap();
+    let (index_before, utxo_before) = (bytes(&dir), bytes(&utxo_dir));
+
+    let error = open_env(dir.path()).unwrap_err();
+    assert!(matches!(
+        error,
+        IndexError::LayoutVersionMismatch {
+            expected: 4,
+            actual: 3
+        }
+    ));
+    let message = error.to_string();
+    assert!(message.contains("layout version 3"), "{message}");
+    assert!(message.contains("needs layout 4"), "{message}");
+    assert!(message.contains("left unchanged"), "{message}");
+
+    let env = index::utxo::open_env(utxo_dir.path()).unwrap();
+    assert!(matches!(
+        UtxoDb::open(&env),
+        Err(IndexError::LayoutVersionMismatch {
+            expected: 4,
+            actual: 3
+        })
+    ));
+    drop(env);
+
+    assert!(bytes(&dir) == index_before, "the index changed");
+    assert!(bytes(&utxo_dir) == utxo_before, "the UTXO map changed");
+}

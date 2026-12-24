@@ -1,0 +1,14 @@
+[lints]
+workspace = true
+
+[package]
+name = "logs"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+codec = { version = "0.0.0", path = "../codec" }
+
+[dev-dependencies]
+faults = { version = "0.0.0", path = "../faults" }
+tempfile = "3"

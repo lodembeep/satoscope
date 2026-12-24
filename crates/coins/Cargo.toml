@@ -1,0 +1,16 @@
+[lints]
+workspace = true
+
+[package]
+name = "coins"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+codec = { version = "0.0.0", path = "../codec" }
+sorted = { version = "0.0.0", path = "../sorted" }
+thiserror = "2.0.21"
+
+[dev-dependencies]
+proptest = "1"
+tempfile = "3"

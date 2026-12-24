@@ -1,6 +1,6 @@
 # M6 Dual GPU (phase 4)
 
-> How-to notes, not decisions. `CLAUDE.md`, `docs/database-schema.md` and the GitHub issues win over this file. `OP_RETURN` is never indexed, and no amounts or balances are ever stored.
+> How-to notes, not decisions. `CLAUDE.md`, `docs/database-schema.md` and the GitHub issues win over this file. `OP_RETURN` is never indexed. Amounts and balances are stored from schema v4 on (approved on 2026-12-22, built on `m3`), see `CLAUDE.md`.
 
 Goal of the milestone: the whole history, smooth, within 11 GB per card. Then find out if the second card is worth it.
 

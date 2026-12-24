@@ -11,7 +11,9 @@
 //! only one that writes, strictly in height order.
 //!
 //! The lookups ahead only bring the pages the writer will need into
-//! memory, so that it waits less for the disk. Their results are thrown
+//! memory, so that it waits less for the disk: the scripts, the spent
+//! coins, and the last `threads` row of each address they find, which
+//! holds the balance the writer starts from. Their results are thrown
 //! away: the writer looks everything up again, in its own transaction.
 
 use std::sync::Arc;
@@ -21,36 +23,39 @@ use std::time::{Duration, Instant};
 
 use bitcoin::hashes::Hash;
 use bitcoin::{Block, BlockHash};
-use codec::primitives::Height;
+use codec::primitives::{AddrId, Height};
 use codec::records::addr_dict::AddrDictKey;
 use codec::records::utxo::UtxoKey;
-use crossbeam_channel::{Receiver, Sender, bounded};
 use heed::Env;
 use index::IndexError;
 use index::addr_dict::AddrDictDb;
 use index::blocks::BlocksDb;
+use index::threads::ThreadsDb;
 use index::utxo::UtxoDb;
 use index::utxo_cache::UtxoCache;
 use rayon::prelude::*;
 
 use crate::block_source::BlockSource;
+use crate::budget::{self, BudgetReceiver, BudgetSender};
 use crate::indexer::{Indexer, IndexerError};
-use crate::memory::Memory;
+use crate::memory::{DECODED, Memory, PREPARED, Queues, save_price};
 use crate::prepare::PreparedBlock;
 use crate::rollback::{self, RollbackError};
 
 /// Most blocks waiting in each queue. Full blocks take several MB each.
-const QUEUE_BLOCKS: usize = 64;
+pub(crate) const QUEUE_BLOCKS: usize = 64;
 
 /// Most blocks whose lookups are done before the writer takes them.
-const LOOKUP_LEAD: usize = 24;
+pub(crate) const LOOKUP_LEAD: usize = 24;
 
 /// Most blocks looked up together.
-const LOOKUP_BATCH: usize = 8;
+pub(crate) const LOOKUP_BATCH: usize = 8;
 
 /// Keys looked up in each read transaction. Kept short, since pages that a
 /// reader still sees cannot be reused, which makes the files grow.
-const LOOKUP_KEYS: usize = 256;
+pub(crate) const LOOKUP_KEYS: usize = 256;
+
+pub use engine::Reason as PauseReason;
 
 /// What the writer is doing, updated as it goes, for others to read at
 /// any time.
@@ -62,6 +67,9 @@ pub struct Writing {
     saving: AtomicBool,
     /// [`SaveTimes`], in milliseconds.
     last_save_ms: [AtomicU64; 4],
+    /// Says what the engine's appends are paused for. Never paused with the
+    /// LMDB index.
+    pause: engine::Pause,
 }
 
 /// What the writer was doing at one moment.
@@ -77,6 +85,8 @@ pub struct WritingNow {
     pub saving: bool,
     /// How long the parts of the last save took.
     pub last_save: SaveTimes,
+    /// What the engine's writer is waiting for, if it is.
+    pub paused: Option<PauseReason>,
 }
 
 /// How long each part of a save took.
@@ -101,6 +111,14 @@ impl SaveTimes {
 }
 
 impl Writing {
+    /// For a writer that tells its pauses through `pause`.
+    pub(crate) fn pausing(pause: engine::Pause) -> Self {
+        Self {
+            pause,
+            ..Self::default()
+        }
+    }
+
     /// What the writer is doing now.
     #[must_use]
     pub fn now(&self) -> WritingNow {
@@ -120,6 +138,7 @@ impl Writing {
                     coin_commit: ms(3),
                 }
             },
+            paused: self.pause.now().map(|(reason, _)| reason),
         }
     }
 
@@ -128,18 +147,18 @@ impl Writing {
             .store(u32::try_from(done).unwrap_or(u32::MAX), Ordering::Relaxed);
     }
 
-    fn start_block(&self, height: u32, txs: usize) {
+    pub(crate) fn start_block(&self, height: u32, txs: usize) {
         self.height.store(height, Ordering::Relaxed);
         self.txs
             .store(u32::try_from(txs).unwrap_or(u32::MAX), Ordering::Relaxed);
         self.done.store(0, Ordering::Relaxed);
     }
 
-    fn set_saving(&self, saving: bool) {
+    pub(crate) fn set_saving(&self, saving: bool) {
         self.saving.store(saving, Ordering::Relaxed);
     }
 
-    fn saved(&self, times: &SaveTimes) {
+    pub(crate) fn saved(&self, times: &SaveTimes) {
         let parts = [
             times.threads,
             times.coins,
@@ -169,6 +188,18 @@ pub enum ResumeError {
     #[error("could not finish a rollback: {0}")]
     Rollback(#[from] RollbackError),
 
+    /// The day rollups of the index could not be brought up to date.
+    #[error("could not write the day rollups: {0}")]
+    Rollups(#[from] IndexerError),
+
+    /// The day rollups, miner tags and edges of the index were made by
+    /// another version of the program. It is left as it is.
+    #[error(
+        "the day rollups, miner tags and edges of this index are from another version: \
+         sync it again from block 0 into new directories"
+    )]
+    Outdated,
+
     /// The last indexed block is not on the given chain.
     #[error("indexed block {height} is not on the peer's chain")]
     TipNotOnChain {
@@ -191,6 +222,10 @@ pub enum SyncError<E: std::error::Error> {
     /// A database operation failed.
     #[error("database error: {0}")]
     Db(#[from] IndexError),
+
+    /// The engine could not take a block or save.
+    #[error(transparent)]
+    Engine(#[from] engine::Error),
 }
 
 /// Indexes blocks into the main index env and the UTXO map.
@@ -199,8 +234,15 @@ pub struct Syncer<'env, 'utxo> {
     utxo_env: &'utxo Env,
     utxo: UtxoDb<'utxo>,
     addr_dict: AddrDictDb<'env>,
+    threads: ThreadsDb<'env>,
     indexer: Indexer<'env, 'utxo>,
     writing: Arc<Writing>,
+    queues: Queues,
+    save_bytes: u64,
+
+    /// For tests: the process aborts after the index commit of the first
+    /// save that reaches this height, before the UTXO map's commit.
+    abort_after_index_commit: Option<u32>,
 
     /// Height and hash of the last block in the index.
     tip: Option<(u32, BlockHash)>,
@@ -220,11 +262,26 @@ impl<'env, 'utxo> Syncer<'env, 'utxo> {
     /// Returns an error if a database operation fails, the rollback cannot
     /// be finished, or the UTXO map is ahead of the index.
     pub fn open(env: &'env Env, utxo_env: &'utxo Env, memory: Memory) -> Result<Self, ResumeError> {
+        if index::rollups::outdated(env)? {
+            return Err(ResumeError::Outdated);
+        }
         rollback::finish(env, utxo_env)?;
         let blocks = BlocksDb::open(env)?;
         let utxo = UtxoDb::open(utxo_env)?;
         let addr_dict = AddrDictDb::open(env)?;
+        let threads = ThreadsDb::open(env)?;
         let indexer = Indexer::open(env, UtxoCache::new(utxo), memory)?;
+
+        // An index made before the day rollups, or stopped during a sweep,
+        // gets them here, a few days at a time.
+        let catch_up = usize::try_from(memory.catch_up_txs).unwrap_or(usize::MAX);
+        let mut rounds = 0;
+        while indexer.sweep(catch_up)? {
+            rounds += 1;
+            if memory.abort_after_catch_up == Some(rounds) {
+                std::process::abort();
+            }
+        }
 
         let tip = {
             let rtxn = env.read_txn().map_err(IndexError::Lmdb)?;
@@ -242,10 +299,14 @@ impl<'env, 'utxo> Syncer<'env, 'utxo> {
         }
 
         Ok(Self {
+            queues: memory.queues,
+            save_bytes: memory.save_bytes,
+            abort_after_index_commit: None,
             env,
             utxo_env,
             utxo,
             addr_dict,
+            threads,
             indexer,
             writing: Arc::default(),
             tip,
@@ -303,13 +364,14 @@ impl<'env, 'utxo> Syncer<'env, 'utxo> {
         S::Error: Send,
     {
         thread::scope(|scope| {
-            let (block_tx, block_rx) = bounded(QUEUE_BLOCKS);
-            let (prepared_tx, prepared_rx) = bounded(QUEUE_BLOCKS);
-            let (looked_up_tx, looked_up_rx) = bounded(LOOKUP_LEAD);
+            let (block_tx, block_rx) = budget::channel(QUEUE_BLOCKS, self.queues.downloaded);
+            let (prepared_tx, prepared_rx) = budget::channel(QUEUE_BLOCKS, self.queues.prepared);
+            let (looked_up_tx, looked_up_rx) = budget::channel(LOOKUP_LEAD, self.queues.looked_up);
             let lookups = Lookups {
                 env: self.env,
                 utxo_env: self.utxo_env,
                 addr_dict: self.addr_dict,
+                threads: self.threads,
                 utxo: self.utxo,
             };
 
@@ -318,19 +380,34 @@ impl<'env, 'utxo> Syncer<'env, 'utxo> {
             scope.spawn(move || lookups.run(&prepared_rx, &looked_up_tx));
 
             // Returning drops the receiver, which ends the other stages.
-            self.write_blocks(looked_up_rx, batch_txs, stop, on_commit)
+            // The receiver is dropped with this closure, before the
+            // stages are joined.
+            self.write_blocks(&looked_up_rx, batch_txs, stop, on_commit)
         })
+    }
+
+    /// The same, aborting the process once the first save that reaches
+    /// `height` has committed the index and before it commits the UTXO map. For
+    /// tests of a crash between the two commits.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn abort_after_index_commit(self, height: u32) -> Self {
+        Self {
+            abort_after_index_commit: Some(height),
+            ..self
+        }
     }
 
     /// The writing stage of [`Syncer::run`].
     fn write_blocks<E: std::error::Error>(
         mut self,
-        blocks: Receiver<Result<PreparedBlock, E>>,
+        blocks: &BudgetReceiver<Result<PreparedBlock, E>>,
         batch_txs: usize,
         stop: &AtomicBool,
         mut on_commit: impl FnMut(Height, &UtxoCache<'utxo>),
     ) -> Result<(), SyncError<E>> {
-        let mut blocks = blocks.into_iter();
+        // A block that would have taken the last save past its bytes.
+        let mut held = None;
 
         loop {
             let mut wtxn = self.env.write_txn().map_err(IndexError::Lmdb)?;
@@ -338,17 +415,30 @@ impl<'env, 'utxo> Syncer<'env, 'utxo> {
 
             let mut last = None;
             let mut txs = 0;
+            let mut priced = 0;
 
             while txs < batch_txs && !stop.load(Ordering::Relaxed) {
-                let Some(block) = blocks.next() else {
+                // Its bytes are given back once it is indexed.
+                let (block, ticket) = if let Some(held) = held.take() {
+                    held
+                } else {
+                    let Ok((block, ticket)) = blocks.recv() else {
+                        break;
+                    };
+                    match block {
+                        Ok(block) => (block, ticket),
+                        // The caller may cut the connection to stop at once.
+                        Err(_) if stop.load(Ordering::Relaxed) => break,
+                        Err(error) => return Err(SyncError::Source(error)),
+                    }
+                };
+                let price = save_bytes(&block);
+                if txs > 0 && priced + price > self.save_bytes {
+                    held = Some((block, ticket));
                     break;
-                };
-                let block = match block {
-                    Ok(block) => block,
-                    // The caller may cut the connection to stop at once.
-                    Err(_) if stop.load(Ordering::Relaxed) => break,
-                    Err(error) => return Err(SyncError::Source(error)),
-                };
+                }
+                priced += price;
+                let _ticket = ticket;
                 let height = Height(self.next_height);
                 self.writing.start_block(height.0, block.txs.len());
 
@@ -390,9 +480,20 @@ impl<'env, 'utxo> Syncer<'env, 'utxo> {
 
             // The index first: see the module documentation.
             wtxn.commit().map_err(IndexError::Lmdb)?;
+            if self
+                .abort_after_index_commit
+                .is_some_and(|at| height.0 >= at)
+            {
+                std::process::abort();
+            }
             lap(&mut times.index_commit);
             utxo_wtxn.commit().map_err(IndexError::Lmdb)?;
             lap(&mut times.coin_commit);
+            // The day rollups, tags and edges commit on their own, after
+            // the save, and count in its `threads` part.
+            let sweep_start = Instant::now();
+            self.indexer.sweep(usize::MAX)?;
+            times.threads += sweep_start.elapsed();
             self.writing.saved(&times);
 
             on_commit(height, self.indexer.utxo());
@@ -400,38 +501,65 @@ impl<'env, 'utxo> Syncer<'env, 'utxo> {
     }
 }
 
+/// Bytes a block takes in a save, at most.
+fn save_bytes(block: &PreparedBlock) -> u64 {
+    block
+        .txs
+        .iter()
+        .map(|tx| save_price(tx.inputs.len() as u64, tx.outputs.len() as u64))
+        .sum()
+}
+
+/// Bytes a decoded block takes in memory, at most.
+fn decoded_bytes(block: &Block) -> u64 {
+    block.total_size() as u64 * DECODED
+}
+
 /// Reads blocks until the source ends or fails, or nobody wants more.
-fn read_blocks<S: BlockSource>(source: &mut S, blocks: &Sender<Result<Block, S::Error>>) {
+pub(crate) fn read_blocks<S: BlockSource>(
+    source: &mut S,
+    blocks: &BudgetSender<Result<Block, S::Error>>,
+) {
     while let Some(block) = source.next_block().transpose() {
         let failed = block.is_err();
+        let bytes = block.as_ref().map_or(0, decoded_bytes);
 
-        if blocks.send(block).is_err() || failed {
+        if blocks.send(block, bytes).is_err() || failed {
             return;
         }
     }
 }
 
 /// Prepares blocks on every core and passes them on in the same order.
-fn prepare_blocks<E: Send>(
-    blocks: &Receiver<Result<Block, E>>,
-    prepared: &Sender<Result<PreparedBlock, E>>,
+/// The batch keeps the bytes of its blocks counted in their queue until
+/// it is passed on.
+pub(crate) fn prepare_blocks<E: Send>(
+    blocks: &BudgetReceiver<Result<Block, E>>,
+    prepared: &BudgetSender<Result<PreparedBlock, E>>,
 ) {
     while let Ok(first) = blocks.recv() {
         // Take what is already waiting, without holding back the first one.
-        let batch: Vec<_> = std::iter::once(first)
+        let (batch, tickets): (Vec<_>, Vec<_>) = std::iter::once(first)
             .chain(blocks.try_iter().take(QUEUE_BLOCKS - 1))
-            .collect();
+            .unzip();
 
         let batch: Vec<_> = batch
             .into_par_iter()
-            .map(|block| block.map(|block| PreparedBlock::new(&block)))
+            .map(|block| {
+                let block = block.map(|block| (PreparedBlock::new(&block), block.total_size()));
+                let bytes = block
+                    .as_ref()
+                    .map_or(0, |&(_, size)| size as u64 * PREPARED);
+                (block.map(|(block, _)| block), bytes)
+            })
             .collect();
 
-        for block in batch {
-            if prepared.send(block).is_err() {
+        for (block, bytes) in batch {
+            if prepared.send(block, bytes).is_err() {
                 return;
             }
         }
+        drop(tickets);
     }
 }
 
@@ -440,6 +568,7 @@ struct Lookups<'env, 'utxo> {
     env: &'env Env,
     utxo_env: &'utxo Env,
     addr_dict: AddrDictDb<'env>,
+    threads: ThreadsDb<'env>,
     utxo: UtxoDb<'utxo>,
 }
 
@@ -448,13 +577,14 @@ impl Lookups<'_, '_> {
     /// core, then passes the blocks on in the same order.
     fn run<E: Send>(
         &self,
-        blocks: &Receiver<Result<PreparedBlock, E>>,
-        looked_up: &Sender<Result<PreparedBlock, E>>,
+        blocks: &BudgetReceiver<Result<PreparedBlock, E>>,
+        looked_up: &BudgetSender<Result<PreparedBlock, E>>,
     ) {
         while let Ok(first) = blocks.recv() {
-            let batch: Vec<_> = std::iter::once(first)
+            // The batch keeps its bytes counted until it is passed on.
+            let (batch, tickets): (Vec<_>, Vec<_>) = std::iter::once(first)
                 .chain(blocks.try_iter().take(LOOKUP_BATCH - 1))
-                .collect();
+                .unzip();
 
             let txs = batch.iter().flatten().flat_map(|block| &block.txs);
             let scripts: Vec<AddrDictKey> = txs
@@ -473,26 +603,40 @@ impl Lookups<'_, '_> {
                 .collect();
 
             // A failed lookup only means the writer reads from the disk.
-            scripts.par_chunks(LOOKUP_KEYS).for_each(|keys| {
+            let mut addr_ids: Vec<AddrId> = scripts
+                .par_chunks(LOOKUP_KEYS)
+                .flat_map_iter(|keys| {
+                    let rtxn = self.env.read_txn().ok();
+                    keys.iter()
+                        .filter_map(|key| {
+                            let value = self.addr_dict.get(rtxn.as_ref()?, key).ok()??;
+                            Some(value.addr_id)
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+            addr_ids.par_extend(coins.par_chunks(LOOKUP_KEYS).flat_map_iter(|keys| {
+                let rtxn = self.utxo_env.read_txn().ok();
+                keys.iter()
+                    .filter_map(|key| Some(self.utxo.get(rtxn.as_ref()?, key).ok()??.addr_id))
+                    .collect::<Vec<_>>()
+            }));
+            addr_ids.par_sort_unstable();
+            addr_ids.dedup();
+            addr_ids.par_chunks(LOOKUP_KEYS).for_each(|ids| {
                 if let Ok(rtxn) = self.env.read_txn() {
-                    for key in keys {
-                        let _ = self.addr_dict.get(&rtxn, key);
-                    }
-                }
-            });
-            coins.par_chunks(LOOKUP_KEYS).for_each(|keys| {
-                if let Ok(rtxn) = self.utxo_env.read_txn() {
-                    for key in keys {
-                        let _ = self.utxo.get(&rtxn, key);
+                    for &addr_id in ids {
+                        let _ = self.threads.balance(&rtxn, addr_id);
                     }
                 }
             });
 
-            for block in batch {
-                if looked_up.send(block).is_err() {
+            for (block, ticket) in batch.into_iter().zip(&tickets) {
+                if looked_up.send(block, ticket.bytes()).is_err() {
                     return;
                 }
             }
+            drop(tickets);
         }
     }
 }

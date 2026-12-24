@@ -1,6 +1,6 @@
 # M2 Index online (phase 1)
 
-> How-to notes, not decisions. `CLAUDE.md`, `docs/database-schema.md` and the GitHub issues win over this file. `OP_RETURN` is never indexed, and no amounts or balances are ever stored.
+> How-to notes, not decisions. `CLAUDE.md`, `docs/database-schema.md` and the GitHub issues win over this file. `OP_RETURN` is never indexed. Amounts and balances are stored from schema v4 on (approved on 2026-12-22, built on `m3`), see `CLAUDE.md`.
 
 Goal of the milestone: read every block from the network and fill the index tables, in a way that survives a crash and a reorg.
 
@@ -198,7 +198,7 @@ if !batch.is_empty() {
 - Next id = number of `addr_dict` rows. No extra counter needed.
 - A write txn sees its own writes, so an address seen twice in the same block is found the second time.
 - `OP_RETURN` outputs are not addresses: no id, no row, no UTXO entry.
-- No amounts anywhere, the UTXO map included.
+- No amounts anywhere, the UTXO map included. (Schema v3 wording. From v4 the index stores amounts, see `CLAUDE.md`. This note has not been redone for it.)
 - Two pairs of old coinbase txs on mainnet share a txid (blocks 91722/91880 and 91812/91842). The later one wins, like in Core.
 
 **Rust you learn:** the `HashMap` entry API, borrowing vs cloning a script, writing several tables in one txn.

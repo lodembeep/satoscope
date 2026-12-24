@@ -1,0 +1,831 @@
+//! The engine as the index the follower writes to.
+//!
+//! **One split of the RAM limit leads: [`engine::ram::split`]**, of the
+//! limit entered. The queues between the stages, the download and the
+//! address cache take their sizes from [`Engine::shares`], and follow it as
+//! it changes. Nothing of [`crate::memory::Memory`] but the limit is used.
+//!
+//! The engine stays open for the whole run, since opening it replays
+//! blocks. Blocks go through the same stages as into the LMDB index: one
+//! thread reads them, one hashes them, one reads ahead what the writer will
+//! need, and the writer, on the caller's thread, turns each into one
+//! [`Engine::append`]. What the reading ahead finds is thrown away: it only
+//! brings files into memory, and the writer asks the engine.
+
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::Duration;
+
+use bitcoin::BlockHash;
+use bitcoin::hashes::Hash;
+use bitcoin::pow::Work;
+use codec::primitives::{AddrId, Height};
+use codec::records::links::LinksValue;
+use codec::records::undo::UNDO_BLOCKS;
+use codec::records::utxo::{UtxoKey, UtxoValue};
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, bounded};
+use engine::{Block, Engine, Lookahead, Preparation};
+use rayon::prelude::*;
+
+use crate::block_source::BlockSource;
+use crate::budget::{self, BudgetReceiver, BudgetSender};
+use crate::follow::{FollowError, Grouped};
+use crate::indexer::{IndexerError, summed};
+use crate::prepare::{PreparedBlock, PreparedTx};
+use crate::rollback::{Fork, RollbackError, work_of};
+use crate::script_cache::ScriptCache;
+use crate::store::{Saved, Store, Writer};
+use crate::sync::{
+    LOOKUP_BATCH, LOOKUP_KEYS, LOOKUP_LEAD, QUEUE_BLOCKS, ResumeError, SaveTimes, SyncError,
+    Writing, prepare_blocks, read_blocks,
+};
+
+/// Blocks after which the reading ahead is given the tables anew, if no
+/// save gave them: a file that was replaced is held until then.
+const LOOKAHEAD_BLOCKS: usize = 64;
+
+/// How long the writer waits for a block before it asks about the saves: one
+/// that was asked for while another ran begins only when it is asked about.
+const IDLE: Duration = Duration::from_millis(200);
+
+/// The engine's folder, open for a whole run.
+pub(crate) struct EngineStore {
+    engine: Engine,
+    /// Scripts seen lately and their ids.
+    cache: ScriptCache,
+    /// Scripts in each of the cache's two generations.
+    generation: usize,
+    /// Whether blocks were appended since the last save that was waited
+    /// for.
+    unsaved: bool,
+    /// Spent coins that the same block had made.
+    made_hits: u64,
+}
+
+impl EngineStore {
+    /// Opens the folder, or makes it, to work in `ram_bytes` of memory.
+    pub(crate) fn open(dir: &Path, ram_bytes: u64) -> Result<Self, FollowError> {
+        let engine = Engine::open(dir, ram_bytes)?;
+        let generation = ScriptCache::generation_for(engine.shares().address_cache);
+
+        Ok(Self {
+            engine,
+            cache: ScriptCache::new(generation),
+            generation,
+            unsaved: false,
+            made_hits: 0,
+        })
+    }
+
+    /// How the engine shares the limit now.
+    pub(crate) fn shares(&self) -> engine::ram::Shares {
+        *self.engine.shares()
+    }
+
+    /// Ends a run: what was appended is saved. A run that reached its last
+    /// block also gets the days that have closed written, and its addresses
+    /// grouped, both saved. It says what the grouping did.
+    pub(crate) fn end(mut self, reached: bool) -> Result<Option<Grouped>, FollowError> {
+        if reached {
+            self.engine.finish_days()?;
+        }
+        self.engine.save()?;
+        if !reached {
+            return Ok(None);
+        }
+        // A grouping stops where no reorg can reach.
+        let tip = self.engine.tip()?;
+        let Some(through) = tip.and_then(|tip| tip.0.checked_sub(UNDO_BLOCKS + 1)) else {
+            return Ok(Some(Grouped::TooShort));
+        };
+        // The grouping borrows from the address cache, which is done with.
+        self.cache = ScriptCache::new(0);
+        // With the CoinJoin limit last chosen: that of a regroup still to be
+        // saved, else that of the groups.
+        let pending = self.engine.pending_coinjoin_min();
+        let coinjoin_min = pending.unwrap_or_else(|| self.engine.coinjoin_min());
+        let mut left_out = None;
+        loop {
+            match self.engine.prepare_grouping(coinjoin_min)? {
+                Preparation::Prepared(_) => {
+                    self.engine.start_grouping(0)?;
+                }
+                // Ask again once the one under way is saved.
+                Preparation::Busy => {}
+                Preparation::UpToDate => {
+                    return Ok(Some(match left_out {
+                        None => Grouped::Unchanged(through),
+                        Some(coinjoins) => Grouped::New {
+                            through,
+                            coinjoins,
+                            coinjoin_min,
+                        },
+                    }));
+                }
+            }
+            if let Some(built) = self.engine.finish_grouping()? {
+                left_out = Some(built.coinjoins);
+            }
+            self.engine.save()?;
+        }
+    }
+
+    /// The spent coins found so far in memory, and read from the files.
+    fn coin_reads(&self) -> (u64, u64) {
+        let (memory, files) = self.engine.coin_reads();
+
+        (memory + self.made_hits, files)
+    }
+
+    /// Makes the address cache fit its share, which changes with each save.
+    fn fit_cache(&mut self) {
+        let share = self.engine.shares().address_cache;
+        let fits = ScriptCache::generation_for(share);
+        // It grows only with room to spare, so that a share that wavers
+        // does not empty it each time.
+        if fits < self.generation
+            || ScriptCache::generation_for(share - share / 10) > self.generation
+        {
+            self.generation = fits;
+            self.cache = ScriptCache::new(fits);
+        }
+    }
+
+    /// The hash of the indexed block at `height`.
+    fn hash(&self, height: u32) -> Result<BlockHash, FollowError> {
+        let record = self.engine.block(Height(height))?;
+        let record = record.ok_or(engine::Error::Missing(height))?;
+
+        Ok(BlockHash::from_byte_array(record.hash))
+    }
+}
+
+impl Store for EngineStore {
+    type Writer<'a> = EngineWriter<'a>;
+
+    fn indexed_chain(&mut self, genesis: BlockHash) -> Result<Vec<BlockHash>, FollowError> {
+        let Some(tip) = self.engine.tip()? else {
+            return Ok(vec![genesis]);
+        };
+
+        (0..=tip.0).map(|height| self.hash(height)).collect()
+    }
+
+    fn fork(&mut self, chain: &[BlockHash]) -> Result<Option<Fork>, FollowError> {
+        let Some(tip) = self.engine.tip()? else {
+            return Ok(None);
+        };
+        let mut work = Work::from_be_bytes([0; 32]);
+        let mut too_deep = None;
+        for height in (0..=tip.0).rev() {
+            let record = self.engine.block(Height(height))?;
+            let record = record.ok_or(engine::Error::Missing(height))?;
+            let on_chain = chain
+                .get(usize::try_from(height).unwrap_or(usize::MAX))
+                .is_some_and(|hash| hash.to_byte_array() == record.hash);
+            if on_chain {
+                return Ok((height != tip.0).then_some(Fork {
+                    height,
+                    blocks: tip.0 - height,
+                    work,
+                    too_deep,
+                }));
+            }
+            // As far as the LMDB index can be rolled back, and no further.
+            if tip.0 - height < UNDO_BLOCKS {
+                work = work + work_of(record.bits);
+            } else if too_deep.is_none() {
+                too_deep = Some(height);
+            }
+        }
+
+        // Not even the genesis block is shared.
+        Err(RollbackError::TooDeep { height: 0 }.into())
+    }
+
+    fn roll_back(&mut self, to: Height) -> Result<(), FollowError> {
+        self.engine.cut_to(to)?;
+        // The ids of the addresses that went are handed out again.
+        self.cache = ScriptCache::new(self.generation);
+
+        Ok(())
+    }
+
+    fn writer(&mut self, headers: usize) -> Result<Self::Writer<'_>, FollowError> {
+        self.engine.set_chain_headers(headers as u64)?;
+        self.fit_cache();
+
+        let writing = Writing::pausing(self.engine.pause());
+
+        Ok(EngineWriter {
+            store: self,
+            writing: Arc::new(writing),
+        })
+    }
+}
+
+/// Appends the blocks of one catch-up to the engine.
+pub(crate) struct EngineWriter<'a> {
+    store: &'a mut EngineStore,
+    writing: Arc<Writing>,
+}
+
+impl Writer for EngineWriter<'_> {
+    fn missing<'c>(&self, chain: &'c [BlockHash]) -> Result<&'c [BlockHash], ResumeError> {
+        // The follower has seen to it that the last block is on the chain.
+        let next = match self.store.engine.tip() {
+            Ok(tip) => tip.map_or(0, |tip| tip.0 + 1),
+            Err(_) => 0,
+        };
+        let next = usize::try_from(next).expect("a height fits in usize");
+        if let Some(height) = next.checked_sub(1) {
+            let height = u32::try_from(height).expect("it was a u32");
+            let on_chain = chain
+                .get(next - 1)
+                .is_some_and(|hash| self.store.hash(height).is_ok_and(|held| held == *hash));
+            if !on_chain {
+                return Err(ResumeError::TipNotOnChain { height });
+            }
+        }
+
+        Ok(chain.get(next..).unwrap_or_default())
+    }
+
+    fn ahead_bytes(&self) -> u64 {
+        self.store.engine.shares().queues.ahead
+    }
+
+    fn writing(&self) -> Arc<Writing> {
+        Arc::clone(&self.writing)
+    }
+
+    fn run<S>(
+        self,
+        source: &mut S,
+        batch_txs: usize,
+        stop: &AtomicBool,
+        on_ahead: impl FnMut(u64),
+        on_save: impl FnMut(Saved),
+    ) -> Result<(), SyncError<S::Error>>
+    where
+        S: BlockSource + Send,
+        S::Error: Send,
+    {
+        let queues = self.store.engine.shares().queues;
+        let first = self.store.engine.lookahead();
+        // The counts of this catch-up start here.
+        let reads_before = self.store.coin_reads();
+
+        thread::scope(|scope| {
+            let (block_tx, block_rx) = budget::channel(QUEUE_BLOCKS, queues.downloaded);
+            let (prepared_tx, prepared_rx) = budget::channel(QUEUE_BLOCKS, queues.prepared);
+            let (looked_up_tx, looked_up_rx) = budget::channel(LOOKUP_LEAD, queues.looked_up);
+            let (tables_tx, tables_rx) = bounded(1);
+            let limits = [block_tx.limit(), prepared_tx.limit(), looked_up_tx.limit()];
+
+            scope.spawn(move || read_blocks(source, &block_tx));
+            scope.spawn(move || prepare_blocks(&block_rx, &prepared_tx));
+            scope.spawn(move || look_ahead(first, &tables_rx, &prepared_rx, &looked_up_tx));
+
+            let mut appending = Appending {
+                writing: &self.writing,
+                store: self.store,
+                tables: tables_tx,
+                limits,
+                queues,
+                on_ahead,
+                on_save,
+                reads_before,
+            };
+            // Returning drops the receiver, which ends the other stages.
+            appending.write(&looked_up_rx, batch_txs, stop)
+        })
+    }
+}
+
+/// The writing stage.
+struct Appending<'a, A, F> {
+    store: &'a mut EngineStore,
+    writing: &'a Writing,
+    /// The tables, anew, for the reading ahead.
+    tables: Sender<Lookahead>,
+    /// The budgets of the three queues, and what they were made of.
+    limits: [budget::Limit; 3],
+    queues: engine::ram::Queues,
+    on_ahead: A,
+    on_save: F,
+    /// [`EngineStore::coin_reads`] when the catch-up began.
+    reads_before: (u64, u64),
+}
+
+impl<A: FnMut(u64), F: FnMut(Saved)> Appending<'_, A, F> {
+    fn write<E: std::error::Error>(
+        &mut self,
+        blocks: &BudgetReceiver<Result<PreparedBlock, E>>,
+        batch_txs: usize,
+        stop: &AtomicBool,
+    ) -> Result<(), SyncError<E>> {
+        let (mut txs, mut since_tables) = (0, 0);
+
+        while !stop.load(Ordering::Relaxed) {
+            // Its bytes are given back once it is appended.
+            let (block, ticket) = match blocks.recv_timeout(IDLE) {
+                Ok(received) => received,
+                Err(RecvTimeoutError::Timeout) => {
+                    if self.tell_saved()? {
+                        self.resize();
+                    }
+                    continue;
+                }
+                Err(RecvTimeoutError::Disconnected) => break,
+            };
+            let block = match block {
+                Ok(block) => block,
+                // The caller may cut the connection to stop at once.
+                Err(_) if stop.load(Ordering::Relaxed) => break,
+                Err(error) => return Err(SyncError::Source(error)),
+            };
+            self.append(&block)?;
+            drop(ticket);
+
+            txs += block.txs.len();
+            if txs >= batch_txs {
+                // It does not wait for a save that runs.
+                self.store.engine.start_save()?;
+                txs = 0;
+            }
+            since_tables += 1;
+            if self.tell_saved()? || since_tables >= LOOKAHEAD_BLOCKS {
+                // Not waited for either: with one still unread, the next
+                // one will do.
+                let _ = self.tables.try_send(self.store.engine.lookahead());
+                since_tables = 0;
+            }
+            self.resize();
+        }
+
+        // The end of a catch-up or of the run: what was appended is durable
+        // before this returns, and nothing waits for a block to be saved.
+        if self.store.unsaved {
+            self.writing.set_saving(true);
+            self.store.engine.save()?;
+            self.store.unsaved = false;
+            if !self.tell_saved()? {
+                self.writing.set_saving(false);
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Appends the next block.
+    fn append<E: std::error::Error>(&mut self, block: &PreparedBlock) -> Result<(), SyncError<E>> {
+        let engine = &self.store.engine;
+        let height = engine.tip()?.map_or(0, |tip| tip.0 + 1);
+        self.writing.start_block(height, block.txs.len());
+
+        let mut rows = Rows::new(engine.next_addr_id()?);
+        for (number, tx) in block.txs.iter().enumerate() {
+            rows.add(tx, Height(height), self.store)?;
+            self.writing.tx_done(number + 1);
+        }
+        self.store.engine.append(Block {
+            hash: block.hash.to_byte_array(),
+            header_time: block.header_time,
+            bits: block.bits,
+            links: &rows.links,
+            new_addresses: &rows.new_addresses,
+            created: &rows.created,
+            spent: &rows.spent,
+        })?;
+        self.store.unsaved = true;
+
+        Ok(())
+    }
+
+    /// Tells of a save that is done, and says whether one was.
+    fn tell_saved<E: std::error::Error>(&mut self) -> Result<bool, SyncError<E>> {
+        let Some(saved) = self.store.engine.take_saved()? else {
+            return Ok(false);
+        };
+        // The engine saves the rows and the coins, and then commits.
+        self.writing.saved(&SaveTimes {
+            threads: saved.tables,
+            coins: saved.coins,
+            index_commit: saved.commit,
+            ..SaveTimes::default()
+        });
+        let (memory, files) = self.store.coin_reads();
+        if let Some(height) = saved.tip {
+            (self.on_save)(Saved {
+                height,
+                hits: memory - self.reads_before.0,
+                misses: files - self.reads_before.1,
+            });
+        }
+
+        Ok(true)
+    }
+
+    /// Makes the queues, the download and the address cache what the engine
+    /// now shares to them.
+    fn resize(&mut self) {
+        let queues = self.store.engine.shares().queues;
+        if queues != self.queues {
+            self.queues = queues;
+            let budgets = [queues.downloaded, queues.prepared, queues.looked_up];
+            for (limit, budget) in self.limits.iter().zip(budgets) {
+                limit.set(budget);
+            }
+            (self.on_ahead)(queues.ahead);
+        }
+        self.store.fit_cache();
+    }
+}
+
+/// What one block adds to the engine, built a transaction at a time.
+struct Rows {
+    links: Vec<LinksValue>,
+    new_addresses: Vec<[u8; 32]>,
+    created: Vec<(UtxoKey, UtxoValue)>,
+    spent: Vec<(UtxoKey, UtxoValue)>,
+    /// The id the next new address gets.
+    next_id: AddrId,
+    /// The new addresses of this block.
+    new_ids: HashMap<[u8; 32], AddrId>,
+    /// The coins this block made and has not spent.
+    made: HashMap<UtxoKey, UtxoValue>,
+    /// The coins this block spent.
+    gone: HashSet<UtxoKey>,
+}
+
+impl Rows {
+    fn new(next_id: AddrId) -> Self {
+        Self {
+            links: Vec::new(),
+            new_addresses: Vec::new(),
+            created: Vec::new(),
+            spent: Vec::new(),
+            next_id,
+            new_ids: HashMap::new(),
+            made: HashMap::new(),
+            gone: HashSet::new(),
+        }
+    }
+
+    /// The unspent coin of this name, made before or in this block.
+    fn coin(&self, key: &UtxoKey, engine: &Engine) -> Result<Option<UtxoValue>, engine::Error> {
+        if let Some(&coin) = self.made.get(key) {
+            return Ok(Some(coin));
+        }
+        if self.gone.contains(key) {
+            return Ok(None);
+        }
+
+        engine.coin(key)
+    }
+
+    /// The id of a script's address, a new one if it has none.
+    fn addr_id(
+        &mut self,
+        script_hash: [u8; 32],
+        store: &mut EngineStore,
+    ) -> Result<AddrId, engine::Error> {
+        if let Some(addr_id) = store.cache.get(&script_hash) {
+            return Ok(addr_id);
+        }
+        let known = match self.new_ids.get(&script_hash) {
+            Some(&addr_id) => Some(addr_id),
+            None => store.engine.addr_id(&script_hash)?,
+        };
+        let addr_id = if let Some(addr_id) = known {
+            addr_id
+        } else {
+            let addr_id = self.next_id;
+            // `u32::MAX` is never an id.
+            let next = addr_id.0.checked_add(1);
+            self.next_id = AddrId(next.ok_or(engine::Error::AddrIdsFull)?);
+            self.new_addresses.push(script_hash);
+            self.new_ids.insert(script_hash, addr_id);
+            addr_id
+        };
+        store.cache.insert(script_hash, addr_id);
+
+        Ok(addr_id)
+    }
+
+    /// Adds a transaction of the block at `height`: what it spends and
+    /// makes, as [`crate::indexer::Indexer`] works it out.
+    fn add<E: std::error::Error>(
+        &mut self,
+        tx: &PreparedTx,
+        height: Height,
+        store: &mut EngineStore,
+    ) -> Result<(), SyncError<E>> {
+        let mut coins = Vec::with_capacity(tx.inputs.len());
+        for &outpoint in &tx.inputs {
+            let key = UtxoKey {
+                txid: outpoint.txid.to_byte_array(),
+                vout: outpoint.vout,
+            };
+            let coin = self.coin(&key, &store.engine)?;
+            let coin = coin.ok_or(IndexerError::MissingCoin {
+                height: height.0,
+                outpoint,
+            })?;
+            if self.made.remove(&key).is_some() {
+                store.made_hits += 1;
+            }
+            self.gone.insert(key);
+            self.spent.push((key, coin));
+            coins.push(coin);
+        }
+        let mut inputs = summed(coins, height)?;
+
+        let mut coins = Vec::with_capacity(tx.outputs.len());
+        // A coinbase can repeat the txid of an earlier one whose coins are
+        // unspent. They stay as they are, and can never be spent any more,
+        // so they count as spent by it.
+        let mut lost = Vec::new();
+        for output in &tx.outputs {
+            let addr_id = self.addr_id(output.script_hash, store)?;
+            let key = UtxoKey {
+                txid: tx.txid,
+                vout: output.vout,
+            };
+            let coin = UtxoValue {
+                addr_id,
+                amount: output.amount,
+            };
+            coins.push(coin);
+            if tx.inputs.is_empty()
+                && let Some(earlier) = self.coin(&key, &store.engine)?
+            {
+                lost.push(earlier);
+                continue;
+            }
+            self.made.insert(key, coin);
+            self.created.push((key, coin));
+        }
+        if !lost.is_empty() {
+            inputs = summed(lost, height)?;
+        }
+
+        self.links.push(LinksValue {
+            inputs,
+            outputs: summed(coins, height)?,
+        });
+
+        Ok(())
+    }
+}
+
+/// Reads what the writer will read of each block, on every core, then
+/// passes the blocks on in the same order.
+fn look_ahead<E: Send>(
+    mut tables: Lookahead,
+    newer: &Receiver<Lookahead>,
+    blocks: &BudgetReceiver<Result<PreparedBlock, E>>,
+    looked_up: &BudgetSender<Result<PreparedBlock, E>>,
+) {
+    while let Ok(first) = blocks.recv() {
+        if let Some(newer) = newer.try_iter().last() {
+            tables = newer;
+        }
+        // The batch keeps its bytes counted until it is passed on.
+        let (batch, tickets): (Vec<_>, Vec<_>) = std::iter::once(first)
+            .chain(blocks.try_iter().take(LOOKUP_BATCH - 1))
+            .unzip();
+
+        let txs = batch.iter().flatten().flat_map(|block| &block.txs);
+        let scripts: Vec<[u8; 32]> = txs
+            .clone()
+            .flat_map(|tx| &tx.outputs)
+            .map(|output| output.script_hash)
+            .collect();
+        let coins: Vec<UtxoKey> = txs
+            .flat_map(|tx| &tx.inputs)
+            .map(|outpoint| UtxoKey {
+                txid: outpoint.txid.to_byte_array(),
+                vout: outpoint.vout,
+            })
+            .collect();
+
+        let mut ids: Vec<AddrId> = scripts
+            .par_iter()
+            .with_min_len(LOOKUP_KEYS)
+            .filter_map(|script_hash| tables.addr_id(script_hash))
+            .collect();
+        ids.par_extend(
+            coins
+                .par_iter()
+                .with_min_len(LOOKUP_KEYS)
+                .filter_map(|key| Some(tables.coin(key)?.addr_id)),
+        );
+        ids.par_sort_unstable();
+        ids.dedup();
+        ids.par_iter()
+            .with_min_len(LOOKUP_KEYS)
+            .for_each(|&addr_id| tables.touch(addr_id));
+
+        for (block, ticket) in batch.into_iter().zip(&tickets) {
+            if looked_up.send(block, ticket.bytes()).is_err() {
+                return;
+            }
+        }
+        drop(tickets);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+    use std::io;
+    use std::sync::mpsc;
+
+    use bitcoin::block::{Header, Version};
+    use bitcoin::transaction::Version as TxVersion;
+    use bitcoin::{
+        Amount, CompactTarget, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxMerkleNode,
+        TxOut, Witness, absolute::LockTime,
+    };
+
+    use super::*;
+    use crate::memory::SYNC_FLOOR;
+
+    /// Blocks that each pay a new address, the first block first.
+    fn chain(len: u32) -> Vec<bitcoin::Block> {
+        let mut blocks: Vec<bitcoin::Block> = Vec::new();
+        for height in 0..len {
+            let number = height.to_be_bytes();
+            let coinbase = Transaction {
+                version: TxVersion::TWO,
+                lock_time: LockTime::ZERO,
+                input: vec![TxIn {
+                    previous_output: OutPoint::null(),
+                    script_sig: ScriptBuf::from_bytes(number.to_vec()),
+                    sequence: Sequence::MAX,
+                    witness: Witness::default(),
+                }],
+                output: vec![TxOut {
+                    value: Amount::from_sat(1),
+                    script_pubkey: ScriptBuf::from_bytes(number.to_vec()),
+                }],
+            };
+            blocks.push(bitcoin::Block {
+                header: Header {
+                    version: Version::TWO,
+                    prev_blockhash: blocks
+                        .last()
+                        .map_or_else(BlockHash::all_zeros, bitcoin::Block::block_hash),
+                    merkle_root: TxMerkleNode::all_zeros(),
+                    time: 1_231_006_505 + height,
+                    bits: CompactTarget::from_consensus(0x207f_ffff),
+                    nonce: 0,
+                },
+                txdata: vec![coinbase],
+            });
+        }
+        blocks
+    }
+
+    /// Gives its blocks, then does what `then` says.
+    struct Source<F> {
+        blocks: VecDeque<bitcoin::Block>,
+        then: F,
+    }
+
+    impl<F: FnMut() -> io::Result<()>> BlockSource for Source<F> {
+        type Error = io::Error;
+
+        fn next_block(&mut self) -> io::Result<Option<bitcoin::Block>> {
+            match self.blocks.pop_front() {
+                Some(block) => Ok(Some(block)),
+                None => (self.then)().map(|()| None),
+            }
+        }
+    }
+
+    /// Indexes the blocks of `chain` below `end` that the store lacks, and
+    /// gives the heights told as saved to `on_save`.
+    fn run(
+        store: &mut EngineStore,
+        chain: &[bitcoin::Block],
+        end: usize,
+        batch_txs: usize,
+        then: impl FnMut() -> io::Result<()> + Send,
+        on_save: impl FnMut(Saved),
+    ) -> Result<(), SyncError<io::Error>> {
+        let hashes: Vec<BlockHash> = chain.iter().map(bitcoin::Block::block_hash).collect();
+        let writer = store.writer(hashes.len()).unwrap();
+        let next = hashes.len() - writer.missing(&hashes).unwrap().len();
+        let mut source = Source {
+            blocks: chain[next..end].to_vec().into(),
+            then,
+        };
+
+        writer.run(
+            &mut source,
+            batch_txs,
+            &AtomicBool::new(false),
+            |_| {},
+            on_save,
+        )
+    }
+
+    #[test]
+    fn a_save_asked_for_is_made_while_no_block_comes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = EngineStore::open(dir.path(), 1_000_000_000).unwrap();
+        let chain = chain(50);
+        let (saved, last_saved) = mpsc::channel();
+        let told = AtomicBool::new(false);
+        let flag = &told;
+
+        run(
+            &mut store,
+            &chain,
+            chain.len(),
+            1,
+            // The source ends only once the last block is told as saved.
+            move || {
+                let save = last_saved.recv_timeout(Duration::from_secs(20));
+                flag.store(save.is_ok(), Ordering::Relaxed);
+                Ok(())
+            },
+            |save| {
+                if save.height == Height(49) {
+                    let _ = saved.send(());
+                }
+            },
+        )
+        .unwrap();
+
+        assert!(
+            told.load(Ordering::Relaxed),
+            "the last save waited for another block"
+        );
+    }
+
+    #[test]
+    fn what_was_not_saved_is_indexed_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let chain = chain(10);
+        let ram = 1_000_000_000;
+        let mut store = EngineStore::open(dir.path(), ram).unwrap();
+        run(&mut store, &chain, 4, 1_000, || Ok(()), |_| {}).unwrap();
+
+        // The connection is lost, so this run saves nothing, and the engine
+        // is dropped like that.
+        let lost = || Err(io::ErrorKind::ConnectionReset.into());
+        let result = run(&mut store, &chain, 8, 1_000, lost, |_| {});
+        assert!(matches!(result, Err(SyncError::Source(_))), "{result:?}");
+        assert_eq!(store.engine.tip().unwrap(), Some(Height(7)));
+        drop(store);
+
+        let mut store = EngineStore::open(dir.path(), ram).unwrap();
+        assert_eq!(store.engine.tip().unwrap(), Some(Height(3)));
+        run(&mut store, &chain, chain.len(), 1_000, || Ok(()), |_| {}).unwrap();
+        assert_eq!(store.engine.tip().unwrap(), Some(Height(9)));
+        // Each block's address has one id, in chain order.
+        assert_eq!(store.engine.next_addr_id().unwrap(), AddrId(10));
+        for id in 0..10 {
+            assert_eq!(store.engine.balance(AddrId(id)).unwrap(), 1);
+        }
+    }
+
+    #[test]
+    fn what_the_sync_holds_and_the_engines_parts_stay_within_the_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        for gb in [1, 2, 8, 64] {
+            let limit = gb * 1_000_000_000;
+            let mut store = EngineStore::open(dir.path(), limit).unwrap();
+            // As many headers as mainnet has.
+            drop(store.writer(1_000_000).unwrap());
+
+            let shares = *store.engine.shares();
+            // The queues are inside the sync's part, the address cache is
+            // its own, and no other split of the limit is made.
+            let parts = [
+                shares.sync,
+                shares.layers,
+                shares.logs,
+                shares.day_slice,
+                shares.readers,
+                shares.coins,
+                shares.history,
+                shares.addresses,
+                shares.buffers,
+                shares.address_cache,
+                shares.system,
+            ];
+            assert!(parts.iter().sum::<u64>() <= limit, "{gb} GB: {shares:?}");
+            assert!(SYNC_FLOOR + shares.queues.total() <= shares.sync, "{gb} GB");
+            let cache = ScriptCache::bytes(store.generation);
+            assert!(cache <= shares.address_cache, "{gb} GB: {cache}");
+        }
+    }
+}

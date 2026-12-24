@@ -2,7 +2,7 @@
 
 use std::io::Write;
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -38,14 +38,16 @@ fn send(stream: &mut TcpStream, message: NetworkMessage) {
     let _ = RawNetworkMessage::new(MAGIC, message).consensus_encode(stream);
 }
 
-/// Sends at 200 kB/s.
-fn send_slowly(stream: &mut TcpStream, message: NetworkMessage) {
+/// Sends 20,000 bytes every 100 ms, the rest at once when `released`.
+fn send_slowly(stream: &mut TcpStream, message: NetworkMessage, released: &AtomicBool) {
     let mut bytes = Vec::new();
     RawNetworkMessage::new(MAGIC, message)
         .consensus_encode(&mut bytes)
         .unwrap();
     for piece in bytes.chunks(20_000) {
-        thread::sleep(Duration::from_millis(100));
+        if !released.load(Ordering::Relaxed) {
+            thread::sleep(Duration::from_millis(100));
+        }
         if stream.write_all(piece).is_err() {
             return;
         }
@@ -60,8 +62,8 @@ pub enum Behavior {
     Mute,
     DropsOnGetData,
     SendsWrongBlocks,
-    /// Honest, but takes 250 ms per block for a request that starts at
-    /// genesis, and 40 ms from height 512 on.
+    /// Honest, but takes 4 seconds for a request that starts at genesis,
+    /// shared over its blocks, and 40 ms per block from height 512 on.
     SlowAtGenesis,
     /// Honest, but takes 30 seconds to answer `getheaders`.
     SlowHeaders,
@@ -69,6 +71,8 @@ pub enum Behavior {
     Pruned,
     /// Honest, but sends blocks at 200 kB/s.
     Throttled,
+    /// Honest, but takes this many milliseconds before each block.
+    Paced(u64),
 }
 
 /// A node that speaks just enough of the P2P protocol.
@@ -84,6 +88,9 @@ pub struct FakeNode {
     pub headers_sent: Arc<AtomicUsize>,
     pub blocks: Arc<Mutex<Vec<Block>>>,
     connections: Arc<Mutex<Vec<TcpStream>>>,
+    /// Once set, a throttled node sends at full speed: a test that has
+    /// seen what it wanted from the slow sending need not wait for it.
+    pub released: Arc<AtomicBool>,
 }
 
 impl FakeNode {
@@ -97,6 +104,7 @@ impl FakeNode {
             headers_sent: Arc::default(),
             blocks: Arc::default(),
             connections: Arc::default(),
+            released: Arc::default(),
         }
     }
 
@@ -191,13 +199,15 @@ impl FakeNode {
                         | Behavior::Pruned
                         | Behavior::SlowAtGenesis
                         | Behavior::SlowHeaders
-                        | Behavior::Throttled => {}
+                        | Behavior::Throttled
+                        | Behavior::Paced(_) => {}
                     }
                     let genesis = self.blocks.lock().unwrap()[0].block_hash();
                     let at_genesis = items[0] == Inventory::WitnessBlock(genesis);
                     if at_genesis {
                         self.genesis_requests.fetch_add(1, Ordering::Relaxed);
                     }
+                    let asked = items.len() as u64;
                     for item in items {
                         let Inventory::WitnessBlock(hash) = item else {
                             panic!("unexpected request: {item:?}");
@@ -214,15 +224,18 @@ impl FakeNode {
                         };
                         if self.behavior == Behavior::SlowAtGenesis {
                             let millis = match height {
-                                _ if at_genesis => 250,
+                                _ if at_genesis => 4_000 / asked,
                                 512.. => 40,
                                 _ => 0,
                             };
                             thread::sleep(Duration::from_millis(millis));
                         }
+                        if let Behavior::Paced(millis) = self.behavior {
+                            thread::sleep(Duration::from_millis(millis));
+                        }
                         let message = NetworkMessage::Block(block);
                         if self.behavior == Behavior::Throttled {
-                            send_slowly(&mut stream, message);
+                            send_slowly(&mut stream, message, &self.released);
                         } else {
                             send(&mut stream, message);
                         }

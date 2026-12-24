@@ -1,6 +1,6 @@
 # M3 Rollups and clusters (phase 2)
 
-> How-to notes, not decisions. `CLAUDE.md`, `docs/database-schema.md` and the GitHub issues win over this file. `OP_RETURN` is never indexed, and no amounts or balances are ever stored.
+> How-to notes, not decisions. `CLAUDE.md`, `docs/database-schema.md` and the GitHub issues win over this file. `OP_RETURN` is never indexed. Amounts and balances are stored from schema v4 on (approved on 2026-12-22, built on `m3`), see `CLAUDE.md`.
 
 Goal of the milestone: turn billions of rows into something a map can draw. Rollups summarise activity per time bucket, clusters group addresses that belong together.
 
@@ -33,7 +33,7 @@ Order: settle #20 and #22 (#21 is closed), then #23, #24, #26, #28, #27, #29, #2
 
 ## #21 Decision: edge attribution (closed)
 
-The map stores no amounts, so there is nothing to attribute. Edges are link counts, see #25.
+The map stores no amounts, so there is nothing to attribute. Edges are link counts, see #25. (Schema v3 wording. From v4 the index stores amounts, see `CLAUDE.md`. This note has not been redone for it.)
 
 ---
 
@@ -175,7 +175,7 @@ The `OP_RETURN` output of modern coinbase txs is not in `links`, so there is not
 
 **Traps**
 
-- The index has no amounts, so read them from the block, during ingest or by rereading it. Store the answer (one bit per tx), never the amounts.
+- The index has no amounts, so read them from the block, during ingest or by rereading it. Store the answer (one bit per tx), never the amounts. (Schema v3 wording. From v4 the index stores amounts, see `CLAUDE.md`. This note has not been redone for it.)
 - Exchange payouts can have equal outputs, but usually few inputs. That's why the rule looks at both.
 
 **Done when** all samples are classified correctly, and the count of skipped txs is logged.

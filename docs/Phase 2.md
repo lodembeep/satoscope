@@ -3,26 +3,37 @@
 ## 1. Purpose
 
 Phase 2 turns fetched blocks into the index described in
-`docs/database-schema.md` (schema v3): `blocks`, `addr_dict`, `links` and
-`threads`, and the `undo` records kept next to them. It covers issues #11,
-#12, #13, #14, #15, #16 and #58, and the dev tools for the mainnet sync
-(#17).
+`docs/database-schema.md` (schema v4): `blocks`, `addr_dict`, `links` and
+`threads`, the `undo` records kept next to them, and the day rollups
+(`day_rollups`, section 4). It covers issues #11, #12, #13, #14, #15, #16 and
+#58, the day rollups of #23, and the dev tools for the mainnet sync (#17).
 
 Two rules apply everywhere:
 
 - `OP_RETURN` outputs are not addresses. They get no `addr_id` and appear
   in no table.
-- No amounts or balances are stored, in the index or in the UTXO map.
+- Amounts and balances are stored (schema v4, approved by the person on
+  2026-12-22): the amount of each address per transaction in `links`, its
+  balance after the transaction in `threads`, and the value of each coin in
+  the UTXO map and in the undo records. Fees and the amounts of `OP_RETURN`
+  outputs are not stored. Schema v4 is built on branch `m3` and reviewed.
 
 ## 2. The UTXO map
 
 An input names the coin it spends (txid, vout), not its address. The UTXO
-map bridges that gap: `outpoint -> addr_id`, written when an output is
-created and removed when it is spent.
+map bridges that gap: `outpoint -> addr_id and value` (12 bytes), written
+when an output is created and removed when it is spent. The value is what
+the input then brings to its address.
 
 It is sync state, not part of the index, so `index::utxo` gives it its own
-LMDB environment. It carries the same layout version as the index, and a
-map with another version, or with coins but no version, is rejected.
+LMDB environment. It carries the same layout version as the index (4), and
+a map with another version, or with coins but no version, is rejected.
+So is an index with another version. A layout 3 index or map is refused,
+not migrated, with the message `this database has layout version 3, but
+this satoscope needs layout 4; it was left unchanged. There is no
+migration: sync again from block 0, with new index and UTXO map
+directories`, and not a byte of it changes. `UtxoDb::coins` lists every
+unspent coin, which the tests use.
 
 Both environments (the index and the UTXO map) are opened with LMDB's
 `NO_READ_AHEAD` flag (`open_env` in `crates/index/src/lib.rs` and
@@ -46,19 +57,83 @@ reserved up front. Without a memory target (section 7) the cache holds the
 last 15 to 29 million scripts, about 1.2 GB. With one, it is sized from the
 target:
 
-- The target is in GB, for satoscope as a whole. It is not a hard limit.
-- The sync's own buffers count as 6 GB (`BUFFERS_GB` in
-  `crates/ingest/src/memory.rs`): blocks downloaded ahead, the queues
-  between the stages, and the coins and rows of a batch.
-- A third of the rest goes to the address cache. The rest is left to the
-  system, which caches the database files in it, and may give it more or
-  less. A hash map has a power of two of slots, so the cache takes the
-  largest size that fits: at 42 GB it takes about 9.9 GB.
-- A target under 10 GB (`MIN_GB`) is refused, since the cache would be
-  smaller than without a target. So is one over the machine's memory,
-  read from `/proc/meminfo`. The messages are `<n> GB of memory is too
-  little: the sync needs at least 10 GB` and `<n> GB of memory is more than
-  this machine's <m> GB`.
+- The target is in GB, for satoscope as a whole. It is not a hard limit: it
+  is what `memory::split` divides (#60), and the sync follows it as far as
+  the list at the end of this section says. 42 is only an example value for
+  the command, not a limit of the program: the target is whatever is
+  entered. The parts, in the order they are taken (every name is a constant
+  or function in `crates/ingest/src/memory.rs`, and the figures are the
+  measured ones of 2026-12-23, which may change):
+  1. **Base.** The process itself, `BASE`, 64 MB (35 MB measured).
+  2. **The least for blocks in flight,** `SYNC_FLOOR`: one largest block
+     (`MAX_BLOCK`, 4 MB) in each place of the line, decoded (`DECODED`
+     bytes of memory per serialized byte) or prepared for the writer
+     (`PREPARED`), and the bytes two peers are receiving.
+  3. **Headers.** `HEADERS`, a ceiling of a million, at `HEADER_BYTES`
+     each: the header and its hash three times, 176 bytes.
+  4. **The smallest address cache.**
+  5. **A save,** priced as below, at least one heaviest block
+     (`BLOCK_SAVE`).
+
+  Those five are `needed`. What is left is shared like this:
+  - **Queues.** Half of it goes to the queues of the sync, up to today's
+    lengths (`CEILING`, reached from 23 GB up with the default save size,
+    measured before `489b486` raised it for 100 blocks being received, so
+    the figure was not worked out again; a larger save needs more). Each
+    queue has a share of bytes besides its length (section 5).
+  - **Address cache.** What it got before the split, a third of what a fixed
+    `BUFFERS_GB` of 6 GB left, wherever the rest still fits `needed` and the
+    queues, so the usual runs do not change: at 42 GB it takes about 9.9 GB.
+    Where that does not fit, a third of what is left after the queues. A hash
+    map has a power of two of slots, so the cache takes the largest size that
+    fits.
+  - **The save, which gets everything that is left.** `save + system`: what
+    the split reserved for a save, and all the rest, which the system would
+    otherwise use to cache the database files and where the slices of a day's
+    edges sit (a fiftieth of the limit). The count of transactions entered
+    decides when a save starts, and these bytes only when memory runs out.
+
+  The parts add up to the limit, and a test checks it from 0 to 64 GB.
+- **When a save starts.** At the transactions per save entered (the eighth
+  argument of `index_chain`, 200,000 by default, `SAVE_TXS`, or fewer when the
+  limit is small: a tenth of what the limit leaves after the first four
+  parts, over `TYPICAL_TX`), or earlier, before a block whose priced bytes
+  would take the save past its share of bytes. A save always holds at least
+  one block. Prices are per transaction, input and output: `save_price` is
+  `SAVE_TX` + inputs \* `SAVE_INPUT` + outputs \* `SAVE_OUTPUT`, 200, 300 and
+  500 bytes (about 436 bytes an output and 258 an input were measured, each
+  figure in a process of its own by `tests/memory_use.rs`, which runs on
+  request and which the Scribe did not run, so the prices keep a margin of
+  15 to 45 %). A count entered is judged at `TYPICAL_TX`, two inputs and
+  three outputs. Without a target there is no limit on bytes, and a count
+  entered is used as it is. The day rollups' catch-up in `Syncer::open`
+  commits a tenth of what the limit leaves after the first four parts, over
+  `TYPICAL_TX`, between 1 and a million transactions.
+- **Refusals,** approved by the person on 2026-12-23, like the early save
+  above and the memory line of section 7: the smallest limit is
+  `smallest_limit()`, the first four parts and a save of one heaviest block,
+  under 0.7 GB (the message prints the exact bytes), so `MIN_GB` is 1. A
+  target below it is refused with
+  `<n> GB of memory is too little: the sync needs at least <m> MB, so 1 GB or
+  more` (`MemoryError::TooSmall`). A count of transactions per save that does
+  not fit the target is refused at the start, before any work, with
+  `<t> transactions per save do not fit in <n> GB of memory: the largest that
+  fits is <k>` (`MemoryError::SaveTooLarge`). A target over the machine's
+  memory, read from `/proc/meminfo`, is refused with `<n> GB of memory is
+  more than this machine's <m> GB`. Without a target, the sync assumes
+  `DEFAULT_GB`, 10 GB, for the jobs sized from it.
+- **What does not follow the limit yet,** all small by height 100,000
+  (sizes by reading the code, not measured on a real day): the maps of
+  `write_day` (the counts and the miner set of a day, one entry per address
+  active in it), the peak at the `threads` flush, and the key lists of
+  `Clusters::delete_generation` (up to the rows of one commit, freed after
+  each database).
+- **One known gap for a much larger index.** LMDB can hold up to 4 KB of
+  changed page per row written (a review measured 4,160 bytes a put for
+  spread updates of a table of a million rows), capped by the size of the
+  table. The save price was measured on fresh, dense tables, where a put took
+  56 bytes, and does not cover that: on a much larger index a save of a
+  million transactions could hold far more than it is priced at.
 
 Ids start at 0 (the genesis address) and have no gaps, so the next id is
 the number of `addr_dict` rows. No counter is stored. Nothing removes an
@@ -70,7 +145,7 @@ section 6.
 
 The work is split in two. `ingest::prepare::PreparedBlock::new` does
 everything that only needs the CPU: it hashes the block, its txids and its
-scripts, and drops `OP_RETURN` outputs. `ingest::indexer::Indexer` then
+scripts, takes the value of each output, and drops `OP_RETURN` outputs. `ingest::indexer::Indexer` then
 does everything that needs the databases.
 
 The indexer takes prepared blocks in chain order, genesis first. For each
@@ -78,16 +153,51 @@ block it appends the `blocks` row, with the next free id as its
 `first addr_id`. Then, for each transaction, inputs first:
 
 - **Inputs** (coinbase excluded): take the coin out of the UTXO map to get
-  its address. A coin that is not in the map is an error, never skipped.
-- **Outputs**: intern the script and add the coin to the UTXO map.
-- Append the `links` row, listing each address once per side.
-- Queue one `threads` row per address, even if it is on both sides.
+  its address and value. A coin that is not in the map is an error, never
+  skipped. The values of the coins of one address are summed.
+- **Outputs**: intern the script and add the coin, with its value, to the
+  UTXO map. The values of the outputs of one address are summed.
+- Append the `links` row, listing each address once per side, each with its
+  summed amount.
+- Queue one `threads` row per address, even if it is on both sides, with the
+  address's balance after the transaction: its balance before, plus what it
+  received, minus what it sent. The addition comes first, so that spending
+  what the same transaction pays back never looks negative. Both are
+  checked. A balance that would go below zero stops the run with
+  `IndexerError::NegativeBalance`, and an amount or balance that does not fit
+  in a u64 with `IndexerError::AmountOverflow`. Each names the block and the
+  `addr_id`.
 
 Going one transaction at a time lets a transaction spend the outputs of an
 earlier one in the same block.
 
-`Indexer::flush` sorts the queued `threads` rows, reads the pages they go to
-on every core, writes the rows, and flushes the UTXO cache. The rows go to
+The balance before is found in memory first: the indexer keeps the balance
+of each address after its last queued row until the next flush, since those
+rows are not on disk yet. Otherwise it is the value of the address's last
+`threads` row (`ThreadsDb::balance`), read in the writer's own transaction.
+An address whose id was handed out since the last flush has no row, so its
+balance is 0 and nothing is read. There is no separate balance table.
+
+**A repeated coinbase.** A coinbase can repeat the txid of an earlier one
+whose coins are still unspent, which happened twice in Bitcoin's history.
+It is told by its coin already being in the UTXO map, not by its height. The
+coin has the same address and value, so the map and the undo record stay as
+they are. The earlier coin can never be spent now, so it counts as spent by
+this transaction: it is the transaction's input in `links`, with its
+address and amount, and it is taken from the balance. The balance after the
+block comes out unchanged. These two are the only coinbases with input
+entries in `links`, so an empty input side is not the test for a coinbase.
+
+**The genesis coin.** The genesis block is indexed like any other, so its
+coin is in the UTXO map and counts in its address's balance, though it can
+never be spent. Bitcoin Core's own coin set leaves it out. That is the one
+known difference between ours and Bitcoin's, besides one more that is
+possible: Core also leaves out any output script over 10,000 bytes, and our
+map keeps it. Nobody has scanned real blocks for such a script.
+
+`Indexer::flush` sorts the queued `threads` rows (key and balance), reads the
+pages they go to on every core, writes the rows, forgets the balances kept in
+memory, and flushes the UTXO cache. The rows go to
 random places, so the reads bring those pages into memory first and the
 writer then waits less for the disk. They are read in short read
 transactions of 256 keys (`READ_KEYS` in `indexer.rs`), because pages that a
@@ -96,6 +206,192 @@ results are thrown away (`ThreadsDb::touch` reads the pages where a key is
 or would go, and nothing else). Nothing writes to `threads` between two
 commits, so these are the pages the writes then change. No row changes. A
 failed read only means that the write reads from the disk.
+
+**Day rollups (#23).** `day_rollups` counts, per address and UTC day, the
+transactions it was an input of and an output of (counts only, no amounts).
+The layout, the mark (`rollups_through` in `metadata`) and the rules are in
+`docs/database-schema.md`, section "day_rollups". They are built on `m3`
+and reviewed. Nothing is kept in memory for them. `Indexer::sweep` runs
+after each save, once both commits are done, in transactions of its own (one
+slice of a day's edges per commit, see "Edges (#25)" below):
+
+- It reads the `blocks` rows after the mark, up to the block `UNDO_BLOCKS`
+  (100) below the tip of the index, and gives each its day: the UTC day of
+  its header time, never before the day of the block before it
+  (`Day::of_block` in `crates/codec/src/records/rollups.rs`).
+- Each day that a later block ends is counted from the `links` rows of its
+  blocks and appended, and the mark moves to that day and its last block. So
+  a day is written once a later block exists and its last block is at least
+  101 below the tip. A run stopped at a chosen last height leaves the same
+  gap, and the daily counts always end about 100 blocks, and up to a day,
+  behind the newest block.
+- An address on both sides of a transaction counts on both. The input side
+  of `tx_index` 0 is skipped, since a repeated coinbase lists its lost coin
+  there. A count over 2^32 is `IndexerError::RollupOverflow`.
+- The time it takes is part of the `threads` time on the save line (section
+  7).
+
+The same sweep is how an index made before the rollups gets them, when
+`Syncer::open` runs it (section 5). Because of the 100 block delay, a
+rollback never reaches a day that is written.
+
+**Weeks, months and years (#24).** They are not stored. `RollupsDb::bucket`
+sums the days of a bucket when asked, and says whether the bucket is
+complete (`bucket_is_complete`). Weeks start on Monday and a bucket is named
+by its first day. The rules, the overflow error and the limit are in
+`docs/database-schema.md`, section "Weeks, months and years". Built, and reviewed.
+
+**Miner tags (#26).** The same sweep that counts a finished day also tags
+every output address of the transaction at `tx_index` 0 of its blocks with
+`AddrFlags::MINER`, in the `addr_flags` database (`crates/index/src/flags.rs`,
+`crates/codec/src/records/flags.rs`). The tags share the rollups' mark, delay
+and commit, so no rollback reaches them and a crash leaves nothing to repair.
+An index without rollups gets both when `Syncer::open` runs the sweep. An
+index with another derived version is refused (see "Edges (#25)" below). The
+layout and the rules are in `docs/database-schema.md`, section "addr_flags".
+Built, and reviewed.
+
+**Edges (#25).** The same sweep also counts the links between addresses of
+each day, in `day_edges` and `big_edge_txs`
+(`crates/index/src/edges.rs`, `crates/codec/src/records/edges.rs`). The
+layout and the rules (what a self link is, `MAX_EDGE_PAIRS` = 10,000, the
+big transactions) are in `docs/database-schema.md`, section "day_edges and
+big_edge_txs". Built, and reviewed. What changes in how the sweep runs:
+
+- **After the save, in its own commits.** It no longer runs inside the save.
+  Once both commits are done, `Syncer::run` calls `Indexer::sweep`. Its time
+  still counts in the `threads` part of the save line. A crash between the
+  save and the sweep leaves the index at the save with the old mark, and the
+  next sweep catches up: it is always safe, since a day is written only when
+  its last block is more than `UNDO_BLOCKS` below the committed tip.
+- **One slice per commit.** A day's edges go a slice of input addresses at a
+  time, each slice up to a fiftieth of the entered memory target at 64 B a
+  link (`EDGE_SLICE_SHARE` and `EDGE_PAIR_BYTES` in `memory.rs`). The last
+  slice commits with the day's rollups, tags and the mark. The sweep first
+  deletes edge rows of days after the mark, which only a stopped sweep
+  leaves. One input address is never cut, so a very busy wallet can make a
+  slice larger than its share. Each slice reads the whole day again.
+- **The derived version.** `Syncer::open` and `follow` refuse an index whose
+  rollup mark has another derived version, or none, with
+  `ResumeError::Outdated` (`the day rollups, miner tags and edges of this
+  index are from another version: sync it again from block 0 into new
+  directories`), before they change anything. It replaces the earlier
+  `NoMinerTags`. `follow` checks it before it finishes a pending rollback
+  and before it connects to any peer (`crates/ingest/src/follow.rs`).
+- **Errors.** `IndexerError::EdgeOverflow` (a count of a link over 2^32 in
+  a day), and `IndexError::EdgeOverflow` and `IndexError::MissingLinks` when
+  reading.
+
+**Clusters (#27).** `ingest::clusters::regroup` groups the addresses that
+were spent together into `addr_clusters` and `cluster_members`
+(`crates/ingest/src/clusters.rs`, `crates/index/src/clusters.rs`,
+`crates/codec/src/records/clusters.rs`). The layout and the rules are in
+`docs/database-schema.md`, section "addr_clusters and cluster_members". It
+is built on `m3` and reviewed. It is a batch job, not part of the sync:
+
+- **When it runs.** `index_chain` runs it once, at the end of a run that
+  reached its last height (the sixth argument), after the sync has freed its
+  caches (`crates/ingest/examples/index_chain.rs`). A run stopped before
+  that height, such as with Ctrl+C, does not run it and keeps the clusters it
+  had. `follow` with no last height never runs it.
+- **What it prints.** `Clusters: grouped up to block <h>, <n> likely CoinJoins
+  left out (at least <m> input addresses and outputs of one value)` after a
+  new grouping, `<m>` being the CoinJoin limit it used, `Clusters: already
+  grouped up to block <h>` when the grouping was already current, or
+  `Clusters: the chain is too short to group` when no block is 101 below the
+  tip. An error ends the run with the message `grouping the clusters` and
+  leaves the old clusters as they were. An error midway can also leave rows of
+  a half-written generation, which are never read and which the next run
+  deletes first.
+- **How far it goes.** Up to the tip of the index less 101 (`UNDO_BLOCKS`
+  and one), so no rollback reaches it. It reads `links` in read transactions
+  of 1,000 blocks, so no read holds pages for long, joins the input
+  addresses of each transaction except the one at `tx_index` 0 and the likely
+  CoinJoins in a union-find rooted at the smallest id
+  (`crates/codec/src/union_find.rs`), and writes the rows in commits of at
+  most a million. The old generation is deleted only after the new one is
+  current.
+- **Memory.** The grouping of the addresses needs 13 bytes for each address
+  up to that height (`BYTES_PER_ADDRESS`). Since #29 the check also counts the
+  second pass below, and its formula is left out here until it settles. It is
+  checked against the whole memory entered when the
+  program starts (the memory argument of `index_chain`, `Memory::target_bytes`,
+  or `DEFAULT_GB`, 10 GB, without one) before anything on disk changes. If it
+  does not fit, `ClusterError::TooLittleMemory` says how many bytes are
+  missing, and the clusters are left as they were. 13 bytes is an upper
+  figure from the code, not a measurement, and it leaves out LMDB's own
+  pages, about 20 to 40 MB per table during a write. For example, 100
+  million addresses would need 1.3 GB.
+- **While it runs.** It does not react to Ctrl+C and prints nothing until
+  it is done. At 100,000 blocks that hardly matters.
+- **The CoinJoin rule (#28).** A transaction joins no addresses if it is a
+  likely CoinJoin: at least N distinct input addresses and at least N
+  outputs of the same amount (`crates/codec/src/coinjoin.rs`,
+  `is_likely_coinjoin`). It is still indexed and counted like any other
+  transaction, and `regroup` counts the ones it leaves out, which is the
+  number on the printed line. The state records the filter version
+  (`FILTER_VERSION`, 1; 0 was none), so a grouping made with another version
+  is made again, and it is raised with any change to the rule.
+- **The CoinJoin limit N (#22).** Decided by the person on 2026-12-23: it must
+  be configurable, with 5 as the default. It is a parameter of `regroup(env,
+  limit, coinjoin_min)`: `DEFAULT_COINJOIN_MIN` is 5, and a value under
+  `LEAST_COINJOIN_MIN`, 2, is refused with `ClusterError::CoinJoinMinTooSmall`
+  before anything changes, since every transaction would be a CoinJoin. The
+  limit is stored in `clusters_state` (below). `index_chain` has no argument
+  for it: it regroups with the stored limit (`current_coinjoin_min`), or 5
+  when there is no grouping yet, so a run keeps the limit last chosen. A
+  grouping made with another N is replaced through the other generation, as
+  any new grouping is, so readers keep the old groups until the new ones are
+  complete and the two never mix. Nothing is synced again: it reads `links`
+  and `day_rollups`, which do not depend on N. Built on `m3`. For the step
+  that will let a UI change it: a regroup next to a running sync holds LMDB's
+  writer lock for about 0.6 s for each million rows it writes when the pages
+  are cached, and more on a cold or slow disk (measured by a review in a
+  scratch LMDB on the development machine, not by the Scribe), and its RAM
+  limit comes on top of the sync's. Known limit: `links` merges several equal
+  outputs to one address into one, so they count once, and such a transaction
+  is missed and not skipped wrongly.
+- **The second pass, what each group did each day (#29).** After the groups
+  are written, `regroup` reads `links` again and counts what each group of two
+  or more did on each day into `cluster_day_rollups` (`count_rollups` in
+  `crates/ingest/src/clusters.rs`). The layout and the rules (the covered day,
+  how a lone address is read) are in `docs/database-schema.md`, section
+  "addr_clusters, cluster_members and cluster_day_rollups". It is built on `m3`
+  and reviewed.
+  - **The plan comes first.** Before anything is written, `regroup` reads the
+    day of every block up to the one after `through` (a day never earlier than
+    the day of the block before it), the covered day (the last day both the
+    grouping and the day rollups reach), and the busiest counted day, as the
+    number of addresses with a `day_rollups` row on it. If the memory the
+    grouping would take is over the limit entered, it refuses with
+    `ClusterError::TooLittleMemory` and changes nothing. The formula is left
+    out here until it settles.
+  - **Day by day.** Only the days up to the covered day are counted. A day is
+    read in read transactions of at most 1,000 blocks (`BLOCKS_PER_READ`), and
+    its counts are held in memory as a map until its blocks are all read. The
+    sweep and this pass share one counting function (`count_tx`, with the sweep
+    using the address itself as the thing counted): a transaction counts once
+    per group and side. The addresses that are in no group count as one
+    stand-in, which is dropped before anything is written, since their counts
+    are their own `day_rollups` rows.
+  - **A CoinJoin still counts.** The rule of #28 only keeps a transaction from
+    joining addresses. Its inputs and outputs count for the groups they are in
+    like those of any transaction.
+  - **Writing.** The rows go out in day order, in commits of at least a million
+    rows, after the rows of the groups and before the state is written, under
+    the same generation. A count that does not fit in a u32 is
+    `ClusterError::RollupOverflow`, with the day and the cluster.
+  - **Unchanged.** A grouping that has the same `through`, filter version,
+    CoinJoin limit and covered day as the new plan is left as it is. If the
+    day rollups moved on, the covered day differs and the grouping is made
+    again.
+  - **The state.** It moved to the key `clusters_state` and gained the covered
+    day (13 bytes), then the CoinJoin limit (#22), which makes it 17 bytes. A
+    grouping from before #29 has no state under that key, is never read, and
+    is deleted by the next one, with its old key. A state of 13 bytes, from
+    before #22, reads as no grouping the same way: the next grouping starts
+    over and clears both generations.
+  - The printed line of a new grouping names the CoinJoin limit it used.
 
 ## 5. Checkpoints and resume
 
@@ -117,6 +413,11 @@ UTXO map only, using the ids already in `addr_dict`.
 lower or missing UTXO height means blocks to replay, and a higher one is
 an error, since no crash can cause it.
 
+It also brings the day rollups up to date (section 4). An index made before
+them has no mark, and gets its rollups here, about a million transactions
+per commit (`CATCH_UP_TXS` in `sync.rs`), until none is left to write. A
+failure is `ResumeError::Rollups`.
+
 `Syncer::missing` returns the hashes still to fetch. It refuses to resume
 if the last indexed block is not on the peer's chain, with the error
 `indexed block N is not on the peer's chain` (`ResumeError::TipNotOnChain`).
@@ -134,13 +435,19 @@ the error this causes is ignored. Without Ctrl+C, 30 seconds of silence
 from the peer is an error.
 
 `Syncer::run` has four stages, joined by bounded queues (64 blocks, and
-24 for the third):
+24 for the third). Each of the three also has a budget of bytes from the
+split (`budget::channel`, #60): a block enters while it fits, and always when
+nothing is held, so one block of any size still moves. Its bytes come back
+when the block is passed on or, for the writer's, indexed, so a batch of
+prepare or of the lookups stays counted until it is let go:
 
 1. One thread reads blocks from the source.
 2. One thread prepares them on every core with rayon, which keeps their
    order.
 3. One thread looks up, ahead of the writer, the scripts in `addr_dict`
-   and the spent coins in the UTXO map, for up to 24 blocks ahead
+   and the spent coins in the UTXO map, then the last `threads` row of each
+   address it found (the row that holds the balance the writer starts
+   from), for up to 24 blocks ahead
    (`LOOKUP_LEAD`). It takes up to 8 blocks together (`LOOKUP_BATCH`) and
    reads on every core, in short read transactions of 256 keys
    (`LOOKUP_KEYS`), since pages that a reader still sees cannot be
@@ -211,8 +518,9 @@ from the peer that leave the chain we know, so that is how it is noticed.
 - **Undo records.** Each of the last 100 blocks (`UNDO_BLOCKS` in
   `crates/index/src/undo.rs`) has a record in the `undo` database of the main
   env, committed with the block's index rows: the `bits` of its header, the
-  coins it created, the coins it spent with their `addr_id`, and the
-  `addr_dict` keys of the addresses first seen in it. It holds no amounts.
+  coins it created, the coins it spent with their `addr_id` and value (so
+  that a rollback gives the coin back whole), and the `addr_dict` keys of the
+  addresses first seen in it. A repeated coinbase adds nothing to it.
   When a block is indexed, the record of the block 100 below is deleted in
   the same commit. A block indexed before undo records existed has none.
   The record format is `codec::records::undo`.
@@ -226,6 +534,29 @@ from the peer that leave the chain we know, so that is how it is noticed.
 
   A crash after step 1 leaves the mark, and `rollback::finish` does steps 2
   and 3 when the databases are opened again.
+
+  Balances need nothing more: an address's balance is its last `threads`
+  row, so once the rows of the removed blocks are gone, every balance is the
+  one it had at the new tip.
+
+  The day rollups are not touched by a rollback, and they never cover a
+  block that can be rolled back (section 4). A rollback to the block of the
+  rollup mark, or below it, is refused with `RollbackError::BelowRollups`,
+  and nothing changes: the block after the mark ended its day, and removing
+  it would let a new block fall into a day that is already written. The rollups written when the tip was higher stay
+  after a rollback, so two indexes of the same chain can differ in
+  `day_rollups` and in the mark until the chain grows past them again.
+
+  The clusters (#27) are not touched by a rollback either. A rollback to a
+  block below the last block they group (`through` in the `clusters_state`) is
+  refused with `RollbackError::BelowGrouping { to, through }`: `cannot roll
+  back to block <to>: the groups of addresses cover the blocks up to
+  <through>`. `rollback::start` reads the state in the same read transaction
+  as the rollups mark and refuses before anything is written, so nothing
+  changes. Today this cannot happen: the undo records reach back 100 blocks
+  from the tip and a grouping stops 101 blocks below it, so a rollback never
+  gets to a grouped block. The check is there for the day those two limits
+  stop matching.
 - **Ids are given back.** The address ids of the removed blocks are handed
   out again by the next blocks, so ids keep following chain order and the
   next id is again the number of `addr_dict` rows (see
@@ -290,18 +621,44 @@ With several, `follow` downloads blocks from many at once. The code is in
   Do not confuse the two numbers. The 7 DNS seeds are host names that are
   asked once for addresses, and each answers with a few dozen of them, so
   the run knows many more peers than it connects to. The download starts
-  with 16 connected at the same time and keeps between 4 and 50, see
-  "Peer speed". The seeds themselves are only asked for addresses, not
-  connected to.
+  with 100 connected at the same time, or the number entered, and never goes
+  below it, see "Peer speed". The seeds themselves are only asked for
+  addresses, not connected to.
 - **Chunks.** `multi_fetch::MultiPeerSource` cuts the blocks to fetch into
-  chunks of consecutive ones. A chunk aims at about 1 MB, going by a moving
-  average of the size of recent blocks: up to 16 small blocks (16 is Bitcoin
-  Core's limit per peer), or a single big one, so that a big block does not
-  wait behind 15 others on one slow peer. Before any block was seen, a
-  chunk has 16. Each worker has one peer and one chunk at a time. Only 250
-  blocks (under 1 GB of the largest ones, 4 MB each) are handed out ahead of
-  the next block the indexer needs, so memory stays bounded. The source
-  returns the blocks in order, so the indexer does not change.
+  chunks of consecutive ones. A chunk of a peer with no known speed aims at
+  just enough blocks to reach 100 kB, which measures it (see "Peer speed"),
+  and never at more than about 1 MB, going by a moving average of the size of
+  recent blocks: up to 16 small blocks (16 is Bitcoin Core's limit per peer),
+  or a single big one, so that a big block does not wait behind 15 others on
+  one slow peer. A peer with a speed gets what it sends in about 5 seconds
+  (`CHUNK_TIME`), from 1 to 16 blocks, so a slow peer holds one block and
+  never a minute of them (`3e09660`, built on `engine` and reviewed, and the
+  finer mechanics wait for the person's yes). Until a block has arrived and
+  said how large blocks are (`1795e00`), a chunk is one block. Each worker
+  has one peer and one chunk at a time. Blocks are handed out ahead of the
+  next block the indexer needs up to a window of 250, or two chunks of 16 for
+  each peer if that is more (`BLOCKS_AHEAD`), so that every peer has work, and
+  `follow` also gives the download a share of bytes from the split. A worker
+  at work counts as its chunk at the size expected from the recent blocks (a
+  moving average), decoded (`DECODED` times its size), so with more peers, or
+  a smaller share, the chunks get shorter. A peer says how large a block is
+  before it sends it, and that block then counts at its own size. If it does
+  not fit the share, the peer keeps its connection and waits, before the block
+  is read, until the indexer has taken blocks and it fits (it looks again at
+  least every second, `ROOM_WAIT`, `fa37078`). Before `fa37078` the peer was
+  dropped (`FetchError::NoRoom`) and asked again half a second later: 1,923
+  requests for 192 blocks, with 100 peers and a share of 500 MB, in a test.
+  The time waited counts neither against the peer's speed nor against the
+  slowness of the chunk, and a wait counts as a full queue for the rule that
+  steers the number of peers (see "Peer speed"). The connection is closed only
+  if the download is closed or another worker has the chunk. The chunk the
+  indexer needs next always fits, or the download could stop, and the share is
+  also checked for an abandoned chunk. So memory stays bounded, though a peer
+  can send 4 MB for any header, the merkle root being unchecked. The source
+  returns the blocks in order, so the indexer does not change. The 100 peers,
+  the window, the counting by recent sizes and the wait for room are built on
+  `engine` and reviewed. Only the 100 peers at least are the person's words
+  (2026-12-23). The rest waits for their yes (see `CLAUDE.md`).
 - **A peer is replaced when:**
   - it fails in any way: it does not connect, the handshake or a read
     fails, or it sends something wrong. Connecting gives up after 5 seconds
@@ -310,74 +667,132 @@ With several, `follow` downloads blocks from many at once. The code is in
   - it lacks old blocks: right after the handshake, a peer that does not
     announce `NODE_NETWORK` (a pruned peer) is dropped;
   - it is the slow one in a race: see "Slow chunks" below;
-  - it is under the minimum speed: see "Peer speed" below.
+  - it is far under the speed of the other peers: see "Peer speed" below.
 
   A peer that was connected and is replaced for failing or being slow is
   reported, with the reason (see section 7). A peer that never connected,
   or is dropped as pruned, is skipped without a report. A replaced peer
   goes to the back of the list and is tried again once all the others were. A worker waits half a second between peers.
-- **Slow chunks.** A chunk can still take a long time even from a good
-  peer, so slow has to be measured against what is usual.
-  - The code keeps a moving average of the time recent finished chunks took
-    (new average = 7/8 of the old one plus 1/8 of the new time), because
-    the blocks grow a lot along the chain.
-  - The chunk the indexer is waiting for is slow once it has taken twice
-    that average, and never before 3 seconds.
-  - Then one free worker, the helper, downloads it as well. A chunk has at
-    most one helper.
-  - The first to finish wins. If the helper wins, the first worker's peer
-    is replaced. If the first worker wins, the helper keeps its peer and
-    connects to it again, since the rest of the chunk is still on its way
-    on the old connection, then takes another chunk.
-- **Peer speed.** Each peer should send at least 0.5 MB/s (`MIN_SPEED`). The
-  person asked for at most 50 peers, each at 0.5 MB/s or more (2026-12-22,
-  first set at 1 MB/s and lowered the same day). How the number of peers is
-  steered is the code's design, in `multi_fetch.rs`:
-  - The download starts with 16 peers and keeps between 4 (`MIN_WORKERS`)
-    and 50 (`WORKERS`). It never uses more than the known peers.
-  - A peer's speed is judged once it has sent 8 MB in chunks of at least
-    0.5 MB (`MEASURED_CHUNK`, smaller ones take mostly the round trip), and
-    again after each further 8 MB.
-  - **A slow peer is replaced, but only while the reader waits.** A peer
-    under 0.5 MB/s leaves, and another address takes its place, as long as
-    another address is available, but only if the reader (the indexer) had
-    to wait for a block since that peer's measure began, that is since its
-    start or its last judgment. While the indexer sets the pace, the
-    download buffer is full and the peers wait. They then share the
-    connection in bursts whenever the indexer takes blocks, so their speed
-    says nothing about them, and good peers would be replaced. The person
-    approved this rule on 2026-12-22. The line says
-    `<x> MB/s, under 0.5 MB/s`. This does not change the number of peers.
-    The cap of 50, the climb and the helper on the oldest chunk are not
-    affected.
+- **Slow chunks.** A chunk can still take a long time even from a good peer,
+  so slow has to be measured against what is usual. Since `3e09660` (built on
+  `engine`, reviewed, and waiting for the person's yes, see "Peer speed"):
+  - The chunk the indexer is waiting for is late once it has taken twice what
+    the median peer needs for it, going by the recent block sizes and the
+    median speed, and never under 3 seconds (`MIN_SLOW_AFTER`). While no peer
+    has a speed, it is twice the moving average of the time recent finished
+    chunks took (new average = 7/8 of the old one plus 1/8 of the new time),
+    because the blocks grow a lot along the chain.
+  - Then a fast peer downloads it as well, the helper. Only a peer at or above
+    the median speed may help, and when no peer has a speed any may. One copy
+    runs at a time: another helper starts only once the helper failed or was
+    late too, and a chunk has at most three workers in all, the first
+    included.
+  - The first to finish wins. If the helper wins, the first worker's peer is
+    replaced. If the first worker wins, the helper keeps its peer and connects
+    to it again, since the rest of the chunk is still on its way on the old
+    connection, then takes another chunk.
+- **Peer speed.** The person asked for each peer at 0.5 MB/s or more
+  (2026-12-22, first set at 1 MB/s and lowered the same day), and on
+  2026-12-22 for at most 50 peers, which became at least 100 on 2026-12-23.
+  How the number of peers is steered is the code's design, in
+  `multi_fetch.rs`. On 2026-12-23 the person chose, on a card, to fix the slow
+  peers after the merge: a peer is judged after its first blocks, and very
+  slow ones are replaced much sooner than before. That ends the fixed 0.5 MB/s
+  rule (`MIN_SPEED`, gone in `3e09660`). The card was a tap, and the
+  coordinator reported it. The finer mechanics below were not on it, and wait
+  for the person's yes (see `CLAUDE.md`). One part of the card was left out
+  on purpose: the next blocks the indexer needs do not go only to fast peers.
+  Any peer may take them, and a late one gets a fast helper, because the
+  strict rule could stall the download in the simulation:
+  - The download starts with the number of peers asked for, 100 by default
+    (`DEFAULT_PEERS`, an optional argument of `index_chain`, in both of its
+    forms), never goes below it, and adds at most as many again, so at most
+    200 with the default. It never uses more than the known peers or chunks
+    to fetch. The person asked for at least 100 on 2026-12-23. The
+    cap of twice that number, and the argument, wait for their yes.
+  - **A peer's speed** comes from its chunks of at least 100 kB
+    (`RANKED_CHUNK`, smaller ones take mostly the round trip), taken from the
+    request to the last byte with the time it waited for room left out. It is
+    a moving average (7/8 of the old speed plus 1/8 of the new), and starts
+    again when the peer connects again. A peer is fast at or above the median
+    speed of the peers that have one, so when all are slow the best still
+    count as fast. While no peer has a speed, every peer counts as fast.
+  - **A slow peer is replaced, but only while the reader waits.** A peer under
+    a quarter of the median speed (`TOO_SLOW`) leaves once it has sent 2
+    ranked chunks or been connected 10 seconds (`JUDGED_CHUNKS`,
+    `JUDGED_TIME`), whichever comes first, as long as an address that is not
+    resting is ready to take its place. It leaves only if the reader (the
+    indexer) had to wait for a block since that peer connected. While the
+    indexer sets the pace, the download buffer is full and the peers wait.
+    They then share the connection in bursts whenever the indexer takes
+    blocks, so their speed says nothing about them, and good peers would be
+    replaced. The person approved the rule "only while the reader waits" on
+    2026-12-22. The line says `<x> MB/s, under a quarter of the median <y>
+    MB/s`. When all the peers are slow the median is slow too, so none is
+    replaced for being slow among equals.
+  - **When the number of peers is cut,** any peer that is not fast may leave
+    after its chunk, in no order. The 0.5 MB/s rule used to do that
+    shedding.
+  - **Resting addresses.** An address that failed, closed the connection or
+    was replaced rests 30 seconds (`FIRST_REST`), twice as long each time it
+    does so again, up to 10 minutes (`LONGEST_REST`), until one of its chunks
+    arrives. A worker never takes a resting address: it takes the next one
+    that is ready, or waits until the first rest ends, and a worker without an
+    address is not counted as slow. The first connection to each address is
+    made at once, and the later ones at most one every 100 ms over all
+    workers, so 10 a second (`RECONNECT_GAP`).
+  - **What is measured.** With the same fake peers, 60% at 10 to 50 kB/s, a
+    few fast and some that stop sending, the commit reports that 150 peers
+    went from 0.5 MB/s to 24 to 29 MB/s once settled (16 to 18 over the whole
+    run, with a start of 10 to 16 seconds), 200 from 1.4 to 23 MB/s, and slow
+    peers alone from 1.1 to 2.1 of their 2.7 MB/s. At 1 GB the budget sets the
+    pace, 0.99 to 1.2 MB/s. The copies take under 1% more bytes, and
+    reconnections run at 0.8 to 1.6 a second once settled. These are the
+    commit's figures on fake peers, which the Scribe did not run, and not a
+    measure on real peers. The tests are in
+    `crates/ingest/tests/multi_fetch_mixed.rs` (three long ones, ignored, run
+    with `--include-ignored`, and one normal), which check rules and only
+    print the speeds, and unit tests in `multi_fetch.rs`.
+  - **When the number of peers is judged:** each time the peers have sent 8 MB in
+    chunks of at least 0.5 MB (`JUDGE_AFTER`, `MEASURED_CHUNK`), see below.
   - **The number of peers** is steered by the bytes received from all peers
     together over the last 10 seconds (`RATE_WINDOW`). Each judgment of any
     peer is also a chance to change the number, once the last change has
     had time to show in that rate: 20 seconds (`SETTLE_TIME`) after peers
     were added, 1 minute (`HOLD_TIME`) after they were taken back.
-    - With room, a quarter more peers are added (at least one, up to 50),
-      and the rate and the number of connected peers are noted.
+    - With room, a quarter more peers are added (at least one, up to the
+      cap), and the rate and the number of connected peers are noted.
     - After 20 seconds, the added peers are tested once. The rate should
       have grown by half of what the connected new peers should bring
       (the noted rate per connected peer times their number), and by at
       least 10% (`MIN_GROWTH`), which is more than the rate varies by
       itself. If so, there is room again, and a quarter more are added. This
-      goes on up to 50.
+      goes on up to the cap.
     - If not, the connection is full. The count goes back to what it was
       before the addition: the next peers that leave are not replaced. It
       then stays there for a minute before more are tried. It never goes
-      under 4.
+      under the number asked for.
     - If most of the added peers have not connected (about half of them
       should have), the test waits, up to 40 seconds (twice `SETTLE_TIME`).
       After that it counts as room, since dead addresses say nothing about
       the connection.
-    - If a worker had to wait for the indexer, because the blocks handed out
-      ahead were not taken yet, the connection is not the limit, and it
-      counts as room too.
+    - If a worker had nothing to fetch because the queue of downloaded
+      blocks was full, or a block waited for room (`fa37078`), the indexer
+      sets the pace and the connection is not the limit, so the number is
+      held: no more peers are added and none are taken away, and its measure
+      starts again, as after a change that added none. This holds only while
+      the reader has not had to wait for a block since the last change. If it did wait, the peers were slow
+      too: a full queue then counts as room, and the number may grow, up
+      to the cap. Nothing left to fetch at all counts as room as well.
     - With no change yet, or after the hold, there is room.
-- **No peer works:** if no new chunk arrives for 2 minutes, the download
-  fails. `follow` treats that as a lost connection, waits a second and
-  catches up again.
+- **No peer works:** if no block at all arrives from any peer for 2
+  minutes (`STALL_LIMIT`, counted from the last block of any peer, or from
+  when the reader began to wait if none came since), the download fails.
+  Until `ba311a4` the 2 minutes ran from when the reader began to wait for
+  its next chunk, and with 100 peers on a slow line a chunk of large blocks
+  could take longer than that while blocks kept arriving, so a resumed sync
+  failed and started over. `follow` treats the failure as a lost connection,
+  waits a second and catches up again.
 - **Headers and announcements** come from one peer at a time. If it fails
   to connect, drops, or sends unusable headers, the next peer in the list
   takes over after the usual second. A fork is handled (see "Reorgs and
@@ -472,45 +887,125 @@ kind is approved.
 
 `crates/ingest/examples/index_chain.rs` indexes a chain from public peers
 (`seeds`), then follows the tip. A single address is for debugging only. Ctrl+C commits and exits, and running it
-again resumes. `crates/index/examples/dump_blocks.rs` and `dump_links.rs`
-print the `blocks` and `links` rows. The commands, and how to run a test
+again resumes. When a run reaches its last height it also groups the clusters
+(section 4, "Clusters (#27)"). `crates/index/examples/dump_blocks.rs` and `dump_links.rs`
+print the `blocks` and `links` rows. `dump_links` prints each address with
+its amount, as `<addr_id>: <n> sat`. The commands, and how to run a test
 sync on mainnet, are in `README.md`.
 
-**Commit size.** `index_chain` commits every 200,000 transactions by
-default (`BATCH_TXS` in `crates/ingest/examples/index_chain.rs`), or when it
-stops. It is the optional eighth argument, so that save sizes can be
-compared without a rebuild. It prints `Saving every <n> transactions.` at
-the start, and 0 is refused. Indexing stops during a save, so a bigger batch
-means fewer and longer pauses, and a crash loses at most one batch of work.
-A smaller batch is not necessarily faster: in a trial on mainnet at 50,000,
-each save still took 8 to 10 seconds, for only 21 to 28 blocks, so the saves
-cost more in all. No size above 200,000 has been measured yet, so none is
-recommended. A fresh sync that is killed before its first commit starts over
-from block 0. Every block has at least its coinbase transaction, so with
-the default the first commit comes at most about 200,000 blocks in, and in
-practice much sooner since later blocks hold many transactions.
+**Checking and timing (#30).**
+- `crates/index/examples/hash_index.rs` prints a SHA-256 of every table of
+  both environments, and one over all of them, to tell whether two indexes
+  hold the same bytes (`index::digest`). A table's hash covers its name and
+  every row in key order, each key and value after its 8 byte length, so
+  moving bytes between rows changes it. The tables are read from the
+  environments themselves. It opens both with `index::open_env_read_only`:
+  no writer lock, so a saving sync never waits for it, and a folder with no
+  `data.mdb` is refused instead of getting an empty index. It changes none
+  of the data files, but LMDB writes `lock.mdb` (the readers' table), so it
+  fails on a read-only copy. A long hash next to a live sync keeps old
+  pages from being reused and can make the sync's file grow, so it is for
+  finished indexes of this version: it refuses one without all the tables
+  (`index::TABLES` and `index::utxo::TABLES`). It is built with the
+  `profiling` profile.
+- `crates/ingest/examples/profile_rollups.rs` indexes a made-up chain into a
+  folder of its own (a temporary one removed at the end, or a new or empty
+  one it never removes), deletes what the sweep wrote (`day_rollups`,
+  `addr_flags`, `day_edges`, `big_edge_txs`) and times the catch-up that
+  writes it again, then the grouping and the cluster rollups
+  (`ingest::clusters::regroup_timed`, `regroup` with the time of its two
+  parts). It prints one line for each. It never opens an index of a real
+  chain. The first run on 2026-12-23, next to a running sync, took 0.708 s,
+  0.031 s and 0.019 s for 21,955 transactions (reported by the commit, so
+  the numbers mean little).
+- **The `profiling` profile** in the workspace `Cargo.toml` (release with
+  debug info, built into `target/profiling`, so `target/release` is never
+  rebuilt next to a running sync) is approved, on 2026-12-23. See
+  `CLAUDE.md`.
+
+**Comparing the engine with the LMDB index (#59).**
+`crates/ingest/examples/hash_store.rs` prints a SHA-256 of each table of an
+LMDB index or of an engine folder, hashed alike, or compares the two and
+names each table that differs, with the first key that does. It is built on
+`engine` and waits for the person's yes (see `CLAUDE.md`). Both stores are
+opened for reading only. Run it with the `profiling` profile, on two stores
+that end at the same block and that no sync is writing to:
+
+```
+cargo run --profile profiling -p ingest --example hash_store -- lmdb <main-db-dir> <utxo-db-dir> <GB>
+cargo run --profile profiling -p ingest --example hash_store -- engine <engine-dir> <GB>
+cargo run --profile profiling -p ingest --example hash_store -- compare <main-db-dir> <utxo-db-dir> <engine-dir> <GB>
+```
+
+`<GB>` is the memory limit given to the engine's reader, in units of 10^9
+bytes, and it reads a day of a table at a time within it. `compare` refuses
+two stores that end at other blocks. It prints each store's last block, the
+last day its counts cover and its grouping, a line for each table with its
+number of rows and hash, and then `The stores hold the same data.` or a
+`DIFFERS <table>` line with both stores' rows and hashes and the first key
+that differs. The exit code is 0 if the stores are the same, 1 if they
+differ and 2 if it was refused or a store could not be read. The details,
+which tables are compared and how, are in `docs/engine-file-formats.md`,
+section 9.1.
+
+**Commit size.** `index_chain` commits every 200,000 transactions by default
+(`SAVE_TXS` in `crates/ingest/src/memory.rs`, fewer when the memory is small),
+or earlier when the priced bytes of a save would pass its share of the limit
+(section 3), or when it stops. It is the optional eighth argument, so that
+save sizes can be compared without a rebuild. It prints `Saving every <n>
+transactions.` at the start, and 0 is refused. Indexing stops during a save,
+so a bigger batch means fewer and longer pauses, and a crash loses at most one
+batch of work. A smaller batch is not necessarily faster: in a trial on
+mainnet at 50,000, each save still took 8 to 10 seconds, for only 21 to 28
+blocks, so the saves cost more in all. No size above 200,000 has been measured
+yet, so none is recommended. A fresh sync that is killed before its first
+commit starts over from block 0. Every block has at least its coinbase
+transaction, so with the default the first commit comes at most about 200,000
+blocks in, and in practice much sooner since later blocks hold many
+transactions.
 
 **Arguments of `index_chain`,** in order, each optional: peer address
 (`seeds`) or one address for debugging, window (`16`), main db directory
 (`./satoscope-db`), UTXO db directory (`./satoscope-utxo-db`), network
-(`bitcoin`), last height (none), memory in GB (none) and transactions per
-save (`200000`). A later argument
-needs the ones before it. The last height maps to `Config::last_height`
-(section 6). The memory maps to `Config::memory` and sizes the address cache
-(section 3). It prints one line at the start: `Memory: <n> GB in all, as a
-target, not a hard limit. address cache <x> GB, the rest is left to the
+(`bitcoin`), last height (none), memory in GB (none), transactions per save
+(`200000`, or fewer when the memory is small) and peers (`100`, the fewest to
+download from at once, see section 6, "Peer speed"; the argument waits for
+the person's yes, see `CLAUDE.md`). A later argument needs the ones before
+it. The last height maps to `Config::last_height` (section 6). The
+memory maps to `Config::memory` and sizes the address cache (section 3). It
+prints one line at the start: `Memory: <n> GB in all, as a target, not a hard
+limit. address cache <x> GB, blocks in flight up to <y> GB, a save up to <z>
+GB (a size under 1 GB is shown in MB). What a save does not use is left to the
 system's file cache.`, or `Memory: no target given, address cache <x> GB.`
-without it. A target that does not fit is refused with the messages of
-section 3. With no
-argument at all it starts a full mainnet sync in the current folder, and
-follows the tip. The regtest fixture needs its address and `regtest` spelled
-out.
+without it. A target or a save size that does not fit is refused with the
+messages of section 3. With no argument at all it starts a full mainnet sync
+in the current folder, and follows the tip. The regtest fixture needs its
+address and `regtest` spelled out.
 
 `seeds` as the address finds public peers through the DNS seeds and
 downloads from many of them (section 6, "Several peers"). It works on
 `bitcoin` only. The window is ignored then, but it still has to be there to
 give the later arguments their position: `seeds 128 ./db ./utxo bitcoin
 10000`.
+
+**The engine form (#59).** With `engine` as the first argument, `index_chain`
+indexes into an engine folder instead of the LMDB index (`6e448f9`, built on
+`engine`, waiting for the person's yes, see `CLAUDE.md`). It replaced the
+`engine_sync` example:
+
+```
+cargo run --release -p ingest --example index_chain -- engine <addr> <window> <folder> <network> <last-height|tip> <memory-gb> [batch-txs] [peers]
+```
+
+The arguments are those above, in the same order, with one folder for the
+two, and all but the batch and the peers are required. With `tip` as the last
+height it follows the chain. Any other first argument is the command above,
+unchanged. `Engine` or `engines` is answered with a "did you mean `engine`?".
+A folder given for an LMDB index is opened as before if it holds `data.mdb`,
+made if it is missing or empty (a lone `lock.mdb` counts as empty), and
+refused, before anything is written, if it holds other files, such as an
+engine folder. The engine's own folder is described in
+`docs/engine-file-formats.md`, section 9.1.
 
 **Progress** comes from `follow` as events, and `index_chain` shows it on
 stderr. On a terminal (stdout is one and stderr can draw) it draws
@@ -535,20 +1030,24 @@ stage.
 - **Headers**, until the target is reached. On mainnet this phase took
   about 75 seconds in the first run, and nothing is stored yet, so stopping
   with Ctrl+C then is safe.
-- **Blocks**, from the first block to fetch up to the target. The speed is
-  that of the whole run so far, with the megabytes per second of the data
-  received, and the peers: `<connected>/<wanted> peers`. Wanted is the
-  number of workers, between 4 and 50 as the connection allows (see "Peer
-  speed"), and fewer if there are fewer known peers or fewer chunks left.
-  Connected is how many of them have a connection now, so it drops while peers are being replaced. A single address shows
-  `1/1 peers`.
+- **Blocks**, from the first block to fetch up to the target. The speed is what
+  arrived from all peers in the last 5 seconds (`SPEED_WINDOW`), in megabytes
+  per second, and the blocks a second and the time left go by the last minute
+  (`PACE_WINDOW`, as the headers a second does), so they follow the run and
+  not its whole average (`1795e00`, built on `engine`, waiting for the
+  person's yes, see `CLAUDE.md`). The peers are shown as `<connected>/<wanted>
+  peers`. Wanted is the number of workers, between the number of peers asked
+  for and twice that as the connection allows (see "Peer speed"), and fewer if
+  there are fewer known peers or fewer chunks left. Connected is how many of
+  them have a connection now, so it drops while peers are being replaced. A
+  single address shows `1/1 peers`.
 - `Peer <address> replaced: <reason>`, one line for each peer that was
   connected and gave up its place. The reason is `too slow`, which is the
   slow chunk rule (section 6), or the error that made it fail, such as
   `the peer closed the connection` or `the peer stopped sending`. A peer
-  that leaves for being under 0.5 MB/s has the reason `<x> MB/s, under 0.5
-  MB/s` (the
-  wording is in `docs/Phase 1.md`, section 4). The lines come with the
+  that leaves for being under a quarter of the median speed has the reason
+  `<x> MB/s, under a quarter of the median <y> MB/s`, as of `3e09660`. The
+  lines come with the
   progress events and are printed above the bar.
 - What the writer is doing, under the blocks bar, as a second line. The bar
   only counts the blocks received, and they are only taken when the writer
@@ -571,7 +1070,9 @@ stage.
   with one decimal. It is the sum of four parts, in seconds, timed apart to
   show which one makes a save slow:
   - `threads`: the `threads` rows, sorted, with the read of their pages on
-    every core before they are written;
+    every core before they are written, and then the day rollups sweep
+    (section 4). Since #23 this time includes the sweep, so it cannot be
+    compared with the `threads` times of earlier runs;
   - `coins`: writing the coin changes of the UTXO map and its height;
   - `index commit`: committing the index;
   - `coin commit`: committing the UTXO map.
@@ -641,13 +1142,33 @@ must then print 100001.
 
 `crates/ingest/tests/indexer.rs` compares every table, row by row, against
 small hand-built blocks, since the fixture chain only holds coinbase
-transactions: a normal spend, a spend inside the same block, an address
+transactions, and checks the amounts and balances in them: a normal spend, a spend inside the same block, an address
 paid twice, an address on both sides, `OP_RETURN` outputs, a coin spent
 after it was flushed, a restart, and unknown or already spent coins. The
 fixture chain is indexed as well.
 
+For schema v4 it also covers: balances worked out by hand on a small chain,
+in one batch, one block per batch and with a new indexer for each block (as
+after a restart), a coin of 0, a repeated coinbase in several batchings
+(and a rollback across it, which keeps the earlier coin), and a balance that
+would go below zero, which is an error. The unspent coins must add up to the
+balances (the last row of each address) at every save and rollback, in
+`indexer.rs`, `sync.rs` and `follow.rs`. A test in
+`crates/index/tests/layout_version.rs` checks that a layout 3 index and a
+layout 3 UTXO map are refused with the message above and not changed by a
+byte. Round trips of the new records are in `crates/codec/tests/records.rs`.
+
+`a_regtest_reorg_is_rolled_back` in `crates/ingest/tests/follow.rs` also
+compares the unspent coins with `gettxoutsetinfo` on the regtest fixture (the
+genesis coin added, since Bitcoin's set leaves it out). It needs the fixture
+and is ignored by default. Mr. Meeseeks ran it on 2026-12-22 and reported that
+it passes: after the reorg, the sum of all balances equals the fixture's total
+plus the 50 BTC genesis coin, and every row matches a fresh index. The
+Scribe did not run it.
+
 `crates/ingest/tests/sync.rs` compares every row of both environments with
-an uninterrupted run, after: different batch sizes, clean stops, a crash
+an uninterrupted run (after a rollback, the comparison leaves out the day
+rollups and their mark, which depend on how high the tip has been), after: different batch sizes, clean stops, a crash
 between the two commits, and a child process killed with `kill -9` again
 and again until it finishes. It also checks that a failing source or a bad
 block stops every stage and keeps the earlier commits. For rollback, it
@@ -659,9 +1180,71 @@ writer change no row, by comparing with the indexer run alone, and that the
 writer tells which block it is on after each commit. A unit test in
 `crates/index/src/threads.rs` checks that touching keys changes no row.
 
+For the day rollups (#23), the test chain has block times over many days,
+some going back, and a gap of days with no block. At every save the rollups
+must equal a count of `links` up to the mark, and every finished day deep
+enough must be counted. Other tests cover: days with no block, an index that
+gets its rollups when it is opened, a second deep rollback that is refused
+with every table unchanged, a reorg after the chain has grown again, a
+rollback to the mark or below it that is refused (and one above it that
+works), a rollback that leaves the rollup rows and the mark as they were,
+and a repeated coinbase that counts no input. The regtest test checks the rollups too. For #24, the
+buckets of every level on the test chain must sum to their days for every
+address, with every day row in exactly one bucket, and a bucket that ends in
+days with no block is complete once a block follows the gap. Unit tests in
+`crates/codec/src/records/rollups.rs` check the calendar against known dates
+and that every day is in the bucket it names.
+
+For the miner tags (#26), at every save the tagged addresses must be exactly
+the outputs of `tx_index` 0 in `links` up to the mark. A rollback leaves the
+tags, a rebuild on open gives the same ones, and an index with rollups and
+no tags is refused and left byte-identical. The regtest test checks the tags
+too. A unit test in `crates/codec/src/records/flags.rs` checks the byte.
+
 Unit tests in `crates/ingest/src/memory.rs` check that the default is the
-old cache, that a third of what the buffers leave goes to the addresses,
-and that targets that do not fit are refused.
+old cache, that 42 GB with a million transactions per save gets today's
+queues, save and cache, that every limit from 23 GB up gets today's
+lengths, that the parts add up to the limit and never pass it, that one
+byte under the smallest limit is refused, that the catch-up follows the
+limit, and that a save size that does not fit names the largest that does.
+Two more tests (#60): the same made-up chain is indexed and grouped with one
+block in each queue and saves of 3 transactions, and with every queue and
+save as large as any limit gives, and every table of both environments is
+the same. A sync of blocks of about 1 MB under the smallest limit, 1 GB,
+stays under it as the process's own memory: about 680 MB at `DECODED` 5
+(reported by a review on 2026-12-23, not run by the Scribe). The test feeds
+the blocks from a slice, so it leaves out the download stage and the headers.
+A run of the same sync through four fake peers gave the same peak, and the
+headers of 100,000 blocks add about 18 MB (both reported, the second an
+estimate from reading the code), so a real run to that height is expected
+near 700 MB. It runs on request, with the measuring test.
+
+`crates/ingest/tests/determinism.rs` checks that the index is the same bytes
+however it is built (#30), by hashing every table of both environments
+(`index::digest`) and comparing. A made-up chain of 600 blocks, with spends
+of random coins, block times that go back every seventh block and a spread of
+weeks, is indexed twice:
+- once in this process, in one go, with the defaults on every core. The
+  rollups are checked against the links and the coins against the balances,
+  and the chain is grouped once. Every table must have rows, so none is left
+  unchecked (transactions of more than 4 links are kept as big ones).
+- once in pieces, in child processes with one thread for the parallel work
+  (`RAYON_NUM_THREADS=1`), one block in each queue, saves of a few
+  transactions and an address cache of 4 scripts. One child dies between the
+  index and UTXO commits of the save that reaches block 150. Another stops at
+  four heights, takes a branch of 40 blocks that spends coins from before the
+  fork and pays new scripts, rolls it back, and indexes the real blocks.
+  Then the rollups, tags and edges are deleted and caught up 5 transactions
+  per commit, with the catch-up stopped after 1, 3 and 8 rounds and resumed
+  each time (at least one stop must leave some days counted and not all),
+  and the chain is grouped once at the same tip.
+
+The two builds must give the same hash for every table, metadata included.
+The hooks it needs are hidden from the docs: `Memory::with_cache_generation`,
+`Memory::with_catch_up_txs`, `Memory::abort_after_catch_up` and
+`Syncer::abort_after_index_commit`. Reported by a review, not run by the
+Scribe: skipping, in a rollback, the removal of `addr_dict` rows, the removal
+of `threads` rows or the putting back of spent coins makes it fail.
 
 On mainnet, the kill test (#18) ran a sync to last height 100000, killed
 several times and restarted each time. It matched an uninterrupted run
@@ -689,9 +1272,35 @@ tests in `crates/ingest/src/multi_fetch.rs` run the real judging code
 against a model of a connection shared by the peers (chunks of 1 MB, noise
 in the speeds, late connections, half to 70% of the addresses dead, an
 indexer that pauses or is slow, a full connection, and one that frees up),
-each with five random seeds, and with periodic saves of the indexer. They check that with room the count climbs to
-50 and stays, that a full connection keeps fewer peers without collapsing
+each with five random seeds, and with periodic saves of the indexer. The model
+has a cap of 100 peers, a start of 16 and a floor of 4, except where a test
+asks for a number of peers. They check that with room the count climbs to
+the cap and stays, that a full connection keeps fewer peers without collapsing
 to the minimum, that a connection that frees up gets more peers, that
 fast peers on a full connection keep at least the minimum, and that peers
-are not replaced while a slow indexer saves. Other tests
+are not replaced while a slow indexer saves. One of them
+(`a_fast_indexer_with_regular_saves_still_gets_more_peers`) guards the
+reader rule above: a fast indexer that saves for 20 to 60 seconds every 40
+to 90 fills the queue during every save, and in all 48 runs (four patterns of
+saves, twelve seeds each) the count still reaches 40 peers or more. Other tests
 check that a chunk holds about a megabyte and the slow chunk rule.
+The test `a_hundred_peers_all_have_work_within_the_budget` in
+`crates/ingest/tests/multi_fetch.rs` serves 1,200 blocks from fake peers that
+each send 70 to 200 kB/s and share no connection, once to 25 and once to 100
+peers, with a share of bytes of 100 MB. It checks that every peer was asked
+for blocks and that the download never held more than the share. It prints the
+times and checks none. No normal test checks how fast a download is or
+compares the speed of one run with another's: a machine that is small or busy
+must not fail one (a test of that kind failed the first CI run on a small
+machine, and was changed). A few tests keep a time limit that only ends a
+hang: 25 seconds for a mute peer, 5 for closing, 60 for a replaced peer to be
+reported, and 120 for the ignored far-resume test. The long tests of
+`crates/ingest/tests/multi_fetch_mixed.rs` are ignored and run by hand with
+`--include-ignored`. They only print the speeds they reach, and check rules:
+every block arrives, each is sent whole at most three times, no peer is asked
+for more than it sends in about 5 seconds, the memory held stays in the share,
+reconnections stay at 10 a second or fewer, few bytes are copies when fast
+peers are among them (at most 1.05 bytes sent for a byte read), and few peers
+are replaced when all are slow. One normal test there, that peers that stop
+sending hold nothing up, checks the same rules, the copies and the
+reconnections included.

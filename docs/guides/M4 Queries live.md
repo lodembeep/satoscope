@@ -1,10 +1,10 @@
 # M4 Queries live (phase 3)
 
-> How-to notes, not decisions. `CLAUDE.md`, `docs/database-schema.md` and the GitHub issues win over this file. `OP_RETURN` is never indexed, and no amounts or balances are ever stored.
+> How-to notes, not decisions. `CLAUDE.md`, `docs/database-schema.md` and the GitHub issues win over this file. `OP_RETURN` is never indexed. Amounts and balances are stored from schema v4 on (approved on 2026-12-22, built on `m3`), see `CLAUDE.md`.
 
 Goal of the milestone: ask about any address and get its life and its family tree, fast enough to feel instant.
 
-Order: #31, #32, #34, #33, #35, #36. Values (#34) come before pruning (#33), because a dust floor needs amounts.
+Order: #31, #32, #33, #34, #35, #36. Pruning (#33) does not wait for #34: a dust floor reads the amounts that `links` stores from schema v4. #34 is only for what the index does not hold.
 
 One rule for the whole milestone: open a read txn per query and drop it when the query ends. A forgotten read txn makes the LMDB file grow while the ingester runs.
 
@@ -76,7 +76,7 @@ pub fn lifeline<'t>(
 
 - **Fan-out cap:** at most N neighbours per tx or address.
 - **Total cap:** at most M nodes for the whole walk.
-- **Dust floor:** ignore flows below X sats. The index has no amounts, so this reads them on demand through #34. Apply it last, on what survived the caps, or you'll fetch thousands of blocks.
+- **Dust floor:** ignore flows below X sats. Each `links` row has the amount of each address, so this needs no fetch. Apply it last, on what survived the caps, so you decode as few rows as possible.
 
 **Steps**
 
@@ -94,14 +94,14 @@ pub fn lifeline<'t>(
 
 ## #34 Values on demand with LRU
 
-**Why.** The index stores no amounts. When you need one, fetch the block from a public peer and read it there.
+**Why.** The index stores the amount of each address per transaction and its balance (schema v4), but no txids, scripts or the value of a single output. When you need one of those, fetch the block from a public peer and read it there.
 
 **Steps**
 
 1. Add a second small trait for random access, `fn block_at(&mut self, height) -> Block`. `BlockSource` only goes forward.
 2. Look up the hash in `blocks`, fetch over P2P with the connection from #8.
 3. Keep decoded blocks in an LRU (the `lru` crate) of `Arc<Block>`, behind a `Mutex`.
-4. Output amounts of a tx: block at its height, tx at its index. Compute what you need and drop it, nothing goes back to disk.
+4. Details of a tx (txid, scriptPubKeys, the value of each output, the outpoints it spends): block at its height, tx at its index. Compute what you need and drop it, nothing goes back to disk.
 
 **Traps**
 

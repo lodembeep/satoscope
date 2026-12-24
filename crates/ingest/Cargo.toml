@@ -10,6 +10,7 @@ license.workspace = true
 bitcoin = "0.32.103"
 codec = { version = "0.0.0", path = "../codec" }
 crossbeam-channel = "0.5.17"
+engine = { version = "0.0.0", path = "../engine" }
 heed = "0.23.1"
 index = { version = "0.0.0", path = "../index" }
 rayon = "1.12.0"

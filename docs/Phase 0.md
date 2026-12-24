@@ -85,7 +85,7 @@ The database has a metadata database containing the layout version.
 
 The current version is defined by:
 
-`LAYOUT_VERSION = 3`
+`LAYOUT_VERSION = 4`
 
 The metadata key is:
 

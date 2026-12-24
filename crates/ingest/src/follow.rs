@@ -10,13 +10,14 @@
 //! headers' `bits`, the blocks that left it are rolled back. Otherwise the
 //! peer is left for another one.
 
+use std::collections::VecDeque;
 use std::net::{Shutdown, SocketAddr, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use bitcoin::consensus::encode::{deserialize_partial, serialize};
-use bitcoin::hashes::Hash;
 use bitcoin::p2p::Magic;
 use bitcoin::p2p::message::{NetworkMessage, RawNetworkMessage};
 use bitcoin::p2p::message_blockdata::Inventory;
@@ -24,21 +25,21 @@ use bitcoin::pow::Work;
 use bitcoin::{Block, BlockHash};
 use codec::primitives::Height;
 use heed::Env;
-use index::IndexError;
-use index::blocks::BlocksDb;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Notify;
 use tokio::task::{JoinSet, spawn_blocking};
 use tokio::time::{sleep, timeout};
 
 use crate::block_source::BlockSource;
+use crate::engine_store::EngineStore;
 use crate::fetch::{FetchError, P2pBlockSource};
 use crate::handshake::{self, HandshakeError};
 use crate::header_sync::{HeaderSyncError, sync_headers};
-use crate::memory::Memory;
-use crate::multi_fetch::{Handle, MultiPeerSource, Replaced};
-use crate::rollback::{self, RollbackError, work_of};
-use crate::sync::{ResumeError, SaveTimes, SyncError, Syncer, WritingNow};
+use crate::memory::{EngineMemory, Memory};
+use crate::multi_fetch::{Handle, MultiPeerSource, Replaced, peers_that_fit};
+use crate::rollback::{RollbackError, work_of};
+use crate::store::{Lmdb, Store, Writer};
+use crate::sync::{ResumeError, SaveTimes, SyncError, Writing, WritingNow};
 
 /// Longest time a peer may take to answer a `getheaders` when there are other
 /// peers. A good one answers with 2,000 headers in well under a second.
@@ -53,6 +54,9 @@ const SILENCE_LIMIT: Duration = Duration::from_mins(5);
 
 /// Time between two [`Event::Fetched`].
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(200);
+
+/// Time the download speed is taken over.
+const SPEED_WINDOW: Duration = Duration::from_secs(5);
 
 /// Magic, command, payload length and checksum.
 const MESSAGE_HEADER_SIZE: usize = 24;
@@ -90,6 +94,10 @@ pub enum FollowError {
     /// Fetching or indexing blocks failed.
     #[error(transparent)]
     Sync(#[from] SyncError<FetchError>),
+
+    /// The engine's folder could not be opened, read or written.
+    #[error(transparent)]
+    Engine(#[from] engine::Error),
 }
 
 impl FollowError {
@@ -101,7 +109,7 @@ impl FollowError {
             | Self::LessWork
             | Self::Sync(SyncError::Source(_)) => true,
             Self::Headers(error) => !matches!(error, HeaderSyncError::NotOnChain { .. }),
-            Self::Resume(_) | Self::Rollback(_) | Self::Sync(_) => false,
+            Self::Resume(_) | Self::Rollback(_) | Self::Sync(_) | Self::Engine(_) => false,
         }
     }
 }
@@ -133,6 +141,14 @@ pub enum Event<'a> {
         blocks: u32,
     },
 
+    /// The engine's folder is open, and the limit shared. Sent once, at the
+    /// start of a run into it.
+    Opened(EngineMemory),
+
+    /// The memory limit holds fewer downloads at once than the peers asked
+    /// for, when blocks are large. Sent once.
+    FewerPeers { fit: usize, wanted: usize },
+
     /// Blocks are arriving. Sent a few times per second at most.
     Fetched {
         /// Height of the last block received.
@@ -160,6 +176,9 @@ pub enum Event<'a> {
         now: WritingNow,
         /// Height of the last block to index.
         target: usize,
+        /// Bytes per second received from all peers, over the last few
+        /// seconds.
+        download: u64,
     },
 
     /// Blocks were committed.
@@ -196,6 +215,8 @@ pub struct Config {
     pub genesis: BlockHash,
     /// Most block requests in flight at once, if there is a single peer.
     pub window: usize,
+    /// Peers to download from at once, at least, if there are several.
+    pub min_peers: usize,
     /// Transactions per commit while catching up.
     pub batch_txs: usize,
     /// Height of the last block to index, or `None` to follow the tip.
@@ -226,6 +247,86 @@ pub async fn follow(
     shutdown: impl Future<Output = ()>,
     on_event: impl FnMut(Event<'_>) + Send + 'static,
 ) -> Result<(), FollowError> {
+    let store = Lmdb {
+        env,
+        utxo_env,
+        memory: config.memory,
+    };
+    follow_in(config, store, shutdown, on_event)
+        .await
+        .1
+        .map(drop)
+}
+
+/// What the end of a run into the engine did with the clusters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Grouped {
+    /// The chain is too short to group.
+    TooShort,
+
+    /// The groups already went through this block.
+    Unchanged(u32),
+
+    /// New groups.
+    New {
+        /// The block they go through.
+        through: u32,
+        /// The likely `CoinJoin`s they leave out.
+        coinjoins: u64,
+        /// The limit that made a transaction one.
+        coinjoin_min: u32,
+    },
+}
+
+/// [`follow`] into the engine's folder at `dir`, made if it is not there,
+/// instead of the LMDB index. The limit entered, of [`Config::memory`], is
+/// shared by the engine ([`engine::ram::split`]), and nothing else of
+/// `config.memory` is used.
+///
+/// However it ends, what was appended is saved. A run that reached its
+/// last height also waits for the days that have closed and groups the
+/// addresses, and says what that did: `None` for a run that stopped before.
+///
+/// # Errors
+///
+/// As [`follow`], and [`FollowError::Engine`] if the folder cannot be
+/// opened, read or written, or the limit is too small for it.
+///
+/// # Panics
+///
+/// As [`follow`].
+pub async fn follow_engine(
+    config: Config,
+    dir: &Path,
+    shutdown: impl Future<Output = ()>,
+    mut on_event: impl FnMut(Event<'_>) + Send + 'static,
+) -> Result<Option<Grouped>, FollowError> {
+    let limit = config.memory.target_bytes();
+    let store = EngineStore::open(dir, limit)?;
+    on_event(Event::Opened(EngineMemory {
+        limit,
+        shares: store.shares(),
+    }));
+    // Boxed: the engine is large, and the future holds it.
+    let (store, result) = Box::pin(follow_in(config, store, shutdown, on_event)).await;
+    match result {
+        Ok(reached) => store.end(reached),
+        Err(error) => {
+            // The first error is the one to tell.
+            let _ = store.end(false);
+            Err(error)
+        }
+    }
+}
+
+/// [`follow`], whatever holds the index. It gives the store back, and says
+/// whether the run reached its last height.
+async fn follow_in<S: Store>(
+    config: Config,
+    mut store: S,
+    shutdown: impl Future<Output = ()>,
+    on_event: impl FnMut(Event<'_>) + Send + 'static,
+) -> (S, Result<bool, FollowError>) {
     assert!(!config.peers.is_empty(), "there is no peer to follow");
 
     let stop = Arc::new(Stop::default());
@@ -234,15 +335,18 @@ pub async fn follow(
     let mut peers = peers.iter().copied().cycle();
     let mut peer = config.peers[0];
     let several = config.peers.len() > 1;
-    let hashes = indexed_chain(&env, &utxo_env, config.genesis)?;
+    let hashes = match store.indexed_chain(config.genesis) {
+        Ok(hashes) => hashes,
+        Err(error) => return (store, Err(error)),
+    };
     let mut follower = Follower {
-        env,
-        utxo_env,
+        store,
         bits: vec![0; hashes.len()],
         hashes,
         config,
         stop: Arc::clone(&stop),
         on_event,
+        said_fit: false,
     };
     tokio::pin!(shutdown);
 
@@ -250,7 +354,10 @@ pub async fn follow(
     let mut listener = if several {
         None
     } else {
-        Some(Listener::connect(peer, magic).await?)
+        match Listener::connect(peer, magic).await {
+            Ok(listener) => Some(listener),
+            Err(error) => return (follower.store, Err(error)),
+        }
     };
 
     loop {
@@ -270,14 +377,14 @@ pub async fn follow(
             (follower, result) = done.expect("indexing panicked");
 
             if stop.is_set() {
-                return result;
+                return (follower.store, result.map(|()| false));
             }
 
             match result {
-                Ok(()) if last_height.is_some() => return Ok(()),
+                Ok(()) if last_height.is_some() => return (follower.store, Ok(true)),
                 Ok(()) => tokio::select! {
                     result = listener.announcement() => result,
-                    () = &mut shutdown => return Ok(()),
+                    () = &mut shutdown => return (follower.store, Ok(false)),
                 },
                 Err(error) => Err(error),
             }
@@ -285,13 +392,13 @@ pub async fn follow(
             peer = peers.next().expect("there is a peer");
             tokio::select! {
                 connected = Listener::connect(peer, magic) => connected.map(|new| listener = Some(new)),
-                () = &mut shutdown => return Ok(()),
+                () = &mut shutdown => return (follower.store, Ok(false)),
             }
         };
 
         if let Err(error) = result {
             if !error.is_connection() {
-                return Err(error);
+                return (follower.store, Err(error));
             }
 
             (follower.on_event)(Event::Retrying(&error));
@@ -299,34 +406,10 @@ pub async fn follow(
 
             tokio::select! {
                 () = sleep(RETRY_DELAY) => {}
-                () = &mut shutdown => return Ok(()),
+                () = &mut shutdown => return (follower.store, Ok(false)),
             }
         }
     }
-}
-
-/// The indexed block hashes, from genesis up, so that headers are asked
-/// for from the last indexed block on. Just `genesis` if nothing is
-/// indexed.
-///
-/// A rollback that a crash interrupted is finished first, or its blocks
-/// would be taken for the known chain.
-fn indexed_chain(
-    env: &Env,
-    utxo_env: &Env,
-    genesis: BlockHash,
-) -> Result<Vec<BlockHash>, RollbackError> {
-    rollback::finish(env, utxo_env)?;
-    let blocks = BlocksDb::open(env)?;
-    let rtxn = env.read_txn().map_err(IndexError::Lmdb)?;
-    let mut hashes = blocks
-        .entries(&rtxn)?
-        .map(|entry| entry.map(|(_, row)| BlockHash::from_byte_array(row.hash)))
-        .collect::<Result<Vec<_>, _>>()?;
-    if hashes.is_empty() {
-        hashes.push(genesis);
-    }
-    Ok(hashes)
 }
 
 fn no_work() -> Work {
@@ -334,10 +417,9 @@ fn no_work() -> Work {
 }
 
 /// The blocking side: everything that touches the databases.
-struct Follower<F> {
+struct Follower<S, F> {
     config: Config,
-    env: Env,
-    utxo_env: Env,
+    store: S,
 
     /// The chain as last seen, from genesis up.
     hashes: Vec<BlockHash>,
@@ -349,9 +431,12 @@ struct Follower<F> {
 
     stop: Arc<Stop>,
     on_event: F,
+
+    /// Whether [`Event::FewerPeers`] was sent.
+    said_fit: bool,
 }
 
-impl<F: FnMut(Event<'_>) + Send> Follower<F> {
+impl<S: Store, F: FnMut(Event<'_>) + Send> Follower<S, F> {
     /// Work of the known chain above the block at `at`.
     fn work_above(&self, at: usize) -> Work {
         self.bits[at + 1..]
@@ -412,9 +497,7 @@ impl<F: FnMut(Event<'_>) + Send> Follower<F> {
     /// Rolls back the indexed blocks that left the known chain, if it has
     /// more work.
     fn drop_left_blocks(&mut self) -> Result<(), FollowError> {
-        // They may have left it during this run or before it.
-        rollback::finish(&self.env, &self.utxo_env)?;
-        if let Some(fork) = rollback::fork(&self.env, &self.hashes)? {
+        if let Some(fork) = self.store.fork(&self.hashes)? {
             let at = usize::try_from(fork.height).expect("a height fits in usize");
             if self.work_above(at) <= fork.work {
                 return Err(FollowError::LessWork);
@@ -422,7 +505,7 @@ impl<F: FnMut(Event<'_>) + Send> Follower<F> {
             if let Some(height) = fork.too_deep {
                 return Err(RollbackError::TooDeep { height }.into());
             }
-            rollback::roll_back(&self.env, &self.utxo_env, Height(fork.height))?;
+            self.store.roll_back(Height(fork.height))?;
             (self.on_event)(Event::RolledBack {
                 height: fork.height,
                 blocks: fork.blocks,
@@ -452,21 +535,36 @@ impl<F: FnMut(Event<'_>) + Send> Follower<F> {
         stream.set_read_timeout(Some(handshake::READ_TIMEOUT))?;
 
         self.drop_left_blocks()?;
-        let syncer = Syncer::open(&self.env, &self.utxo_env, self.config.memory)?;
+        let writer = self.store.writer(self.hashes.len())?;
 
         let tip = self.hashes.len() - 1;
         let last = self.config.last_height.map_or(tip, |last| last.min(tip));
 
-        let mut missing = syncer.missing(&self.hashes)?.to_vec();
+        let mut missing = writer.missing(&self.hashes)?.to_vec();
         missing.truncate(missing.len().saturating_sub(tip - last));
         let first_height = last + 1 - missing.len();
         let mut handle = None;
+        // To change what the download holds ahead while it runs.
+        let mut download = None;
         let source: Box<dyn BlockSource<Error = FetchError> + Send> = if self.config.peers.len() > 1
         {
-            let source = MultiPeerSource::new(self.config.peers.clone(), magic, &missing);
+            let wanted = self.config.min_peers.min(self.config.peers.len());
+            let fit = peers_that_fit(writer.ahead_bytes());
+            if fit < wanted && !self.said_fit {
+                self.said_fit = true;
+                (self.on_event)(Event::FewerPeers { fit, wanted });
+            }
+            let source = MultiPeerSource::within(
+                self.config.peers.clone(),
+                magic,
+                &missing,
+                writer.ahead_bytes(),
+                self.config.min_peers,
+            );
             let stop_handle = source.handle();
             self.stop.cut_on_stop(move || stop_handle.close());
             handle = Some(source.handle());
+            download = Some(source.handle());
             Box::new(source)
         } else {
             let window = self.config.window;
@@ -480,7 +578,10 @@ impl<F: FnMut(Event<'_>) + Send> Follower<F> {
         };
 
         let start = Instant::now();
+        // What one peer sent: several count their own.
+        let single = Arc::new(AtomicU64::new(0));
         let mut source = Progress {
+            single: Arc::clone(&single),
             first_height,
             last_height: last,
             source,
@@ -492,32 +593,28 @@ impl<F: FnMut(Event<'_>) + Send> Follower<F> {
             on_event: send,
         };
 
-        let writing = syncer.writing();
+        let writing = writer.writing();
         let done = AtomicBool::new(false);
         std::thread::scope(|scope| {
-            // Reports the writer even while nothing arrives, during a save.
-            scope.spawn(|| {
-                while !done.load(Ordering::Relaxed) {
-                    send(Event::Indexing {
-                        now: writing.now(),
-                        target: last,
-                    });
-                    std::thread::sleep(PROGRESS_INTERVAL);
-                }
-            });
+            scope.spawn(|| report(send, &writing, last, &done, download.as_ref(), &single));
 
             // Set even if `run` panics, since the scope waits for the
             // reporter before passing the panic on.
             let _done = SetOnDrop(&done);
-            syncer.run(
+            writer.run(
                 &mut source,
                 self.config.batch_txs,
                 &self.stop.flag,
-                |height, utxo| {
+                |bytes| {
+                    if let Some(download) = &download {
+                        download.set_ahead_bytes(bytes);
+                    }
+                },
+                |saved| {
                     send(Event::Committed {
-                        height,
-                        hits: utxo.hits(),
-                        misses: utxo.misses(),
+                        height: saved.height,
+                        hits: saved.hits,
+                        misses: saved.misses,
                         took: writing.now().last_save,
                     });
                 },
@@ -529,6 +626,29 @@ impl<F: FnMut(Event<'_>) + Send> Follower<F> {
         }
 
         Ok(())
+    }
+}
+
+/// Reports the writer and the download speed until `done`, also while nothing
+/// arrives, during a save. The bytes come from `several` peers, or else are
+/// what `single` counts of one.
+fn report(
+    send: impl Fn(Event<'_>),
+    writing: &Writing,
+    target: usize,
+    done: &AtomicBool,
+    several: Option<&Handle>,
+    single: &AtomicU64,
+) {
+    let mut speed = Speed::default();
+    while !done.load(Ordering::Relaxed) {
+        let total = several.map_or_else(|| single.load(Ordering::Relaxed), Handle::downloaded);
+        send(Event::Indexing {
+            now: writing.now(),
+            target,
+            download: speed.at(Instant::now(), total),
+        });
+        std::thread::sleep(PROGRESS_INTERVAL);
     }
 }
 
@@ -544,6 +664,9 @@ struct Progress<S, F> {
 
     /// Height of the first block of `source`.
     first_height: usize,
+
+    /// Bytes of the blocks handed out, for the speed from one peer.
+    single: Arc<AtomicU64>,
 
     blocks: usize,
     bytes: usize,
@@ -566,6 +689,8 @@ where
 
         self.blocks += 1;
         self.bytes += block.total_size();
+        self.single
+            .fetch_add(block.total_size() as u64, Ordering::Relaxed);
 
         if self.last_event.elapsed() >= PROGRESS_INTERVAL {
             self.last_event = Instant::now();
@@ -590,6 +715,34 @@ where
         }
 
         Ok(Some(block))
+    }
+}
+
+/// Bytes per second over the last [`SPEED_WINDOW`], from the total
+/// downloaded, read now and then.
+#[derive(Default)]
+struct Speed {
+    /// When the total was read, and what it was.
+    seen: VecDeque<(Instant, u64)>,
+}
+
+impl Speed {
+    /// Takes the total `bytes` at `now`, and returns the speed.
+    fn at(&mut self, now: Instant, bytes: u64) -> u64 {
+        self.seen.push_back((now, bytes));
+        // The oldest kept is the last from before the window.
+        while self
+            .seen
+            .get(1)
+            .is_some_and(|&(at, _)| now.duration_since(at) >= SPEED_WINDOW)
+        {
+            self.seen.pop_front();
+        }
+        let &(since, before) = self.seen.front().expect("just pushed");
+        let millis = now.duration_since(since).as_millis().max(1);
+        let speed = u128::from(bytes - before) * 1000 / millis;
+
+        u64::try_from(speed).unwrap_or(u64::MAX)
     }
 }
 
@@ -748,6 +901,19 @@ mod tests {
     }
 
     #[test]
+    fn the_speed_is_that_of_the_last_seconds() {
+        let start = Instant::now();
+        let at = |secs| start + Duration::from_secs(secs);
+        let mut speed = Speed::default();
+        assert_eq!(speed.at(at(0), 0), 0);
+        assert_eq!(speed.at(at(2), 4_000_000), 2_000_000);
+        assert_eq!(speed.at(at(5), 10_000_000), 2_000_000);
+        // What came before the window does not count.
+        assert_eq!(speed.at(at(10), 10_500_000), 100_000);
+        assert_eq!(speed.at(at(15), 10_500_000), 0, "nothing arrives");
+    }
+
+    #[test]
     fn progress_counts_blocks_from_the_first_height() {
         let mut events = Vec::new();
         let long_ago = Instant::now()
@@ -756,6 +922,7 @@ mod tests {
         let mut source = Progress {
             source: Box::new(Blocks(3)),
             handle: None,
+            single: Arc::default(),
             first_height: 100,
             last_height: 102,
             blocks: 0,

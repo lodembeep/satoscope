@@ -2,8 +2,9 @@
 //!
 //! Each of the last [`UNDO_BLOCKS`] blocks has an undo record next to the
 //! index, written in the same transaction as its index rows. It names the
-//! coins the block created and spent, and the addresses it saw first. A
-//! rollback undoes the blocks from the last one down:
+//! coins the block created and spent, the spent ones with their address and
+//! value, and the addresses it saw first. A rollback undoes the blocks from
+//! the last one down:
 //!
 //! 1. The UTXO map gets back the coins the blocks spent and loses the ones
 //!    they created. In the same transaction it lowers its height and marks
@@ -18,6 +19,10 @@
 //!
 //! The ids of the removed addresses are handed out again by the next
 //! blocks, so ids keep following chain order.
+//!
+//! Balances need nothing more: the balance of an address is its last
+//! `threads` row, so once the rows of the removed blocks are gone, every
+//! balance is the one it had at the new tip.
 
 use std::collections::BTreeSet;
 
@@ -31,7 +36,9 @@ use heed::Env;
 use index::IndexError;
 use index::addr_dict::AddrDictDb;
 use index::blocks::BlocksDb;
+use index::clusters::ClustersDb;
 use index::links::LinksDb;
+use index::rollups::RollupsDb;
 use index::threads::ThreadsDb;
 use index::undo::{UNDO_BLOCKS, UndoDb};
 use index::utxo::UtxoDb;
@@ -49,6 +56,34 @@ pub enum RollbackError {
     TooDeep {
         /// Height of the block.
         height: u32,
+    },
+
+    /// The rollback would remove blocks that the day rollups already
+    /// count, or the block after them, which ended their last day. They
+    /// are written only for blocks more than [`UNDO_BLOCKS`] below the tip,
+    /// so this means the two limits no longer match.
+    #[error(
+        "cannot roll back to block {to}: the day rollups count the blocks up to {mark}, \
+         and the block after them ended their last day"
+    )]
+    BelowRollups {
+        /// The height the rollback goes to.
+        to: u32,
+        /// The last block the rollups count.
+        mark: u32,
+    },
+
+    /// The groups of addresses cover a block the rollback would remove.
+    /// The undo records reach one block less deep than the grouping, so
+    /// this only fires if the two limits stop matching.
+    #[error(
+        "cannot roll back to block {to}: the groups of addresses cover the blocks up to {through}"
+    )]
+    BelowGrouping {
+        /// The height the rollback goes to.
+        to: u32,
+        /// The last block the groups cover.
+        through: u32,
     },
 }
 
@@ -154,6 +189,8 @@ pub fn start(env: &Env, utxo_env: &Env, to: Height) -> Result<(), RollbackError>
     let blocks = BlocksDb::open(env)?;
     let undo = UndoDb::open(env)?;
     let utxo = UtxoDb::open(utxo_env)?;
+    let rollups = RollupsDb::open(env)?;
+    let clusters = ClustersDb::open(env)?;
 
     let rtxn = env.read_txn().map_err(IndexError::Lmdb)?;
     let tip = blocks.last(&rtxn)?.map_or(0, |(key, _)| key.height.0);
@@ -166,6 +203,22 @@ pub fn start(env: &Env, utxo_env: &Env, to: Height) -> Result<(), RollbackError>
             .ok_or(RollbackError::TooDeep { height })?;
         records.push((height, record));
     }
+    if let Some(state) = clusters.state(&rtxn)?
+        && to < state.through
+    {
+        return Err(RollbackError::BelowGrouping {
+            to: to.0,
+            through: state.through.0,
+        });
+    }
+    if let Some(mark) = rollups.mark(&rtxn)?
+        && to <= mark.height
+    {
+        return Err(RollbackError::BelowRollups {
+            to: to.0,
+            mark: mark.height.0,
+        });
+    }
 
     let mut wtxn = utxo_env.write_txn().map_err(IndexError::Lmdb)?;
     if let Some(utxo_height) = utxo.height(&wtxn)? {
@@ -177,8 +230,8 @@ pub fn start(env: &Env, utxo_env: &Env, to: Height) -> Result<(), RollbackError>
         {
             // Spent first: a coin created and spent within the blocks rolled
             // back comes back, then goes away with the block that made it.
-            for (key, addr_id) in &record.spent {
-                utxo.put(&mut wtxn, key, addr_id)?;
+            for (key, coin) in &record.spent {
+                utxo.put(&mut wtxn, key, coin)?;
             }
             for key in &record.created {
                 utxo.remove(&mut wtxn, key)?;
@@ -227,8 +280,13 @@ pub fn finish(env: &Env, utxo_env: &Env) -> Result<(), RollbackError> {
             .ok_or(RollbackError::TooDeep { height: height.0 })?;
 
         for (key, value) in links.block(&wtxn, height)? {
-            let addr_ids: BTreeSet<_> = value.inputs.iter().chain(&value.outputs).collect();
-            for &addr_id in addr_ids {
+            let addr_ids: BTreeSet<_> = value
+                .inputs
+                .iter()
+                .chain(&value.outputs)
+                .map(|entry| entry.addr_id)
+                .collect();
+            for addr_id in addr_ids {
                 threads.remove(
                     &mut wtxn,
                     &ThreadsKey {

@@ -1,10 +1,10 @@
 //! Dumps every row of the `links` database: the `addr_id`s on each side of
-//! each transaction.
+//! each transaction, each with its amount in satoshis.
 //!
 //! Usage: `cargo run -p index --example dump_links -- <path-to-lmdb-dir>`
 
 use anyhow::Context;
-use codec::primitives::AddrId;
+use codec::records::links::LinksEntry;
 use index::links::LinksDb;
 
 fn main() -> anyhow::Result<()> {
@@ -32,7 +32,10 @@ fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-fn join(addr_ids: &[AddrId]) -> String {
-    let ids: Vec<String> = addr_ids.iter().map(|id| id.0.to_string()).collect();
-    ids.join(", ")
+fn join(entries: &[LinksEntry]) -> String {
+    let entries: Vec<String> = entries
+        .iter()
+        .map(|entry| format!("{}: {} sat", entry.addr_id.0, entry.amount))
+        .collect();
+    entries.join(", ")
 }

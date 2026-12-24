@@ -3,6 +3,12 @@
 /// Abstraction over where blocks come from, and a fixture-backed impl of it.
 pub mod block_source;
 
+/// Queues between the stages of the sync that hold at most some bytes.
+pub mod budget;
+
+/// Groups addresses spent together: a batch job after a sync.
+pub mod clusters;
+
 /// P2P impl of `BlockSource`: pipelined `getdata` block fetch.
 pub mod fetch;
 
@@ -36,5 +42,16 @@ pub mod rollback;
 
 mod script_cache;
 
+/// The index the follower writes to.
+mod store;
+
+mod engine_store;
+
 /// Checkpointed, resumable indexing of a block source.
 pub mod sync;
+
+/// The same hash for the same data from an LMDB index or an engine folder.
+pub mod store_digest;
+
+/// The two forms of `index_chain`, and the folders each accepts.
+pub mod command;

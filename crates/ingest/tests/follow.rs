@@ -10,7 +10,9 @@ use bitcoin::hashes::Hash;
 use bitcoin::p2p::Magic;
 use bitcoin::{Block, BlockHash};
 use common::node::{Behavior, FakeNode, linked_chain as chain};
-use common::{block, coinbase};
+use common::{
+    assert_coins_equal_balances, assert_rollups_match_links, block, coinbase, coins_and_balances,
+};
 use heed::types::Bytes;
 use heed::{CommitOrAbort, Env};
 use index::blocks::BlocksDb;
@@ -76,6 +78,7 @@ impl Running {
             magic: MAGIC,
             genesis,
             window: 4,
+            min_peers: ingest::multi_fetch::DEFAULT_PEERS,
             batch_txs: 5,
             last_height,
             memory: Memory::default(),
@@ -148,9 +151,19 @@ fn rows(main: &Env, utxo: &Env) -> Vec<Rows> {
             .unwrap()
     };
 
-    let mut rows: Vec<Rows> = ["blocks", "addr_dict", "links", "threads", "undo"]
-        .map(|name| table(main, name))
-        .into();
+    let mut rows: Vec<Rows> = [
+        "blocks",
+        "addr_dict",
+        "links",
+        "threads",
+        "undo",
+        "day_rollups",
+        "addr_flags",
+        "day_edges",
+        "big_edge_txs",
+    ]
+    .map(|name| table(main, name))
+    .into();
     rows.extend(["utxo", "state"].map(|name| table(utxo, name)));
     rows
 }
@@ -234,6 +247,7 @@ async fn a_reorg_rolls_back_and_indexes_the_new_branch() {
         .unwrap()
         .unwrap();
     assert_eq!(rows(&running.main, &running.utxo), rows(&main, &utxo));
+    assert_coins_equal_balances(&running.main, &running.utxo);
 
     running.shutdown.send(()).unwrap();
     running.task.await.unwrap().unwrap();
@@ -269,6 +283,7 @@ async fn a_reorg_while_stopped_is_rolled_back_on_restart() {
     let mut running = running.restart(&moved, blocks[0].block_hash()).await;
     running.wait_for(10).await;
     assert_eq!(running.hashes(), hashes(&other));
+    assert_coins_equal_balances(&running.main, &running.utxo);
 
     running.shutdown.send(()).unwrap();
     running.task.await.unwrap().unwrap();
@@ -398,6 +413,38 @@ async fn the_first_connection_must_succeed() {
     ));
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn an_index_from_another_version_is_refused_before_anything() {
+    let dirs = [(); 2].map(|()| tempfile::tempdir().unwrap());
+    let main = index::open_env(dirs[0].path()).unwrap();
+    let utxo = index::utxo::open_env(dirs[1].path()).unwrap();
+    let rollups = index::rollups::RollupsDb::open(&main).unwrap();
+    let mut wtxn = main.write_txn().unwrap();
+    rollups
+        .set_mark(
+            &mut wtxn,
+            &codec::records::rollups::RollupMark {
+                day: codec::records::rollups::Day(14_247),
+                height: codec::primitives::Height(0),
+            },
+        )
+        .unwrap();
+    wtxn.commit().unwrap();
+    let before = rows(&main, &utxo);
+
+    // Nobody listens there: the refusal comes before any connection.
+    let unused = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let running = Running::start_in(dirs, main, utxo, vec![unused], BlockHash::all_zeros(), None);
+    assert!(matches!(
+        running.task.await.unwrap(),
+        Err(FollowError::Resume(ingest::sync::ResumeError::Outdated))
+    ));
+    assert_eq!(rows(&running.main, &running.utxo), before);
+}
+
 /// Calls the regtest fixture's RPC and returns the raw JSON `result`.
 fn rpc(method: &str, params: &str) -> String {
     use std::io::{Read, Write};
@@ -464,6 +511,28 @@ async fn a_regtest_reorg_is_rolled_back() {
         .unwrap();
     assert_eq!(rows(&running.main, &running.utxo), rows(&main, &utxo));
 
+    // Bitcoin's coin set leaves out the genesis coin, which can never be
+    // spent. The fixture has no `OP_RETURN` with an amount and no script
+    // over 10,000 bytes, which it would also leave out.
+    assert_rollups_match_links(&running.main);
+    let (coins, balances) = coins_and_balances(&running.main, &running.utxo);
+    assert_eq!(coins, balances);
+    let info = rpc("gettxoutsetinfo", "");
+    let total = info
+        .split(r#""total_amount":"#)
+        .nth(1)
+        .and_then(|rest| rest.split([',', '}']).next())
+        .expect("a total_amount");
+    assert_eq!(balances, sats(total) + 5_000_000_000, "{info}");
+
     running.shutdown.send(()).unwrap();
     running.task.await.unwrap().unwrap();
+}
+
+/// Satoshis in a decimal amount of bitcoin, as RPC writes them.
+fn sats(btc: &str) -> u64 {
+    let (whole, fraction) = btc.split_once('.').unwrap_or((btc, ""));
+    let fraction = format!("{fraction:0<8}");
+
+    whole.parse::<u64>().unwrap() * 100_000_000 + fraction[..8].parse::<u64>().unwrap()
 }

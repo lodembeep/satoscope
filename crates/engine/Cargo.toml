@@ -1,0 +1,22 @@
+[lints]
+workspace = true
+
+[package]
+name = "engine"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+codec = { version = "0.0.0", path = "../codec" }
+coins = { version = "0.0.0", path = "../coins" }
+logs = { version = "0.0.0", path = "../logs" }
+rustix = { version = "1", features = ["fs"] }
+sorted = { version = "0.0.0", path = "../sorted" }
+thiserror = "2.0.21"
+
+[dev-dependencies]
+faults = { version = "0.0.0", path = "../faults" }
+tempfile = "3"
+# The test chains and their expected answers.
+bitcoin = "0.32.103"
+testkit = { version = "0.0.0", path = "../testkit" }

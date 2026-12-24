@@ -19,6 +19,17 @@ pub const DB_NAME: &str = "blocks";
 pub struct BlocksDb<'env>(Database<'env, Bytes, Bytes>);
 
 impl<'env> BlocksDb<'env> {
+    /// Opens the existing databases of an environment, as one opened read
+    /// only allows: nothing is created.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a database is missing or an LMDB operation fails.
+    pub fn open_read_only(env: &'env Env) -> Result<Self, IndexError> {
+        let [db] = crate::existing(env, [DB_NAME])?;
+        Ok(Self(db))
+    }
+
     /// Opens the `blocks` database, creating it if it does not exist.
     ///
     /// # Errors
@@ -112,6 +123,34 @@ impl<'env> BlocksDb<'env> {
             let value = BlockValue::decode(value_bytes).map_err(IndexError::Codec)?;
 
             Ok((key, value))
+        }))
+    }
+
+    /// Every row from `height` up, in height order.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the LMDB read fails. Each item is an error if
+    /// its row cannot be read or decoded.
+    pub fn from<'txn>(
+        &self,
+        rtxn: &'txn RoTxn<'env>,
+        height: Height,
+    ) -> Result<impl Iterator<Item = Result<(BlockKey, BlockValue), IndexError>> + 'txn, IndexError>
+    {
+        let start = BlockKey { height }.encode();
+        let iter = self
+            .0
+            .range(rtxn, &(Bound::Included(&start[..]), Bound::Unbounded))
+            .map_err(IndexError::Lmdb)?;
+
+        Ok(iter.map(|entry| {
+            let (key, value) = entry.map_err(IndexError::Lmdb)?;
+
+            Ok((
+                BlockKey::decode(key).map_err(IndexError::Codec)?,
+                BlockValue::decode(value).map_err(IndexError::Codec)?,
+            ))
         }))
     }
 

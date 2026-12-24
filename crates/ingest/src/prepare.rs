@@ -41,6 +41,9 @@ pub struct PreparedOutput {
 
     /// SHA256 digest of the scriptPubKey.
     pub script_hash: [u8; 32],
+
+    /// Value of the output, in satoshis.
+    pub amount: u64,
 }
 
 impl PreparedBlock {
@@ -79,6 +82,7 @@ fn prepare_tx(tx: &Transaction, coinbase: bool) -> PreparedTx {
         .map(|(vout, output)| PreparedOutput {
             vout,
             script_hash: sha256::Hash::hash(output.script_pubkey.as_bytes()).to_byte_array(),
+            amount: output.value.to_sat(),
         })
         .collect();
 

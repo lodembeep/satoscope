@@ -12,3 +12,8 @@ unsafe_code = "deny"
 [workspace.lints.clippy]
 all = "deny"
 pedantic = "deny"
+# For measuring and hashing next to a running sync: its own folder,
+# target/profiling, so target/release is never rebuilt (#30).
+[profile.profiling]
+inherits = "release"
+debug = true

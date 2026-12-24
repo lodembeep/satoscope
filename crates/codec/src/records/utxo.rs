@@ -1,10 +1,12 @@
-//! UTXO map key definition. The value is the coin's `AddrId`.
+//! UTXO map key and value definitions. The value is the coin's `AddrId`
+//! and its amount.
 //!
 //! This is working state the ingest path uses to resolve an input to the
 //! address of the coin it spends. It is not part of the index, and lives
 //! in its own LMDB environment.
 
 use crate::error::CodecError;
+use crate::primitives::AddrId;
 use crate::traits::{Decode, Encode};
 
 /// Identifies an output by the outpoint that creates it.
@@ -42,6 +44,45 @@ impl Decode for UtxoKey {
         Ok(Self {
             txid: bytes[0..32].try_into().unwrap(),
             vout: u32::from_be_bytes(bytes[32..36].try_into().unwrap()),
+        })
+    }
+}
+
+/// A coin: its address and its value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UtxoValue {
+    /// The coin's address.
+    pub addr_id: AddrId,
+
+    /// The coin's value, in satoshis.
+    pub amount: u64,
+}
+
+impl Encode for UtxoValue {
+    type Bytes = [u8; 12];
+
+    fn encode(&self) -> Self::Bytes {
+        let mut bytes = [0; 12];
+
+        bytes[..4].copy_from_slice(&self.addr_id.encode());
+        bytes[4..].copy_from_slice(&self.amount.to_be_bytes());
+
+        bytes
+    }
+}
+
+impl Decode for UtxoValue {
+    fn decode(bytes: &[u8]) -> Result<Self, CodecError> {
+        if bytes.len() != 12 {
+            return Err(CodecError::InvalidLength {
+                expected: 12,
+                actual: bytes.len(),
+            });
+        }
+
+        Ok(Self {
+            addr_id: AddrId::decode(&bytes[..4])?,
+            amount: u64::from_be_bytes(bytes[4..].try_into().unwrap()),
         })
     }
 }

@@ -1,0 +1,15 @@
+[lints]
+workspace = true
+
+[package]
+name = "faults"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# Crash and full-disk injection for tests. Only ever a dev-dependency. Its
+# library uses `unsafe`, allowed in that one file. `index` allows it too, for
+# LMDB.
+
+[dev-dependencies]
+tempfile = "3"

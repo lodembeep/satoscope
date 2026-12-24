@@ -216,6 +216,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "coins"
+version = "0.0.0"
+dependencies = [
+ "codec",
+ "proptest",
+ "sorted",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
 name = "console"
 version = "0.16.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -318,6 +329,22 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "34aa73646ffb006b8f5147f3dc182bd4bcb190227ce861fc4a4844bf8e3cb2c0"
 
 [[package]]
+name = "engine"
+version = "0.0.0"
+dependencies = [
+ "bitcoin",
+ "codec",
+ "coins",
+ "faults",
+ "logs",
+ "rustix",
+ "sorted",
+ "tempfile",
+ "testkit",
+ "thiserror",
+]
+
+[[package]]
 name = "equivalent"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -338,6 +365,13 @@ name = "fastrand"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
+
+[[package]]
+name = "faults"
+version = "0.0.0"
+dependencies = [
+ "tempfile",
+]
 
 [[package]]
 name = "find-msvc-tools"
@@ -573,6 +607,7 @@ name = "index"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "bitcoin_hashes",
  "codec",
  "heed",
  "tempfile",
@@ -609,6 +644,7 @@ dependencies = [
  "bitcoin",
  "codec",
  "crossbeam-channel",
+ "engine",
  "heed",
  "index",
  "indicatif",
@@ -662,6 +698,15 @@ dependencies = [
  "cc",
  "doxygen-rs",
  "libc",
+]
+
+[[package]]
+name = "logs"
+version = "0.0.0"
+dependencies = [
+ "codec",
+ "faults",
+ "tempfile",
 ]
 
 [[package]]
@@ -1046,6 +1091,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "sorted"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "codec",
+ "proptest",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
 name = "stable_deref_trait"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1104,6 +1160,18 @@ dependencies = [
  "once_cell",
  "rustix",
  "windows-sys",
+]
+
+[[package]]
+name = "testkit"
+version = "0.0.0"
+dependencies = [
+ "bitcoin",
+ "codec",
+ "heed",
+ "index",
+ "ingest",
+ "tempfile",
 ]
 
 [[package]]
