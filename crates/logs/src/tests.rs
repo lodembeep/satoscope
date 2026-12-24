@@ -1008,6 +1008,8 @@ fn child(test: &str) -> Command {
 /// The variables that make [`child_that_reads`] run.
 const READER_DIR: &str = "SATOSCOPE_LOGS_READER_DIR";
 const STOP_FILE: &str = "SATOSCOPE_LOGS_STOP_FILE";
+/// Made by the reader once it has read, so that the writer starts beside it.
+const READY_FILE: &str = "SATOSCOPE_LOGS_READY_FILE";
 
 /// Opens the logs and checks what they say against what each hash says must
 /// be there.
@@ -1050,14 +1052,21 @@ fn child_that_reads() {
         return;
     };
     let stop = PathBuf::from(std::env::var_os(STOP_FILE).unwrap());
+    let ready = PathBuf::from(std::env::var_os(READY_FILE).unwrap());
     let started = Instant::now();
     let (mut right, mut reorged) = (0, 0);
 
-    while !stop.exists() && started.elapsed() < Duration::from_secs(120) {
+    loop {
+        // Looked at first, so that the last read comes after the last write.
+        let done = stop.exists() || started.elapsed() >= Duration::from_secs(120);
         match read_once(Path::new(&dir)) {
             Ok(()) => right += 1,
             Err(LogError::Reorged | LogError::ListChanged) => reorged += 1,
             Err(error) => panic!("{error}"),
+        }
+        fs::write(&ready, []).unwrap();
+        if done {
+            break;
         }
     }
 
@@ -1070,11 +1079,18 @@ fn a_reader_in_another_process_is_right_or_told_of_the_reorg() {
     let (dir, mut logs) = logs_of(&long_chain(150));
     let beside = tempfile::tempdir().unwrap();
     let stop = beside.path().join("stop");
+    let ready = beside.path().join("ready");
     let mut reader = child("child_that_reads")
         .env(READER_DIR, dir.path())
         .env(STOP_FILE, &stop)
+        .env(READY_FILE, &ready)
         .spawn()
         .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !ready.exists() && reader.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < deadline, "the reader reads nothing");
+        thread::sleep(Duration::from_millis(1));
+    }
     let (mut branch, mut day) = (0, 0);
     let append = |logs: &mut Logs, branch, count| {
         for height in logs.blocks()..logs.blocks() + count {
@@ -1133,7 +1149,9 @@ fn child_that_appends_and_commits() {
     };
     let mut logs = open(Path::new(&dir)).unwrap();
 
-    while logs.blocks() < 600 {
+    // Work enough to be killed in, however many runs came before.
+    let end = logs.blocks() + 600;
+    while logs.blocks() < end {
         for height in logs.blocks()..logs.blocks() + 3 {
             logs.append(small(height).block()).unwrap();
         }
@@ -1159,7 +1177,14 @@ fn a_process_killed_at_any_moment_leaves_a_committed_state() {
     let (dir, logs) = logs_of(&[]);
     drop(logs);
 
-    let blocks = || Snapshot::open_with(dir.path(), SEGMENT).unwrap().blocks();
+    let blocks = || loop {
+        match Snapshot::open_with(dir.path(), SEGMENT) {
+            Ok(snapshot) => break snapshot.blocks(),
+            // The child committed again while the files were opened.
+            Err(LogError::ListChanged) => {}
+            Err(error) => panic!("{error}"),
+        }
+    };
     for run in 1..40 {
         let before = blocks();
         let mut child = child("child_that_appends_and_commits")
