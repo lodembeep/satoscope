@@ -1289,13 +1289,18 @@ The test `a_hundred_peers_all_have_work_within_the_budget` in
 each send 70 to 200 kB/s and share no connection, once to 25 and once to 100
 peers, with a share of bytes of 100 MB. It checks that every peer was asked
 for blocks and that the download never held more than the share. It prints the
-times and checks none. No normal test checks a speed, a ratio of speeds or a
-duration: a machine that is small or busy must not fail one (a test of that
-kind failed the first CI run on a small machine, and was changed). The long
-tests of `crates/ingest/tests/multi_fetch_mixed.rs` are ignored and run by
-hand with `--include-ignored`. They only print the speeds they reach, and
-check rules: every block arrives, each is sent whole at most three times, no
-peer is asked for more than it sends in about 5 seconds, the memory held stays
-in the share, reconnections stay at 10 a second or fewer, few bytes are copies
-when fast peers are among them, and few peers are replaced when all are slow.
-One normal test there checks that peers that stop sending hold nothing up.
+times and checks none. No normal test checks how fast a download is or
+compares the speed of one run with another's: a machine that is small or busy
+must not fail one (a test of that kind failed the first CI run on a small
+machine, and was changed). A few tests keep a time limit that only ends a
+hang: 25 seconds for a mute peer, 5 for closing, 60 for a replaced peer to be
+reported, and 120 for the ignored far-resume test. The long tests of
+`crates/ingest/tests/multi_fetch_mixed.rs` are ignored and run by hand with
+`--include-ignored`. They only print the speeds they reach, and check rules:
+every block arrives, each is sent whole at most three times, no peer is asked
+for more than it sends in about 5 seconds, the memory held stays in the share,
+reconnections stay at 10 a second or fewer, few bytes are copies when fast
+peers are among them (at most 1.05 bytes sent for a byte read), and few peers
+are replaced when all are slow. One normal test there, that peers that stop
+sending hold nothing up, checks the same rules, the copies and the
+reconnections included.
