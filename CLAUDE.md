@@ -77,6 +77,13 @@ document in the same change.
   Part of the v4 plan the person approved: the lookup stage also reads
   the last `threads` row of each address it finds, which holds the balance
   the writer starts from (`crates/ingest/src/sync.rs`).
+- The goal of M4, from the person on 2026-12-23: "since M5 is about pixels,
+  we should build the prject properly and use it as a cli by the end of m4"
+  (quoted as typed). By the end of M4 the project is built properly and used
+  as a real command line program, before M5 starts on pixels. It is planned
+  in #66, which ties together #64 (a config file), #65 (versioning) and the
+  queries. The names and commands in those issues are proposals: plan first,
+  and the person decides.
 
 ## Working here
 
