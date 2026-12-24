@@ -15,10 +15,9 @@ use codec::primitives::{AddrId, Height, TxIndex};
 use codec::records::rollups::{Day, Level};
 use codec::records::utxo::UtxoKey;
 use engine::Reader;
-use index::digest::TableDigest;
 use ingest::follow::{Config, FollowError, follow_engine};
 use ingest::memory::Memory;
-use ingest::store_digest::{Cut, engine_state, hash_engine};
+use ingest::store_digest::{Cut, TableDigest, engine_state, hash_engine};
 use testkit::chain::Expected;
 
 use super::node::FakeNode;

@@ -299,6 +299,8 @@ async fn kill_dash_nine_at_any_point_resumes_cleanly() {
         let mut child = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "killed_child", "--nocapture", "--test-threads=1"])
             .env(CHILD_DIR, dir.path())
+            // One thread for the parallel work, where the whole one had all.
+            .env("RAYON_NUM_THREADS", "1")
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();

@@ -1180,10 +1180,6 @@ version = "0.4.0-dev"
 dependencies = [
  "bitcoin",
  "codec",
- "heed",
- "index",
- "ingest",
- "tempfile",
 ]
 
 [[package]]

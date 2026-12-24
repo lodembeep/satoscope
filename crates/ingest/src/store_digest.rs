@@ -1,42 +1,31 @@
-//! The same hash for the same data, from an LMDB index or an engine folder
-//! (#59), to show that both stores hold the same chain.
+//! A hash of every table of an engine folder (#59), to tell whether two
+//! folders hold the same data (#30).
 //!
-//! Each table is a list of rows in key order, laid out as the LMDB index
-//! lays them out, and hashed as [`index::digest`] hashes a table. Where the
-//! engine keeps a table in another form, its rows are made again in that
-//! layout; where the LMDB index keeps one in a form that is only a way to
-//! store it, both sides give the rows it stands for. [`LMDB_TABLES`] says
-//! which of the index's tables is which. Both stores give an address the
-//! same id, in the order addresses are first seen, and name a group by its
-//! smallest id, so nothing is renumbered: a different id is a difference.
+//! Each table is a list of rows in key order. A table's hash covers its name
+//! and every row, each key and value after its length, so no two different
+//! tables hash alike by moving bytes between rows. Where the engine keeps a
+//! table in a form that is only a way to store it, the rows it stands for
+//! are made again. An address has the same id in every folder, the order in
+//! which addresses are first seen, and a group is named by its smallest id,
+//! so nothing is renumbered: a different id is a difference.
 //!
-//! Both stores are only read. An engine folder is read through an
-//! [`engine::Reader`] within the memory it is given, and its rows are
-//! handed on as they are read. The LMDB index's `edges` and `group_days`
-//! are read a day at a time, as its own readers give them.
+//! A folder is only read, through an [`engine::Reader`] within the memory it
+//! is given, and its rows are handed on as they are read.
 
 use std::fmt::Write as _;
 
+use bitcoin::hashes::{Hash, HashEngine, sha256};
 use codec::error::CodecError;
 use codec::primitives::{AddrId, Height, TxIndex};
 use codec::records::blocks::{BlockKey, BlockValue};
-use codec::records::clusters::ClusterId;
 use codec::records::links::LinksKey;
 use codec::records::rollups::{Day, DayRollupKey, Level};
-use codec::records::threads::{ThreadsKey, ThreadsValue};
 use codec::records::undo::{UNDO_BLOCKS, UndoValue};
-use codec::traits::{Decode, Encode};
+use codec::traits::Encode;
 use crossbeam_channel::bounded;
 use engine::Reader;
-use heed::Env;
-use index::IndexError;
-use index::blocks::BlocksDb;
-use index::clusters::ClustersDb;
-use index::digest::{TableDigest, TableHasher};
-use index::edges::EdgesDb;
-use index::rollups::RollupsDb;
 
-/// The tables compared, in the order they are read.
+/// The tables, in the order they are read.
 pub const TABLES: [&str; 13] = [
     "blocks",
     "addr_dict",
@@ -53,69 +42,74 @@ pub const TABLES: [&str; 13] = [
     "group_days",
 ];
 
-/// Every table of an LMDB index, with its environment, and what becomes of
-/// it here.
-pub const LMDB_TABLES: [(&str, &str, &str); 15] = [
-    ("main", "blocks", "compared as it is"),
-    ("main", "addr_dict", "compared as it is"),
-    ("main", "links", "compared as it is"),
-    ("main", "threads", "compared as it is, and as balances"),
-    ("main", "undo", "compared over the last 100 blocks"),
-    (
-        "main",
-        "day_rollups",
-        "compared up to the last day both have",
-    ),
-    (
-        "main",
-        "addr_flags",
-        "compared when both have the same last day",
-    ),
-    ("main", "day_edges", "compared as edges, with big_edge_txs"),
-    (
-        "main",
-        "big_edge_txs",
-        "compared as edges, worked out into links",
-    ),
-    (
-        "main",
-        "addr_clusters",
-        "compared as groups, current grouping only",
-    ),
-    (
-        "main",
-        "cluster_members",
-        "compared as group_members, current grouping only",
-    ),
-    (
-        "main",
-        "cluster_day_rollups",
-        "compared as group_days, with lone addresses",
-    ),
-    (
-        "main",
-        "metadata",
-        "not compared: each store's own bookkeeping; its states are printed",
-    ),
-    ("utxo", "utxo", "compared as it is"),
-    (
-        "utxo",
-        "state",
-        "not compared: the coin map's own bookkeeping",
-    ),
-];
+/// The hash of one table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TableDigest {
+    /// The table's name.
+    pub name: String,
+    /// Its rows.
+    pub rows: u64,
+    /// SHA-256 of its name and rows.
+    pub hash: [u8; 32],
+}
+
+/// Hashes one table, row by row.
+pub struct TableHasher {
+    name: String,
+    rows: u64,
+    engine: sha256::HashEngine,
+}
+
+impl TableHasher {
+    /// A table named `name`, with no row yet.
+    #[must_use]
+    pub fn new(name: &str) -> Self {
+        let mut engine = sha256::Hash::engine();
+        add(&mut engine, name.as_bytes());
+        Self {
+            name: name.to_owned(),
+            rows: 0,
+            engine,
+        }
+    }
+
+    /// Adds a row. Rows go in key order.
+    pub fn row(&mut self, key: &[u8], value: &[u8]) {
+        add(&mut self.engine, key);
+        add(&mut self.engine, value);
+        self.rows += 1;
+    }
+
+    /// The table's hash.
+    #[must_use]
+    pub fn finish(self) -> TableDigest {
+        TableDigest {
+            name: self.name,
+            rows: self.rows,
+            hash: sha256::Hash::from_engine(self.engine).to_byte_array(),
+        }
+    }
+}
+
+/// Adds `bytes` after their length.
+fn add(engine: &mut sha256::HashEngine, bytes: &[u8]) {
+    engine.input(&(bytes.len() as u64).to_le_bytes());
+    engine.input(bytes);
+}
+
+/// One hash over the hashes of `tables`, in order.
+#[must_use]
+pub fn all(tables: &[TableDigest]) -> [u8; 32] {
+    let mut engine = sha256::Hash::engine();
+    for table in tables {
+        engine.input(&table.hash);
+    }
+    sha256::Hash::from_engine(engine).to_byte_array()
+}
 
 /// Errors of a digest or a comparison.
 #[derive(Debug, thiserror::Error)]
 pub enum DigestError {
-    /// The LMDB index failed.
-    #[error(transparent)]
-    Index(#[from] IndexError),
-
-    /// The LMDB index failed.
-    #[error(transparent)]
-    Lmdb(#[from] heed::Error),
-
     /// The engine folder failed.
     #[error(transparent)]
     Engine(#[from] engine::Error),
@@ -190,23 +184,23 @@ impl Cut {
         }
     }
 
-    /// What two stores have both, or why they cannot be compared: other
+    /// What two folders have both, or why they cannot be compared: other
     /// last blocks. Groups made at another height or with other rules are a
     /// difference, which [`compare`] reports.
     ///
     /// # Errors
     ///
     /// Returns [`DigestError::Refused`] if the last blocks differ.
-    pub fn of_both(lmdb: &State, engine: &State) -> Result<Self, DigestError> {
-        if lmdb.tip != engine.tip {
+    pub fn of_both(first: &State, second: &State) -> Result<Self, DigestError> {
+        if first.tip != second.tip {
             return Err(DigestError::Refused(format!(
-                "the stores end at other blocks: LMDB at {}, the engine at {}",
-                height_text(lmdb.tip),
-                height_text(engine.tip)
+                "the folders end at other blocks: the first at {}, the second at {}",
+                height_text(first.tip),
+                height_text(second.tip)
             )));
         }
-        let covered = lmdb.covered.min(engine.covered);
-        let grouping = match (lmdb.grouping, engine.grouping) {
+        let covered = first.covered.min(second.covered);
+        let grouping = match (first.grouping, second.grouping) {
             (Some(a), Some(b))
                 if (a.through, a.rule, a.coinjoin_min) == (b.through, b.rule, b.coinjoin_min) =>
             {
@@ -219,9 +213,9 @@ impl Cut {
         };
 
         Ok(Self {
-            tip: lmdb.tip,
+            tip: first.tip,
             covered,
-            flags: lmdb.covered == engine.covered,
+            flags: first.covered == second.covered,
             grouping,
         })
     }
@@ -276,207 +270,6 @@ fn undo_heights(tip: Option<Height>) -> std::ops::RangeInclusive<u32> {
         #[expect(clippy::reversed_empty_ranges, reason = "no block, no row")]
         None => 1..=0,
     }
-}
-
-/// The LMDB index's two environments, opened read only.
-pub struct Lmdb<'a> {
-    /// The main environment.
-    pub main: &'a Env,
-    /// The coin map's environment.
-    pub utxo: &'a Env,
-}
-
-impl Lmdb<'_> {
-    /// How far it goes.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if a table is missing or cannot be read.
-    pub fn state(&self) -> Result<State, DigestError> {
-        let blocks = BlocksDb::open_read_only(self.main)?;
-        let rollups = RollupsDb::open_read_only(self.main)?;
-        let clusters = ClustersDb::open_read_only(self.main)?;
-        let rtxn = self.main.read_txn()?;
-
-        Ok(State {
-            tip: blocks.last(&rtxn)?.map(|(key, _)| key.height),
-            covered: rollups.mark(&rtxn)?.map(|mark| mark.day),
-            grouping: clusters.state(&rtxn)?.map(|state| Grouping {
-                through: state.through,
-                rule: state.filter,
-                coinjoin_min: state.coinjoin_min,
-                covered: state.covered,
-            }),
-        })
-    }
-
-    /// The rows of `table` within `cut`, to `emit`.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if a table is missing or cannot be read.
-    pub fn rows(&self, table: &str, cut: &Cut, emit: &mut Emit<'_>) -> Result<(), DigestError> {
-        match table {
-            "blocks" | "addr_dict" | "links" | "threads" => raw(self.main, table, emit),
-            "utxo" => raw(self.utxo, table, emit),
-            "undo" => {
-                let heights = undo_heights(cut.tip);
-                raw_where(self.main, table, emit, |key| {
-                    Height::decode(key).is_ok_and(|height| heights.contains(&height.0))
-                })
-            }
-            "day_rollups" => {
-                let last = cut.covered;
-                raw_where(self.main, table, emit, |key| {
-                    DayRollupKey::decode(key)
-                        .is_ok_and(|key| last.is_some_and(|last| key.day <= last))
-                })
-            }
-            "addr_flags" if cut.flags => raw(self.main, table, emit),
-            "balances" => self.balances(emit),
-            "edges" => self.edges(cut, emit),
-            "groups" | "group_members" | "group_days" => self.groups(table, cut, emit),
-            _ => Ok(()),
-        }
-    }
-
-    fn first_time(&self) -> Result<Option<u32>, DigestError> {
-        let blocks = BlocksDb::open_read_only(self.main)?;
-        let rtxn = self.main.read_txn()?;
-        let first = blocks.get(&rtxn, &BlockKey { height: Height(0) })?;
-
-        Ok(first.map(|block| block.header_time))
-    }
-
-    /// The balance after the last row of each address, where it is not
-    /// zero.
-    fn balances(&self, emit: &mut Emit<'_>) -> Result<(), DigestError> {
-        let mut last: Option<(AddrId, u64)> = None;
-        let mut open = true;
-        let mut give = |row: (AddrId, u64), emit: &mut Emit<'_>| {
-            if row.1 != 0 && open {
-                open = emit(&row.0.encode(), &row.1.to_be_bytes());
-            }
-        };
-        let mut failed = None;
-        raw(self.main, "threads", &mut |key, value| match (
-            ThreadsKey::decode(key),
-            ThreadsValue::decode(value),
-        ) {
-            (Ok(key), Ok(value)) => {
-                if let Some(row) = last.filter(|row| row.0 != key.addr_id) {
-                    give(row, emit);
-                }
-                last = Some((key.addr_id, value.balance));
-                true
-            }
-            (Err(error), _) | (_, Err(error)) => {
-                failed = Some(error);
-                false
-            }
-        })?;
-        if let Some(error) = failed {
-            return Err(error.into());
-        }
-        if let Some(row) = last {
-            give(row, emit);
-        }
-
-        Ok(())
-    }
-
-    fn edges(&self, cut: &Cut, emit: &mut Emit<'_>) -> Result<(), DigestError> {
-        let first = self.first_time()?;
-        let edges = EdgesDb::open_read_only(self.main)?;
-        let rtxn = self.main.read_txn()?;
-        for day in days(first, cut.covered) {
-            let bucket = edges.bucket(&rtxn, Level::Day, day)?;
-            for ((from, to), count) in bucket.rows {
-                if !emit(&edge_key(day, from, to), &count.to_be_bytes()) {
-                    return Ok(());
-                }
-            }
-        }
-
-        Ok(())
-    }
-
-    fn groups(&self, table: &str, cut: &Cut, emit: &mut Emit<'_>) -> Result<(), DigestError> {
-        let Some(grouping) = cut.grouping else {
-            return Ok(());
-        };
-        let first = self.first_time()?;
-        let clusters = ClustersDb::open_read_only(self.main)?;
-        let blocks = BlocksDb::open_read_only(self.main)?;
-        let rtxn = self.main.read_txn()?;
-        let Some(state) = clusters.state(&rtxn)? else {
-            return Ok(());
-        };
-        match table {
-            "groups" => {
-                let next = blocks.get(
-                    &rtxn,
-                    &BlockKey {
-                        height: Height(grouping.through.0 + 1),
-                    },
-                )?;
-                let addresses = next.map_or(0, |block| block.first_addr_id.0);
-                for id in 0..addresses {
-                    let group = clusters.cluster_of(&rtxn, AddrId(id))?;
-                    let group = group.map_or(id, |of| of.cluster.0);
-                    if !emit(&id.to_be_bytes(), &group.to_be_bytes()) {
-                        break;
-                    }
-                }
-            }
-            "group_members" => {
-                let generation = state.generation;
-                drop(rtxn);
-                raw_where(
-                    self.main,
-                    "cluster_members",
-                    &mut |key, value| emit(&key[1..], value),
-                    |key| key.first() == Some(&generation),
-                )?;
-            }
-            _ => {
-                for day in days(first, grouping.covered) {
-                    let Some(bucket) = clusters.bucket(&rtxn, Level::Day, day)? else {
-                        break;
-                    };
-                    for (ClusterId(id), value) in bucket.rows {
-                        if !emit(&day_key(day, id), &value.encode()) {
-                            return Ok(());
-                        }
-                    }
-                }
-            }
-        }
-
-        Ok(())
-    }
-}
-
-fn raw(env: &Env, table: &str, emit: &mut Emit<'_>) -> Result<(), DigestError> {
-    raw_where(env, table, emit, |_| true)
-}
-
-fn raw_where(
-    env: &Env,
-    table: &str,
-    emit: &mut Emit<'_>,
-    keep: impl Fn(&[u8]) -> bool,
-) -> Result<(), DigestError> {
-    let [db] = index::existing(env, [table])?;
-    let rtxn = env.read_txn()?;
-    for row in db.iter(&rtxn)? {
-        let (key, value) = row?;
-        if keep(key) && !emit(key, value) {
-            break;
-        }
-    }
-
-    Ok(())
 }
 
 /// How far an engine folder goes.
@@ -703,25 +496,6 @@ fn engine_groups(
     Ok(())
 }
 
-/// The hash of every table of [`TABLES`] of an LMDB index, within `cut`.
-///
-/// # Errors
-///
-/// Returns an error if a table is missing or cannot be read.
-pub fn hash_lmdb(lmdb: &Lmdb<'_>, cut: &Cut) -> Result<Vec<TableDigest>, DigestError> {
-    TABLES
-        .iter()
-        .map(|table| {
-            let mut hasher = TableHasher::new(table);
-            lmdb.rows(table, cut, &mut |key, value| {
-                hasher.row(key, value);
-                true
-            })?;
-            Ok(hasher.finish())
-        })
-        .collect()
-}
-
 /// The hash of every table of [`TABLES`] of an engine folder, within `cut`.
 ///
 /// # Errors
@@ -741,17 +515,17 @@ pub fn hash_engine(reader: &mut Reader, cut: &Cut) -> Result<Vec<TableDigest>, D
         .collect()
 }
 
-/// How the two stores differ in a table.
+/// How two folders differ in a table.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Difference {
     /// The table.
     pub table: String,
-    /// The LMDB index's hash of it.
-    pub lmdb: TableDigest,
-    /// The engine folder's.
-    pub engine: TableDigest,
+    /// The first folder's hash of it.
+    pub first: TableDigest,
+    /// The second folder's.
+    pub second: TableDigest,
     /// The first key that differs, in hex, and how.
-    pub first: String,
+    pub at: String,
 }
 
 /// What [`compare`] found.
@@ -759,118 +533,137 @@ pub struct Difference {
 pub struct Comparison {
     /// What was read of both.
     pub cut: Cut,
-    /// Each table's hash, the same in both stores where it is not among the
-    /// differences: the LMDB index's.
+    /// Each table's hash, the same in both folders where it is not among the
+    /// differences: the first folder's.
     pub tables: Vec<TableDigest>,
     /// The tables that differ.
     pub differences: Vec<Difference>,
 }
 
-/// Compares every table of [`TABLES`] of the two stores, as far as both go,
+/// A row: its key and value.
+type Row = (Vec<u8>, Vec<u8>);
+
+/// Reads two lists of rows in key order into the two hashers, and says which
+/// key differs first, and how.
+fn merge(
+    mut first: impl FnMut() -> Option<Row>,
+    mut second: impl FnMut() -> Option<Row>,
+    left: &mut TableHasher,
+    right: &mut TableHasher,
+) -> Option<String> {
+    let mut found = None;
+    let (mut a, mut b) = (first(), second());
+    while a.is_some() || b.is_some() {
+        let order = match (&a, &b) {
+            (Some(a), Some(b)) => a.0.cmp(&b.0),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            _ => std::cmp::Ordering::Greater,
+        };
+        if found.is_none() {
+            found = match (order, &a, &b) {
+                (std::cmp::Ordering::Less, Some(a), _) => {
+                    Some(format!("{}: missing from the second", hex(&a.0)))
+                }
+                (std::cmp::Ordering::Greater, _, Some(b)) => {
+                    Some(format!("{}: missing from the first", hex(&b.0)))
+                }
+                (_, Some(a), Some(b)) if a.1 != b.1 => Some(format!(
+                    "{}: the first has {}, the second {}",
+                    hex(&a.0),
+                    hex(&a.1),
+                    hex(&b.1)
+                )),
+                _ => None,
+            };
+        }
+        if order.is_le() {
+            let (key, value) = a.take().unwrap_or_default();
+            left.row(&key, &value);
+            a = first();
+        }
+        if order.is_ge() {
+            let (key, value) = b.take().unwrap_or_default();
+            right.row(&key, &value);
+            b = second();
+        }
+    }
+
+    found
+}
+
+/// Compares every table of [`TABLES`] of the two folders, as far as both go,
 /// row by row. Groups made at other heights or with other rules count as a
 /// difference of `groups`.
 ///
 /// # Errors
 ///
-/// Returns [`DigestError::Refused`] if the stores end at other blocks, and
+/// Returns [`DigestError::Refused`] if the folders end at other blocks, and
 /// an error if either cannot be read.
-pub fn compare(lmdb: &Lmdb<'_>, reader: &mut Reader) -> Result<Comparison, DigestError> {
-    let (lmdb_state, engine_state) = (lmdb.state()?, engine_state(reader)?);
-    let cut = Cut::of_both(&lmdb_state, &engine_state)?;
+pub fn compare(first: &mut Reader, second: &mut Reader) -> Result<Comparison, DigestError> {
+    let (first_state, second_state) = (engine_state(first)?, engine_state(second)?);
+    let cut = Cut::of_both(&first_state, &second_state)?;
     let mut tables = Vec::new();
     let mut differences = Vec::new();
 
     for table in TABLES {
-        let (to_lmdb, from_lmdb) = bounded::<(Vec<u8>, Vec<u8>)>(1024);
-        let (to_engine, from_engine) = bounded::<(Vec<u8>, Vec<u8>)>(1024);
+        let (to_first, from_first) = bounded::<Row>(1024);
+        let (to_second, from_second) = bounded::<Row>(1024);
         let (mut left, mut right) = (TableHasher::new(table), TableHasher::new(table));
-        let mut first = None;
 
-        let (lmdb_read, engine_read) = std::thread::scope(|scope| {
+        let (at, first_read, second_read) = std::thread::scope(|scope| {
             let cut = &cut;
-            let lmdb_side = scope.spawn(move || {
-                lmdb.rows(table, cut, &mut |key, value| {
-                    to_lmdb.send((key.to_vec(), value.to_vec())).is_ok()
+            let (first, second) = (&mut *first, &mut *second);
+            let first_side = scope.spawn(move || {
+                engine_rows(first, table, cut, &mut |key, value| {
+                    to_first.send((key.to_vec(), value.to_vec())).is_ok()
                 })
             });
-            let reader = &mut *reader;
-            let engine_side = scope.spawn(move || {
-                engine_rows(reader, table, cut, &mut |key, value| {
-                    to_engine.send((key.to_vec(), value.to_vec())).is_ok()
+            let second_side = scope.spawn(move || {
+                engine_rows(second, table, cut, &mut |key, value| {
+                    to_second.send((key.to_vec(), value.to_vec())).is_ok()
                 })
             });
 
-            let (mut a, mut b) = (from_lmdb.recv().ok(), from_engine.recv().ok());
-            while a.is_some() || b.is_some() {
-                let order = match (&a, &b) {
-                    (Some(a), Some(b)) => a.0.cmp(&b.0),
-                    (Some(_), None) => std::cmp::Ordering::Less,
-                    _ => std::cmp::Ordering::Greater,
-                };
-                if first.is_none() {
-                    first = match (order, &a, &b) {
-                        (std::cmp::Ordering::Less, Some(a), _) => {
-                            Some(format!("{}: missing from the engine", hex(&a.0)))
-                        }
-                        (std::cmp::Ordering::Greater, _, Some(b)) => {
-                            Some(format!("{}: missing from LMDB", hex(&b.0)))
-                        }
-                        (_, Some(a), Some(b)) if a.1 != b.1 => Some(format!(
-                            "{}: LMDB has {}, the engine {}",
-                            hex(&a.0),
-                            hex(&a.1),
-                            hex(&b.1)
-                        )),
-                        _ => None,
-                    };
-                }
-                if order.is_le() {
-                    let (key, value) = a.take().unwrap_or_default();
-                    left.row(&key, &value);
-                    a = from_lmdb.recv().ok();
-                }
-                if order.is_ge() {
-                    let (key, value) = b.take().unwrap_or_default();
-                    right.row(&key, &value);
-                    b = from_engine.recv().ok();
-                }
-            }
+            let at = merge(
+                || from_first.recv().ok(),
+                || from_second.recv().ok(),
+                &mut left,
+                &mut right,
+            );
+            let failed = || Err(DigestError::Refused("a reading thread failed".into()));
 
             (
-                lmdb_side.join().unwrap_or_else(|_| {
-                    Err(DigestError::Refused("a reading thread failed".into()))
-                }),
-                engine_side.join().unwrap_or_else(|_| {
-                    Err(DigestError::Refused("a reading thread failed".into()))
-                }),
+                at,
+                first_side.join().unwrap_or_else(|_| failed()),
+                second_side.join().unwrap_or_else(|_| failed()),
             )
         });
-        lmdb_read?;
-        engine_read?;
+        first_read?;
+        second_read?;
 
-        let (lmdb_digest, engine_digest) = (left.finish(), right.finish());
-        if lmdb_digest != engine_digest {
+        let (first_digest, second_digest) = (left.finish(), right.finish());
+        if first_digest != second_digest {
             differences.push(Difference {
                 table: table.to_owned(),
-                lmdb: lmdb_digest.clone(),
-                engine: engine_digest,
-                first: first.unwrap_or_else(|| "the same rows, another hash".into()),
+                first: first_digest.clone(),
+                second: second_digest,
+                at: at.unwrap_or_else(|| "the same rows, another hash".into()),
             });
         }
-        tables.push(lmdb_digest);
+        tables.push(first_digest);
     }
 
-    if lmdb_state.grouping.is_some() != engine_state.grouping.is_some()
-        || (lmdb_state.grouping.is_some() && cut.grouping.is_none())
+    if first_state.grouping.is_some() != second_state.grouping.is_some()
+        || (first_state.grouping.is_some() && cut.grouping.is_none())
     {
         let none = |table: &str| TableHasher::new(table).finish();
         differences.push(Difference {
             table: "groups".to_owned(),
-            lmdb: none("groups"),
-            engine: none("groups"),
-            first: format!(
-                "the groups were made differently: LMDB {:?}, the engine {:?}",
-                lmdb_state.grouping, engine_state.grouping
+            first: none("groups"),
+            second: none("groups"),
+            at: format!(
+                "the groups were made differently: the first {:?}, the second {:?}",
+                first_state.grouping, second_state.grouping
             ),
         });
     }
@@ -880,4 +673,66 @@ pub fn compare(lmdb: &Lmdb<'_>, reader: &mut Reader) -> Result<Comparison, Diges
         tables,
         differences,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hash_of(rows: &[(&[u8], &[u8])]) -> [u8; 32] {
+        let mut table = TableHasher::new("t");
+        for (key, value) in rows {
+            table.row(key, value);
+        }
+        let digest = table.finish();
+        assert_eq!(digest.rows, rows.len() as u64);
+        digest.hash
+    }
+
+    #[test]
+    fn the_same_rows_hash_alike_and_moved_bytes_do_not() {
+        let rows: [(&[u8], &[u8]); 2] = [(b"a", b"bc"), (b"d", b"e")];
+        assert_eq!(hash_of(&rows), hash_of(&rows));
+        assert_ne!(hash_of(&rows), hash_of(&[(b"a", b"b"), (b"d", b"e")]));
+        // The same bytes in all, cut differently.
+        assert_ne!(hash_of(&rows), hash_of(&[(b"ab", b"c"), (b"d", b"e")]));
+        assert_ne!(hash_of(&rows), hash_of(&[(b"a", b"bc")]));
+    }
+
+    #[test]
+    fn the_first_key_that_differs_is_named() {
+        let row = |key: u8, value: u8| (vec![key], vec![value]);
+        let at = |first: &[Row], second: &[Row]| {
+            let (mut a, mut b) = (first.iter().cloned(), second.iter().cloned());
+            let (mut left, mut right) = (TableHasher::new("t"), TableHasher::new("t"));
+            let at = merge(|| a.next(), || b.next(), &mut left, &mut right);
+            let (left, right) = (left.finish(), right.finish());
+            assert_eq!(
+                (left.rows, right.rows),
+                (first.len() as u64, second.len() as u64)
+            );
+            assert_eq!(left.hash == right.hash, at.is_none());
+            at
+        };
+        let rows = [row(1, 1), row(3, 3), row(5, 5)];
+
+        assert_eq!(at(&rows, &rows), None);
+        assert_eq!(
+            at(&rows, &[row(1, 1), row(3, 4), row(5, 6)]).unwrap(),
+            "03: the first has 03, the second 04"
+        );
+        assert_eq!(
+            at(&rows, &[row(1, 1), row(5, 5)]).unwrap(),
+            "03: missing from the second"
+        );
+        assert_eq!(
+            at(&rows, &[row(1, 1), row(2, 2), row(3, 3), row(5, 5)]).unwrap(),
+            "02: missing from the first"
+        );
+        assert_eq!(
+            at(&rows, &rows[..2]).unwrap(),
+            "05: missing from the second"
+        );
+        assert_eq!(at(&[], &rows).unwrap(), "01: missing from the first");
+    }
 }
