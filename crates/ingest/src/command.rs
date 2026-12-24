@@ -3,9 +3,8 @@
 //! write.
 //!
 //! It indexes into an engine folder. `regroup` as the first argument makes
-//! the groups of one again, and `lmdb` picks the LMDB index, whose arguments
-//! follow as they always were. What is typed wins over the file, and the
-//! file over the defaults.
+//! the groups of one again. What is typed wins over the file, and the file
+//! over the defaults.
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -18,9 +17,6 @@ use crate::multi_fetch::DEFAULT_PEERS;
 /// The word once needed to pick the engine, still accepted in front.
 pub const ENGINE: &str = "engine";
 
-/// The word that picks the LMDB index.
-pub const LMDB: &str = "lmdb";
-
 /// The word that makes the groups again.
 pub const REGROUP: &str = "regroup";
 
@@ -31,7 +27,6 @@ const WINDOW: usize = 16;
 pub const USAGE: &str = "usage:
   index_chain [addr] [window] [folder] [network] [last-height|tip] [memory-gb] [batch-txs] [peers]
   index_chain regroup [folder] [memory-gb]
-  index_chain lmdb [addr] [window] [main-db-dir] [utxo-db-dir] [network] [last-height] [memory-gb] [batch-txs] [peers]
 What is not typed is read from ~/.config/satoscope/satoscope.toml.";
 
 /// Why the arguments or a folder were refused.
@@ -51,18 +46,6 @@ pub enum CommandError {
     /// The config file was refused.
     #[error(transparent)]
     Config(#[from] ConfigError),
-
-    /// The fourth argument is not a network, as in a command of the LMDB
-    /// index from before it needed the word `lmdb`.
-    #[error("invalid network: {0}\nan LMDB run now starts with `lmdb`\n{USAGE}")]
-    FourthNotNetwork(String),
-
-    /// The engine was given the folder of an LMDB index.
-    #[error(
-        "{} holds an LMDB index, and was left as it is: an LMDB run now starts with `lmdb`",
-        .0.display()
-    )]
-    LmdbIndex(PathBuf),
 
     /// The folder to group holds no index of the engine.
     #[error("{} is no engine folder: there is nothing to group", .0.display())]
@@ -84,13 +67,6 @@ pub enum CommandError {
     /// The first argument is close to `engine`, but not it.
     #[error("{0} is not a peer address: did you mean `engine`?\n{USAGE}")]
     LooksLikeEngine(String),
-
-    /// A folder given for an LMDB index holds something else.
-    #[error(
-        "{} holds no LMDB index but other files, perhaps an engine folder: it was left as it is",
-        .0.display()
-    )]
-    NotLmdbFolder(PathBuf),
 }
 
 /// The engine form's arguments.
@@ -154,8 +130,6 @@ pub enum Command {
     Engine(EngineArgs, Option<FromFile>),
     /// Makes the groups of an engine folder again.
     Regroup(Regroup, Option<FromFile>),
-    /// Indexes into an LMDB index, with these arguments. No file is read.
-    Lmdb(Vec<String>),
 }
 
 /// Whether `first`, the first argument, picks the engine.
@@ -234,15 +208,8 @@ impl File {
 
     fn folder(&mut self, typed: Option<String>) -> Result<PathBuf, CommandError> {
         let written = self.settings.folder.clone();
-        let folder = self
-            .or(typed, |arg| Ok(PathBuf::from(arg)), written, "folder")?
-            .ok_or_else(|| self.missing("folder", "folder"))?;
-        // Before anything is made or connected to.
-        if folder.join("data.mdb").is_file() {
-            return Err(CommandError::LmdbIndex(folder));
-        }
-
-        Ok(folder)
+        self.or(typed, |arg| Ok(PathBuf::from(arg)), written, "folder")?
+            .ok_or_else(|| self.missing("folder", "folder"))
     }
 
     fn memory_gb(&mut self, typed: Option<String>) -> Result<u64, CommandError> {
@@ -285,7 +252,6 @@ pub fn read(
 ) -> Result<Command, CommandError> {
     let mut args = args.into_iter().peekable();
     match args.peek().map(String::as_str) {
-        Some(LMDB) => Ok(Command::Lmdb(args.skip(1).collect())),
         Some(REGROUP) => {
             let (regroup, from_file) = regroup_args(args.skip(1), home)?;
             Ok(Command::Regroup(regroup, from_file))
@@ -306,19 +272,11 @@ pub fn read(
 /// # Errors
 ///
 /// Returns an error for a wrong file, a setting with no default that is in
-/// neither place, a typed argument that is not what it should be, or what
-/// looks like a command of the LMDB index.
+/// neither place, or a typed argument that is not what it should be.
 pub fn engine_args(
     args: impl IntoIterator<Item = String>,
     home: Option<&Path>,
 ) -> Result<(EngineArgs, Option<FromFile>), CommandError> {
-    let args: Vec<String> = args.into_iter().collect();
-    // The fourth argument of an LMDB command is its second folder.
-    if let Some(fourth) = args.get(3)
-        && fourth.parse::<Network>().is_err()
-    {
-        return Err(CommandError::FourthNotNetwork(fourth.clone()));
-    }
     let mut file = File::read(home)?;
     let mut args = args.into_iter();
 
@@ -421,32 +379,4 @@ pub fn regroup_args(
     };
 
     Ok((regroup, file.told()))
-}
-
-/// Whether an LMDB index may be opened or made in `dir`: one that holds
-/// `data.mdb` is opened as it always was, and one that is missing or empty
-/// is made, a lone `lock.mdb` counting as empty. This only reads.
-///
-/// # Errors
-///
-/// Returns [`CommandError::NotLmdbFolder`] for anything else, such as an
-/// engine folder or a file.
-pub fn lmdb_folder(dir: &Path) -> Result<(), CommandError> {
-    let refused = || CommandError::NotLmdbFolder(dir.to_path_buf());
-    if dir.join("data.mdb").is_file() {
-        return Ok(());
-    }
-    match std::fs::read_dir(dir) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(_) => Err(refused()),
-        Ok(entries) => {
-            for entry in entries {
-                let entry = entry.map_err(|_| refused())?;
-                if entry.file_name() != "lock.mdb" {
-                    return Err(refused());
-                }
-            }
-            Ok(())
-        }
-    }
 }

@@ -1,5 +1,4 @@
-//! The progress display of `index_chain`: one for its LMDB index and its
-//! engine, so that they cannot drift apart.
+//! The progress display of `index_chain`.
 
 use std::collections::VecDeque;
 use std::io::IsTerminal;
@@ -91,10 +90,6 @@ pub fn clusters_grouped(through: u32, coinjoins: u64, coinjoin_min: u32) -> Stri
 
 /// Shows progress bars on a terminal, and plain lines anywhere else.
 pub struct Display {
-    /// Whether the run indexes into the engine's folder, which saves in
-    /// other parts than LMDB.
-    engine: bool,
-
     has_bars: bool,
 
     /// Where the plain lines go.
@@ -131,21 +126,16 @@ pub struct Display {
 }
 
 impl Display {
-    /// A display on standard error, for the engine's run or the LMDB one.
-    pub fn new(engine: bool) -> Self {
+    /// A display on standard error.
+    pub fn new() -> Self {
         // `| tee` only takes stdout, but the user then wants a clean log.
         let has_bars = std::io::stdout().is_terminal() && !ProgressDrawTarget::stderr().is_hidden();
-        Self::printing(engine, has_bars, |line| eprintln!("{line}"))
+        Self::printing(has_bars, |line| eprintln!("{line}"))
     }
 
     /// As [`Display::new`], with the plain lines given to `print`.
-    pub fn printing(
-        engine: bool,
-        has_bars: bool,
-        print: impl FnMut(&str) + Send + 'static,
-    ) -> Self {
+    pub fn printing(has_bars: bool, print: impl FnMut(&str) + Send + 'static) -> Self {
         Self {
-            engine,
             has_bars,
             print: Box::new(print),
             paused: None,
@@ -219,27 +209,13 @@ impl Display {
             } => {
                 let rate = (hits * 100).checked_div(hits + misses).unwrap_or(0);
                 let s = |part: Duration| part.as_secs_f64();
-                // The engine has one commit for everything.
-                let parts = if self.engine {
-                    format!(
-                        "history and addresses {:.1}, coins {:.1}, commit {:.1}",
-                        s(took.threads),
-                        s(took.coins),
-                        s(took.index_commit)
-                    )
-                } else {
-                    format!(
-                        "threads {:.1}, coins {:.1}, index commit {:.1}, coin commit {:.1}",
-                        s(took.threads),
-                        s(took.coins),
-                        s(took.index_commit),
-                        s(took.coin_commit)
-                    )
-                };
                 self.line(&format!(
-                    "Indexed up to height {}, saved in {:.1} s ({parts}), UTXO cache hit rate {rate}% ({hits} hits, {misses} misses)",
+                    "Indexed up to height {}, saved in {:.1} s (history and addresses {:.1}, coins {:.1}, commit {:.1}), UTXO cache hit rate {rate}% ({hits} hits, {misses} misses)",
                     height.0,
-                    s(took.total())
+                    s(took.total()),
+                    s(took.threads),
+                    s(took.coins),
+                    s(took.index_commit)
                 ));
             }
             Event::Opened(memory) => self.line(&memory.to_string()),

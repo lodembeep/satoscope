@@ -1,14 +1,12 @@
-//! The forms of `index_chain`, what it takes from the config file, and the
-//! folders each refuses. Every test gives its own home folder: the real one
+//! The forms of `index_chain`, what it takes from the config file, and what
+//! it refuses. Every test gives its own home folder: the real one
 //! is never read.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use bitcoin::Network;
-use ingest::command::{
-    Command, CommandError, EngineArgs, FromFile, engine_args, is_engine, lmdb_folder, read,
-};
+use ingest::command::{Command, CommandError, EngineArgs, FromFile, engine_args, is_engine, read};
 use ingest::config::{self, ConfigError};
 use ingest::multi_fetch::DEFAULT_PEERS;
 
@@ -112,6 +110,14 @@ fn the_engine_form_takes_its_arguments_with_or_without_the_word() {
     assert!(matches!(
         typed("seeds 16 e bitcoin 10 24 1 2 3"),
         Err(CommandError::TooMany(extra)) if extra == "3"
+    ));
+    // A command of the removed index, with two folders, stops at its network.
+    assert!(matches!(
+        typed("seeds 128 ./main ./utxo bitcoin 100000"),
+        Err(CommandError::Invalid {
+            what: "network",
+            ..
+        })
     ));
     assert!(matches!(
         typed("seeds 16 e bitcoin ten 24"),
@@ -272,59 +278,6 @@ fn a_wrong_file_is_refused_with_its_line_and_nothing_is_made() {
 }
 
 #[test]
-fn an_old_lmdb_command_stops_with_the_hint_and_makes_nothing() {
-    let root = tempfile::tempdir().unwrap();
-    let dir = |name: &str| root.path().join(name).display().to_string();
-    // The README's commands, and the shortest with a second folder.
-    for rest in [
-        "bitcoin 10000",
-        "bitcoin 100000 42",
-        "bitcoin 100000 42 400000",
-        "regtest",
-        "",
-    ] {
-        let line = format!("seeds 128 {} {} {rest}", dir("main"), dir("utxo"));
-        let refused = read(args(&line), None).unwrap_err();
-        assert_eq!(
-            refused,
-            CommandError::FourthNotNetwork(dir("utxo")),
-            "{line}"
-        );
-        assert!(refused.to_string().contains("starts with `lmdb`"));
-    }
-    assert!(!Path::new(&dir("main")).exists());
-    assert!(!Path::new(&dir("utxo")).exists());
-
-    // The shorter ones name the index's own folder.
-    std::fs::create_dir(dir("main")).unwrap();
-    std::fs::write(Path::new(&dir("main")).join("data.mdb"), b"lmdb").unwrap();
-    let before = contents(Path::new(&dir("main")));
-    let home = home_with("network = \"bitcoin\"\nlast_height = 5\nmemory_gb = 1\n");
-    let refused = read(
-        args(&format!("seeds 128 {}", dir("main"))),
-        Some(home.path()),
-    )
-    .unwrap_err();
-    assert_eq!(refused, CommandError::LmdbIndex(PathBuf::from(dir("main"))));
-    assert!(refused.to_string().contains("starts with `lmdb`"));
-    assert_eq!(contents(Path::new(&dir("main"))), before);
-}
-
-#[test]
-fn after_lmdb_the_arguments_are_left_as_typed_and_no_file_is_read() {
-    let home = home_with("this is not a config file");
-    let line = "seeds 128 ./main ./utxo bitcoin 100000 42";
-    assert_eq!(
-        read(args(&format!("lmdb {line}")), Some(home.path())),
-        Ok(Command::Lmdb(args(line)))
-    );
-    assert_eq!(
-        read(args("lmdb"), Some(home.path())),
-        Ok(Command::Lmdb(Vec::new()))
-    );
-}
-
-#[test]
 fn regroup_takes_a_folder_of_the_engine_and_makes_none() {
     let home = home_with("memory_gb = 1\n");
     let dir = |name: &str| home.path().join(name);
@@ -345,54 +298,4 @@ fn regroup_takes_a_folder_of_the_engine_and_makes_none() {
         read(args("regroup"), Some(home.path())),
         Err(CommandError::Missing { key: "folder", .. })
     ));
-}
-
-#[test]
-fn an_lmdb_folder_is_opened_made_or_refused_untouched() {
-    let root = tempfile::tempdir().unwrap();
-    let dir = |name: &str| root.path().join(name);
-    let write = |path: PathBuf, bytes: &[u8]| {
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, bytes).unwrap();
-    };
-
-    // Opened as always: an index, with or without other files beside it.
-    write(dir("index").join("data.mdb"), b"lmdb");
-    write(dir("index").join("lock.mdb"), b"lock");
-    write(dir("index_and_more").join("data.mdb"), b"lmdb");
-    write(dir("index_and_more").join("notes.txt"), b"mine");
-    // Made as always.
-    std::fs::create_dir(dir("empty")).unwrap();
-    write(dir("lock_only").join("lock.mdb"), b"lock");
-    // Refused.
-    write(dir("engine").join("logs").join("0"), b"blocks");
-    write(dir("engine").join("tables"), b"rows");
-    write(dir("other").join("photo.jpg"), b"jpg");
-    write(dir("a_file"), b"not a folder");
-
-    let opened = ["index", "index_and_more", "missing", "empty", "lock_only"];
-    let refused = ["engine", "other", "a_file"];
-    let before: Vec<_> = opened
-        .iter()
-        .chain(&refused)
-        .map(|name| contents(&dir(name)))
-        .collect();
-
-    for name in opened {
-        assert_eq!(lmdb_folder(&dir(name)), Ok(()), "{name}");
-    }
-    for name in refused {
-        let error = lmdb_folder(&dir(name)).unwrap_err();
-        assert_eq!(error, CommandError::NotLmdbFolder(dir(name)), "{name}");
-        assert!(error.to_string().contains("left as it is"));
-    }
-
-    // Nothing was made, changed or removed, the missing folder included.
-    let after: Vec<_> = opened
-        .iter()
-        .chain(&refused)
-        .map(|name| contents(&dir(name)))
-        .collect();
-    assert_eq!(before, after);
-    assert!(!dir("missing").exists());
 }
