@@ -3,6 +3,7 @@
 // Not every test file uses every builder.
 #![allow(dead_code)]
 
+pub mod engine;
 pub mod node;
 
 use bitcoin::absolute::LockTime;
