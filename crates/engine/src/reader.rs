@@ -177,7 +177,7 @@ impl Reader {
         let history_table = open::<History>(
             &folder.join(TABLES[0]),
             &history,
-            Options::ids(),
+            Options::history(),
             old.map(|old| old.tables.history_view()).as_ref(),
             &mut room,
         )?;

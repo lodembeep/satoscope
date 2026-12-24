@@ -20,7 +20,7 @@ use std::sync::{PoisonError, RwLock, TryLockError};
 
 use codec::checksum::crc32c;
 
-use crate::table::Table;
+use crate::table::{FilterKeys, Table};
 use crate::{Error, Options, filter};
 
 const MAGIC: &[u8; 8] = b"SATOSORT";
@@ -66,8 +66,7 @@ pub(crate) struct Writer<T: Table> {
     index: Vec<u8>,
     block: T::Block,
     bytes: Vec<u8>,
-    key_bytes: Vec<u8>,
-    hashes: Vec<u64>,
+    filtered: T::Filtered,
     first: Option<T::Key>,
     last: Option<T::Key>,
 }
@@ -93,8 +92,7 @@ impl<T: Table> Writer<T> {
             index: Vec::new(),
             block: T::Block::default(),
             bytes: Vec::new(),
-            key_bytes: Vec::new(),
-            hashes: Vec::new(),
+            filtered: T::Filtered::default(),
             first: None,
             last: None,
         })
@@ -109,9 +107,7 @@ impl<T: Table> Writer<T> {
         self.last = Some(key);
         self.rows += 1;
         if self.options.filter {
-            self.key_bytes.clear();
-            T::put_key(&key, &mut self.key_bytes);
-            self.hashes.push(filter::hash(&self.key_bytes));
+            self.filtered.push(&key);
         }
         T::push(&mut self.block, key, value);
 
@@ -121,8 +117,9 @@ impl<T: Table> Writer<T> {
         self.end_block()?;
 
         let filter = if self.options.filter {
-            // Also the keys of one more block.
-            filter::size(self.rows + self.options.block_bytes as u64 / T::ROW_BYTES)
+            // Also the entries of one more block.
+            let more = self.options.block_bytes as u64 / T::FILTER_ROW_BYTES;
+            filter::size(self.filtered.len() + more)
         } else {
             0
         };
@@ -162,7 +159,7 @@ impl<T: Table> Writer<T> {
         }
         let filter_offset = self.offset;
         if self.options.filter {
-            self.bytes = filter::build(&self.hashes);
+            self.bytes = filter::build(self.filtered.len(), self.filtered.hashes());
             self.write()?;
         }
 
@@ -455,14 +452,13 @@ impl<T: Table> Reader<T> {
         Ok(())
     }
 
-    /// Whether `key` may be in the file. Without a loaded filter it may.
+    /// Whether `key` may be in the file, or for `threads` any row of its
+    /// address. Without a loaded filter it may.
     ///
     /// This never waits. While the filter is being loaded or dropped, the
     /// answer is that the key may be there.
     pub(crate) fn may_hold(&self, key: &T::Key) -> bool {
-        let mut bytes = Vec::with_capacity(T::KEY_LEN);
-        T::put_key(key, &mut bytes);
-        let hash = filter::hash(&bytes);
+        let hash = T::filter_hash(key);
 
         self.filter.try_read().map_or(true, |filter| {
             filter

@@ -253,7 +253,7 @@ pub struct TooLittle {
 pub fn split(limit: u64, sizes: &Sizes) -> Result<Shares, TooLittle> {
     let coins = coins_minimum(sizes);
     let history = table_minimum::<History>(
-        &Options::ids(),
+        &Options::history(),
         sizes.history_rows,
         sizes.history_held,
         sizes,
@@ -295,11 +295,13 @@ pub fn split(limit: u64, sizes: &Sizes) -> Result<Shares, TooLittle> {
     let [_, others @ ..] = WEIGHTS;
     let [tables, writing, address_cache, system] = weighted(pool - queues.total(), others);
     // Filters and cached rows spare reads of the coins and the addresses,
-    // the larger table more of them. History has neither.
-    let [coin_tables, address_tables] = weighted(
+    // the larger table more of them. History has filters only, over its
+    // addresses, so it weighs as the address table does.
+    let [coin_tables, address_tables, history_tables] = weighted(
         tables,
         [
             sizes.coins.saturating_add(1),
+            sizes.addresses.saturating_add(1),
             sizes.addresses.saturating_add(1),
         ],
     );
@@ -313,7 +315,7 @@ pub fn split(limit: u64, sizes: &Sizes) -> Result<Shares, TooLittle> {
         day_slice: DAY_SLICE_MIN + day_more,
         readers,
         coins: coins + coin_tables + coin_buffers,
-        history,
+        history: history + history_tables,
         addresses: addresses + address_tables,
         buffers: buffers + other_buffers,
         address_cache,
@@ -484,10 +486,10 @@ mod tests {
         assert!(more.coins > less.coins);
         assert!(more.addresses > less.addresses);
         assert!(more.buffers > less.buffers);
+        assert!(more.history > less.history);
         assert!(more.address_cache > less.address_cache);
         assert!(more.queues.ahead > less.queues.ahead);
         assert!(more.queues.looked_up > less.queues.looked_up);
-        assert_eq!(more.history, less.history);
     }
 
     #[test]

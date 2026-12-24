@@ -52,11 +52,18 @@ impl<T: Table> Run<T> {
             .is_some_and(|file| self.files[file].last >= *from)
     }
 
-    /// The row with the largest key at or before `key`.
+    /// The row with the largest key at or before `key`, unless the filter of
+    /// the file it would be in says that file has nothing of `key`: for
+    /// `threads`, no row of its address. Without a filter the row is read.
     fn at_or_before(&self, key: &T::Key) -> Result<Option<Row<T>>, Error> {
         let Some((file, block)) = self.block_at_or_before(key)? else {
             return Ok(None);
         };
+        // An address's last row is in this file if the run has any: the
+        // later files start past all of its keys.
+        if !file.may_hold(key) {
+            return Ok(None);
+        }
         let mut rows = Vec::new();
         file.read_block(block, &mut rows)?;
         let after = rows.partition_point(|(found, _)| found <= key);
@@ -402,5 +409,153 @@ impl<T: Table> Iterator for Scan<'_, T> {
         self.cursors.clear();
         self.slices = None;
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::os::unix::fs::FileExt;
+    use std::path::Path;
+
+    use super::*;
+    use crate::{FAN_IN, Options, Store, filter};
+
+    /// Small files and blocks, and one slice.
+    fn options(filtered: Options) -> Options {
+        Options {
+            ram_bytes: u64::MAX,
+            block_bytes: 64,
+            file_bytes: 1024,
+            ..filtered
+        }
+    }
+
+    fn row(addr_id: u32, height: u32) -> Row<History> {
+        let key = ThreadsKey {
+            addr_id: AddrId(addr_id),
+            height: Height(height),
+            tx_index: TxIndex(0),
+        };
+        (key, ThreadsValue { balance: 1 })
+    }
+
+    /// Rows of the even addresses below 600 at `height`, address 300 with
+    /// enough of them to fill files of its own.
+    fn rows(height: u32) -> Vec<Row<History>> {
+        (0..300)
+            .flat_map(|n| {
+                let count = if n == 150 { 400 } else { 1 };
+                (0..count).map(move |more| row(2 * n, 1000 * height + more))
+            })
+            .collect()
+    }
+
+    fn open(dir: &Path, section: &[u8], filtered: Options) -> Store<History> {
+        Store::open(dir, section, options(filtered)).unwrap()
+    }
+
+    /// The addresses that have a row in `file`.
+    fn addresses(file: &Reader<History>) -> Vec<u32> {
+        let mut found = Vec::new();
+        let mut rows = Vec::new();
+        for block in 0..file.blocks() {
+            file.read_block(block, &mut rows).unwrap();
+            found.extend(rows.iter().map(|(key, _)| key.addr_id.0));
+        }
+        found.dedup();
+        found
+    }
+
+    /// Checks that each file has a filter of 14 bits for each of its
+    /// addresses, which passes all of them and few others.
+    fn check_filters(store: &Store<History>) {
+        let mut others = 0;
+        let mut passed = 0;
+        for file in store.readers() {
+            let own = addresses(file);
+            assert!(file.filter_loaded());
+            assert_eq!(file.filter_bytes(), filter::size(own.len() as u64));
+            for &addr_id in &own {
+                assert!(file.may_hold(&row(addr_id, u32::MAX).0), "{addr_id}");
+            }
+            for addr_id in 0..1000 {
+                if !own.contains(&addr_id) {
+                    others += 1;
+                    passed += u32::from(file.may_hold(&row(addr_id, 0).0));
+                }
+            }
+        }
+        assert!(passed < others / 10, "{passed} of {others} passed");
+    }
+
+    #[test]
+    fn a_history_filter_holds_the_addresses_of_its_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = open(dir.path(), &[], Options::history());
+        store.flush(rows(1)).unwrap();
+
+        assert!(store.files() > 2);
+        check_filters(&store);
+        // Across the files of address 300, its last row is still found.
+        assert_eq!(store.last(AddrId(300)).unwrap(), Some(row(300, 1399)));
+        assert_eq!(store.last(AddrId(301)).unwrap(), None);
+    }
+
+    #[test]
+    fn a_file_without_the_address_is_not_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = open(dir.path(), &[], Options::history());
+        store.flush([row(15, 1)]).unwrap();
+        store.flush([row(10, 2), row(20, 2)]).unwrap();
+
+        // Damages the block of the newer file, which would show if read.
+        let newer = store.readers().last().unwrap().meta.id;
+        let path = dir.path().join(format!("{newer:016x}.sorted"));
+        let file = fs::OpenOptions::new().write(true).open(path).unwrap();
+        file.write_all_at(&[0xFF], 16).unwrap();
+        assert!(store.last(AddrId(10)).is_err());
+
+        assert_eq!(store.last(AddrId(15)).unwrap(), Some(row(15, 1)));
+    }
+
+    #[test]
+    fn a_merge_gives_files_without_a_filter_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = open(dir.path(), &[], Options::ids());
+        for height in 1..FAN_IN {
+            store.flush(rows(u32::try_from(height).unwrap())).unwrap();
+        }
+        assert!(store.readers().all(|file| file.filter_bytes() == 0));
+
+        let section = store.section();
+        drop(store);
+        let mut store = open(dir.path(), &section, Options::history());
+        store.flush(rows(4)).unwrap();
+        // Old files without a filter beside new ones with one.
+        assert!(store.readers().any(|file| file.filter_bytes() == 0));
+        assert!(store.readers().any(|file| file.filter_bytes() > 0));
+        assert_eq!(store.last(AddrId(8)).unwrap(), Some(row(8, 4000)));
+
+        assert!(store.merge_step().unwrap());
+        check_filters(&store);
+        assert_eq!(store.last(AddrId(300)).unwrap(), Some(row(300, 4399)));
+        assert_eq!(store.last(AddrId(9)).unwrap(), None);
+    }
+
+    #[test]
+    fn a_history_filter_counts_in_the_share_and_goes_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = open(dir.path(), &[], Options::history());
+        store.flush(rows(1)).unwrap();
+        let indexes = store.index_bytes();
+        let filters: u64 = store.readers().map(|file| file.filter_bytes()).sum();
+        assert!(filters > 0);
+        assert_eq!(store.held_bytes(), indexes + filters);
+
+        store.set_ram_bytes(indexes).unwrap();
+        assert_eq!(store.held_bytes(), indexes);
+        assert_eq!(store.last(AddrId(8)).unwrap(), Some(row(8, 1000)));
+        assert_eq!(store.last(AddrId(9)).unwrap(), None);
     }
 }
