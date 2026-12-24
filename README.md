@@ -126,112 +126,39 @@ first run.
 
 Ctrl+C commits what is done and exits. Peers that are slow or gone are
 replaced by the run itself. If it stops anyway, run the same command again
-with the same folder. It resumes where the last commit was, and
+with the same folder. It resumes where the last save was, and
 asks the peers only for the headers after the last indexed block. A
 reorg at the tip is rolled back: when a peer shows a chain with more work,
 the run undoes the blocks that left the chain and indexes the new ones,
 printing `Reorg: rolled back N block(s), now at height H`. This works for
 the last 100 blocks. A peer with less work is skipped. A deeper reorg with
-more work stops the run with an error, as does one that reaches a block
-indexed before undo records existed. A run limited to an old
+more work stops the run with an error. A run limited to an old
 height, such as 100000, never meets a reorg. If the
-directories hold an index of another chain, for instance after resetting
+folder holds an index of another chain, for instance after resetting
 the regtest fixture, it stops at once with `could not sync headers: the
 peer's chain does not continue from block <hash>`, where the hash is the
-last indexed block. Delete the folder (with `lmdb`, both directories) and
-start again.
+last indexed block. Delete the folder and start again.
 
-### The LMDB index
-
-The index satoscope had first is still there, after the word `lmdb`. It reads
-no config file. A command written for it before the config file needs `lmdb`
-in front now:
-
-```
-cargo run --release -p ingest --example index_chain -- lmdb seeds 128 ./satoscope-db ./satoscope-utxo-db bitcoin 10000
-```
-
-In this order, all optional:
-
-| # | Argument | Default |
-|---|----------|---------|
-| 1 | `seeds`, or one peer address, for debugging only | `seeds` |
-| 2 | blocks requested at once (window), ignored with `seeds` | `16` |
-| 3 | main db directory | `./satoscope-db` |
-| 4 | UTXO db directory | `./satoscope-utxo-db` |
-| 5 | network (`bitcoin` for mainnet) | `bitcoin` |
-| 6 | last height to index | none, follow the tip |
-| 7 | memory target in GB, sizes the address cache | none, about 1.2 GB of cache |
-| 8 | transactions per save | `200000` |
-
-The memory is a target for the whole sync, not a hard limit, and what it does
-not use is left to the system to cache the database files. Indexing into it
-stops during a save.
-
-**Careful: with no arguments after `lmdb`,** it starts a full mainnet sync in
-the current folder. It creates `./satoscope-db` and `./satoscope-utxo-db`
-there, downloads the whole chain from public peers, and then keeps following
-the tip.
-
-Check how far a run limited to height 10000 got. Heights 0 to 10000 are
-10,001 rows:
-
-```
-cargo run -p index --example dump_blocks -- ./satoscope-db | wc -l
-```
+An index made by the earlier LMDB version of satoscope cannot be opened.
+Give a new folder: the old directories are left as they are.
 
 ## Inspect the index
 
-These tools read an LMDB index, not the folder of `index_chain` without
-`lmdb`. `hash_store` compares the two (`docs/Phase 2.md`, section 7).
-
-Print the `blocks` or the `links` rows. Both take one argument, the main
-db directory (the same one as argument 3 after `lmdb`):
-
-```
-cargo run -p index --example dump_blocks -- ./satoscope-db
-cargo run -p index --example dump_links -- ./satoscope-db
-```
-
-`dump_blocks` prints each block hash in the order block explorers use, so
-it can be pasted into one. The database stores the raw digest, which is the
-same bytes reversed, and that is not changed. `dump_links` prints each
-address of a transaction with its amount in satoshis.
-
-To tell whether two indexes hold the same bytes (#30), print a SHA-256 of
-every table of both environments, and one over all of them. It takes the
-main db directory and the UTXO db directory, and works on a finished index of
-this version only:
+Nothing prints the rows of an index yet: that comes with the queries.
+`hash_store` prints where an index ends, and a SHA-256 of each of its tables,
+and it compares two indexes table by table. The memory it may use is given in
+GB:
 
 ```
-cargo run --profile profiling -p index --example hash_index -- ./satoscope-db ./satoscope-utxo-db
+cargo run --profile profiling -p ingest --example hash_store -- engine ~/satoscope-index 1
+cargo run --profile profiling -p ingest --example hash_store -- compare <folder-a> <folder-b> 1
 ```
 
-It prints one line per table, `<main|utxo> <table> <n> rows <hash>`, then
-`all <hash>`. It opens both environments for reading only and takes no writer
-lock, so a running sync never waits for it, but LMDB still writes `lock.mdb`
-(its table of readers) in each folder, so it fails on a read-only copy. A long
-run next to a live sync keeps old pages from being reused and can make the
-sync's file grow: run it on finished indexes. A folder with no index is
-refused. The `profiling` profile builds into `target/profiling`, so nothing
-rebuilds `target/release` next to a running sync.
-
-A database from before schema v4 (layout 3) is refused with a message and
-left unchanged. There is no migration: sync again from block 0, with new
-index and UTXO map directories.
-
-## Time the rollups
-
-`profile_rollups` indexes a made-up chain (2,000 blocks of up to 20
-transactions by default), deletes the day rollups, tags and edges, and times
-the catch-up that writes them again, then the grouping of the addresses and
-the cluster rollups, one line each. It never reads or writes an index of a
-real chain. Without a folder it uses a temporary one and removes it at the
-end. A folder given must not exist or must be empty, and is never removed:
-
-```
-cargo run --profile profiling -p ingest --example profile_rollups -- [new-empty-dir] [blocks] [txs-per-block]
-```
+Run it on indexes no sync is writing to. `compare` needs both to end at the
+same block, and exits with 0 if they hold the same data, 1 if they differ and
+2 if it was refused (`docs/engine-file-formats.md`, section 9.1). The
+`profiling` profile builds into `target/profiling`, so nothing rebuilds
+`target/release` next to a running sync.
 
 ## Other tools
 
@@ -289,11 +216,5 @@ come. This is the single-address debugging path of `index_chain`:
 cargo run -p ingest --example index_chain -- 127.0.0.1:18444 16 ~/satoscope-regtest regtest tip 1
 ```
 
-A config file on the machine also applies here, for what is not typed. The
-same into an LMDB index:
-
-```
-cargo run -p ingest --example index_chain -- lmdb 127.0.0.1:18444 16 ./satoscope-db ./satoscope-utxo-db regtest
-```
-
-After resetting the regtest chain, delete the folders first.
+A config file on the machine also applies here, for what is not typed.
+After resetting the regtest chain, delete the folder first.

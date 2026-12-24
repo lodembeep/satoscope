@@ -1,12 +1,16 @@
 # M4 Queries live (phase 3)
 
+> Written while the index was on LMDB, which was removed in M4 (#68). The
+> storage engine (`docs/engine-file-formats.md`) is the only index, so what
+> this file says about LMDB, `heed` and read transactions no longer applies.
+
 > How-to notes, not decisions. `CLAUDE.md`, `docs/database-schema.md` and the GitHub issues win over this file. `OP_RETURN` is never indexed. Amounts and balances are stored from schema v4 on (approved on 2026-12-22, built on `m3`), see `CLAUDE.md`.
 
 Goal of the milestone: ask about any address and get its life and its family tree, fast enough to feel instant.
 
 Order: #31, #32, #33, #34, #35, #36. Pruning (#33) does not wait for #34: a dust floor reads the amounts that `links` stores from schema v4. #34 is only for what the index does not hold.
 
-One rule for the whole milestone: open a read txn per query and drop it when the query ends. A forgotten read txn makes the LMDB file grow while the ingester runs.
+One rule for the whole milestone: a query reads through `engine::Reader` (`docs/engine-file-formats.md`, section 6.1), which takes no lock and never makes the ingester wait. Drop what it holds when the query ends, so that files a save replaced can go.
 
 ---
 

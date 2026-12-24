@@ -1264,21 +1264,20 @@ Read at `ac67833` (the commits `fe08b70`, `8666a30`, `481c6ba`, `17b18f3` and
 reported: it only moves what `481c6ba` builds on. None of it was run for this
 document. It moves with the rest of this section.
 
-- **A store behind the follower.** `follow` asked the LMDB index for the
-  indexed block hashes, for where a fork leaves the index, for a rollback and
-  for a syncer. Those are the trait `Store` now, and what writes the blocks of
-  one catch-up is the trait `Writer` (`crates/ingest/src/store.rs`,
-  `fe08b70`). The LMDB index and its syncer are one implementation, and
-  nothing changes in what the LMDB sync does. The engine is the other
-  (`engine_store.rs`).
+- **A store behind the follower.** The follower asks
+  `crates/ingest/src/engine_store.rs` for the indexed block hashes, for where
+  a fork leaves the index, for a rollback and for what writes the blocks of
+  one catch-up. The follower was first shared with the LMDB index, which was
+  removed in M4 (#68).
 - **`follow_engine`.** `ingest::follow::follow_engine(config, dir, shutdown,
   on_event)` follows the chain into the engine's folder at `dir`, made if it
-  is not there, with the same peers, headers and fork rules as `follow`. The
+  is not there, with the peers, headers and fork rules of `docs/Phase 2.md`,
+  section 6. The
   engine stays open for the whole run, since opening it replays the newest
   blocks. A failure of the folder is `FollowError::Engine`, which is not a
   connection failure: the run ends and does not retry. However a run ends,
   what was appended is saved.
-- **The stages.** The same as into LMDB: one thread reads blocks, one hashes
+- **The stages.** One thread reads blocks, one hashes
   and prepares them, one reads ahead what the writer will need, and the
   writer, on the caller's thread, turns each block into one `Engine::append`.
   The reading ahead goes through `Engine::lookahead()`, a handle on the
@@ -1311,16 +1310,14 @@ document. It moves with the rest of this section.
   `budget::Limit::set`: a raised budget wakes a sender that waits for room,
   and a lowered one keeps what is held and takes no more until that falls
   below it. The download's budget is changed with `Handle::set_ahead_bytes`,
-  and workers that wait for room look again at once. The LMDB sync takes none
-  of this: its budgets stay as it set them. The address cache is made smaller
+  and workers that wait for room look again at once. The address cache is made smaller
   at once if its share fits a smaller generation, and larger only if a
   generation fits in nine tenths of the share, so that a share that wavers
   does not empty it each time.
 - **A reorg.** `fork` walks back from the tip and compares each stored hash
   with the chain of the peer, adding up the work of the blocks that would go,
-  as far as the LMDB index can be rolled back (100 blocks, `UNDO_BLOCKS`) and
-  no further. A fork deeper than that is flagged as too deep, as with the LMDB
-  index. `roll_back` is `Engine::cut_to`, and the address cache is emptied
+  at most 100 (`UNDO_BLOCKS`). A fork deeper than that is flagged as too deep.
+  `roll_back` is `Engine::cut_to`, and the address cache is emptied
   after it, since the ids of the addresses that went are handed out again.
 - **The end of a run.** A run that stopped before its last height saves what
   was appended and ends. One that reached it also calls `finish_days` and
@@ -1334,8 +1331,9 @@ document. It moves with the rest of this section.
   and on `Busy` it asks again after the save. It waits for each with
   `finish_grouping`, saves, and asks again until the answer is `UpToDate`.
 - **The test** (`crates/ingest/tests/engine.rs`, `17b18f3`) serves one chain
-  from fake peers into the LMDB index and into the engine and compares the
-  answers: blocks, links, ids, balances, histories, coins, miners, and the
+  from fake peers into the engine and compares its answers with the expected
+  ones (`testkit::chain`): blocks, links, ids, balances, histories, coins,
+  miners, and the
   counts and links of every day, week, month and year, for everything either
   branch names, and again after the engine is reopened. The chain has spends
   in the same block, a repeated coinbase, `OP_RETURN` outputs and a reorg that
@@ -1348,19 +1346,14 @@ document. It moves with the rest of this section.
 - **`index_chain`** (`crates/ingest/examples/index_chain.rs`,
   `crates/ingest/src/command.rs`) indexes into an engine folder. It came as
   `index_chain engine` (`6e448f9`, reviewed) and replaced the
-  example `engine_sync` (`ac67833`). Since #64 (built on `m4`) it needs no
-  word, the LMDB command comes after `lmdb`, and what is not typed is read
-  from the config file: the command is in `docs/Phase 2.md`, section 7. An
-  LMDB folder that holds `data.mdb` opens as before, a missing or empty one (a
-  lone `lock.mdb` counts as empty) is made, and one with other files in it,
-  such as an engine folder, is refused before anything is written. The
-  engine's folder, for its part, is refused if it is not one an engine made
-  and is not empty (section 1). The batch is the save size, as for the LMDB
-  command (`7ef8188`, reviewed): by default 200,000 transactions or fewer if
-  the limit is too small for them, and a batch the limit cannot hold is
-  refused. The peers are how many to download from at once, at least (the
+  example `engine_sync` (`ac67833`). Since #64 it needs no word, and what is
+  not typed is read from the config file: the command is in `docs/Phase 2.md`,
+  section 7. The engine's folder is refused if it is not one an engine made
+  and is not empty (section 1). The batch is the save size (`7ef8188`,
+  reviewed): by default 200,000 transactions or fewer if the limit is too small
+  for them, and a batch the limit cannot hold is refused. The peers are how many to download from at once, at least (the
   download is described in `docs/Phase 2.md`, section 6). The progress display
-  is one module the two commands share (`crates/ingest/examples/progress`,
+  is a module of its own (`crates/ingest/examples/progress`,
   `73a5ec2`, reviewed): the bars, the `Peer <address> replaced` lines, the
   memory line that says how the engine shares the limit, and a save line that
   names the engine's own parts and shows how many spent coins were found in
@@ -1377,56 +1370,45 @@ document. It moves with the rest of this section.
   and 100 peers, took 5,094 s in all (about 85 minutes), the grouping of the
   addresses included. Its saves took 0.5 to 0.6 s. Of the spent coins, 84%
   were found in memory (38,373,288 found, 7,206,144 read from the files). That
-  is one run on one machine. It is not compared with the LMDB command: no run
-  of the LMDB index on the same blocks has been measured, so nothing here says
-  which is faster. Every real sync is started by hand by a maintainer, and
+  is one run on one machine. Every real sync is started by hand by a maintainer, and
   nothing else syncs from real peers.
 - **`hash_store`** (`crates/ingest/examples/hash_store.rs`,
   `crates/ingest/src/store_digest.rs`, `63c23b4` and `29f3127`, reviewed and
   approved, and waiting for maintainer approval) prints a SHA-256 of every
-  table of an LMDB index or of an engine folder, or compares the two and names
-  each table that differs, with the first key that does, so that one can tell
-  whether both hold the same chain. Both are opened for reading only. It is
-  run with the `profiling` profile, on two stores that end at the same block
-  and that no sync is writing to:
+  table of an engine folder, or compares two folders and names each table that
+  differs, with the first key that does, so that one can tell whether both hold
+  the same chain. Both are opened for reading only. It is run with the
+  `profiling` profile, on folders that no sync is writing to:
 
   ```
-  cargo run --profile profiling -p ingest --example hash_store -- lmdb <main-db-dir> <utxo-db-dir> <GB>
   cargo run --profile profiling -p ingest --example hash_store -- engine <engine-dir> <GB>
-  cargo run --profile profiling -p ingest --example hash_store -- compare <main-db-dir> <utxo-db-dir> <engine-dir> <GB>
+  cargo run --profile profiling -p ingest --example hash_store -- compare <engine-a> <engine-b> <GB>
   ```
 
   `<GB>` is the memory limit given to the engine's reader, in units of 10^9
   bytes (not GiB), and the reader takes a day of a table at a time within it.
-  Each table is a list of rows in key order, laid out as the LMDB index lays
-  them out and hashed as `index::digest` hashes a table. Where the engine
-  keeps a table in another form, its rows are made again in that layout, and
-  where the LMDB index keeps one in a form that is only a way to store it,
-  both sides give the rows it stands for. Both stores give an address the same
-  id (the order addresses are first seen), and name a group by its smallest
-  id, so nothing is renumbered: a different id is a difference. Thirteen
-  tables are compared: `blocks`, `addr_dict`, `links`, `threads`, `undo`,
-  `utxo`, `balances`, `day_rollups`, `addr_flags`, `edges`, `groups`,
-  `group_members` and `group_days`. `undo` is compared over the last 100
-  blocks, `day_rollups` up to the last day both have, `addr_flags` only when
-  both have the same last day, and the groups, which are those of the current
-  grouping only, as `groups` (`addr_clusters`), `group_members`
-  (`cluster_members`) and `group_days` (`cluster_day_rollups`, with the
-  addresses that are alone). `day_edges` and `big_edge_txs` are compared
-  together as `edges`, the second worked out into links. `metadata` and the
-  coin map's `state` are not compared: each store's own bookkeeping, of which
-  the states are printed. The run prints a line naming each table of the LMDB
-  index and what becomes of it. `compare` is refused if the two stores end at
-  other blocks, and groups made at another block or with another rule are a
-  difference of `groups`. It prints each store's last block, the last day its
-  counts cover and its grouping, a line for each table with its rows and hash,
-  and then `The stores hold the same data.` or, for each table that differs, a
-  `DIFFERS <table>` line with both stores' rows and hashes and the first key
-  that differs, in hex, and how. The total it prints covers the compared
-  tables only, not the whole LMDB index, so it is not the total of
-  `hash_index`. The exit code is 0 if the stores are the same, 1 if they
-  differ and 2 if it was refused or a store could not be read. Nobody has
-  reported a run of it on a real chain, and none was run for this document.
+  Each table is a list of rows in key order, laid out as
+  `docs/database-schema.md` gives it. Where the engine keeps a table in another
+  form, its rows are made again in that layout. Addresses have the ids of the
+  order they are first seen in, and a group is named by its smallest id, so two
+  folders of one chain give the same rows. Thirteen tables are compared:
+  `blocks`, `addr_dict`, `links`, `threads`, `undo`, `utxo`, `balances`,
+  `day_rollups`, `addr_flags`, `edges`, `groups`, `group_members` and
+  `group_days`. `undo` is compared over the last 100 blocks, `day_rollups` up
+  to the last day both have, `addr_flags` only when both have the same last
+  day, and the groups, which are those of the current grouping only, as
+  `groups` (`addr_clusters`), `group_members` (`cluster_members`) and
+  `group_days` (`cluster_day_rollups`, with the addresses that are alone).
+  `edges` holds the links of each day, those of big transactions worked out.
+  `compare` is refused if the two folders end at other blocks, and groups made
+  at another block or with another rule are a difference of `groups`. It prints
+  each folder's last block, the last day its counts cover and its grouping, a
+  line for each table with its rows and hash, and then `The stores hold the
+  same data.` or, for each table that differs, a `DIFFERS <table>` line with
+  both rows and hashes and the first key that differs, in hex, and how. The
+  exit code is 0 if they are the same, 1 if they differ and 2 if it was refused
+  or a folder could not be read. Nobody has reported a run of it on a real
+  chain, and none was run for this document.
 
 ## 10. Where the code and its comments disagree
 

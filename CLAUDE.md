@@ -12,11 +12,12 @@ Settled decisions. Do not reopen them, ask about them, or plan around them.
   entry, not listed among a transaction's outputs.
 - **Amounts and balances are stored (schema v4).** Decided on 2026-12-22: the
   old rule that none were stored is lifted. `links` keeps the amount of each
-  address per transaction, `threads` the balance after it, the sync UTXO map
-  the value of each coin, and undo records the value of each spent coin. There
+  address per transaction, `threads` the balance after it, the unspent coins
+  the value of each one, and the coin log the value of each spent coin. There
   is no separate balance table. Fees and the amounts of `OP_RETURN` outputs
   are not stored. The detail is in `docs/database-schema.md`. Schema v4 is
-  approved, built and reviewed, and a v3 index is refused, not migrated.
+  approved, built and reviewed. There is no migration: a folder the engine
+  cannot read is refused.
 - **No full node.** Satoscope never requires or suggests running a Bitcoin
   node. It syncs from public peers via the chainparams DNS seeds, and
   `seeds` is the only sync path. A single peer address exists only as a
@@ -52,8 +53,8 @@ document in the same change.
   rolls back a reorg of up to 100 blocks (#15, #19).
   `docs/Phase 2.md` describes all of it.
 - M4 is being built on `m4` (pull request #67). In so far: the version (#65),
-  the config file (#64) and the first step of #63. The queries are not built
-  yet.
+  the config file (#64), the first step of #63 and the removal of LMDB
+  (#68). The queries are not built yet.
 - Build order: a fast and solid sync with minimal data first. Range and fast
   scan modes and other toggles come after.
 - Decided on 2026-12-22: 100,000 blocks are enough, so a full mainnet sync is
@@ -72,20 +73,18 @@ document in the same change.
   closed list in `docs/Phase 2.md`, section 9.
 - Built, but still waiting for a yes or no. These are not approved, so do not
   treat them as settled. The detail is in `docs/Phase 2.md`, section 9:
-  - #25: day edges written in slices, the sweep after the save, the derived
-    version, and what counts as a self link,
-  - #27 to #29: the cluster tables and state, when the grouping runs and its
-    memory check, the likely CoinJoin rule, the group day counts,
+  - #25: day edges written in slices, and what counts as a self link,
+  - #27 to #29: when the grouping runs and its memory check, the likely
+    CoinJoin rule, the group day counts,
   - the slow peer fix: how speed is measured, chunk lengths, replacing slow
     peers, helpers and resting addresses,
   - the 100 peers: the peers setting and its cap, the blocks held ahead and
-    the wait for room, the fewer-downloads line, the shared display,
-  - the engine (#59): the LMDB command's refusal of a folder with other
-    files, the speed shown and `hash_store`,
-  - the config file (#64): what wins, how a wrong file is refused, old
-    commands, and the `toml` and `serde` dependencies.
-- `index_chain` runs the engine. The LMDB index comes after the word `lmdb`,
-  gets no more work and is removed only when that is ordered. Settings are in
+    the wait for room, the fewer-downloads line,
+  - the engine (#59): the speed shown and `hash_store`,
+  - the config file (#64): what wins, how a wrong file is refused, the old
+    word `engine`, and the `toml` and `serde` dependencies.
+- `index_chain` indexes into an engine folder, the only index: LMDB was
+  removed in M4 (decided on 2026-12-24, #68). Settings are in
   `~/.config/satoscope/satoscope.toml`, which is only ever read.
 - The RAM limit is the one entered when the program starts (the memory
   argument of `index_chain`, or `memory_gb` in the config file). No code or
