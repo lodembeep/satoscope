@@ -34,8 +34,8 @@ Read these before planning. When two disagree, the higher one wins:
 
 1. What the user says now.
 2. This file.
-3. `docs/database-schema.md` (schema v4, approved and built on `m3`, reviewed;
-   the code on `phase-1` and `main` still writes v3).
+3. `docs/database-schema.md` (schema v4, approved, reviewed and on `main`
+   since pull request #61).
 4. The GitHub issue being worked on.
 5. `docs/Phase *.md` (what is built today).
 6. `docs/guides/*.md` (how-to notes only, never a source of decisions).
@@ -45,21 +45,19 @@ document in the same change.
 
 ## Where things stand
 
-- On `main` and `phase-1` the index is on schema v3 (#58), and syncing
-  resumes after a crash (#13).
-  Schema v4, which stores amounts and balances, was approved on 2026-12-22
-  and is built on `m3` and reviewed: the docs came first, then the code.
-  `docs/Phase 2.md` describes v4. Until `m3` is merged, the code on
-  `phase-1` and `main` is v3.
-  The day rollups (#23, daily counts per address, no amounts) are built on
-  `m3` as well, and reviewed. Weeks, months and years (#24, summed on
-  request, nothing stored) are built there too, and reviewed. The miner
-  tags (#26, a flags byte per address) are built there as well, and
-  reviewed. So are the links between addresses per day (#25, `day_edges`
-  and `big_edge_txs`). The clusters (#27, addresses spent together) are
-  built there too, and reviewed, with the CoinJoin rule that keeps likely
-  CoinJoins out of the groups (#28). What each group did each day (#29,
-  `cluster_day_rollups`) is built there as well, and reviewed.
+- Syncing resumes after a crash (#13).
+  Schema v4, which stores amounts and balances, was approved on 2026-12-22,
+  built and reviewed: the docs came first, then the code. It is on `main`
+  since pull request #61, and `docs/Phase 2.md` describes it. `phase-1` still
+  writes schema v3 (#58).
+  The day rollups (#23, daily counts per address, no amounts) are built and
+  reviewed, and so are weeks, months and years (#24, summed on request,
+  nothing stored), the miner tags (#26, a flags byte per address) and the
+  links between addresses per day (#25, `day_edges` and `big_edge_txs`). The
+  clusters (#27, addresses spent together) are built and reviewed too, with
+  the CoinJoin rule that keeps likely CoinJoins out of the groups (#28), and
+  so is what each group did each day (#29, `cluster_day_rollups`). All of
+  these are on `main`.
 - Parsing is parallel (#14) and the tip is followed (#16). The first 10,000
   mainnet blocks were indexed and checked against the real chain. Next is the
   sync to height 100,000 (#17). Decided on 2026-12-22: 100,000 blocks are

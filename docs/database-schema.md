@@ -1,8 +1,8 @@
 # Satoscope Database Schema
 
 Version: 4
-Status: Approved on 2026-12-22. Built on branch `m3`, where the code writes
-it, and reviewed. Frozen once it is merged.
+Status: Approved on 2026-12-22. Reviewed, and on `main` since pull request #61,
+where the code writes it. It is merged, so it is frozen.
 
 v4 adds amounts and balances to v3. A v3 index or UTXO map is not migrated:
 it is refused (see "Layout version"). `docs/Phase 2.md` describes the v4
@@ -74,10 +74,9 @@ index.
   points at an id given back: the coins the block created are removed from
   it.
 - Maximum ID: u32::MAX. Exhaustion must return an error. This is what the
-  LMDB index here allows. The storage engine (#59, on the local branch
-  `engine`) can hold ids only up to `u32::MAX - 1`, since it marks a deleted
-  row with all bits set, so `u32::MAX` is never an id there
-  (`docs/engine-file-formats.md` on that branch).
+  LMDB index here allows. The storage engine (#59) can hold ids only up to
+  `u32::MAX - 1`, since it marks a deleted row with all bits set, so
+  `u32::MAX` is never an id there (`docs/engine-file-formats.md`).
 
 Because IDs follow chain order, an address's first-seen block is found from
 `blocks` alone (see below); nothing is stored per address for it.
