@@ -1308,8 +1308,10 @@ document. It moves with the rest of this section.
   saves, then empties the address cache (the grouping borrows its memory), and
   asks for a grouping with the limit last chosen:
   `Engine::pending_coinjoin_min()` if a regroup is still to be saved, else
-  `Engine::coinjoin_min()`, which is 5 for a folder with no grouping yet
-  (`ac8cbc4`, `e80e18f`, section 4.1). On `Prepared` it starts the grouping,
+  `Engine::grouped_coinjoin_min()`, that of the groups, else the config
+  file's `coinjoin_min`, else `Engine::coinjoin_min()`, which is 5 for a
+  folder with no grouping yet (`ac8cbc4`, `e80e18f`, section 4.1, and #64).
+  On `Prepared` it starts the grouping,
   and on `Busy` it asks again after the save. It waits for each with
   `finish_grouping`, saves, and asks again until the answer is `UpToDate`.
 - **The test** (`crates/ingest/tests/engine.rs`, `17b18f3`) serves one chain
@@ -1324,40 +1326,33 @@ document. It moves with the rest of this section.
   made while no block comes, and that what a run did not save is indexed
   again. The comparison passed on test blocks, as reported; it was not run
   against real peers, and not for this document.
-- **`index_chain engine`** (`crates/ingest/examples/index_chain.rs`,
-  `crates/ingest/src/command.rs`, `6e448f9`, reviewed and approved, and
-  waiting for maintainer approval). The command is `cargo run --release -p
-  ingest --example index_chain -- engine <addr> <window> <folder> <network>
-  <last-height|tip> <memory-gb> [batch-txs] [peers]`, and it indexes into an
-  engine folder. It replaced the example `engine_sync` (`ac67833`, reviewed),
-  whose arguments `489b486` (reviewed) had made those of `index_chain`, in its
-  order, with one folder for its two folders. Any first argument but `engine`
-  is the LMDB command, unchanged. `Engine` or `engines` is answered with a
-  "did you mean `engine`?", and a missing required argument is named. An LMDB
-  folder that holds `data.mdb` opens as before, a missing or empty one (a lone
-  `lock.mdb` counts as empty) is made, and one with other files in it, such as
-  an engine folder, is refused before anything is written. The engine's
-  folder, for its part, is refused if it is not one an engine made and is not
-  empty (section 1). With `seeds` as the address it syncs from the peers of
-  the DNS seeds, on `bitcoin` only. Any other address is a single peer, and
-  the window is how many blocks to ask it for at once. With `tip` as the last
-  height it follows the chain. The batch is the save size, as for the LMDB
+- **`index_chain`** (`crates/ingest/examples/index_chain.rs`,
+  `crates/ingest/src/command.rs`) indexes into an engine folder. It came as
+  `index_chain engine` (`6e448f9`, reviewed and approved) and replaced the
+  example `engine_sync` (`ac67833`). Since #64 (built on `m4`) it needs no
+  word, the LMDB command comes after `lmdb`, and what is not typed is read
+  from the config file: the command is in `docs/Phase 2.md`, section 7. An
+  LMDB folder that holds `data.mdb` opens as before, a missing or empty one (a
+  lone `lock.mdb` counts as empty) is made, and one with other files in it,
+  such as an engine folder, is refused before anything is written. The
+  engine's folder, for its part, is refused if it is not one an engine made
+  and is not empty (section 1). The batch is the save size, as for the LMDB
   command (`7ef8188`, reviewed): by default 200,000 transactions or fewer if
   the limit is too small for them, and a batch the limit cannot hold is
-  refused. The peers are how many to download from at once, at least: 100 if
-  the argument is left out (the download is described in `docs/Phase 2.md`,
-  section 6). It shows the same progress display as the LMDB command, from one
-  module they share (`crates/ingest/examples/progress`, `73a5ec2`, reviewed):
-  the bars, the `Peer <address> replaced` lines, the memory line that says how
-  the engine shares the limit, and a save line that names the engine's own
-  parts and shows how many spent coins were found in memory and how many were
-  read from its files. It leaves out the coin commit time, which the engine
-  has no counterpart of. It also prints what the engine's appends are paused
-  for, which comes from `Writing::pausing` and `WritingNow::paused`, with the
-  reasons of section 5.1 (`PauseReason`). The engine refuses to open if the
-  process may open fewer than 2048 files, and its error says which `ulimit -n`
-  to use. That is advice for a limit that is too low, not a step every run
-  needs. Ctrl+C saves what is done and exits. One run of it was measured on
+  refused. The peers are how many to download from at once, at least (the
+  download is described in `docs/Phase 2.md`, section 6). The progress display
+  is one module the two commands share (`crates/ingest/examples/progress`,
+  `73a5ec2`, reviewed): the bars, the `Peer <address> replaced` lines, the
+  memory line that says how the engine shares the limit, and a save line that
+  names the engine's own parts and shows how many spent coins were found in
+  memory and how many were read from its files. It leaves out the coin commit
+  time, which the engine has no counterpart of. It also prints what the
+  engine's appends are paused for, which comes from `Writing::pausing` and
+  `WritingNow::paused`, with the reasons of section 5.1 (`PauseReason`). The
+  engine refuses to open if the process may open fewer than 2048 files, and
+  its error says which `ulimit -n` to use. That is advice for a limit that is
+  too low, not a step every run needs. Ctrl+C saves what is done and exits.
+  One run of it was measured on
   2026-12-23 (a reported figure, not reproduced here), as the example
   `engine_sync` at `489b486`: blocks 0 to 250,000 from public peers, with 8 GB
   and 100 peers, took 5,094 s in all (about 85 minutes), the grouping of the

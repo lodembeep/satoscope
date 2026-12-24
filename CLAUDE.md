@@ -319,10 +319,11 @@ document in the same change.
   - `index_chain engine <addr> <window> <folder> <network> <last-height|tip>
     <memory-gb> [batch-txs] [peers]`, which indexes into an engine folder
     and replaced the `engine_sync` example. The LMDB command is unchanged
-    and is any command that does not start with `engine`. A folder given
-    for an LMDB index that holds other files, such as an engine folder, is
-    refused and left as it is, and one with only a `lock.mdb` counts as
-    empty (`crates/ingest/src/command.rs`,
+    and is any command that does not start with `engine` (replaced by #64,
+    below: the engine needs no word, and the LMDB command comes after
+    `lmdb`). A folder given for an LMDB index that holds other files, such as
+    an engine folder, is refused and left as it is, and one with only a
+    `lock.mdb` counts as empty (`crates/ingest/src/command.rs`,
     `crates/ingest/examples/index_chain.rs`),
   - the speed shown in the block progress: the MB/s received from all peers
     in the last 5 seconds, and the blocks and headers a second and the time
@@ -342,10 +343,38 @@ document in the same change.
   - the `Reorg: rolled back N block(s), now at height H` line that
     `index_chain` prints (`crates/ingest/examples/index_chain.rs`).
 
+  From #64 (the config file), decided on 2026-12-24:
+  - one TOML file, `~/.config/satoscope/satoscope.toml`, holds every setting
+    and is the one source for them. It is only ever read, never written or
+    made (`crates/ingest/src/config.rs`),
+  - `index_chain` indexes into the engine with no word typed. The LMDB index
+    comes after the word `lmdb`, reads no file and gets no more work. Its
+    removal is expected and not decided, so nothing of it is removed
+    (`crates/ingest/src/command.rs`),
+  - the address defaults to `seeds` and the window to 16.
+
+  The argument positions named above for `index_chain` are those of the LMDB
+  command, after `lmdb`.
+
+  From #64, built on `m4`, but these mechanics are not confirmed yet, so they
+  are not approved. Do not treat them as settled until they are:
+  - what is typed wins over the file, and the file over the defaults,
+  - `index_chain regroup [folder] [memory-gb]`, which makes the groups again
+    with the file's `coinjoin_min` and syncs nothing. A run keeps the limit
+    the groups were made with and says so when the file asks for another
+    (`crates/ingest/src/follow.rs`, `engine_store.rs`),
+  - `folder` in the file is a full path or starts with `~/`,
+  - a wrong file, unknown setting or bad value is refused with its line, and
+    a run that takes settings from the file prints which,
+  - an LMDB command from before, without `lmdb`, is stopped when its fourth
+    argument is not a network or its folder holds an LMDB index, and the word
+    `engine` in front is still accepted and means nothing,
+  - the `toml` and `serde` dependencies of `ingest`.
+
   This list is closed. Anything else beyond the issue text needs a decision.
 - The RAM limit is the one entered when the program starts (the memory
-  argument of `index_chain`). No code or doc treats a number such as 42 GB as
-  fixed: it is only an example value. Standing rule, 2026-12-22, as interpreted.
+  argument of `index_chain`, or `memory_gb` in the config file). No code or
+  doc treats a number such as 42 GB as fixed: it is only an example value. Standing rule, 2026-12-22, as interpreted.
 - Every real sync is started by hand by a maintainer. Threads never sync from
   or benchmark against real peers, not even briefly. Tests use the fake peers
   and the regtest fixture. Decided on 2026-12-22.

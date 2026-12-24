@@ -289,7 +289,7 @@ were spent together into `addr_clusters` and `cluster_members`
 is built on `m3` and reviewed. It is a batch job, not part of the sync:
 
 - **When it runs.** `index_chain` runs it once, at the end of a run that
-  reached its last height (the sixth argument), after the sync has freed its
+  reached its last height, after the sync has freed its
   caches (`crates/ingest/examples/index_chain.rs`). A run stopped before
   that height, such as with Ctrl+C, does not run it and keeps the clusters it
   had. `follow` with no last height never runs it.
@@ -338,7 +338,9 @@ is built on `m3` and reviewed. It is a batch job, not part of the sync:
   before anything changes, since every transaction would be a CoinJoin. The
   limit is stored in `clusters_state` (below). `index_chain` has no argument
   for it: it regroups with the stored limit (`current_coinjoin_min`), or 5
-  when there is no grouping yet, so a run keeps the limit last chosen. A
+  when there is no grouping yet, so a run keeps the limit last chosen. Since
+  #64 the engine also reads `coinjoin_min` from the config file, for a folder
+  with no groups yet and for `index_chain regroup` (section 7). A
   grouping made with another N is replaced through the other generation, as
   any new grouping is, so readers keep the old groups until the new ones are
   complete and the two never mix. Nothing is synced again: it reads `links`
@@ -872,8 +874,9 @@ kind is approved.
   - Where: `sync_headers` and `HeaderSyncError::NotOnChain`, in
     `crates/ingest/src/header_sync.rs`.
 - **`network` argument of `index_chain`.**
-  - What: an optional fifth argument that names the network: `bitcoin`
-    (default), `regtest` and so on. It sets the magic and the genesis hash
+  - What: the argument that names the network: `bitcoin`, `regtest` and so
+    on. It is the fourth, with no default, and after `lmdb` the fifth,
+    with `bitcoin` as its default (section 7). It sets the magic and the genesis hash
     passed to `follow`.
   - Why: the same example runs the mainnet sync (#17) and the dev tests
     against the regtest fixture.
@@ -961,7 +964,55 @@ transaction, so with the default the first commit comes at most about 200,000
 blocks in, and in practice much sooner since later blocks hold many
 transactions.
 
-**Arguments of `index_chain`,** in order, each optional: peer address
+**The command and the config file (#64, #59).** `index_chain` indexes into an
+engine folder (the engine is #59, see `docs/engine-file-formats.md`). The
+config file was decided on 2026-12-24 and is built on `m4`. Which of its
+mechanics are approved is in `CLAUDE.md`.
+
+```
+index_chain [addr] [window] [folder] [network] [last-height|tip] [memory-gb] [batch-txs] [peers]
+index_chain regroup [folder] [memory-gb]
+index_chain lmdb [the LMDB arguments]
+```
+
+- **The file** is `~/.config/satoscope/satoscope.toml`
+  (`ingest::config`, one function names the path). It is only read. A missing
+  file sets nothing. Its settings are `addr`, `window`, `folder`, `network`,
+  `last_height` (a height or `"tip"`), `memory_gb`, `batch_txs`, `peers` and
+  `coinjoin_min`. `folder` is a full path or starts with `~/`, since a
+  relative one would name another folder in each place a run starts from.
+- **What wins.** What is typed, then the file, then the default: `seeds`,
+  window 16, 100 peers, a save size that suits the memory, and a CoinJoin
+  limit of 5. `folder`, `network`, the last height and the memory have no
+  default: a run without one stops and names it and the file. A run that
+  takes settings from the file prints `From <path>: <names>`.
+- **A wrong file** (unknown setting, wrong type, a value no run could take, a
+  file that cannot be read) is refused before anything is made or connected
+  to, with the file and the line, even for a value that is also typed.
+- **Old commands.** The word `engine` in front is still accepted and means
+  nothing. A command of the LMDB index without `lmdb` stops before anything is
+  made when its fourth argument is not a network or its folder holds an LMDB
+  index. A shorter one, `seeds <window> <folder>` with a folder that does not
+  exist yet, cannot be told apart from an engine command.
+- **The folder** is a new one, one an earlier run made, which is continued, or
+  refused and left as it is (`docs/engine-file-formats.md`, section 9.1).
+- **The CoinJoin limit.** A folder with no groups takes the file's. A folder
+  with groups keeps its own, and the run says so at the start and after the
+  grouping when the file asks for another. `regroup` makes the groups of what
+  is saved again, with the file's limit or else their own, with no peer and no
+  new block. It makes no folder.
+- **The engine** needs an open file limit of 2048 or more and says which
+  `ulimit -n` to use. With `seeds` it syncs from the peers of the DNS seeds,
+  on `bitcoin` only. With one address, the window is how many blocks to ask it
+  for at once. It shows the same progress display as the LMDB command, and
+  Ctrl+C saves what is done and exits.
+
+The file is read by `crates/ingest/src/config.rs`, and
+`crates/ingest/src/command.rs` puts it together with what is typed, with
+`toml` and `serde`.
+
+**The LMDB command** is `index_chain lmdb` followed by its arguments, in
+order, each optional: peer address
 (`seeds`) or one address for debugging, window (`16`), main db directory
 (`./satoscope-db`), UTXO db directory (`./satoscope-utxo-db`), network
 (`bitcoin`), last height (none), memory in GB (none), transactions per save
@@ -977,32 +1028,13 @@ system's file cache.`, or `Memory: no target given, address cache <x> GB.`
 without it. A target or a save size that does not fit is refused with the
 messages of section 3. With no argument at all it starts a full mainnet sync
 in the current folder, and follows the tip. The regtest fixture needs its
-address and `regtest` spelled out.
+address and `regtest` spelled out. It reads no config file.
 
 `seeds` as the address finds public peers through the DNS seeds and
 downloads from many of them (section 6, "Several peers"). It works on
 `bitcoin` only. The window is ignored then, but it still has to be there to
-give the later arguments their position: `seeds 128 ./db ./utxo bitcoin
-10000`.
-
-**The engine form (#59).** With `engine` as the first argument, `index_chain`
-indexes into an engine folder instead of the LMDB index (`6e448f9`, built on
-`engine`, waiting for maintainer approval, see `CLAUDE.md`). It replaced the
-`engine_sync` example:
-
-```
-cargo run --release -p ingest --example index_chain -- engine <addr> <window> <folder> <network> <last-height|tip> <memory-gb> [batch-txs] [peers]
-```
-
-The arguments are those above, in the same order, with one folder for the
-two, and all but the batch and the peers are required. With `tip` as the last
-height it follows the chain. Any other first argument is the command above,
-unchanged. `Engine` or `engines` is answered with a "did you mean `engine`?".
-A folder given for an LMDB index is opened as before if it holds `data.mdb`,
-made if it is missing or empty (a lone `lock.mdb` counts as empty), and
-refused, before anything is written, if it holds other files, such as an
-engine folder. The engine's own folder is described in
-`docs/engine-file-formats.md`, section 9.1.
+give the later arguments their position: `lmdb seeds 128 ./db ./utxo
+bitcoin 10000`.
 
 **The version (#65),** approved on 2026-12-24. The number is written once, in
 `[workspace.package]` of the root `Cargo.toml`, and every crate takes it. It
