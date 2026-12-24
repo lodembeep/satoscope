@@ -61,7 +61,8 @@ document in the same change.
 - Parsing is parallel (#14) and the tip is followed (#16). The first 10,000
   mainnet blocks were indexed and checked against the real chain. Next is the
   sync to height 100,000 (#17). Decided on 2026-12-22: 100,000 blocks are
-  enough, so a full mainnet sync is no longer the goal.
+  enough, so a full mainnet sync is no longer the goal. Decided on
+  2026-12-24: no full syncs before the Mx milestone.
 - Reorg rollback (#15) is built, and its test (#19) with it, including a
   reorg on the regtest fixture. A peer whose chain has more work makes the
   follower roll back up to 100 blocks (undo records) and index the
@@ -350,21 +351,20 @@ document in the same change.
   - the engine is the default, with no word typed. The LMDB index gets no
     more work. Its removal is expected and not decided, so nothing of it is
     removed (`crates/ingest/src/command.rs`),
-  - the address defaults to `seeds` and the window to 16.
+  - the address defaults to `seeds` and the window to 16,
+  - the LMDB index comes after the word `lmdb` and reads no config file,
+  - `index_chain regroup [folder] [memory-gb]` makes the groups again with the
+    file's `coinjoin_min` and syncs nothing. A run keeps the limit the groups
+    were made with and says so when the file asks for another
+    (`crates/ingest/src/follow.rs`, `engine_store.rs`),
+  - `folder` in the file is a full path or starts with `~/`.
 
   The argument positions named above for `index_chain` are those of the LMDB
-  command, which since #64 comes after `lmdb` (the word waits for approval,
-  below).
+  command, which since #64 comes after `lmdb`.
 
   From #64, built on `m4`, but these mechanics are not confirmed yet, so they
   are not approved. Do not treat them as settled until they are:
-  - the LMDB index comes after the word `lmdb` and reads no config file,
   - what is typed wins over the file, and the file over the defaults,
-  - `index_chain regroup [folder] [memory-gb]`, which makes the groups again
-    with the file's `coinjoin_min` and syncs nothing. A run keeps the limit
-    the groups were made with and says so when the file asks for another
-    (`crates/ingest/src/follow.rs`, `engine_store.rs`),
-  - `folder` in the file is a full path or starts with `~/`,
   - a wrong file, unknown setting or bad value is refused with its line, and
     a run that takes settings from the file prints which,
   - an LMDB command from before, without `lmdb`, is stopped when its fourth
