@@ -937,8 +937,8 @@ the writer wait. It sees what was last committed.
    if the list changed meanwhile, it is the new list that counts.
 2. **Open each table from its section** in `snapshot.sections()` with
    `sorted::Snapshot::open(table_dir, section_bytes, options)`, with the
-   table's own `shift` and `filter` in the options (`Options::ids()` or
-   `hashes()`) and `ram_bytes` for what it may keep in memory. A reader must
+   table's own `shift` and `filter` in the options (`Options::ids()`,
+   `history()` or `hashes()`) and `ram_bytes` for what it may keep in memory. A reader must
    never call `Store::open` or `CoinStore::open`.
 3. **`Reorged`.** Every read from the files of the logs looks at the cut
    counter in the list after reading, and gives `Reorged` and throws the bytes
