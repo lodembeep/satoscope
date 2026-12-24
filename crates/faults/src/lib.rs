@@ -429,9 +429,12 @@ impl Run {
     }
 
     /// As [`Run::assert_synced_around`], for a commit that lists how long
-    /// each file is good, so that more may be written while it is made: a
-    /// file may also be appended to before the folder of the rename is
-    /// synced.
+    /// each file is good, so that more may be written while it is made.
+    /// Before the folder of the rename is synced, a file may also be
+    /// appended to, and another thread may make a file or a folder, and
+    /// rename what was made during the run, as long as the new name was on
+    /// disk neither then nor when the run started and neither this commit
+    /// nor the one before holds any of it.
     /// `listed` takes the bytes of the file renamed onto `name` and the path
     /// of a file, and says how many of its bytes the commit holds, or `None`
     /// if all of it has to be synced.
@@ -452,15 +455,35 @@ impl Run {
         let mut disk = Disk::new(&self.existed);
         let mut renamed_in: Option<PathBuf> = None;
         let mut renames = 0;
+        // The bytes of the last commit and of the one before: a power cut
+        // leaves one of them until the folder is synced. What held the
+        // first one's place is what the run started with.
+        let (mut last, mut before): (Option<&[u8]>, Option<&[u8]>) = (None, None);
 
         for (change, detail) in self.changes.iter().zip(&self.details) {
             if let Some(folder) = &renamed_in {
+                let unheld = |path: &Path| {
+                    listed.is_some_and(|listed| {
+                        [before, last]
+                            .into_iter()
+                            .flatten()
+                            .all(|commit| listed(commit, path) == Some(0))
+                    })
+                };
+                let free = |path: &Path| {
+                    !self.existed.contains_key(path) && !disk.known.contains(path) && unheld(path)
+                };
                 match change {
                     Change::Sync(path) if path == folder => renamed_in = None,
                     Change::Sync(_) => {}
                     // Another thread may append while the folder is not
                     // synced, past what the previous commit holds too.
                     Change::Write(path) if listed.is_some() && disk.appends(path, detail) => {}
+                    // Another thread may make a file that no commit holds,
+                    // as a merge does.
+                    Change::Create(path) | Change::Mkdir(path) if free(path) => {}
+                    Change::Rename(from, to)
+                        if !self.existed.contains_key(from) && unheld(from) && free(to) => {}
                     _ => panic!("{change:?} before {} is synced", folder.display()),
                 }
             }
@@ -470,6 +493,7 @@ impl Run {
                 disk.assert_held(from, |file| listed?(&detail.bytes, file));
                 renamed_in = to.parent().map(Path::to_path_buf);
                 renames += 1;
+                (before, last) = (last, Some(detail.bytes.as_slice()));
                 disk.apply(change, detail);
                 // The rename itself is the commit.
                 disk.unlisted.remove(to);

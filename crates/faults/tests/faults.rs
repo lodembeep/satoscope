@@ -211,6 +211,111 @@ fn an_overwrite_before_the_folder_is_synced_is_caught() {
         .assert_synced_around_listed("list", |_, _| None);
 }
 
+/// What [`two_commits`] does between a rename and the folder's sync.
+const WINDOW: &str = "SATOSCOPE_FAULTS_WINDOW";
+
+/// Run by the tests below: makes the file `a`, commits a list that names it,
+/// then commits a list that names `n` in its place.
+#[test]
+fn two_commits() {
+    let (Some(dir), Ok(window)) = (std::env::var_os(DIR), std::env::var(WINDOW)) else {
+        return;
+    };
+    let dir = PathBuf::from(dir);
+    let folder = File::open(&dir).unwrap();
+    let make = |name: &str, bytes: &[u8]| {
+        let mut file = File::create(dir.join(name)).unwrap();
+        file.write_all(bytes).unwrap();
+        file.sync_all().unwrap();
+    };
+    let rename = |from: &str, to: &str| fs::rename(dir.join(from), dir.join(to)).unwrap();
+    let commit = |names: &str, gap: &dyn Fn()| {
+        make("list.tmp", names.as_bytes());
+        rename("list.tmp", "list");
+        gap();
+        folder.sync_all().unwrap();
+    };
+
+    make("a", b"a");
+    folder.sync_all().unwrap();
+    commit("a", &|| {
+        if window == "start moved" {
+            rename("old", "b");
+        }
+    });
+    commit("n", &|| match window.as_str() {
+        "made" => {
+            make("m.tmp", b"m");
+            rename("m.tmp", "m");
+            fs::create_dir(dir.join("sub")).unwrap();
+        }
+        "held" => make("n", b"n"),
+        "moved" => rename("a", "b"),
+        "replaced" => {
+            make("m.tmp", b"m");
+            rename("m.tmp", "a");
+        }
+        "emptied" => make("a", b""),
+        _ => {}
+    });
+}
+
+/// Checks the order of the syncs of [`two_commits`], with a list that names
+/// one file, which it holds all of.
+fn check_two_commits(window: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("old"), b"old").unwrap();
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
+        .args(["--exact", "two_commits"])
+        .env(DIR, dir.path())
+        .env(WINDOW, window);
+    let run = run(dir.path(), Fault::None, &mut command);
+    assert!(run.status.success(), "{}", run.output);
+
+    run.assert_synced_around_listed("list", |list, path| {
+        let named = path
+            .file_name()
+            .is_some_and(|name| name.as_encoded_bytes() == list);
+        (!named).then_some(0)
+    });
+}
+
+#[test]
+fn a_new_file_no_commit_holds_may_be_made_before_the_folder_is_synced() {
+    check_two_commits("made");
+}
+
+#[test]
+#[should_panic(expected = "before")]
+fn a_new_file_the_commit_holds_is_caught() {
+    check_two_commits("held");
+}
+
+#[test]
+#[should_panic(expected = "before")]
+fn a_move_of_a_file_the_commit_before_holds_is_caught() {
+    check_two_commits("moved");
+}
+
+#[test]
+#[should_panic(expected = "before")]
+fn a_rename_over_a_file_the_commit_before_holds_is_caught() {
+    check_two_commits("replaced");
+}
+
+#[test]
+#[should_panic(expected = "before")]
+fn emptying_a_file_before_the_folder_is_synced_is_caught() {
+    check_two_commits("emptied");
+}
+
+#[test]
+#[should_panic(expected = "before")]
+fn a_move_of_a_file_there_at_the_start_is_caught() {
+    check_two_commits("start moved");
+}
+
 #[test]
 #[should_panic(expected = "so nothing was tested")]
 fn a_run_that_changes_nothing_fails() {
