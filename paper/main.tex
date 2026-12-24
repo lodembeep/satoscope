@@ -1,0 +1,30 @@
+﻿\documentclass[11pt,a4paper]{article}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{geometry}
+\usepackage{hyperref}
+\geometry{margin=2.5cm}
+
+\title{Satoscope: Indexing Bitcoin Without a Full Node on a Single Machine}
+\author{Issue \#69 --- Milestone Mx Full Sync}
+\date{December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+% source: README.md (branch m4)
+Satoscope is a Rust-based Bitcoin indexer designed to construct an address connection graph from public Bitcoin peers without running a local Bitcoin node.
+% source: CLAUDE.md (branch m4, Where things stand)
+This technical report documents the system scope, storage schema, synchronization mechanics, and current operational constraints on a single machine up to milestone Mx.
+\end{abstract}
+
+\input{sec1_goal}
+\input{sec2_architecture}
+\input{sec3_sync_reorgs}
+\input{sec4_limits_mx}
+
+\bibliographystyle{plain}
+\bibliography{refs}
+\end{document}

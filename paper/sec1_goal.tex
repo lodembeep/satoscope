@@ -1,0 +1,17 @@
+﻿\section{Goal and Scope}
+\label{sec:goal}
+
+% source: README.md (branch m4, intro)
+Satoscope is a Bitcoin indexer written in Rust intended to build a map of how Bitcoin addresses connect by reading blocks directly from public peers over raw peer-to-peer (P2P) connections \cite{satoscope_readme_m4}.
+% source: CLAUDE.md (branch m4, Hard rules - No full node)
+A core design rule is that the system never requires or suggests running a local Bitcoin full node; peer discovery relies exclusively on Bitcoin Core DNS seeds via the \texttt{seeds} sync path, with a single peer address reserved solely for debugging \cite{satoscope_claude_m4}.
+
+% source: README.md (branch m4, Sync mainnet)
+During mainnet synchronization, the indexer queries the seven Bitcoin Core DNS seeds only to obtain peer addresses and maintains simultaneous block downloads from at least 100 public peers, automatically replacing peers that fail, are pruned, or perform significantly slower than the rest \cite{satoscope_readme_m4}.
+% source: README.md (branch m4, What works)
+All indexed records are written into a custom storage engine under a user-defined memory limit starting from 1~GB upward, supporting crash recovery, tip following, and chain reorganizations of up to 100 blocks \cite{satoscope_readme_m4}.
+
+% source: CLAUDE.md (branch m4, Hard rules - OP_RETURN and schema v4)
+Under schema version~4 (merged on \texttt{main} via pull request \#61, tag \texttt{v0.3.0}), \texttt{OP\_RETURN} outputs are never indexed, while per-transaction address amounts, post-transaction balances, unspent coin values, and spent coin logs are persisted without a separate balance table \cite{satoscope_claude_m4}.
+% source: README.md (branch m4, What does not work yet) & CLAUDE.md (branch m4, Where things stand)
+Currently, the target workload is capped at the first 100,000 blocks rather than a full mainnet synchronization, and proof-of-work as well as Merkle root checks remain intentionally omitted pending later milestones \cite{satoscope_readme_m4,satoscope_claude_m4}.
