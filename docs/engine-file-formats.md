@@ -1,38 +1,37 @@
 # The storage engine: file formats and rules (issue #59)
 
-Status: describes the code on the local branch `engine` up to commit `d90bb1b`
-(crates `sorted`, `logs`, `coins` and the part of `engine` that is committed).
-The formats were read at `bef70d2` and the changes up to `0c86a5c` were read
-after that. After it, only the files of the grouping of addresses (section
-4.1, with `days`), the engine's reader (section 6.1), the pauses of the join
-and `start_save` (section 5.1) and the few lines of the join that these touch
-were read. Since then, the commits `bee7528` (what a reader's memory counts,
-section 6.1) and, in `crates/ingest`, `fe08b70`, `8666a30`, `481c6ba`,
-`17b18f3` and `ac67833` (the sync into the engine, section 9.1) were read.
-After those, `1952e91` (the mark of the engine's folder, section 1, reviewed
-and approved), `ae6e589` (buckets read in passes, section 6.1) and `ac8cbc4`
-and `e80e18f` (the CoinJoin limit in the list, which is format 2, and what
-`prepare_grouping` answers, sections 2.1, 4.1 and 9.1) were read. Last came
-`5a5609a` (the queue of closed days, section 9) and `d8cbbb0` (the links of a
-bucket read in passes, and the frames of a day's links, sections 2.6 and 6.1).
-`ac8cbc4` and its fix `e80e18f` are reviewed and approved. `ae6e589`,
-`5a5609a`, `d8cbbb0` and the later commits up to `d66b5b2` (the disk and RAM
-fixes of section 5.1 and 9) are reviewed and approved too. Not covered: work
-that is not committed. Nothing here is on `m3` or `main`, and the engine is
-not merged. Where this document and the code differ, the code wins, and the
-document is wrong. The joining layer (`crates/engine`) is still changing: see
-section 9.
+Status: the storage engine is on `main` since pull request #61. This document
+describes its code, and was written while the engine was built on a branch of
+its own, first up to commit `d90bb1b` (crates `sorted`, `logs`, `coins` and
+the part of `engine` that is committed). The formats were read at `bef70d2`
+and the changes up to `0c86a5c` were read after that. After it, only the files
+of the grouping of addresses (section 4.1, with `days`), the engine's reader
+(section 6.1), the pauses of the join and `start_save` (section 5.1) and the
+few lines of the join that these touch were read. Since then, the commits
+`bee7528` (what a reader's memory counts, section 6.1) and, in
+`crates/ingest`, `fe08b70`, `8666a30`, `481c6ba`, `17b18f3` and `ac67833` (the
+sync into the engine, section 9.1) were read. After those, `1952e91` (the mark
+of the engine's folder, section 1, reviewed and approved), `ae6e589` (buckets
+read in passes, section 6.1) and `ac8cbc4` and `e80e18f` (the CoinJoin limit
+in the list, which is format 2, and what `prepare_grouping` answers, sections
+2.1, 4.1 and 9.1) were read. Last came `5a5609a` (the queue of closed days,
+section 9) and `d8cbbb0` (the links of a bucket read in passes, and the frames
+of a day's links, sections 2.6 and 6.1). `ac8cbc4` and its fix `e80e18f` are
+reviewed and approved. `ae6e589`, `5a5609a`, `d8cbbb0` and the later commits
+up to `d66b5b2` (the disk and RAM fixes of section 5.1 and 9) are reviewed and
+approved too. Commits that this document does not name were not read for it.
+Where this document and the code differ, the code wins, and the document is
+wrong. The joining layer (`crates/engine`) is described in section 9.
 
-The examples are worked out from the code by hand (a script that follows
-the encoders). Tests write them with the real code and compare them with
-bytes copied from this document (`crates/logs/src/tests.rs`, from the
-comment "The tests below write the examples", and
-`crates/sorted/tests/format_examples.rs`, commits `743e4fd` and `e706e8c`).
-They compare the code with the document, so a change of the document alone
-goes unnoticed: change an example here, and the test has to change with it.
-The Tech Priest's review also reports that the examples up to `5321b7e`
-matched the code byte for byte (the Scribe did not run it). Which tests
-pass was not checked by the Scribe.
+The examples are worked out from the code by hand (a script that follows the
+encoders). Tests write them with the real code and compare them with bytes
+copied from this document (`crates/logs/src/tests.rs`, from the comment "The
+tests below write the examples", and `crates/sorted/tests/format_examples.rs`,
+commits `743e4fd` and `e706e8c`). They compare the code with the document, so
+a change of the document alone goes unnoticed: change an example here, and the
+test has to change with it. A review also reports that the examples up to
+`5321b7e` matched the code byte for byte (a reported result, not reproduced
+here). Which tests pass was not checked for this document.
 
 All numbers in files are big-endian, except where a section says
 "variable-length integer". Every checksum is CRC32C (Castagnoli, the
@@ -454,13 +453,13 @@ into one run of the next level, in one merge. Levels never grow from older
 to newer runs.
 
 The last row of an address in the history (`Snapshot<History>::last`, which
-holds its balance) takes the runs newest first and stops at the first run
-that has a row of the address, instead of walking all of them (`62181d3`,
-reviewed and approved). That needs the runs written in chain order: none
-holds a row of a block before those in the runs written earlier, except a
-row stored again. An address whose last row is in the oldest run costs as
-much as before: a review measured 26, 147 and 415 microseconds at 3, 101 and
-301 files, which the Scribe did not repeat.
+holds its balance) takes the runs newest first and stops at the first run that
+has a row of the address, instead of walking all of them (`62181d3`, reviewed
+and approved). That needs the runs written in chain order: none holds a row of
+a block before those in the runs written earlier, except a row stored again.
+An address whose last row is in the oldest run costs as much as before: a
+review measured 26, 147 and 415 microseconds at 3, 101 and 301 files, not
+reproduced here.
 
 The value of a `Fixed` table that is all `0xFF` bytes is the delete marker:
 a deleted key is a row of that value, and it hides older rows of the key. So
@@ -644,24 +643,23 @@ the first page whose last pair is not before the group by bisection, and reads
 on from there until the group ends. No index is kept in memory.
 
 **Writing it.** The union-find is made from the blocks (one read of each block
-up to `through`), then `roots` is written, then `members`, then `days`. The file is synced
-every 4,096 pages (about 16 MiB) as it grows, and at its end, then the folder
-of the grouping and `clusters/` are synced, and the engine's folder too, but
-only when `clusters/` was new. The members are
-written in passes, each holding the smallest pairs not written yet (up to the
-memory given for it, 16 bytes a pair), so less memory means more passes over
-`roots`, and the same files. The days take the same memory as the members,
-which is free again by then. The least memory (`ram_needed`) is 4 bytes for
-each address, one bit for each address in 8 bytes a word, 5,000,000 for the
-rows of one block (3.6 MB was the most measured by the commit's test, which
-the Scribe did not run) and 1,000,000 for the smallest slice (the same figure with the `days` as at
-`03e3d70`; the days add none). Less is refused
-(`TooLittle`) before anything is read or written. The check is made
-against the sync's address cache, which is small at a small limit: a review
-measured that at 1 GB the grouping is refused past about 3.2 million
-addresses, with `TooLittle` saying how many bytes are missing, and that the
-sync itself goes on (the review's number, which the Scribe did not
-repeat).
+up to `through`), then `roots` is written, then `members`, then `days`. The
+file is synced every 4,096 pages (about 16 MiB) as it grows, and at its end,
+then the folder of the grouping and `clusters/` are synced, and the engine's
+folder too, but only when `clusters/` was new. The members are written in
+passes, each holding the smallest pairs not written yet (up to the memory
+given for it, 16 bytes a pair), so less memory means more passes over `roots`,
+and the same files. The days take the same memory as the members, which is
+free again by then. The least memory (`ram_needed`) is 4 bytes for each
+address, one bit for each address in 8 bytes a word, 5,000,000 for the rows of
+one block (3.6 MB was the most measured by the commit's test, not reproduced
+here) and 1,000,000 for the smallest slice (the same figure with the `days` as
+at `03e3d70`; the days add none). Less is refused (`TooLittle`) before
+anything is read or written. The check is made against the sync's address
+cache, which is small at a small limit: a review measured that at 1 GB the
+grouping is refused past about 3.2 million addresses, with `TooLittle` saying
+how many bytes are missing, and that the sync itself goes on (the review's
+number, not reproduced here).
 
 **The CoinJoin limit (#22).** `Engine::prepare_grouping(limit)` takes N, and a
 limit under 2 is refused with `GroupsError::CoinJoinMinTooSmall` before
@@ -680,7 +678,7 @@ nothing: the old limit and groups stay, also after the folder is opened again.
 Asking again with another limit while a rebuild is prepared and not started
 changes its limit. The test `another_limit_groups_the_same_blocks_again`
 (`crates/engine/src/grouping.rs`) groups at 5, at 3 and at 5 again, and asks
-for 5 during the regroup at 3, which the Scribe did not run.
+for 5 during the regroup at 3. It was not run for this document.
 
 **The switch.** A grouping is rebuilt on a thread of its own, and is not
 named until a save does it:
@@ -797,8 +795,8 @@ engine reads the free space of the folder's disk (`statvfs`, the space
 available to the process). If it is below `disk_needed`, or if the blocks are
 stuck on a merge that does not fit (below), the block is not taken: what was
 appended before it is saved, which also deletes the files that the save
-replaced, and the free space is read again. If it is enough now, the block
-is taken and the sync goes on. If it is still too little, `append` gives
+replaced, and the free space is read again. If it is enough now, the block is
+taken and the sync goes on. If it is still too little, `append` gives
 `DiskLow` with the free and the needed bytes, and it works again once there is
 room, unless the merges that run would give the room back (`1ab7acc`, in
 review): a merge takes disk for the files it writes and frees what it read
@@ -811,37 +809,38 @@ hold, or when no merge runs and none owes its files to the next save.
 the next save, plus a margin of 256 MiB (`DISK_MARGIN`). It is recomputed
 whenever the RAM is shared (when a save begins, and when the headers are
 counted), and the figure a block is checked against (`Engine::needed_now`,
-`c306ff8`, reviewed and approved) depends on whether a save runs. While one does, it is
-the figure that save began with, since the save is still writing it. With no
-save running, it is worked out from what waits to be written then, so that
-room is not asked for again for what a save has already put on the disk:
-before `c306ff8` it stayed the figure from when the last save began, and an
-append could find the disk short, save, and then go on at the next block with
-the smaller figure (a commit measured 10 such stops in 12 runs on a simulated
-small disk before, and none in 12 after, which the Scribe did not repeat).
-The merges keep that room free too (`Merger::keep_free`), and since `d66b5b2`
-they take the new figure after an append has saved to make room, where they
-kept the one from before that save, so that a merge that was needed could
-not fit. A merge starts only if what it reads fits in the free space
-beyond `disk_needed` and beyond what the merges already running may still
-take (each may take as much as the size of its input files). One that does
-not fit is left for later, and fewer merges run at once. At most one merge
-runs per core (`std::thread::available_parallelism`, 4 if it cannot be read),
-and the parts (history, addresses, coins and balances) take turns to pick
-first. A history or address merge is also kept only if a flush of the rows of
-the next save still fits in that part's share of the RAM beside it
-(`prepare_merge_beside`); if it does not, it is left for later. The coins
-and the balances pick the table with more runs first, and when a merge of
-one does not fit the disk, the other is looked at. The blocks stop
-only when a slice of a table has more than 32 runs (`MOST_RUNS`) and no merge
-fits: then what is appended is saved and `DiskLow` says the needed bytes,
-`disk_needed` plus the merge. If a merge finished after the save took its lists, its old files go only with
-the next one, so when the disk is short and that is owed, one more save is
-made before the disk is read again (the loop above). A merge that waited for the tables and found
-no memory for its files is dropped and made again; any other error of it is
-given by the next freeze or merge, not lost. These are rules of the engine
-layer: the logs and the sorted files only fail, with the error of the disk, if a
-write does, and a failed write leaves the folder as last saved (section 7).
+`c306ff8`, reviewed and approved) depends on whether a save runs. While one
+does, it is the figure that save began with, since the save is still writing
+it. With no save running, it is worked out from what waits to be written then,
+so that room is not asked for again for what a save has already put on the
+disk: before `c306ff8` it stayed the figure from when the last save began, and
+an append could find the disk short, save, and then go on at the next block
+with the smaller figure (a commit measured 10 such stops in 12 runs on a
+simulated small disk before, and none in 12 after, not reproduced here). The
+merges keep that room free too (`Merger::keep_free`), and since `d66b5b2` they
+take the new figure after an append has saved to make room, where they kept
+the one from before that save, so that a merge that was needed could not fit.
+A merge starts only if what it reads fits in the free space beyond
+`disk_needed` and beyond what the merges already running may still take (each
+may take as much as the size of its input files). One that does not fit is
+left for later, and fewer merges run at once. At most one merge runs per core
+(`std::thread::available_parallelism`, 4 if it cannot be read), and the parts
+(history, addresses, coins and balances) take turns to pick first. A history
+or address merge is also kept only if a flush of the rows of the next save
+still fits in that part's share of the RAM beside it (`prepare_merge_beside`);
+if it does not, it is left for later. The coins and the balances pick the
+table with more runs first, and when a merge of one does not fit the disk, the
+other is looked at. The blocks stop only when a slice of a table has more than
+32 runs (`MOST_RUNS`) and no merge fits: then what is appended is saved and
+`DiskLow` says the needed bytes, `disk_needed` plus the merge. If a merge
+finished after the save took its lists, its old files go only with the next
+one, so when the disk is short and that is owed, one more save is made before
+the disk is read again (the loop above). A merge that waited for the tables
+and found no memory for its files is dropped and made again; any other error
+of it is given by the next freeze or merge, not lost. These are rules of the
+engine layer: the logs and the sorted files only fail, with the error of the
+disk, if a write does, and a failed write leaves the folder as last saved
+(section 7).
 
 ### 5.2 A reorg (`Logs::cut_to`)
 
@@ -1184,12 +1183,12 @@ reader, the pauses and the days of the join at `d90bb1b`):
   blocks of 3,000 transactions the append of block 133 failed with 47 MB too
   few before that, and 400 such blocks need about 785 MB after it (the
   commit's figure; a review measured a peak of 438 MB against a share of 457
-  MB for 1,200 blocks, which the Scribe did not repeat). The sync waits only
-  when the RAM really is full, and with the disk changes of section 5.1 it no
-  longer stops for a disk that is not short. A queued day counts for the room
-  of its own, not for that of the busiest day before it (`62181d3`), and a
-  limit that is too small for any folder, and an empty folder path, are
-  refused when the engine opens.
+  MB for 1,200 blocks, not reproduced here). The sync waits only when the RAM
+  really is full, and with the disk changes of section 5.1 it no longer stops
+  for a disk that is not short. A queued day counts for the room of its own,
+  not for that of the busiest day before it (`62181d3`), and a limit that is
+  too small for any folder, and an empty folder path, are refused when the
+  engine opens.
 - Reorgs are built: `Engine::cut_to` (section 5.2). What `Logs::cut_to`
   refuses is refused here too.
 - Days are built as the module `engine::days`: `Days` counts a block once no
@@ -1231,10 +1230,9 @@ reader, the pauses and the days of the join at `d90bb1b`):
   memory counted until its thread has ended, and if the cache and the system's
   part do not hold it, the blocks wait for it. It looks at its stop flag at
   least every 2^20 entries, so a stop is noticed within a second or so (0.3 to
-  0.75 s was the longest stretch measured by the commit, which the Scribe did
-  not repeat). `finish_grouping` waits for it at the end of a run, and the
-  next save names it. Dropping the writer stops a rebuild and removes its
-  folder.
+  0.75 s was the longest stretch measured by the commit, not reproduced here).
+  `finish_grouping` waits for it at the end of a run, and the next save names
+  it. Dropping the writer stops a rebuild and removes its folder.
 - The reader (`engine::Reader`, section 6.1) is built.
 - Open design points, from the issue: how a reader in another program gets the
   newest 101 blocks, and the version policy.
@@ -1243,9 +1241,9 @@ reader, the pauses and the days of the join at `d90bb1b`):
 
 Read at `ac67833` (the commits `fe08b70`, `8666a30`, `481c6ba`, `17b18f3` and
 `ac67833`). `8666a30`, `481c6ba`, `17b18f3` and `ac67833` (the example
-`engine_sync`) were reviewed and approved. No review of `fe08b70` was reported
-to the Scribe: it only moves what `481c6ba` builds on. The Scribe ran none of
-it. It moves with the rest of this section.
+`engine_sync`) were reviewed and approved. No review of `fe08b70` was
+reported: it only moves what `481c6ba` builds on. None of it was run for this
+document. It moves with the rest of this section.
 
 - **A store behind the follower.** `follow` asked the LMDB index for the
   indexed block hashes, for where a fork leaves the index, for a rollback and
@@ -1324,8 +1322,8 @@ it. It moves with the rest of this section.
   run stops part way, with two peers and a 1 GB limit, and goes on. A second
   test in the store asks for a save while another runs and checks that it is
   made while no block comes, and that what a run did not save is indexed
-  again. The comparison passed on test blocks, as the coordinator reported; it
-  was not run against real peers, and the Scribe did not run it.
+  again. The comparison passed on test blocks, as reported; it was not run
+  against real peers, and not for this document.
 - **`index_chain engine`** (`crates/ingest/examples/index_chain.rs`,
   `crates/ingest/src/command.rs`, `6e448f9`, reviewed and approved, and
   waiting for maintainer approval). The command is `cargo run --release -p
@@ -1414,7 +1412,7 @@ it. It moves with the rest of this section.
   tables only, not the whole LMDB index, so it is not the total of
   `hash_index`. The exit code is 0 if the stores are the same, 1 if they
   differ and 2 if it was refused or a store could not be read. Nobody has
-  reported a run of it on a real chain, and the Scribe ran none.
+  reported a run of it on a real chain, and none was run for this document.
 
 ## 10. Where the code and its comments disagree
 
@@ -1424,5 +1422,5 @@ it. It moves with the rest of this section.
   comment says a day is "one or more frames". This document follows the
   code.
 - No other difference was found in the committed code. The reviews of these
-  parts reached me only as the coordinator's summaries, not in full, so this
-  list only covers what the code and its own comments say.
+  parts were available only as summaries, not in full, so this list only
+  covers what the code and its own comments say.

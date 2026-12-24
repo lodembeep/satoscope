@@ -366,11 +366,14 @@ document in the same change.
   `cargo clippy --workspace --all-targets -- -D warnings`,
   `cargo test --workspace`.
 - Update the matching `docs/Phase *.md` in the same change as the code.
+- Docs, issues, PR texts and commit messages name nobody. Write what was
+  decided, or that a maintainer decision is needed. Commit trailers and
+  signed comments are the exception. Decided on 2026-12-24.
 - Commits carry no Claude attribution: no `Co-Authored-By` naming Claude and
   no session line. Each persona signs its own commits with its trailer:
   - `Co-Authored-By: Mr. Meeseeks <meeseeks@satoscope.invalid>` for code,
   - `Co-Authored-By: The Scribe <scribe@satoscope.invalid>` for docs,
   - `Co-Authored-By: Tech Priest <techpriest@satoscope.invalid>` for reviews
-    (the Tech Priest is read-only, so it rarely commits).
+    (reviews are read-only, so this trailer is rare).
 
   Decided on 2026-12-21. History is not rewritten.

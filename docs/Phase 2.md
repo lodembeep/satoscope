@@ -96,19 +96,19 @@ target:
   The parts add up to the limit, and a test checks it from 0 to 64 GB.
 - **When a save starts.** At the transactions per save entered (the eighth
   argument of `index_chain`, 200,000 by default, `SAVE_TXS`, or fewer when the
-  limit is small: a tenth of what the limit leaves after the first four
-  parts, over `TYPICAL_TX`), or earlier, before a block whose priced bytes
-  would take the save past its share of bytes. A save always holds at least
-  one block. Prices are per transaction, input and output: `save_price` is
-  `SAVE_TX` + inputs \* `SAVE_INPUT` + outputs \* `SAVE_OUTPUT`, 200, 300 and
-  500 bytes (about 436 bytes an output and 258 an input were measured, each
-  figure in a process of its own by `tests/memory_use.rs`, which runs on
-  request and which the Scribe did not run, so the prices keep a margin of
-  15 to 45 %). A count entered is judged at `TYPICAL_TX`, two inputs and
-  three outputs. Without a target there is no limit on bytes, and a count
-  entered is used as it is. The day rollups' catch-up in `Syncer::open`
-  commits a tenth of what the limit leaves after the first four parts, over
-  `TYPICAL_TX`, between 1 and a million transactions.
+  limit is small: a tenth of what the limit leaves after the first four parts,
+  over `TYPICAL_TX`), or earlier, before a block whose priced bytes would take
+  the save past its share of bytes. A save always holds at least one block.
+  Prices are per transaction, input and output: `save_price` is `SAVE_TX` +
+  inputs \* `SAVE_INPUT` + outputs \* `SAVE_OUTPUT`, 200, 300 and 500 bytes
+  (about 436 bytes an output and 258 an input were measured, each figure in a
+  process of its own by `tests/memory_use.rs`, which runs on request and was
+  not reproduced here, so the prices keep a margin of 15 to 45 %). A count
+  entered is judged at `TYPICAL_TX`, two inputs and three outputs. Without a
+  target there is no limit on bytes, and a count entered is used as it is. The
+  day rollups' catch-up in `Syncer::open` commits a tenth of what the limit
+  leaves after the first four parts, over `TYPICAL_TX`, between 1 and a
+  million transactions.
 - **Refusals,** approved on 2026-12-23, like the early save above and the
   memory line of section 7: the smallest limit is `smallest_limit()`, the
   first four parts and a save of one heaviest block, under 0.7 GB (the message
@@ -346,7 +346,7 @@ is built on `m3` and reviewed. It is a batch job, not part of the sync:
   that will let a UI change it: a regroup next to a running sync holds LMDB's
   writer lock for about 0.6 s for each million rows it writes when the pages
   are cached, and more on a cold or slow disk (measured by a review in a
-  scratch LMDB on the development machine, not by the Scribe), and its RAM
+  scratch LMDB on the development machine, not reproduced here), and its RAM
   limit comes on top of the sync's. Known limit: `links` merges several equal
   outputs to one address into one, so they count once, and such a transaction
   is missed and not skipped wrongly.
@@ -745,11 +745,11 @@ With several, `follow` downloads blocks from many at once. The code is in
     peers alone from 1.1 to 2.1 of their 2.7 MB/s. At 1 GB the budget sets the
     pace, 0.99 to 1.2 MB/s. The copies take under 1% more bytes, and
     reconnections run at 0.8 to 1.6 a second once settled. These are the
-    commit's figures on fake peers, which the Scribe did not run, and not a
-    measure on real peers. The tests are in
-    `crates/ingest/tests/multi_fetch_mixed.rs` (three long ones, ignored, run
-    with `--include-ignored`, and one normal), which check rules and only
-    print the speeds, and unit tests in `multi_fetch.rs`.
+    commit's figures on fake peers, not reproduced here, and not a measure on
+    real peers. The tests are in `crates/ingest/tests/multi_fetch_mixed.rs`
+    (three long ones, ignored, run with `--include-ignored`, and one normal),
+    which check rules and only print the speeds, and unit tests in
+    `multi_fetch.rs`.
   - **When the number of peers is judged:** each time the peers have sent 8 MB in
     chunks of at least 0.5 MB (`JUDGE_AFTER`, `MEASURED_CHUNK`), see below.
   - **The number of peers** is steered by the bytes received from all peers
@@ -1157,10 +1157,10 @@ byte. Round trips of the new records are in `crates/codec/tests/records.rs`.
 `a_regtest_reorg_is_rolled_back` in `crates/ingest/tests/follow.rs` also
 compares the unspent coins with `gettxoutsetinfo` on the regtest fixture (the
 genesis coin added, since Bitcoin's set leaves it out). It needs the fixture
-and is ignored by default. Mr. Meeseeks ran it on 2026-12-22 and reported that
-it passes: after the reorg, the sum of all balances equals the fixture's total
-plus the 50 BTC genesis coin, and every row matches a fresh index. The
-Scribe did not run it.
+and is ignored by default. It was reported to pass on 2026-12-22: after the
+reorg, the sum of all balances equals the fixture's total plus the 50 BTC
+genesis coin, and every row matches a fresh index. It was not run for this
+document.
 
 `crates/ingest/tests/sync.rs` compares every row of both environments with
 an uninterrupted run (after a rollback, the comparison leaves out the day
@@ -1197,23 +1197,22 @@ tags, a rebuild on open gives the same ones, and an index with rollups and
 no tags is refused and left byte-identical. The regtest test checks the tags
 too. A unit test in `crates/codec/src/records/flags.rs` checks the byte.
 
-Unit tests in `crates/ingest/src/memory.rs` check that the default is the
-old cache, that 42 GB with a million transactions per save gets today's
-queues, save and cache, that every limit from 23 GB up gets today's
-lengths, that the parts add up to the limit and never pass it, that one
-byte under the smallest limit is refused, that the catch-up follows the
-limit, and that a save size that does not fit names the largest that does.
-Two more tests (#60): the same made-up chain is indexed and grouped with one
-block in each queue and saves of 3 transactions, and with every queue and
-save as large as any limit gives, and every table of both environments is
-the same. A sync of blocks of about 1 MB under the smallest limit, 1 GB,
-stays under it as the process's own memory: about 680 MB at `DECODED` 5
-(reported by a review on 2026-12-23, not run by the Scribe). The test feeds
-the blocks from a slice, so it leaves out the download stage and the headers.
-A run of the same sync through four fake peers gave the same peak, and the
-headers of 100,000 blocks add about 18 MB (both reported, the second an
-estimate from reading the code), so a real run to that height is expected
-near 700 MB. It runs on request, with the measuring test.
+Unit tests in `crates/ingest/src/memory.rs` check that the default is the old
+cache, that 42 GB with a million transactions per save gets today's queues,
+save and cache, that every limit from 23 GB up gets today's lengths, that the
+parts add up to the limit and never pass it, that one byte under the smallest
+limit is refused, that the catch-up follows the limit, and that a save size
+that does not fit names the largest that does. Two more tests (#60): the same
+made-up chain is indexed and grouped with one block in each queue and saves of
+3 transactions, and with every queue and save as large as any limit gives, and
+every table of both environments is the same. A sync of blocks of about 1 MB
+under the smallest limit, 1 GB, stays under it as the process's own memory:
+about 680 MB at `DECODED` 5 (reported by a review on 2026-12-23, not
+reproduced here). The test feeds the blocks from a slice, so it leaves out the
+download stage and the headers. A run of the same sync through four fake peers
+gave the same peak, and the headers of 100,000 blocks add about 18 MB (both
+reported, the second an estimate from reading the code), so a real run to that
+height is expected near 700 MB. It runs on request, with the measuring test.
 
 `crates/ingest/tests/determinism.rs` checks that the index is the same bytes
 however it is built (#30), by hashing every table of both environments
@@ -1235,12 +1234,12 @@ weeks, is indexed twice:
   each time (at least one stop must leave some days counted and not all),
   and the chain is grouped once at the same tip.
 
-The two builds must give the same hash for every table, metadata included.
-The hooks it needs are hidden from the docs: `Memory::with_cache_generation`,
+The two builds must give the same hash for every table, metadata included. The
+hooks it needs are hidden from the docs: `Memory::with_cache_generation`,
 `Memory::with_catch_up_txs`, `Memory::abort_after_catch_up` and
-`Syncer::abort_after_index_commit`. Reported by a review, not run by the
-Scribe: skipping, in a rollback, the removal of `addr_dict` rows, the removal
-of `threads` rows or the putting back of spent coins makes it fail.
+`Syncer::abort_after_index_commit`. Reported by a review, not reproduced here:
+skipping, in a rollback, the removal of `addr_dict` rows, the removal of
+`threads` rows or the putting back of spent coins makes it fail.
 
 On mainnet, the kill test (#18) ran a sync to last height 100000, killed
 several times and restarted each time. It matched an uninterrupted run
