@@ -6,16 +6,51 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::time::Duration;
 
 use bitcoin::hashes::Hash;
+use bitcoin::p2p::Magic;
 use bitcoin::{Block, BlockHash};
 use codec::primitives::{AddrId, Height, TxIndex};
 use codec::records::rollups::{Day, Level};
 use codec::records::utxo::UtxoKey;
 use engine::Reader;
 use index::digest::TableDigest;
+use ingest::follow::{Config, FollowError, follow_engine};
+use ingest::memory::Memory;
 use ingest::store_digest::{Cut, engine_state, hash_engine};
 use testkit::chain::Expected;
+
+use super::node::FakeNode;
+
+/// Links each block to the one before it, as a peer's chain is.
+pub fn linked(mut blocks: Vec<Block>) -> Vec<Block> {
+    for at in 1..blocks.len() {
+        blocks[at].header.prev_blockhash = blocks[at - 1].block_hash();
+    }
+    blocks
+}
+
+/// Indexes `blocks` into the folder `dir` up to its last one, from a fake
+/// node, resuming from whatever is there.
+pub async fn sync(dir: &Path, blocks: &[Block]) -> Result<(), FollowError> {
+    let node = FakeNode::start(blocks);
+    let config = Config {
+        peers: vec![node.addr],
+        magic: Magic::REGTEST,
+        genesis: blocks[0].block_hash(),
+        window: 4,
+        min_peers: ingest::multi_fetch::DEFAULT_PEERS,
+        batch_txs: 3,
+        last_height: Some(blocks.len() - 1),
+        memory: Memory::default(),
+    };
+    let run = follow_engine(config, dir, None, std::future::pending(), |_| {});
+    tokio::time::timeout(Duration::from_secs(60), run)
+        .await
+        .expect("stops")
+        .map(|_| ())
+}
 
 pub fn reader(dir: &Path) -> Reader {
     Reader::open(dir, 1 << 30).unwrap()
