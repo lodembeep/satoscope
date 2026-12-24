@@ -14,10 +14,10 @@ Thumbs.db
 .env.*
 !.env.example
 
-# Local LMDB envs from the dev tools (see README.md)
+# Index folders left from before the storage engine
 satoscope-db/
 satoscope-utxo-db/
 
-# Logs and stray LMDB files
+# Logs, and database files left from before the storage engine
 *.log
 *.mdb

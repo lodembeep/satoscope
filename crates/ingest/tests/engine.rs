@@ -1,9 +1,9 @@
-//! The same raw blocks, served by fake peers, make the same answers in the
-//! engine as in the LMDB index.
+//! Raw blocks served by fake peers make, through the whole program, the
+//! answers worked out from the blocks themselves.
 
 mod common;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -12,17 +12,17 @@ use std::time::Duration;
 use bitcoin::hashes::{Hash, sha256};
 use bitcoin::p2p::Magic;
 use bitcoin::{Amount, Block, BlockHash, OutPoint, ScriptBuf, Transaction};
-use codec::primitives::{AddrId, Height, TxIndex};
-use codec::records::addr_dict::AddrDictKey;
-use codec::records::blocks::BlockKey;
+use codec::primitives::{AddrId, Height};
 use codec::records::rollups::{Day, Level};
-use codec::records::threads::{ThreadsKey, ThreadsValue};
 use codec::records::utxo::UtxoKey;
+use common::engine::assert_answers;
 use common::node::{Behavior, FakeNode};
 use common::{Random, block, coinbase, op_return, outpoint, script, tx_paying};
 use engine::Reader;
-use ingest::follow::{Config, Event, FollowError, Grouped, follow, follow_engine};
+use ingest::command::{Command, EngineArgs};
+use ingest::follow::{Config, Event, FollowError, Grouped, follow_engine, regroup_engine};
 use ingest::memory::Memory;
+use ingest::store_digest::{Cut, engine_state, hash_engine};
 use tokio::sync::{mpsc, oneshot};
 
 /// The last block of the part that both branches share.
@@ -165,13 +165,6 @@ fn branch(
     chain
 }
 
-/// Which index a run writes.
-#[derive(Clone, Copy)]
-enum Index<'a> {
-    Lmdb(&'a Path),
-    Engine(&'a Path),
-}
-
 struct Running {
     up_to_date: mpsc::UnboundedReceiver<usize>,
     /// The heights of the saves.
@@ -183,7 +176,7 @@ struct Running {
 
 impl Running {
     fn start(
-        index: Index<'_>,
+        dir: &Path,
         peers: Vec<SocketAddr>,
         genesis: BlockHash,
         last_height: Option<usize>,
@@ -215,19 +208,9 @@ impl Running {
             _ => {}
         };
 
-        let task = match index {
-            Index::Lmdb(dir) => {
-                let (main, utxo) = open_lmdb(dir);
-                tokio::spawn(async move {
-                    let run = follow(config, main, utxo, stopped, on_event).await;
-                    run.map(|()| None)
-                })
-            }
-            Index::Engine(dir) => {
-                let dir = dir.to_path_buf();
-                tokio::spawn(async move { follow_engine(config, &dir, stopped, on_event).await })
-            }
-        };
+        let dir = dir.to_path_buf();
+        let task =
+            tokio::spawn(async move { follow_engine(config, &dir, None, stopped, on_event).await });
 
         Self {
             up_to_date,
@@ -260,183 +243,33 @@ impl Running {
     }
 }
 
-fn open_lmdb(dir: &Path) -> (heed::Env, heed::Env) {
-    let (main, utxo) = (dir.join("main"), dir.join("utxo"));
-    std::fs::create_dir_all(&main).unwrap();
-    std::fs::create_dir_all(&utxo).unwrap();
-    (
-        index::open_env(main).unwrap(),
-        index::utxo::open_env(utxo).unwrap(),
-    )
-}
-
-/// The two indexes of the same blocks, open to read.
-struct Both {
-    main: heed::Env,
-    utxo: heed::Env,
-    reader: Reader,
-}
-
-/// Panics unless the engine's folder answers as the LMDB index does, asked
-/// about everything either of `chains` could have put in one of them.
-fn compare(lmdb: &Path, engine: &Path, chains: &[&[Block]]) {
-    let (main, utxo) = open_lmdb(lmdb);
-    let reader = Reader::open(engine, 1 << 30).unwrap();
-    let mut both = Both { main, utxo, reader };
-    let blocks: Vec<&Block> = chains.iter().flat_map(|chain| chain.iter()).collect();
-
-    compare_blocks(&both, &blocks);
-    compare_addresses(&both, &blocks);
-    compare_buckets(&mut both, &blocks);
-}
-
-/// Blocks, and each of their transactions.
-fn compare_blocks(both: &Both, all: &[&Block]) {
-    let reader = &both.reader;
-    let blocks = index::blocks::BlocksDb::open(&both.main).unwrap();
-    let links = index::links::LinksDb::open(&both.main).unwrap();
-    let rtxn = both.main.read_txn().unwrap();
-
-    let tip = blocks.last(&rtxn).unwrap().unwrap().0.height;
-    assert_eq!(reader.tip().unwrap(), Some(tip));
-    for height in 0..=tip.0 + 1 {
-        let height = Height(height);
-        let want = blocks.get(&rtxn, &BlockKey { height }).unwrap();
-        let got = reader.block(height).unwrap();
-        assert_eq!(
-            got.map(|block| (block.hash, block.header_time, block.first_addr_id)),
-            want.map(|block| (block.hash, block.header_time, block.first_addr_id)),
-            "block {}",
-            height.0
-        );
-    }
-    let mut rows = BTreeMap::new();
-    for row in links.entries(&rtxn).unwrap() {
-        let (key, value) = row.unwrap();
-        rows.insert((key.height.0, key.tx_index.0), value);
-    }
-    let most = all
-        .iter()
-        .map(|block| u32::try_from(block.txdata.len()).unwrap())
-        .max()
-        .unwrap();
-    for height in 0..=tip.0 {
-        for tx in 0..=most {
-            let got = reader.links(Height(height), TxIndex(tx)).unwrap();
-            assert_eq!(got.as_ref(), rows.get(&(height, tx)), "links {height} {tx}");
-        }
-    }
-}
-
-/// Every script and coin that either chain names, and every address id.
-fn compare_addresses(both: &Both, all: &[&Block]) {
-    let reader = &both.reader;
-    let addr_dict = index::addr_dict::AddrDictDb::open(&both.main).unwrap();
-    let threads = index::threads::ThreadsDb::open(&both.main).unwrap();
-    let flags = index::flags::FlagsDb::open(&both.main).unwrap();
-    let coins = index::utxo::UtxoDb::open(&both.utxo).unwrap();
-    let rtxn = both.main.read_txn().unwrap();
-    let utxo_txn = both.utxo.read_txn().unwrap();
-
-    let txs = all.iter().flat_map(|block| &block.txdata);
-    let mut known = 0;
-    for tx in txs {
+/// Panics unless nothing of `left` is found that `taken` does not have.
+fn assert_gone(dir: &Path, left: &[Block], taken: &[Block]) {
+    let reader = Reader::open(dir, 1 << 30).unwrap();
+    let kept = testkit::chain::Expected::of(taken);
+    let mut scripts = 0;
+    for tx in left.iter().flat_map(|block| &block.txdata) {
+        let txid = tx.compute_txid().to_byte_array();
         for (vout, output) in (0..).zip(&tx.output) {
             let script_hash = sha256::Hash::hash(output.script_pubkey.as_bytes()).to_byte_array();
-            let want = addr_dict
-                .get(&rtxn, &AddrDictKey { script_hash })
-                .unwrap()
-                .map(|value| value.addr_id);
-            assert_eq!(
-                reader.addr_id(&script_hash).unwrap(),
-                want,
-                "{script_hash:?}"
-            );
-            known += u32::from(want.is_some());
-
-            let key = UtxoKey {
-                txid: tx.compute_txid().to_byte_array(),
-                vout,
-            };
-            let want = coins.get(&utxo_txn, &key).unwrap();
-            assert_eq!(reader.coin(&key).unwrap(), want, "coin {key:?}");
+            if !kept.addresses.contains(&script_hash) {
+                assert_eq!(reader.addr_id(&script_hash).unwrap(), None);
+                scripts += 1;
+            }
+            if !kept.coins.contains_key(&(txid, vout)) {
+                let key = UtxoKey { txid, vout };
+                assert_eq!(reader.coin(&key).unwrap(), None, "coin {key:?}");
+            }
         }
     }
-    assert!(known > 0);
-
-    // Every address id, and a few that are not handed out.
-    let ids = u32::try_from(addr_dict.len(&rtxn).unwrap()).unwrap();
-    assert_eq!(reader.next_addr_id().unwrap(), AddrId(ids));
-    let mut histories: BTreeMap<u32, Vec<(ThreadsKey, ThreadsValue)>> = BTreeMap::new();
-    for row in threads.entries(&rtxn).unwrap() {
-        let (key, value) = row.unwrap();
-        histories
-            .entry(key.addr_id.0)
-            .or_default()
-            .push((key, value));
-    }
-    let mut miners = 0;
-    for id in 0..ids + 3 {
-        let want = histories.remove(&id).unwrap_or_default();
-        let balance = want.last().map_or(0, |(_, value)| value.balance);
-        let addr_id = AddrId(id);
-        assert_eq!(reader.history(addr_id).unwrap(), want, "history {id}");
-        assert_eq!(reader.balance(addr_id).unwrap(), balance, "balance {id}");
-        let miner = flags.is_miner(&rtxn, addr_id).unwrap();
-        assert_eq!(reader.is_miner(addr_id).unwrap(), miner, "miner {id}");
-        miners += u32::from(miner);
-    }
-    assert!(miners > 0 && histories.is_empty());
+    assert!(scripts > 0, "the branch left has a script of its own");
 }
 
-/// The counts and links of every bucket around the chain.
-fn compare_buckets(both: &mut Both, all: &[&Block]) {
-    let reader = &mut both.reader;
-    let rollups = index::rollups::RollupsDb::open(&both.main).unwrap();
-    let edges = index::edges::EdgesDb::open(&both.main).unwrap();
-    let rtxn = both.main.read_txn().unwrap();
-
-    let days: BTreeSet<u32> = all.iter().map(|block| block.header.time / 86_400).collect();
-    let (first, last) = (*days.first().unwrap(), *days.last().unwrap());
-    let mut counted = 0;
-    for level in [Level::Day, Level::Week, Level::Month, Level::Year] {
-        for day in (first - 2..=last + 2).map(Day) {
-            let want = rollups.bucket(&rtxn, level, day).unwrap();
-            let got = {
-                let mut found = reader.bucket(level, day).unwrap();
-                let rows: Vec<_> = found.by_ref().map(Result::unwrap).collect();
-                (found.start, found.next, rows, found.complete)
-            };
-            assert_eq!(
-                got,
-                (want.start, want.next, want.rows, want.complete),
-                "counts of {level:?} {}",
-                day.0
-            );
-            let want = edges.bucket(&rtxn, level, day).unwrap();
-            let got = {
-                let mut found = reader.edges(level, day).unwrap();
-                let rows: Vec<_> = found.by_ref().map(Result::unwrap).collect();
-                (found.start, found.next, rows, found.complete)
-            };
-            counted += want.rows.len();
-            assert_eq!(
-                got,
-                (want.start, want.next, want.rows, want.complete),
-                "links of {level:?} {}",
-                day.0
-            );
-        }
-    }
-    assert!(counted > 0);
-}
-
-/// Follows `chain` into the LMDB index or the engine, then `reorg`, which
-/// leaves some of it.
-async fn follow_both_branches(index: Index<'_>, chain: &[Block], reorg: &[Block]) {
+/// Follows `chain`, then `reorg`, which leaves some of it.
+async fn follow_both_branches(dir: &Path, chain: &[Block], reorg: &[Block]) {
     let node = FakeNode::start(chain);
     let mut running = Running::start(
-        index,
+        dir,
         vec![node.addr],
         chain[0].block_hash(),
         None,
@@ -449,7 +282,7 @@ async fn follow_both_branches(index: Index<'_>, chain: &[Block], reorg: &[Block]
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn the_engine_answers_as_the_lmdb_index_does() {
+async fn the_engine_answers_what_the_blocks_say() {
     let (shared, coins) = shared();
     // After the fork, the branch left pays `x`, a new address. The branch
     // taken gives its id to `y`, and pays `x` later, which needs a new one.
@@ -457,13 +290,10 @@ async fn the_engine_answers_as_the_lmdb_index_does() {
     let taken = branch(&shared, &coins, 15, 2_000, &[(0, b"y"), (5, b"x")]);
     let genesis = shared[0].block_hash();
 
-    let lmdb = tempfile::tempdir().unwrap();
-    follow_both_branches(Index::Lmdb(lmdb.path()), &left, &taken).await;
-
     // The engine first stops part way, with two peers and the smallest RAM
     // limit, then goes on where it stopped.
     let dir = tempfile::tempdir().unwrap();
-    let engine = Index::Engine(dir.path());
+    let engine = dir.path();
     let nodes = [FakeNode::start(&left), FakeNode::start(&left)];
     let peers = nodes.iter().map(|node| node.addr).collect();
     let small = Memory::new(1, None, None).unwrap();
@@ -502,7 +332,8 @@ async fn the_engine_answers_as_the_lmdb_index_does() {
             Grouped::Unchanged(to) if again => assert_eq!(to, through),
             other => panic!("{other:?}"),
         }
-        compare(lmdb.path(), dir.path(), &[&left, &taken]);
+        assert_answers(dir.path(), &taken);
+        assert_gone(dir.path(), &left, &taken);
     }
     let reader = Reader::open(dir.path(), 1 << 30).unwrap();
     assert!(reader.grouping().unwrap().is_some());
@@ -543,17 +374,15 @@ async fn a_run_stopped_by_ctrl_c_is_finished_by_the_same_command() {
     let last = chain.len() - 1;
     let node = FakeNode::start(&chain);
     let run =
-        |index, peer| Running::start(index, vec![peer], genesis, Some(last), Memory::default());
+        |dir: &Path, peer| Running::start(dir, vec![peer], genesis, Some(last), Memory::default());
 
-    let lmdb = tempfile::tempdir().unwrap();
-    run(Index::Lmdb(lmdb.path()), node.addr).end().await;
     let whole = tempfile::tempdir().unwrap();
-    run(Index::Engine(whole.path()), node.addr).end().await;
+    run(whole.path(), node.addr).end().await;
 
     // The same, stopped after its first save.
     let dir = tempfile::tempdir().unwrap();
     let slow = FakeNode::start_as(&chain, Behavior::Paced(20));
-    let mut stopped = run(Index::Engine(dir.path()), slow.addr);
+    let mut stopped = run(dir.path(), slow.addr);
     stopped.saved.recv().await.expect("a save");
     stopped.stop().await;
     let part = Reader::open(dir.path(), 1 << 30).unwrap();
@@ -562,50 +391,179 @@ async fn a_run_stopped_by_ctrl_c_is_finished_by_the_same_command() {
     assert!(part.grouping().unwrap().is_none());
     drop(part);
 
-    let grouped = run(Index::Engine(dir.path()), node.addr).end().await;
+    let grouped = run(dir.path(), node.addr).end().await;
     assert!(matches!(grouped, Some(Grouped::New { .. })), "{grouped:?}");
     // Blocks, addresses, coins, day counts, links and miner tags.
-    compare(lmdb.path(), dir.path(), &[&chain]);
+    assert_answers(dir.path(), &chain);
     assert_eq!(groups(dir.path(), &chain), groups(whole.path(), &chain));
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn only_the_engine_says_once_how_it_shares_the_limit() {
+async fn a_run_says_once_how_it_shares_the_limit() {
     let (shared, _) = shared();
     let node = FakeNode::start(&shared);
-    for engine in [true, false] {
-        let dir = tempfile::tempdir().unwrap();
-        let config = Config {
-            peers: vec![node.addr],
-            magic: Magic::REGTEST,
-            genesis: shared[0].block_hash(),
-            window: 4,
-            min_peers: 1,
-            batch_txs: 500,
-            last_height: Some(shared.len() - 1),
-            memory: Memory::default(),
-        };
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let events = Arc::clone(&seen);
-        let on_event = move |event: Event<'_>| match event {
-            Event::Opened(_) => events.lock().unwrap().push("opened"),
-            Event::Connected { .. } => events.lock().unwrap().push("connected"),
-            _ => {}
-        };
-        let never = std::future::pending::<()>();
-        if engine {
-            follow_engine(config, dir.path(), never, on_event)
-                .await
-                .unwrap();
-        } else {
-            let (main, utxo) = open_lmdb(dir.path());
-            follow(config, main, utxo, never, on_event).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config {
+        peers: vec![node.addr],
+        magic: Magic::REGTEST,
+        genesis: shared[0].block_hash(),
+        window: 4,
+        min_peers: 1,
+        batch_txs: 500,
+        last_height: Some(shared.len() - 1),
+        memory: Memory::default(),
+    };
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let events = Arc::clone(&seen);
+    let on_event = move |event: Event<'_>| match event {
+        Event::Opened(_) => events.lock().unwrap().push("opened"),
+        Event::Connected { .. } => events.lock().unwrap().push("connected"),
+        _ => {}
+    };
+    let never = std::future::pending::<()>();
+    follow_engine(config, dir.path(), None, never, on_event)
+        .await
+        .unwrap();
+    assert_eq!(*seen.lock().unwrap(), ["opened", "connected"]);
+}
+
+/// Runs what `index_chain` read of its command against the fake peer, whose
+/// chain has a genesis block of its own, and says what the run grouped and
+/// which `CoinJoin` limit it said it kept.
+async fn run_command(args: &EngineArgs, chain: &[Block]) -> (Option<Grouped>, Vec<(u32, u32)>) {
+    let config = Config {
+        peers: vec![args.addr.parse().unwrap()],
+        magic: args.network.magic(),
+        genesis: chain[0].block_hash(),
+        window: args.window,
+        min_peers: args.peers,
+        batch_txs: usize::try_from(args.batch_txs.unwrap()).unwrap(),
+        last_height: args.last_height,
+        memory: Memory::new(args.memory_gb, None, args.batch_txs).unwrap(),
+    };
+    let kept = Arc::new(Mutex::new(Vec::new()));
+    let told = Arc::clone(&kept);
+    let on_event = move |event: Event<'_>| {
+        if let Event::CoinJoinKept { asked, stored } = event {
+            told.lock().unwrap().push((asked, stored));
         }
-        let want: &[&str] = if engine {
-            &["opened", "connected"]
-        } else {
-            &["connected"]
-        };
-        assert_eq!(*seen.lock().unwrap(), want);
-    }
+    };
+    let never = std::future::pending::<()>();
+    let grouped = tokio::time::timeout(
+        Duration::from_secs(60),
+        follow_engine(config, &args.folder, args.coinjoin_min, never, on_event),
+    )
+    .await
+    .expect("the run ends")
+    .unwrap();
+    let kept = kept.lock().unwrap().clone();
+
+    (grouped, kept)
+}
+
+/// The engine command of `line`, with the config file under `home`.
+fn command(line: &[&str], home: &Path) -> EngineArgs {
+    let line = line.iter().map(ToString::to_string);
+    let read = ingest::command::read(line, Some(home)).unwrap();
+    let Command::Engine(args, _) = read else {
+        panic!("{read:?}");
+    };
+    args
+}
+
+/// The hash of every table of an engine folder.
+fn hashes(dir: &Path) -> impl PartialEq + std::fmt::Debug + use<> {
+    let mut reader = Reader::open(dir, 1 << 30).unwrap();
+    let cut = Cut::of(&engine_state(&reader).unwrap());
+    hash_engine(&mut reader, &cut).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_from_the_config_file_is_the_run_typed_in_full() {
+    let (shared, coins) = shared();
+    let chain = branch(&shared, &coins, 15, 1_000, &[(0, b"x")]);
+    let last = (chain.len() - 1).to_string();
+    let node = FakeNode::start(&chain);
+    let peer = node.addr.to_string();
+    let home = tempfile::tempdir().unwrap();
+    let file = ingest::config::path(home.path());
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let write = |limit: u32| {
+        let text = format!(
+            "window = 4\nfolder = \"~/from-file\"\nnetwork = \"regtest\"\n\
+             last_height = {last}\nmemory_gb = 1\nbatch_txs = 5\npeers = 1\n\
+             coinjoin_min = {limit}\n"
+        );
+        std::fs::write(&file, text).unwrap();
+    };
+
+    // The address typed, the rest from the file.
+    write(2);
+    let from_file = command(&[&peer], home.path());
+    let (grouped, kept) = run_command(&from_file, &chain).await;
+    assert!(
+        matches!(
+            grouped,
+            Some(Grouped::New {
+                coinjoin_min: 2,
+                ..
+            })
+        ),
+        "{grouped:?}"
+    );
+    assert_eq!(kept, []);
+
+    // Typed in full, with no file: the default limit.
+    let folder = home.path().join("typed");
+    let line = [
+        &peer,
+        "4",
+        folder.to_str().unwrap(),
+        "regtest",
+        &last,
+        "1",
+        "5",
+        "1",
+    ];
+    let nowhere = tempfile::tempdir().unwrap();
+    run_command(&command(&line, nowhere.path()), &chain).await;
+    assert_ne!(
+        groups(&from_file.folder, &chain),
+        groups(&folder, &chain),
+        "the chain has no transaction that the two limits tell apart"
+    );
+
+    // Another limit in the file: the groups are kept, and it is said.
+    let before = hashes(&from_file.folder);
+    write(5);
+    let asked = command(&[&peer], home.path());
+    let (grouped, kept) = run_command(&asked, &chain).await;
+    assert!(
+        matches!(grouped, Some(Grouped::Unchanged(_))),
+        "{grouped:?}"
+    );
+    assert_eq!(kept, [(5, 2)]);
+    assert_eq!(hashes(&from_file.folder), before);
+
+    // `regroup` finds the folder to be the engine's.
+    let line = ["regroup", asked.folder.to_str().unwrap()].map(str::to_owned);
+    let read = ingest::command::read(line, Some(home.path())).unwrap();
+    assert!(matches!(read, Command::Regroup(..)), "{read:?}");
+
+    // `regroup` makes them with it, and then every table is as typed.
+    let memory = Memory::new(1, None, None).unwrap();
+    let grouped = regroup_engine(&asked.folder, &memory, asked.coinjoin_min).unwrap();
+    assert!(
+        matches!(
+            grouped,
+            Grouped::New {
+                coinjoin_min: 5,
+                ..
+            }
+        ),
+        "{grouped:?}"
+    );
+    assert_eq!(hashes(&from_file.folder), hashes(&folder));
+    let again = regroup_engine(&asked.folder, &memory, None).unwrap();
+    assert!(matches!(again, Grouped::Unchanged(_)), "{again:?}");
 }

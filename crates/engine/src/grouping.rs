@@ -263,6 +263,11 @@ impl Grouping {
             .map_or(DEFAULT_COINJOIN_MIN, |listed| listed.coinjoin_min)
     }
 
+    /// The `CoinJoin` limit of the groups listed, if there are any.
+    pub(crate) fn grouped_coinjoin_min(&self) -> Option<u32> {
+        self.listed.map(|listed| listed.coinjoin_min)
+    }
+
     /// The `CoinJoin` limit of the grouping prepared, under way or waiting
     /// for a save, if there is one. One told to stop is not.
     pub(crate) fn pending_coinjoin_min(&self) -> Option<u32> {
@@ -1047,6 +1052,24 @@ mod tests {
         let (_, groups) = named(dir).unwrap();
 
         [0, 1, 2].map(|id| groups.group_of(AddrId(id)).unwrap().0)
+    }
+
+    #[test]
+    fn a_grouping_made_by_another_rule_is_made_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut engine = Engine::open(dir.path(), RAM).unwrap();
+        grow(&mut engine, 150);
+        engine.save().unwrap();
+        assert_eq!(group(&mut engine), Some(Height(48)));
+        assert_eq!(start(&mut engine), None);
+
+        // As a program with the next rule would find what this one made.
+        let listed = engine.grouping.listed.as_mut().unwrap();
+        listed.rule = FILTER_VERSION + 1;
+
+        assert_eq!(group(&mut engine), Some(Height(48)));
+        check(&named(dir.path()).unwrap(), 48);
+        assert_eq!(folders(dir.path()), ["2"]);
     }
 
     #[test]

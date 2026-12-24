@@ -1,7 +1,6 @@
-//! The lines `index_chain` prints, for the LMDB index and the engine alike,
-//! from the module they share.
+//! The lines `index_chain` prints.
 
-#[allow(dead_code, reason = "each user takes its part of the module")]
+#[allow(dead_code, reason = "the tests take their part of the module")]
 #[path = "../examples/progress/mod.rs"]
 mod progress;
 
@@ -16,10 +15,10 @@ use ingest::sync::{PauseReason, SaveTimes, WritingNow};
 use progress::Display;
 
 /// A display without bars, or with them, and the lines it printed.
-fn display(engine: bool, bars: bool) -> (Display, impl Fn() -> Vec<String>) {
+fn display(bars: bool) -> (Display, impl Fn() -> Vec<String>) {
     let lines = Arc::new(Mutex::new(Vec::new()));
     let printed = Arc::clone(&lines);
-    let display = Display::printing(engine, bars, move |line| {
+    let display = Display::printing(bars, move |line| {
         printed.lock().unwrap().push(line.to_string());
     });
 
@@ -123,18 +122,7 @@ const AFTER_SAVE: [&str; 2] = [
 
 #[test]
 fn the_lines_of_index_chain() {
-    let (mut display, lines) = display(false, false);
-    run(&mut display);
-
-    let save = "Indexed up to height 12000, saved in 2.0 s (threads 1.2, coins 0.3, index \
-                commit 0.4, coin commit 0.1), UTXO cache hit rate 75% (3 hits, 1 misses)";
-    let expected = [&BEFORE_SAVE[..], &[save], &AFTER_SAVE[..]].concat();
-    assert_eq!(lines(), expected);
-}
-
-#[test]
-fn the_engine_prints_the_same_lines_but_for_the_save() {
-    let (mut display, lines) = display(true, false);
+    let (mut display, lines) = display(false);
     run(&mut display);
 
     let save = "Indexed up to height 12000, saved in 2.0 s (history and addresses 1.2, coins \
@@ -164,7 +152,7 @@ fn the_engine_says_how_it_shares_the_limit() {
         address_cache: 1_500_000_000,
         system: 0,
     };
-    let (mut display, lines) = display(true, false);
+    let (mut display, lines) = display(false);
     display.show(&Event::Opened(EngineMemory {
         limit: 8_000_000_000,
         shares,
@@ -182,7 +170,7 @@ fn the_engine_says_how_it_shares_the_limit() {
 
 #[test]
 fn a_wait_is_said_once_when_it_starts() {
-    let (mut display, lines) = display(true, false);
+    let (mut display, lines) = display(false);
     for paused in [
         None,
         Some(PauseReason::Memory),
@@ -207,7 +195,7 @@ fn a_wait_is_said_once_when_it_starts() {
 
 #[test]
 fn a_bar_has_the_rate_above_the_block_being_indexed() {
-    let (mut display, lines) = display(false, true);
+    let (mut display, lines) = display(true);
     display.show(&fetched());
     display.show(&Event::Indexing {
         now: writing(false, None),

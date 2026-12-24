@@ -1,30 +1,26 @@
-//! Prints a SHA-256 of every table of an LMDB index or an engine folder,
-//! hashed alike, or compares the two and names each table that differs
-//! with the first key that does (#59). Both are opened for reading only, so
-//! nothing changes and a running sync never waits. A folder of the wrong
-//! kind is refused.
+//! Prints a SHA-256 of every table of an engine folder, or compares two
+//! folders and names each table that differs with the first key that does
+//! (#59, #30). The folders are opened for reading only, so nothing changes
+//! and a running sync never waits. A folder that is not the engine's is
+//! refused.
 //!
 //! The memory is the RAM limit, in GB of 10^9 bytes, entered for the
-//! engine's reader, which reads a day of a table at a time.
+//! readers, which read a day of a table at a time. `compare` gives each of
+//! its two half of it.
 //!
 //! Usage:
-//! `cargo run --profile profiling -p ingest --example hash_store -- lmdb <main-db-dir> <utxo-db-dir> <GB>`
 //! `cargo run --profile profiling -p ingest --example hash_store -- engine <engine-dir> <GB>`
-//! `cargo run --profile profiling -p ingest --example hash_store -- compare <main-db-dir> <utxo-db-dir> <engine-dir> <GB>`
+//! `cargo run --profile profiling -p ingest --example hash_store -- compare <engine-dir> <engine-dir> <GB>`
 //!
-//! `compare` exits with 1 when the stores differ. Any command exits with 2
-//! when it is refused or cannot read a store.
+//! `compare` exits with 1 when the folders differ. Any command exits with 2
+//! when it is refused or cannot read a folder.
 
 use anyhow::{Context, bail};
 use engine::Reader;
-use index::digest::{self, TableDigest};
-use ingest::store_digest::{
-    Cut, LMDB_TABLES, Lmdb, State, compare, engine_state, hash_engine, hash_lmdb, hex,
-};
+use ingest::store_digest::{Cut, State, TableDigest, all, compare, engine_state, hash_engine, hex};
 
-const USAGE: &str = "usage: hash_store lmdb <main-db-dir> <utxo-db-dir> <GB> | \
-                     hash_store engine <engine-dir> <GB> | \
-                     hash_store compare <main-db-dir> <utxo-db-dir> <engine-dir> <GB>";
+const USAGE: &str = "usage: hash_store engine <engine-dir> <GB> | \
+                     hash_store compare <engine-dir> <engine-dir> <GB>";
 
 fn main() {
     match run() {
@@ -37,54 +33,37 @@ fn main() {
     }
 }
 
-/// Runs the command: `false` when the stores differ.
+/// Runs the command: `false` when the folders differ.
 fn run() -> anyhow::Result<bool> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     match args.as_slice() {
-        ["lmdb", main, utxo, gb] => {
-            let _ = gigabytes(gb)?;
-            let (main, utxo) = open_lmdb(main, utxo)?;
-            let lmdb = Lmdb {
-                main: &main,
-                utxo: &utxo,
-            };
-            let state = lmdb.state()?;
-            print_state("lmdb", &state);
-            print_tables(&hash_lmdb(&lmdb, &Cut::of(&state))?);
-        }
         ["engine", dir, gb] => {
             let mut reader = open_engine(dir, gigabytes(gb)?)?;
             let state = engine_state(&reader)?;
             print_state("engine", &state);
             print_tables(&hash_engine(&mut reader, &Cut::of(&state))?);
         }
-        ["compare", main, utxo, dir, gb] => {
-            let mut reader = open_engine(dir, gigabytes(gb)?)?;
-            let (main, utxo) = open_lmdb(main, utxo)?;
-            let lmdb = Lmdb {
-                main: &main,
-                utxo: &utxo,
-            };
-            print_state("lmdb", &lmdb.state()?);
-            print_state("engine", &engine_state(&reader)?);
-            for (env, table, what) in LMDB_TABLES {
-                println!("{env} {table}: {what}");
-            }
-            let comparison = compare(&lmdb, &mut reader)?;
+        ["compare", first, second, gb] => {
+            let bytes = gigabytes(gb)? / 2;
+            let mut first = open_engine(first, bytes)?;
+            let mut second = open_engine(second, bytes)?;
+            print_state("first", &engine_state(&first)?);
+            print_state("second", &engine_state(&second)?);
+            let comparison = compare(&mut first, &mut second)?;
             print_tables(&comparison.tables);
             if comparison.differences.is_empty() {
-                println!("The stores hold the same data.");
+                println!("The folders hold the same data.");
             } else {
                 for difference in &comparison.differences {
                     println!(
-                        "DIFFERS {}: {} rows {} in LMDB, {} rows {} in the engine; first: {}",
+                        "DIFFERS {}: {} rows {} in the first, {} rows {} in the second; first: {}",
                         difference.table,
-                        difference.lmdb.rows,
-                        hex(&difference.lmdb.hash),
-                        difference.engine.rows,
-                        hex(&difference.engine.hash),
-                        difference.first
+                        difference.first.rows,
+                        hex(&difference.first.hash),
+                        difference.second.rows,
+                        hex(&difference.second.hash),
+                        difference.at
                     );
                 }
                 return Ok(false);
@@ -103,14 +82,6 @@ fn gigabytes(text: &str) -> anyhow::Result<u64> {
     gb.checked_mul(1_000_000_000)
         .filter(|&bytes| bytes > 0)
         .with_context(|| format!("{text} GB is not a memory limit"))
-}
-
-fn open_lmdb(main: &str, utxo: &str) -> anyhow::Result<(heed::Env, heed::Env)> {
-    let main_env =
-        index::open_env_read_only(main).with_context(|| format!("{main} is not an LMDB index"))?;
-    let utxo_env = index::open_env_read_only(utxo)
-        .with_context(|| format!("{utxo} is not an LMDB coin map"))?;
-    Ok((main_env, utxo_env))
 }
 
 fn open_engine(dir: &str, bytes: u64) -> anyhow::Result<Reader> {
@@ -140,9 +111,5 @@ fn print_tables(tables: &[TableDigest]) {
     for table in tables {
         println!("{} {} rows {}", table.name, table.rows, hex(&table.hash));
     }
-    println!(
-        "all of the {} compared tables (not the LMDB index's whole) {}",
-        tables.len(),
-        hex(&digest::all(tables))
-    );
+    println!("all of the {} tables {}", tables.len(), hex(&all(tables)));
 }

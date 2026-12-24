@@ -3,6 +3,7 @@ workspace = true
 
 [package]
 name = "testkit"
+version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish = false
@@ -10,10 +11,4 @@ publish = false
 # What the storage engine is tested with. Only ever a dev-dependency.
 [dependencies]
 bitcoin = "0.32.103"
-codec = { version = "0.0.0", path = "../codec" }
-
-[dev-dependencies]
-tempfile = "3"
-heed = "0.23.1"
-index = { version = "0.0.0", path = "../index" }
-ingest = { version = "0.0.0", path = "../ingest" }
+codec = { path = "../codec" }

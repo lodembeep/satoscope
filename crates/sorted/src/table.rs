@@ -10,7 +10,76 @@ use codec::primitives::{AddrId, Height, TxIndex};
 use codec::records::threads::{ThreadsKey, ThreadsValue};
 use codec::traits::{Decode, Encode};
 
-use crate::varint;
+use crate::{filter, varint};
+
+/// What a file's filter is built from, gathered while the file is written.
+pub trait FilterKeys<K>: Default {
+    /// Takes the next key, in key order. Keys that share an entry give one.
+    fn push(&mut self, key: &K);
+    /// How many entries the filter gets.
+    fn len(&self) -> u64;
+    /// The hash of each entry.
+    fn hashes(&self) -> impl Iterator<Item = u64> + '_;
+}
+
+/// The entries of a table whose filters are over whole keys: their hashes.
+#[derive(Debug, Default)]
+pub struct Hashes(Vec<u64>);
+
+impl<const K: usize> FilterKeys<[u8; K]> for Hashes {
+    fn push(&mut self, key: &[u8; K]) {
+        self.0.push(filter::hash(key));
+    }
+
+    fn len(&self) -> u64 {
+        self.0.len() as u64
+    }
+
+    fn hashes(&self) -> impl Iterator<Item = u64> + '_ {
+        self.0.iter().copied()
+    }
+}
+
+/// The entries of `threads`, one for each address of the file. The ids come
+/// in order, so each is kept as its step from the one before, which mostly
+/// takes a byte where a hash takes eight.
+#[derive(Debug, Default)]
+pub struct Addresses {
+    /// The steps, as variable-length integers.
+    steps: Vec<u8>,
+    last: u32,
+    count: u64,
+}
+
+impl FilterKeys<ThreadsKey> for Addresses {
+    fn push(&mut self, key: &ThreadsKey) {
+        let addr_id = key.addr_id.0;
+        if self.count > 0 && addr_id == self.last {
+            return;
+        }
+        varint::put(u64::from(addr_id - self.last), &mut self.steps);
+        self.last = addr_id;
+        self.count += 1;
+    }
+
+    fn len(&self) -> u64 {
+        self.count
+    }
+
+    fn hashes(&self) -> impl Iterator<Item = u64> + '_ {
+        let mut steps = self.steps.as_slice();
+        let mut addr_id = 0;
+        std::iter::from_fn(move || {
+            addr_id += varint::take_u32(&mut steps)?;
+            Some(address_hash(AddrId(addr_id)))
+        })
+    }
+}
+
+/// The hash of an address in the filter of a `threads` file.
+fn address_hash(addr_id: AddrId) -> u64 {
+    filter::hash(&addr_id.0.to_be_bytes())
+}
 
 /// A kind of table stored in sorted files.
 pub trait Table: 'static {
@@ -20,6 +89,8 @@ pub trait Table: 'static {
     type Value: Copy + Eq + Debug + Send + Sync;
     /// The rows of one block while it is being filled.
     type Block: Default;
+    /// What a file's filter is built from.
+    type Filtered: FilterKeys<Self::Key>;
 
     /// Number in the header of the table's files.
     const KIND: u32;
@@ -27,6 +98,10 @@ pub trait Table: 'static {
     const KEY_LEN: usize;
     /// About what a row takes on disk, for [`crate::Store::needs`].
     const ROW_BYTES: u64;
+    /// The most memory an entry of [`Table::Filtered`] takes, give or take.
+    const FILTER_KEY_BYTES: u64;
+    /// The least a row with a new filter entry takes in a block.
+    const FILTER_ROW_BYTES: u64;
 
     /// The first four bytes of the key, which pick its slice.
     fn prefix(key: &Self::Key) -> u32;
@@ -34,6 +109,8 @@ pub trait Table: 'static {
     fn put_key(key: &Self::Key, out: &mut Vec<u8>);
     /// Reads a key back from its `KEY_LEN` bytes.
     fn read_key(bytes: &[u8]) -> Option<Self::Key>;
+    /// The hash of the filter entry of `key`. Files depend on it.
+    fn filter_hash(key: &Self::Key) -> u64;
     /// Whether `value` can be stored.
     fn storable(_value: &Self::Value) -> bool {
         true
@@ -65,6 +142,7 @@ impl<const K: usize, const V: usize> Table for Fixed<K, V> {
     type Key = [u8; K];
     type Value = Option<[u8; V]>;
     type Block = Vec<u8>;
+    type Filtered = Hashes;
 
     #[expect(clippy::cast_possible_truncation, reason = "both are asserted small")]
     const KIND: u32 = {
@@ -73,6 +151,12 @@ impl<const K: usize, const V: usize> Table for Fixed<K, V> {
     };
     const KEY_LEN: usize = K;
     const ROW_BYTES: u64 = (K + V) as u64;
+    const FILTER_KEY_BYTES: u64 = size_of::<u64>() as u64;
+    const FILTER_ROW_BYTES: u64 = Self::ROW_BYTES;
+
+    fn filter_hash(key: &Self::Key) -> u64 {
+        filter::hash(key)
+    }
 
     fn prefix(key: &Self::Key) -> u32 {
         u32::from_be_bytes([key[0], key[1], key[2], key[3]])
@@ -154,10 +238,21 @@ impl Table for History {
     type Key = ThreadsKey;
     type Value = ThreadsValue;
     type Block = HistoryBlock;
+    type Filtered = Addresses;
 
     const KIND: u32 = 1;
     const KEY_LEN: usize = 12;
     const ROW_BYTES: u64 = 9;
+    // Steps under 16,384 take two bytes at most, and a slice of 2^25 ids has
+    // room for only 2,048 longer ones.
+    const FILTER_KEY_BYTES: u64 = 2;
+    // The address step, the number of rows, and one row.
+    const FILTER_ROW_BYTES: u64 = 5;
+
+    /// The filter is over the addresses: a lookup asks for all rows of one.
+    fn filter_hash(key: &Self::Key) -> u64 {
+        address_hash(key.addr_id)
+    }
 
     fn prefix(key: &Self::Key) -> u32 {
         key.addr_id.0
@@ -227,6 +322,23 @@ mod tests {
             height: Height(height),
             tx_index: TxIndex(tx_index),
         }
+    }
+
+    #[test]
+    fn the_addresses_of_a_filter_come_once_each_and_take_little() {
+        let ids = [0, 1, 2, 100, 20_000, u32::MAX - 1, u32::MAX];
+        let mut addresses = Addresses::default();
+        for id in ids {
+            for height in 0..3 {
+                addresses.push(&key(id, height, 0));
+            }
+        }
+
+        assert_eq!(addresses.len(), ids.len() as u64);
+        let expected = ids.map(|id| History::filter_hash(&key(id, 9, 9)));
+        assert!(addresses.hashes().eq(expected));
+        // A byte each for the near ones, five at most for a jump.
+        assert_eq!(addresses.steps.len(), 1 + 1 + 1 + 1 + 3 + 5 + 1);
     }
 
     #[test]

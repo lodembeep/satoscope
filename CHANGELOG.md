@@ -1,0 +1,58 @@
+# Changelog
+
+One section per milestone, newest first. Version `0.<milestone>.0`
+is a finished milestone, and `-dev` marks a build of one still being made.
+
+## 0.4.0-dev: M4, not finished
+
+### Added
+
+- A config file, `~/.config/satoscope/satoscope.toml`, for the settings typed
+  in the command, and `index_chain regroup`.
+- A version number, shown by `index_chain --version`.
+- A filter over the addresses of each history file of the engine.
+
+### Removed
+
+- The LMDB index, with `dump_blocks`, `dump_links`, `hash_index` and
+  `profile_rollups`. The storage engine is the only index. An index made with
+  LMDB cannot be opened, and there is no migration: sync it again.
+  `hash_store` now compares two engine folders.
+
+## 0.3.0: M3, rollups and clusters (2026-12-24)
+
+Tag `v0.3.0`. A program built from that tag still reports `0.0.0`: the version
+number was introduced after it.
+
+### Added
+
+- Amounts and balances: the amount of each address per transaction, the
+  balance after it, and the value of each coin.
+- Counts per address for each day, with weeks, months and years summed on
+  request.
+- Miner tags on addresses.
+- The links between addresses for each day.
+- Groups of addresses that are spent together, with likely CoinJoins left out
+  (the limit is 5 by default, and no command changes it yet), and the counts
+  of each group for each day.
+- A storage engine of its own, as `index_chain engine`, next to the LMDB index.
+- `hash_index` and `hash_store`, which compare what two indexes hold.
+
+### Changed
+
+- The sync follows the RAM limit entered at the start, from 1 GB up.
+- Blocks are downloaded from at least 100 peers at once, ranked by their
+  speed.
+
+### Data formats
+
+| Format                  | Version |
+|-------------------------|---------|
+| LMDB layout             | 4       |
+| Derived tables          | 1       |
+| CoinJoin rule           | 1       |
+| Engine list             | 2       |
+| Engine sorted files     | 1       |
+| Engine sorted sections  | 1       |
+
+An index made with layout 3 is refused and not migrated: sync it again.

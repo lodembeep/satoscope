@@ -1,5 +1,5 @@
-//! A Bloom filter over the keys of one file: a key it does not have is never
-//! in the file. All the bits of a key are in one 64 byte block, so a check
+//! A Bloom filter over the entries of one file: its keys, or for `threads`
+//! its addresses. What the filter does not have is never in the file. All the bits of a key are in one 64 byte block, so a check
 //! touches one cache line.
 
 /// Bits of filter for each key.
@@ -45,10 +45,12 @@ pub(crate) fn size(keys: u64) -> u64 {
     (keys * BITS_PER_KEY).div_ceil(8 * BLOCK as u64).max(1) * BLOCK as u64
 }
 
-pub(crate) fn build(hashes: &[u64]) -> Vec<u8> {
-    let length = usize::try_from(size(hashes.len() as u64)).unwrap_or(usize::MAX);
-    let mut filter = vec![0; length];
-    for &hash in hashes {
+/// The filter of `count` entries, with room kept for a checksum after it.
+pub(crate) fn build(count: u64, hashes: impl Iterator<Item = u64>) -> Vec<u8> {
+    let length = usize::try_from(size(count)).unwrap_or(usize::MAX);
+    let mut filter = Vec::with_capacity(length.saturating_add(size_of::<u32>()));
+    filter.resize(length, 0);
+    for hash in hashes {
         for (byte, mask) in bits(hash, length) {
             filter[byte] |= mask;
         }
@@ -74,7 +76,7 @@ mod tests {
             hash(&key)
         };
         for count in [1, 1000, 100_000] {
-            let filter = build(&(0..count).map(key).collect::<Vec<_>>());
+            let filter = build(u64::from(count), (0..count).map(key));
             assert!((0..count).all(|n| may_hold(&filter, key(n))));
             let passed = (count..count + 100_000)
                 .filter(|&n| may_hold(&filter, key(n)))

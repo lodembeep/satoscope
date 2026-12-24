@@ -66,7 +66,8 @@ pub struct Options {
     /// A key's slice is its first four bytes, big-endian, shifted right by
     /// this. The same every time a table is opened.
     pub shift: u32,
-    /// Whether files get a filter that says which keys they cannot have.
+    /// Whether files get a filter that says which keys they cannot have, or
+    /// for [`History`] which addresses.
     pub filter: bool,
     /// The table's share of memory. Its block indexes have to fit, and what
     /// a flush or a merge collects while it writes. Filters take what is
@@ -89,6 +90,17 @@ impl Options {
             ram_bytes: 0,
             block_bytes: 16 << 10,
             file_bytes: 256 << 20,
+        }
+    }
+
+    /// For [`History`]: as [`Options::ids`], with a filter over the addresses
+    /// of each file, so that [`Snapshot::last`] skips files without the one
+    /// it asks for.
+    #[must_use]
+    pub fn history() -> Self {
+        Self {
+            filter: true,
+            ..Self::ids()
         }
     }
 

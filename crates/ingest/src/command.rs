@@ -1,29 +1,55 @@
-//! What `index_chain` is asked to do, read from its arguments, and whether
-//! the folders it is given are of the kind it is asked to write.
+//! What `index_chain` is asked to do, read from its arguments and the config
+//! file, and whether the folders it is given are of the kind it is asked to
+//! write.
 //!
-//! With `engine` as the first argument it indexes into an engine folder;
-//! anything else is the command of the LMDB index, as it always was.
+//! It indexes into an engine folder. `regroup` as the first argument makes
+//! the groups of one again. What is typed wins over the file, and the file
+//! over the defaults.
 
+use std::fmt;
 use std::path::{Path, PathBuf};
 
 use bitcoin::Network;
 
+use crate::config::{self, ConfigError, LastHeight};
 use crate::multi_fetch::DEFAULT_PEERS;
 
-/// The word that picks the engine.
+/// The word once needed to pick the engine, still accepted in front.
 pub const ENGINE: &str = "engine";
 
-/// Both forms of the command.
+/// The word that makes the groups again.
+pub const REGROUP: &str = "regroup";
+
+/// Blocks asked of a single peer at once, when none is set.
+const WINDOW: usize = 16;
+
+/// Every form of the command.
 pub const USAGE: &str = "usage:
-  index_chain [addr] [window] [main-db-dir] [utxo-db-dir] [network] [last-height] [memory-gb] [batch-txs] [peers]
-  index_chain engine <addr> <window> <folder> <network> <last-height|tip> <memory-gb> [batch-txs] [peers]";
+  index_chain [addr] [window] [folder] [network] [last-height|tip] [memory-gb] [batch-txs] [peers]
+  index_chain regroup [folder] [memory-gb]
+What is not typed is read from ~/.config/satoscope/satoscope.toml.";
 
 /// Why the arguments or a folder were refused.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum CommandError {
-    /// A required argument of the engine form is missing.
-    #[error("the {0} is missing\n{USAGE}")]
-    Missing(&'static str),
+    /// A setting that has no default is neither typed nor in the file.
+    #[error("the {what} is missing: type it, or set `{key}` in {path}\n{USAGE}")]
+    Missing {
+        /// What is missing.
+        what: &'static str,
+        /// Its name in the file.
+        key: &'static str,
+        /// The file.
+        path: String,
+    },
+
+    /// The config file was refused.
+    #[error(transparent)]
+    Config(#[from] ConfigError),
+
+    /// The folder to group holds no index of the engine.
+    #[error("{} is no engine folder: there is nothing to group", .0.display())]
+    NoEngineFolder(PathBuf),
 
     /// An argument is not what it should be.
     #[error("invalid {what}: {arg}")]
@@ -34,20 +60,13 @@ pub enum CommandError {
         arg: String,
     },
 
-    /// More arguments than the engine form takes.
+    /// More arguments than the form takes.
     #[error("too many arguments: {0}\n{USAGE}")]
     TooMany(String),
 
     /// The first argument is close to `engine`, but not it.
     #[error("{0} is not a peer address: did you mean `engine`?\n{USAGE}")]
     LooksLikeEngine(String),
-
-    /// A folder given for an LMDB index holds something else.
-    #[error(
-        "{} holds no LMDB index but other files, perhaps an engine folder: it was left as it is",
-        .0.display()
-    )]
-    NotLmdbFolder(PathBuf),
 }
 
 /// The engine form's arguments.
@@ -69,6 +88,48 @@ pub struct EngineArgs {
     pub batch_txs: Option<u64>,
     /// How many peers to download from at once, at least.
     pub peers: usize,
+    /// The `CoinJoin` limit the file asks for, if it does.
+    pub coinjoin_min: Option<u32>,
+}
+
+/// What `regroup` needs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Regroup {
+    /// The engine's folder.
+    pub folder: PathBuf,
+    /// The memory limit, in GB.
+    pub memory_gb: u64,
+    /// The `CoinJoin` limit the file asks for, if it does.
+    pub coinjoin_min: Option<u32>,
+}
+
+/// What was taken from the config file. It displays as the line that says so.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FromFile {
+    /// The file.
+    pub path: PathBuf,
+    /// The settings taken, in the order of the file's documentation.
+    pub names: Vec<&'static str>,
+}
+
+impl fmt::Display for FromFile {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            out,
+            "From {}: {}",
+            self.path.display(),
+            self.names.join(", ")
+        )
+    }
+}
+
+/// One form of the command, read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Command {
+    /// Indexes into an engine folder.
+    Engine(EngineArgs, Option<FromFile>),
+    /// Makes the groups of an engine folder again.
+    Regroup(Regroup, Option<FromFile>),
 }
 
 /// Whether `first`, the first argument, picks the engine.
@@ -97,39 +158,184 @@ fn number<T: std::str::FromStr>(arg: String, what: &'static str) -> Result<T, Co
     arg.parse().map_err(|_| CommandError::Invalid { what, arg })
 }
 
-/// Reads the engine form's arguments, those after `engine`.
+/// The config file under one home folder, and what has been taken from it.
+struct File {
+    settings: config::Settings,
+    path: Option<PathBuf>,
+    taken: Vec<&'static str>,
+}
+
+impl File {
+    fn read(home: Option<&Path>) -> Result<Self, CommandError> {
+        // Without a full home folder there is no place for the file.
+        let home = home.filter(|home| home.is_absolute());
+        Ok(Self {
+            settings: home.map(config::read).transpose()?.unwrap_or_default(),
+            path: home.map(config::path),
+            taken: Vec::new(),
+        })
+    }
+
+    /// The typed argument, read by `read`, or the file's value, which is then
+    /// noted as taken.
+    fn or<T>(
+        &mut self,
+        typed: Option<String>,
+        read: impl FnOnce(String) -> Result<T, CommandError>,
+        written: Option<T>,
+        key: &'static str,
+    ) -> Result<Option<T>, CommandError> {
+        if let Some(typed) = typed {
+            return read(typed).map(Some);
+        }
+        if written.is_some() {
+            self.taken.push(key);
+        }
+
+        Ok(written)
+    }
+
+    fn missing(&self, what: &'static str, key: &'static str) -> CommandError {
+        CommandError::Missing {
+            what,
+            key,
+            path: self.path.as_ref().map_or_else(
+                || config::SHOWN_PATH.to_string(),
+                |path| path.display().to_string(),
+            ),
+        }
+    }
+
+    fn folder(&mut self, typed: Option<String>) -> Result<PathBuf, CommandError> {
+        let written = self.settings.folder.clone();
+        self.or(typed, |arg| Ok(PathBuf::from(arg)), written, "folder")?
+            .ok_or_else(|| self.missing("folder", "folder"))
+    }
+
+    fn memory_gb(&mut self, typed: Option<String>) -> Result<u64, CommandError> {
+        let written = self.settings.memory_gb;
+        self.or(
+            typed,
+            |arg| number(arg, "memory in GB"),
+            written,
+            "memory_gb",
+        )?
+        .ok_or_else(|| self.missing("memory in GB", "memory_gb"))
+    }
+
+    fn coinjoin_min(&mut self) -> Option<u32> {
+        let limit = self.settings.coinjoin_min;
+        if limit.is_some() {
+            self.taken.push("coinjoin_min");
+        }
+
+        limit
+    }
+
+    fn told(self) -> Option<FromFile> {
+        let names = self.taken;
+        self.path
+            .filter(|_| !names.is_empty())
+            .map(|path| FromFile { path, names })
+    }
+}
+
+/// Reads the whole command, the arguments after the program's name, with the
+/// config file under `home`. Nothing is made.
 ///
 /// # Errors
 ///
-/// Returns an error naming the first required argument missing, or one
-/// that is not what it should be.
-pub fn engine_args(args: impl IntoIterator<Item = String>) -> Result<EngineArgs, CommandError> {
-    let mut args = args.into_iter();
-    let mut required = |what| args.next().ok_or(CommandError::Missing(what));
+/// As [`engine_args`] and [`regroup_args`].
+pub fn read(
+    args: impl IntoIterator<Item = String>,
+    home: Option<&Path>,
+) -> Result<Command, CommandError> {
+    let mut args = args.into_iter().peekable();
+    match args.peek().map(String::as_str) {
+        Some(REGROUP) => {
+            let (regroup, from_file) = regroup_args(args.skip(1), home)?;
+            Ok(Command::Regroup(regroup, from_file))
+        }
+        first => {
+            if is_engine(first)? {
+                args.next();
+            }
+            let (engine, from_file) = engine_args(args, home)?;
+            Ok(Command::Engine(engine, from_file))
+        }
+    }
+}
 
-    let addr = required("peer address")?;
-    let window = number(required("window")?, "window")?;
-    let folder = PathBuf::from(required("folder")?);
-    let network = number(required("network")?, "network")?;
-    let last_height = match required("last height")? {
-        tip if tip == "tip" => None,
-        height => Some(number(height, "last height")?),
+/// Reads the engine form's arguments, those after the word `engine` if it was
+/// typed, and takes what is not typed from the file under `home`.
+///
+/// # Errors
+///
+/// Returns an error for a wrong file, a setting with no default that is in
+/// neither place, or a typed argument that is not what it should be.
+pub fn engine_args(
+    args: impl IntoIterator<Item = String>,
+    home: Option<&Path>,
+) -> Result<(EngineArgs, Option<FromFile>), CommandError> {
+    let mut file = File::read(home)?;
+    let mut args = args.into_iter();
+
+    let written = file.settings.addr.clone();
+    let addr = file
+        .or(args.next(), Ok, written, "addr")?
+        .unwrap_or_else(|| "seeds".to_string());
+    let written = file.settings.window;
+    let window = file
+        .or(args.next(), |arg| number(arg, "window"), written, "window")?
+        .unwrap_or(WINDOW);
+    let folder = file.folder(args.next())?;
+    let written = file.settings.network;
+    let network = file
+        .or(
+            args.next(),
+            |arg| number(arg, "network"),
+            written,
+            "network",
+        )?
+        .ok_or_else(|| file.missing("network", "network"))?;
+    let written = file.settings.last_height;
+    let height = |arg: String| {
+        if arg == "tip" {
+            Ok(LastHeight::Tip)
+        } else {
+            number(arg, "last height").map(LastHeight::At)
+        }
     };
-    let memory_gb = number(required("memory in GB")?, "memory in GB")?;
-    let batch_txs = args
-        .next()
-        .map(|arg| number(arg, "batch size"))
-        .transpose()?;
-    let peers = args
-        .next()
-        .map(|arg| number(arg, "number of peers"))
-        .transpose()?
+    let last_height = match file
+        .or(args.next(), height, written, "last_height")?
+        .ok_or_else(|| file.missing("last height", "last_height"))?
+    {
+        LastHeight::Tip => None,
+        LastHeight::At(height) => Some(height),
+    };
+    let memory_gb = file.memory_gb(args.next())?;
+    let written = file.settings.batch_txs;
+    let batch_txs = file.or(
+        args.next(),
+        |arg| number(arg, "batch size"),
+        written,
+        "batch_txs",
+    )?;
+    let written = file.settings.peers;
+    let peers = file
+        .or(
+            args.next(),
+            |arg| number(arg, "number of peers"),
+            written,
+            "peers",
+        )?
         .unwrap_or(DEFAULT_PEERS);
     if let Some(extra) = args.next() {
         return Err(CommandError::TooMany(extra));
     }
+    let coinjoin_min = file.coinjoin_min();
 
-    Ok(EngineArgs {
+    let engine = EngineArgs {
         addr,
         window,
         folder,
@@ -138,33 +344,39 @@ pub fn engine_args(args: impl IntoIterator<Item = String>) -> Result<EngineArgs,
         memory_gb,
         batch_txs,
         peers,
-    })
+        coinjoin_min,
+    };
+
+    Ok((engine, file.told()))
 }
 
-/// Whether an LMDB index may be opened or made in `dir`: one that holds
-/// `data.mdb` is opened as it always was, and one that is missing or empty
-/// is made, a lone `lock.mdb` counting as empty. This only reads.
+/// Reads the arguments after `regroup`. It makes no folder.
 ///
 /// # Errors
 ///
-/// Returns [`CommandError::NotLmdbFolder`] for anything else, such as an
-/// engine folder or a file.
-pub fn lmdb_folder(dir: &Path) -> Result<(), CommandError> {
-    let refused = || CommandError::NotLmdbFolder(dir.to_path_buf());
-    if dir.join("data.mdb").is_file() {
-        return Ok(());
+/// As [`engine_args`], and [`CommandError::NoEngineFolder`] for a folder that
+/// holds no index of the engine.
+pub fn regroup_args(
+    args: impl IntoIterator<Item = String>,
+    home: Option<&Path>,
+) -> Result<(Regroup, Option<FromFile>), CommandError> {
+    let mut file = File::read(home)?;
+    let mut args = args.into_iter();
+    let folder = file.folder(args.next())?;
+    let memory_gb = file.memory_gb(args.next())?;
+    if let Some(extra) = args.next() {
+        return Err(CommandError::TooMany(extra));
     }
-    match std::fs::read_dir(dir) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(_) => Err(refused()),
-        Ok(entries) => {
-            for entry in entries {
-                let entry = entry.map_err(|_| refused())?;
-                if entry.file_name() != "lock.mdb" {
-                    return Err(refused());
-                }
-            }
-            Ok(())
-        }
+    if !engine::is_engine_folder(&folder) {
+        return Err(CommandError::NoEngineFolder(folder));
     }
+    let coinjoin_min = file.coinjoin_min();
+
+    let regroup = Regroup {
+        folder,
+        memory_gb,
+        coinjoin_min,
+    };
+
+    Ok((regroup, file.told()))
 }

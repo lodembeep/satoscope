@@ -15,7 +15,12 @@ fn fake_addr() -> SocketAddr {
 /// replies with `version` then `verack`, and expects a `verack` back.
 fn play_good_peer(mut stream: UnixStream, magic: Magic) {
     let message = RawNetworkMessage::consensus_decode(&mut stream).unwrap();
-    assert!(matches!(message.payload(), NetworkMessage::Version(_)));
+    let NetworkMessage::Version(theirs) = message.payload() else {
+        panic!("not a version message: {message:?}");
+    };
+    // The number is the program's, from the one place it is written.
+    let name = format!("/satoscope:{}/", ingest::version::NUMBER);
+    assert_eq!(theirs.user_agent, name);
 
     let our_version = bitcoin::p2p::message_network::VersionMessage::new(
         bitcoin::p2p::ServiceFlags::NONE,

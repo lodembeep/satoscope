@@ -101,7 +101,7 @@ impl Tables {
             history: Store::open(
                 &dir.join("history"),
                 &bytes(history),
-                at_most(Options::ids()),
+                at_most(Options::history()),
             )?,
             addresses: Store::open(
                 &dir.join("addresses"),

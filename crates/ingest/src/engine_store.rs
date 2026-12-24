@@ -6,7 +6,7 @@
 //! it changes. Nothing of [`crate::memory::Memory`] but the limit is used.
 //!
 //! The engine stays open for the whole run, since opening it replays
-//! blocks. Blocks go through the same stages as into the LMDB index: one
+//! blocks. Blocks go through stages joined by queues: one
 //! thread reads them, one hashes them, one reads ahead what the writer will
 //! need, and the writer, on the caller's thread, turns each into one
 //! [`Engine::append`]. What the reading ahead finds is thrown away: it only
@@ -63,20 +63,48 @@ pub(crate) struct EngineStore {
     unsaved: bool,
     /// Spent coins that the same block had made.
     made_hits: u64,
+    /// The `CoinJoin` limit asked for, if one is.
+    coinjoin_min: Option<u32>,
+    /// For tests, whose blocks are too small to fill the queues of any
+    /// limit: what each queue may hold beyond one block.
+    #[cfg(test)]
+    queue_bytes: Option<u64>,
 }
 
 impl EngineStore {
+    /// The budgets of the queues between the stages.
+    fn queues(&self) -> engine::ram::Queues {
+        let queues = self.engine.shares().queues;
+        #[cfg(test)]
+        if let Some(bytes) = self.queue_bytes {
+            return engine::ram::Queues {
+                downloaded: bytes,
+                prepared: bytes,
+                looked_up: bytes,
+                ..queues
+            };
+        }
+        queues
+    }
+
     /// Opens the folder, or makes it, to work in `ram_bytes` of memory.
-    pub(crate) fn open(dir: &Path, ram_bytes: u64) -> Result<Self, FollowError> {
+    pub(crate) fn open(
+        dir: &Path,
+        ram_bytes: u64,
+        coinjoin_min: Option<u32>,
+    ) -> Result<Self, FollowError> {
         let engine = Engine::open(dir, ram_bytes)?;
         let generation = ScriptCache::generation_for(engine.shares().address_cache);
 
         Ok(Self {
             engine,
             cache: ScriptCache::new(generation),
+            #[cfg(test)]
+            queue_bytes: None,
             generation,
             unsaved: false,
             made_hits: 0,
+            coinjoin_min,
         })
     }
 
@@ -101,12 +129,43 @@ impl EngineStore {
         let Some(through) = tip.and_then(|tip| tip.0.checked_sub(UNDO_BLOCKS + 1)) else {
             return Ok(Some(Grouped::TooShort));
         };
+        // With the CoinJoin limit last chosen: that of a regroup still to be
+        // saved, else that of the groups, else the one asked for. A run never
+        // makes the groups again because another one is asked for.
+        let coinjoin_min = self
+            .engine
+            .pending_coinjoin_min()
+            .or_else(|| self.engine.grouped_coinjoin_min())
+            .or(self.coinjoin_min)
+            .unwrap_or_else(|| self.engine.coinjoin_min());
+        self.group(through, coinjoin_min).map(Some)
+    }
+
+    /// The `CoinJoin` limit of the groups, when another one is asked for.
+    pub(crate) fn kept_coinjoin_min(&self) -> Option<u32> {
+        let stored = self.engine.grouped_coinjoin_min()?;
+        self.coinjoin_min
+            .is_some_and(|asked| asked != stored)
+            .then_some(stored)
+    }
+
+    /// Makes the groups of what is saved again, with the limit asked for,
+    /// else the one they have. Nothing is indexed.
+    pub(crate) fn regroup(mut self) -> Result<Grouped, FollowError> {
+        let tip = self.engine.tip()?;
+        let Some(through) = tip.and_then(|tip| tip.0.checked_sub(UNDO_BLOCKS + 1)) else {
+            return Ok(Grouped::TooShort);
+        };
+        let coinjoin_min = self
+            .coinjoin_min
+            .unwrap_or_else(|| self.engine.coinjoin_min());
+        self.group(through, coinjoin_min)
+    }
+
+    /// Groups what is saved through `through`, and saves the groups.
+    fn group(&mut self, through: u32, coinjoin_min: u32) -> Result<Grouped, FollowError> {
         // The grouping borrows from the address cache, which is done with.
         self.cache = ScriptCache::new(0);
-        // With the CoinJoin limit last chosen: that of a regroup still to be
-        // saved, else that of the groups.
-        let pending = self.engine.pending_coinjoin_min();
-        let coinjoin_min = pending.unwrap_or_else(|| self.engine.coinjoin_min());
         let mut left_out = None;
         loop {
             match self.engine.prepare_grouping(coinjoin_min)? {
@@ -116,14 +175,14 @@ impl EngineStore {
                 // Ask again once the one under way is saved.
                 Preparation::Busy => {}
                 Preparation::UpToDate => {
-                    return Ok(Some(match left_out {
+                    return Ok(match left_out {
                         None => Grouped::Unchanged(through),
                         Some(coinjoins) => Grouped::New {
                             through,
                             coinjoins,
                             coinjoin_min,
                         },
-                    }));
+                    });
                 }
             }
             if let Some(built) = self.engine.finish_grouping()? {
@@ -194,7 +253,7 @@ impl Store for EngineStore {
                     too_deep,
                 }));
             }
-            // As far as the LMDB index can be rolled back, and no further.
+            // As far as the undo records reach, and no further.
             if tip.0 - height < UNDO_BLOCKS {
                 work = work + work_of(record.bits);
             } else if too_deep.is_none() {
@@ -274,7 +333,7 @@ impl Writer for EngineWriter<'_> {
         S: BlockSource + Send,
         S::Error: Send,
     {
-        let queues = self.store.engine.shares().queues;
+        let queues = self.store.queues();
         let first = self.store.engine.lookahead();
         // The counts of this catch-up start here.
         let reads_before = self.store.coin_reads();
@@ -433,7 +492,7 @@ impl<A: FnMut(u64), F: FnMut(Saved)> Appending<'_, A, F> {
     /// Makes the queues, the download and the address cache what the engine
     /// now shares to them.
     fn resize(&mut self) {
-        let queues = self.store.engine.shares().queues;
+        let queues = self.store.queues();
         if queues != self.queues {
             self.queues = queues;
             let budgets = [queues.downloaded, queues.prepared, queues.looked_up];
@@ -655,6 +714,7 @@ mod tests {
 
     use super::*;
     use crate::memory::SYNC_FLOOR;
+    use crate::store_digest::{Cut, TableDigest, engine_state, hash_engine};
 
     /// Blocks that each pay a new address, the first block first.
     fn chain(len: u32) -> Vec<bitcoin::Block> {
@@ -719,6 +779,20 @@ mod tests {
         then: impl FnMut() -> io::Result<()> + Send,
         on_save: impl FnMut(Saved),
     ) -> Result<(), SyncError<io::Error>> {
+        let stop = AtomicBool::new(false);
+        run_until(store, chain, end, batch_txs, &stop, then, on_save)
+    }
+
+    /// As [`run`], until `stop` is set.
+    fn run_until(
+        store: &mut EngineStore,
+        chain: &[bitcoin::Block],
+        end: usize,
+        batch_txs: usize,
+        stop: &AtomicBool,
+        then: impl FnMut() -> io::Result<()> + Send,
+        on_save: impl FnMut(Saved),
+    ) -> Result<(), SyncError<io::Error>> {
         let hashes: Vec<BlockHash> = chain.iter().map(bitcoin::Block::block_hash).collect();
         let writer = store.writer(hashes.len()).unwrap();
         let next = hashes.len() - writer.missing(&hashes).unwrap().len();
@@ -727,19 +801,85 @@ mod tests {
             then,
         };
 
-        writer.run(
-            &mut source,
-            batch_txs,
-            &AtomicBool::new(false),
-            |_| {},
-            on_save,
-        )
+        writer.run(&mut source, batch_txs, stop, |_| {}, on_save)
+    }
+
+    #[test]
+    fn the_writer_tells_which_block_it_is_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = EngineStore::open(dir.path(), 1_000_000_000, None).unwrap();
+        let chain = chain(10);
+        let writer = store.writer(chain.len()).unwrap();
+        let writing = writer.writing();
+        let mut source = Source {
+            blocks: chain.into(),
+            then: || Ok(()),
+        };
+        let stop = AtomicBool::new(false);
+        writer
+            .run(&mut source, 1_000, &stop, |_| {}, |_| {})
+            .unwrap();
+
+        let now = writing.now();
+        assert_eq!((now.height, now.txs, now.done), (9, 1, 1));
+        assert!(!now.saving, "the save is over");
+    }
+
+    #[test]
+    fn a_stop_is_no_error_and_keeps_what_was_appended() {
+        let dir = tempfile::tempdir().unwrap();
+        let chain = chain(40);
+        let ram = 1_000_000_000;
+        let mut store = EngineStore::open(dir.path(), ram, None).unwrap();
+        let stop = AtomicBool::new(false);
+
+        // A connection cut by Ctrl+C: the source fails after the stop.
+        let cut = || {
+            stop.store(true, Ordering::Relaxed);
+            Err(io::ErrorKind::ConnectionReset.into())
+        };
+        run_until(&mut store, &chain, 25, 10, &stop, cut, |_| {}).unwrap();
+
+        let appended = store.engine.tip().unwrap();
+        drop(store);
+        let mut store = EngineStore::open(dir.path(), ram, None).unwrap();
+        assert_eq!(store.engine.tip().unwrap(), appended, "it was saved");
+        run(&mut store, &chain, chain.len(), 10, || Ok(()), |_| {}).unwrap();
+        assert_eq!(store.engine.next_addr_id().unwrap(), AddrId(40));
+    }
+
+    #[test]
+    fn a_block_that_spends_an_unknown_coin_stops_every_stage() {
+        let dir = tempfile::tempdir().unwrap();
+        let good = chain(200);
+        let mut bad = good.clone();
+        let mut spend = bad[150].txdata[0].clone();
+        spend.input[0].previous_output = OutPoint::new(spend.compute_txid(), 7);
+        bad[150].txdata.push(spend);
+        let ram = 1_000_000_000;
+        let mut store = EngineStore::open(dir.path(), ram, None).unwrap();
+
+        let result = run(&mut store, &bad, bad.len(), 10, || Ok(()), |_| {});
+        assert!(
+            matches!(
+                result,
+                Err(SyncError::Indexer(IndexerError::MissingCoin { .. }))
+            ),
+            "{result:?}"
+        );
+        drop(store);
+
+        // What was saved before it is a part of the chain, and it goes on.
+        let mut store = EngineStore::open(dir.path(), ram, None).unwrap();
+        assert!(store.engine.tip().unwrap() < Some(Height(150)));
+        run(&mut store, &good, good.len(), 10, || Ok(()), |_| {}).unwrap();
+        assert_eq!(store.engine.next_addr_id().unwrap(), AddrId(200));
     }
 
     #[test]
     fn a_save_asked_for_is_made_while_no_block_comes() {
         let dir = tempfile::tempdir().unwrap();
-        let mut store = EngineStore::open(dir.path(), 1_000_000_000).unwrap();
+        let mut store = EngineStore::open(dir.path(), 1_000_000_000, None).unwrap();
         let chain = chain(50);
         let (saved, last_saved) = mpsc::channel();
         let told = AtomicBool::new(false);
@@ -775,7 +915,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let chain = chain(10);
         let ram = 1_000_000_000;
-        let mut store = EngineStore::open(dir.path(), ram).unwrap();
+        let mut store = EngineStore::open(dir.path(), ram, None).unwrap();
         run(&mut store, &chain, 4, 1_000, || Ok(()), |_| {}).unwrap();
 
         // The connection is lost, so this run saves nothing, and the engine
@@ -786,7 +926,7 @@ mod tests {
         assert_eq!(store.engine.tip().unwrap(), Some(Height(7)));
         drop(store);
 
-        let mut store = EngineStore::open(dir.path(), ram).unwrap();
+        let mut store = EngineStore::open(dir.path(), ram, None).unwrap();
         assert_eq!(store.engine.tip().unwrap(), Some(Height(3)));
         run(&mut store, &chain, chain.len(), 1_000, || Ok(()), |_| {}).unwrap();
         assert_eq!(store.engine.tip().unwrap(), Some(Height(9)));
@@ -802,7 +942,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         for gb in [1, 2, 8, 64] {
             let limit = gb * 1_000_000_000;
-            let mut store = EngineStore::open(dir.path(), limit).unwrap();
+            let mut store = EngineStore::open(dir.path(), limit, None).unwrap();
             // As many headers as mainnet has.
             drop(store.writer(1_000_000).unwrap());
 
@@ -826,6 +966,100 @@ mod tests {
             assert!(SYNC_FLOOR + shares.queues.total() <= shares.sync, "{gb} GB");
             let cache = ScriptCache::bytes(store.generation);
             assert!(cache <= shares.address_cache, "{gb} GB: {cache}");
+        }
+    }
+
+    /// The hash of every table of the folder at `dir`.
+    fn hashes(dir: &Path) -> Vec<TableDigest> {
+        let mut reader = engine::Reader::open(dir, 1 << 30).unwrap();
+        let cut = Cut::of(&engine_state(&reader).unwrap());
+        hash_engine(&mut reader, &cut).unwrap()
+    }
+
+    #[test]
+    fn queues_of_one_block_give_the_same_tables() {
+        let chain = chain(300);
+        let index = |queue_bytes, batch_txs| {
+            let dir = tempfile::tempdir().unwrap();
+            let mut store = EngineStore::open(dir.path(), 1_000_000_000, None).unwrap();
+            store.queue_bytes = queue_bytes;
+            run(
+                &mut store,
+                &chain,
+                chain.len(),
+                batch_txs,
+                || Ok(()),
+                |_| {},
+            )
+            .unwrap();
+            store.end(false).unwrap();
+            hashes(dir.path())
+        };
+
+        let plain = index(None, 50);
+        // Every queue lets in one block at a time, and saves are small.
+        assert_eq!(index(Some(1), 3), plain);
+        assert_eq!(index(Some(0), 50), plain);
+    }
+
+    /// How a run is made to end.
+    #[derive(Debug, Clone, Copy)]
+    enum Ending {
+        SourceFails,
+        WriterFails,
+        StopAfterFirstSave,
+    }
+
+    /// One run into a new folder, ended as `ending` says.
+    fn end_run(ending: Ending, queue_bytes: u64, batch_txs: usize) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = EngineStore::open(dir.path(), 1_000_000_000, None).unwrap();
+        store.queue_bytes = Some(queue_bytes);
+        let mut blocks = chain(300);
+        let stop = AtomicBool::new(false);
+        match ending {
+            Ending::SourceFails => {
+                let lost = || Err(io::ErrorKind::ConnectionReset.into());
+                let result = run(&mut store, &blocks, 200, batch_txs, lost, |_| {});
+                assert!(matches!(result, Err(SyncError::Source(_))), "{result:?}");
+            }
+            Ending::WriterFails => {
+                let mut spend = blocks[150].txdata[0].clone();
+                spend.input[0].previous_output = OutPoint::new(spend.compute_txid(), 7);
+                blocks[150].txdata.push(spend);
+                let result = run(&mut store, &blocks, 300, batch_txs, || Ok(()), |_| {});
+                assert!(matches!(result, Err(SyncError::Indexer(_))), "{result:?}");
+            }
+            Ending::StopAfterFirstSave => {
+                let halt = |_| stop.store(true, Ordering::Relaxed);
+                run_until(&mut store, &blocks, 300, batch_txs, &stop, || Ok(()), halt).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn a_run_ends_with_any_queue_budget() {
+        for ending in [
+            Ending::SourceFails,
+            Ending::WriterFails,
+            Ending::StopAfterFirstSave,
+        ] {
+            for queue_bytes in [0, 1, 20_000] {
+                for batch_txs in [1, 50] {
+                    // On a thread of its own, so that a run that stands still
+                    // fails the test instead of hanging it.
+                    let (done, ended) = mpsc::channel();
+                    thread::spawn(move || {
+                        end_run(ending, queue_bytes, batch_txs);
+                        done.send(()).unwrap();
+                    });
+                    ended
+                        .recv_timeout(Duration::from_secs(120))
+                        .unwrap_or_else(|_| {
+                            panic!("{ending:?}, queues {queue_bytes}, saves {batch_txs}: stood still or failed")
+                        });
+                }
+            }
         }
     }
 }
