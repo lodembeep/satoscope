@@ -63,11 +63,17 @@ pub(crate) struct EngineStore {
     unsaved: bool,
     /// Spent coins that the same block had made.
     made_hits: u64,
+    /// The `CoinJoin` limit asked for, if one is.
+    coinjoin_min: Option<u32>,
 }
 
 impl EngineStore {
     /// Opens the folder, or makes it, to work in `ram_bytes` of memory.
-    pub(crate) fn open(dir: &Path, ram_bytes: u64) -> Result<Self, FollowError> {
+    pub(crate) fn open(
+        dir: &Path,
+        ram_bytes: u64,
+        coinjoin_min: Option<u32>,
+    ) -> Result<Self, FollowError> {
         let engine = Engine::open(dir, ram_bytes)?;
         let generation = ScriptCache::generation_for(engine.shares().address_cache);
 
@@ -77,6 +83,7 @@ impl EngineStore {
             generation,
             unsaved: false,
             made_hits: 0,
+            coinjoin_min,
         })
     }
 
@@ -101,12 +108,43 @@ impl EngineStore {
         let Some(through) = tip.and_then(|tip| tip.0.checked_sub(UNDO_BLOCKS + 1)) else {
             return Ok(Some(Grouped::TooShort));
         };
+        // With the CoinJoin limit last chosen: that of a regroup still to be
+        // saved, else that of the groups, else the one asked for. A run never
+        // makes the groups again because another one is asked for.
+        let coinjoin_min = self
+            .engine
+            .pending_coinjoin_min()
+            .or_else(|| self.engine.grouped_coinjoin_min())
+            .or(self.coinjoin_min)
+            .unwrap_or_else(|| self.engine.coinjoin_min());
+        self.group(through, coinjoin_min).map(Some)
+    }
+
+    /// The `CoinJoin` limit of the groups, when another one is asked for.
+    pub(crate) fn kept_coinjoin_min(&self) -> Option<u32> {
+        let stored = self.engine.grouped_coinjoin_min()?;
+        self.coinjoin_min
+            .is_some_and(|asked| asked != stored)
+            .then_some(stored)
+    }
+
+    /// Makes the groups of what is saved again, with the limit asked for,
+    /// else the one they have. Nothing is indexed.
+    pub(crate) fn regroup(mut self) -> Result<Grouped, FollowError> {
+        let tip = self.engine.tip()?;
+        let Some(through) = tip.and_then(|tip| tip.0.checked_sub(UNDO_BLOCKS + 1)) else {
+            return Ok(Grouped::TooShort);
+        };
+        let coinjoin_min = self
+            .coinjoin_min
+            .unwrap_or_else(|| self.engine.coinjoin_min());
+        self.group(through, coinjoin_min)
+    }
+
+    /// Groups what is saved through `through`, and saves the groups.
+    fn group(&mut self, through: u32, coinjoin_min: u32) -> Result<Grouped, FollowError> {
         // The grouping borrows from the address cache, which is done with.
         self.cache = ScriptCache::new(0);
-        // With the CoinJoin limit last chosen: that of a regroup still to be
-        // saved, else that of the groups.
-        let pending = self.engine.pending_coinjoin_min();
-        let coinjoin_min = pending.unwrap_or_else(|| self.engine.coinjoin_min());
         let mut left_out = None;
         loop {
             match self.engine.prepare_grouping(coinjoin_min)? {
@@ -116,14 +154,14 @@ impl EngineStore {
                 // Ask again once the one under way is saved.
                 Preparation::Busy => {}
                 Preparation::UpToDate => {
-                    return Ok(Some(match left_out {
+                    return Ok(match left_out {
                         None => Grouped::Unchanged(through),
                         Some(coinjoins) => Grouped::New {
                             through,
                             coinjoins,
                             coinjoin_min,
                         },
-                    }));
+                    });
                 }
             }
             if let Some(built) = self.engine.finish_grouping()? {
@@ -739,7 +777,7 @@ mod tests {
     #[test]
     fn a_save_asked_for_is_made_while_no_block_comes() {
         let dir = tempfile::tempdir().unwrap();
-        let mut store = EngineStore::open(dir.path(), 1_000_000_000).unwrap();
+        let mut store = EngineStore::open(dir.path(), 1_000_000_000, None).unwrap();
         let chain = chain(50);
         let (saved, last_saved) = mpsc::channel();
         let told = AtomicBool::new(false);
@@ -775,7 +813,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let chain = chain(10);
         let ram = 1_000_000_000;
-        let mut store = EngineStore::open(dir.path(), ram).unwrap();
+        let mut store = EngineStore::open(dir.path(), ram, None).unwrap();
         run(&mut store, &chain, 4, 1_000, || Ok(()), |_| {}).unwrap();
 
         // The connection is lost, so this run saves nothing, and the engine
@@ -786,7 +824,7 @@ mod tests {
         assert_eq!(store.engine.tip().unwrap(), Some(Height(7)));
         drop(store);
 
-        let mut store = EngineStore::open(dir.path(), ram).unwrap();
+        let mut store = EngineStore::open(dir.path(), ram, None).unwrap();
         assert_eq!(store.engine.tip().unwrap(), Some(Height(3)));
         run(&mut store, &chain, chain.len(), 1_000, || Ok(()), |_| {}).unwrap();
         assert_eq!(store.engine.tip().unwrap(), Some(Height(9)));
@@ -802,7 +840,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         for gb in [1, 2, 8, 64] {
             let limit = gb * 1_000_000_000;
-            let mut store = EngineStore::open(dir.path(), limit).unwrap();
+            let mut store = EngineStore::open(dir.path(), limit, None).unwrap();
             // As many headers as mainnet has.
             drop(store.writer(1_000_000).unwrap());
 

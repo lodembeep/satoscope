@@ -21,8 +21,10 @@ use codec::records::utxo::UtxoKey;
 use common::node::{Behavior, FakeNode};
 use common::{Random, block, coinbase, op_return, outpoint, script, tx_paying};
 use engine::Reader;
-use ingest::follow::{Config, Event, FollowError, Grouped, follow, follow_engine};
+use ingest::command::{Command, EngineArgs};
+use ingest::follow::{Config, Event, FollowError, Grouped, follow, follow_engine, regroup_engine};
 use ingest::memory::Memory;
+use ingest::store_digest::{Cut, engine_state, hash_engine};
 use tokio::sync::{mpsc, oneshot};
 
 /// The last block of the part that both branches share.
@@ -225,7 +227,9 @@ impl Running {
             }
             Index::Engine(dir) => {
                 let dir = dir.to_path_buf();
-                tokio::spawn(async move { follow_engine(config, &dir, stopped, on_event).await })
+                tokio::spawn(
+                    async move { follow_engine(config, &dir, None, stopped, on_event).await },
+                )
             }
         };
 
@@ -594,7 +598,7 @@ async fn only_the_engine_says_once_how_it_shares_the_limit() {
         };
         let never = std::future::pending::<()>();
         if engine {
-            follow_engine(config, dir.path(), never, on_event)
+            follow_engine(config, dir.path(), None, never, on_event)
                 .await
                 .unwrap();
         } else {
@@ -608,4 +612,144 @@ async fn only_the_engine_says_once_how_it_shares_the_limit() {
         };
         assert_eq!(*seen.lock().unwrap(), want);
     }
+}
+
+/// Runs what `index_chain` read of its command against the fake peer, whose
+/// chain has a genesis block of its own, and says what the run grouped and
+/// which `CoinJoin` limit it said it kept.
+async fn run_command(args: &EngineArgs, chain: &[Block]) -> (Option<Grouped>, Vec<(u32, u32)>) {
+    let config = Config {
+        peers: vec![args.addr.parse().unwrap()],
+        magic: args.network.magic(),
+        genesis: chain[0].block_hash(),
+        window: args.window,
+        min_peers: args.peers,
+        batch_txs: usize::try_from(args.batch_txs.unwrap()).unwrap(),
+        last_height: args.last_height,
+        memory: Memory::new(args.memory_gb, None, args.batch_txs).unwrap(),
+    };
+    let kept = Arc::new(Mutex::new(Vec::new()));
+    let told = Arc::clone(&kept);
+    let on_event = move |event: Event<'_>| {
+        if let Event::CoinJoinKept { asked, stored } = event {
+            told.lock().unwrap().push((asked, stored));
+        }
+    };
+    let never = std::future::pending::<()>();
+    let grouped = tokio::time::timeout(
+        Duration::from_secs(60),
+        follow_engine(config, &args.folder, args.coinjoin_min, never, on_event),
+    )
+    .await
+    .expect("the run ends")
+    .unwrap();
+    let kept = kept.lock().unwrap().clone();
+
+    (grouped, kept)
+}
+
+/// The engine command of `line`, with the config file under `home`.
+fn command(line: &[&str], home: &Path) -> EngineArgs {
+    let line = line.iter().map(ToString::to_string);
+    match ingest::command::read(line, Some(home)).unwrap() {
+        Command::Engine(args, _) => args,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// The hash of every table of an engine folder.
+fn hashes(dir: &Path) -> impl PartialEq + std::fmt::Debug + use<> {
+    let mut reader = Reader::open(dir, 1 << 30).unwrap();
+    let cut = Cut::of(&engine_state(&reader).unwrap());
+    hash_engine(&mut reader, &cut).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_from_the_config_file_is_the_run_typed_in_full() {
+    let (shared, coins) = shared();
+    let chain = branch(&shared, &coins, 15, 1_000, &[(0, b"x")]);
+    let last = (chain.len() - 1).to_string();
+    let node = FakeNode::start(&chain);
+    let peer = node.addr.to_string();
+    let home = tempfile::tempdir().unwrap();
+    let file = ingest::config::path(home.path());
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let write = |limit: u32| {
+        let text = format!(
+            "window = 4\nfolder = \"~/from-file\"\nnetwork = \"regtest\"\n\
+             last_height = {last}\nmemory_gb = 1\nbatch_txs = 5\npeers = 1\n\
+             coinjoin_min = {limit}\n"
+        );
+        std::fs::write(&file, text).unwrap();
+    };
+
+    // The address typed, the rest from the file.
+    write(2);
+    let from_file = command(&[&peer], home.path());
+    let (grouped, kept) = run_command(&from_file, &chain).await;
+    assert!(
+        matches!(
+            grouped,
+            Some(Grouped::New {
+                coinjoin_min: 2,
+                ..
+            })
+        ),
+        "{grouped:?}"
+    );
+    assert_eq!(kept, []);
+
+    // Typed in full, with no file: the default limit.
+    let folder = home.path().join("typed");
+    let line = [
+        &peer,
+        "4",
+        folder.to_str().unwrap(),
+        "regtest",
+        &last,
+        "1",
+        "5",
+        "1",
+    ];
+    let nowhere = tempfile::tempdir().unwrap();
+    run_command(&command(&line, nowhere.path()), &chain).await;
+    assert_ne!(
+        groups(&from_file.folder, &chain),
+        groups(&folder, &chain),
+        "the chain has no transaction that the two limits tell apart"
+    );
+
+    // Another limit in the file: the groups are kept, and it is said.
+    let before = hashes(&from_file.folder);
+    write(5);
+    let asked = command(&[&peer], home.path());
+    let (grouped, kept) = run_command(&asked, &chain).await;
+    assert!(
+        matches!(grouped, Some(Grouped::Unchanged(_))),
+        "{grouped:?}"
+    );
+    assert_eq!(kept, [(5, 2)]);
+    assert_eq!(hashes(&from_file.folder), before);
+
+    // `regroup` finds the folder to be the engine's.
+    let line = ["regroup", asked.folder.to_str().unwrap()].map(str::to_owned);
+    let read = ingest::command::read(line, Some(home.path())).unwrap();
+    assert!(matches!(read, Command::Regroup(..)), "{read:?}");
+
+    // `regroup` makes them with it, and then every table is as typed.
+    let memory = Memory::new(1, None, None).unwrap();
+    let grouped = regroup_engine(&asked.folder, &memory, asked.coinjoin_min).unwrap();
+    assert!(
+        matches!(
+            grouped,
+            Grouped::New {
+                coinjoin_min: 5,
+                ..
+            }
+        ),
+        "{grouped:?}"
+    );
+    assert_eq!(hashes(&from_file.folder), hashes(&folder));
+    let again = regroup_engine(&asked.folder, &memory, None).unwrap();
+    assert!(matches!(again, Grouped::Unchanged(_)), "{again:?}");
 }

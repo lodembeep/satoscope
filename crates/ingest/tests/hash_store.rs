@@ -145,7 +145,7 @@ async fn build(lmdb: Option<&Path>, engine: Option<&Path>, first: &[Block], then
         tokio::spawn(async move {
             match (lmdb, engine) {
                 (Some((main, utxo)), _) => follow(config, main, utxo, stopped, on_event).await,
-                (None, Some(dir)) => follow_engine(config, &dir, stopped, on_event)
+                (None, Some(dir)) => follow_engine(config, &dir, None, stopped, on_event)
                     .await
                     .map(|_| ()),
                 (None, None) => unreachable!(),
@@ -167,7 +167,9 @@ async fn build(lmdb: Option<&Path>, engine: Option<&Path>, first: &[Block], then
     let config = config(node.addr, &then[0], last);
     let never = std::future::pending::<()>();
     if let Some(dir) = engine {
-        follow_engine(config, dir, never, |_| {}).await.unwrap();
+        follow_engine(config, dir, None, never, |_| {})
+            .await
+            .unwrap();
     } else if let Some(dir) = lmdb {
         let (main, utxo) = open_lmdb(dir);
         follow(config, main.clone(), utxo, never, |_| {})

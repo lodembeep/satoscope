@@ -28,6 +28,7 @@ mod unspent;
 pub mod clusters;
 pub mod days;
 pub mod ram;
+pub use folder::is_engine_folder;
 pub use grouping::Listed;
 pub use lookahead::Lookahead;
 pub use pause::{Pause, Reason};
@@ -823,6 +824,13 @@ impl Engine {
     #[must_use]
     pub fn coinjoin_min(&self) -> u32 {
         self.grouping.coinjoin_min()
+    }
+
+    /// The `CoinJoin` limit of the groups one can read, or `None` if there
+    /// are none.
+    #[must_use]
+    pub fn grouped_coinjoin_min(&self) -> Option<u32> {
+        self.grouping.grouped_coinjoin_min()
     }
 
     /// The `CoinJoin` limit of the grouping prepared, under way or waiting

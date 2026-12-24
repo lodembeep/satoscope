@@ -263,6 +263,11 @@ impl Grouping {
             .map_or(DEFAULT_COINJOIN_MIN, |listed| listed.coinjoin_min)
     }
 
+    /// The `CoinJoin` limit of the groups listed, if there are any.
+    pub(crate) fn grouped_coinjoin_min(&self) -> Option<u32> {
+        self.listed.map(|listed| listed.coinjoin_min)
+    }
+
     /// The `CoinJoin` limit of the grouping prepared, under way or waiting
     /// for a save, if there is one. One told to stop is not.
     pub(crate) fn pending_coinjoin_min(&self) -> Option<u32> {

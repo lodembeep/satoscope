@@ -1,53 +1,62 @@
 //! Indexes the whole chain from public peers, then follows it and indexes
-//! new blocks as they come, into an LMDB index or, with `engine` first,
-//! into an engine folder.
+//! new blocks as they come.
 //!
 //! Ctrl+C commits what is done and exits. Running it again resumes.
 //!
 //! With `--version` alone, it prints the version and the commit it was built
 //! from, and does nothing else.
 //!
-//! Usage: `cargo run -p ingest --example index_chain -- [addr] [window] [main-db-dir] [utxo-db-dir] [network] [last-height] [memory-gb] [batch-txs] [peers]`
-//! or `cargo run --release -p ingest --example index_chain -- engine <addr> <window> <folder> <network> <last-height|tip> <memory-gb> [batch-txs] [peers]`
+//! Usage: `cargo run --release -p ingest --example index_chain -- [addr] [window] [folder] [network] [last-height|tip] [memory-gb] [batch-txs] [peers]`
 //!
-//! The LMDB index:
+//! or `... -- regroup [folder] [memory-gb]`, or `... -- lmdb [addr] [window]
+//! [main-db-dir] [utxo-db-dir] [network] [last-height] [memory-gb]
+//! [batch-txs] [peers]`
+//!
+//! What is not typed is read from `~/.config/satoscope/satoscope.toml`, which
+//! is only ever read, and what neither gives takes its default. The file's
+//! settings are `addr`, `window`, `folder` (a full path, or one starting with
+//! `~/`), `network`, `last_height` (a height or `"tip"`), `memory_gb`,
+//! `batch_txs`, `peers` and `coinjoin_min`. `addr` defaults to `seeds`,
+//! `window` to 16, `peers` to 100, `batch_txs` to what the memory suits and
+//! `coinjoin_min` to 5. The folder, the network, the last height and the
+//! memory have no default. The word `engine` in front means nothing.
+//!
 //! With `seeds` as the address, it downloads from many public mainnet peers,
 //! found through the DNS seeds of Bitcoin Core. Any other address is a single
-//! peer, and the window is how many blocks to request from it at once.
+//! peer, and the window is how many blocks to request from it at once. The
+//! peers are how many to download from at once, at least.
 //!
-//! Defaults to `seeds`, window 16, `./satoscope-db`, `./satoscope-utxo-db`,
-//! `bitcoin`. With a last height, it stops there instead of following the
-//! chain. The memory, in GB, is a target for the whole sync, not a hard
-//! limit: the address cache is sized from it, and what the sync does not
-//! use is left to the system to cache the database files. Without it, the
-//! address cache takes about 1.2 GB. The batch is how many transactions
-//! are saved at once: by default 200,000, or fewer if the memory is too
-//! small for them. A batch entered with a memory that cannot hold it is
-//! refused, naming the largest that fits. The peers are how many to download
-//! from at once, at least, 100 by default. Each of the two folders must
-//! hold an LMDB index, or be missing or empty: a folder with other files in
-//! it, such as an engine folder, is refused and left as it is.
+//! The folder is the engine's own: a new one, or one an earlier run made,
+//! which is then continued; any other is refused and left as it is. With
+//! `tip` as the last height, it follows the chain instead of stopping. The
+//! memory, in GB, is the limit the engine shares out. A batch entered with a
+//! memory that cannot hold it is refused, naming the largest that fits. The
+//! engine needs an open file limit of 2048 or more: see `ulimit -n`. A run
+//! that reaches its last height also writes the days that have closed and
+//! groups the addresses. The groups keep the `CoinJoin` limit they were made
+//! with: `regroup` makes them again with the file's, from what is saved, with
+//! no peer and no new block.
 //!
-//! The engine: the arguments are the same, in the same order, with one
-//! folder for the two, and all but the batch and the peers required. The
-//! folder is the engine's own: a new one, or one an earlier run made, which
-//! is then continued; any other is refused and left as it is. With `tip` as
-//! the last height, it follows the chain instead of stopping. The memory, in
-//! GB, is the limit the engine shares out. The engine needs an open file
-//! limit of 2048 or more: see `ulimit -n`. A run that reaches its last
-//! height also writes the days that have closed and groups the addresses.
+//! The LMDB index, after `lmdb`, takes its arguments as before and reads no
+//! file. It defaults to `seeds`, window 16, `./satoscope-db`,
+//! `./satoscope-utxo-db`, `bitcoin`. Its memory is a target for the whole
+//! sync, not a hard limit: the address cache is sized from it, and without it
+//! the address cache takes about 1.2 GB. Each of its two folders must hold an
+//! LMDB index, or be missing or empty: a folder with other files in it, such
+//! as an engine folder, is refused and left as it is.
 
 mod progress;
 
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use anyhow::{Context, ensure};
 use bitcoin::Network;
 use ingest::clusters::Regrouped;
-use ingest::command::{self, EngineArgs};
-use ingest::follow::{Config, Event, Grouped, follow, follow_engine};
+use ingest::command::{self, Command, EngineArgs, Regroup};
+use ingest::follow::{Config, Event, Grouped, follow, follow_engine, regroup_engine};
 use ingest::memory::{self, Memory};
 use ingest::multi_fetch::DEFAULT_PEERS;
 use progress::Display;
@@ -121,12 +130,48 @@ async fn main() -> anyhow::Result<()> {
         println!("{}", ingest::version::LINE);
         return Ok(());
     }
-    if command::is_engine(args.peek().map(String::as_str))? {
-        args.next();
-        run_engine(command::engine_args(args)?).await
-    } else {
-        run_lmdb(args).await
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    match command::read(args, home.as_deref())? {
+        Command::Engine(engine, from_file) => {
+            if let Some(from_file) = from_file {
+                eprintln!("{from_file}");
+            }
+            run_engine(engine).await
+        }
+        Command::Regroup(regroup, from_file) => {
+            if let Some(from_file) = from_file {
+                eprintln!("{from_file}");
+            }
+            run_regroup(&regroup)
+        }
+        Command::Lmdb(args) => run_lmdb(args.into_iter()).await,
     }
+}
+
+/// Says what the grouping of an engine folder did.
+fn tell_grouped(grouped: Grouped) {
+    match grouped {
+        Grouped::TooShort => println!("{}", progress::clusters_too_short()),
+        Grouped::Unchanged(through) => println!("{}", progress::clusters_unchanged(through)),
+        Grouped::New {
+            through,
+            coinjoins,
+            coinjoin_min,
+        } => println!(
+            "{}",
+            progress::clusters_grouped(through, coinjoins, coinjoin_min)
+        ),
+    }
+}
+
+/// Makes the groups of an engine folder again.
+fn run_regroup(args: &Regroup) -> anyhow::Result<()> {
+    let memory = Memory::new(args.memory_gb, memory::machine(), None)?;
+    let grouped = regroup_engine(&args.folder, &memory, args.coinjoin_min)
+        .context("grouping the clusters")?;
+    tell_grouped(grouped);
+
+    Ok(())
 }
 
 /// The peers `addr` names.
@@ -184,7 +229,13 @@ async fn run_engine(args: EngineArgs) -> anyhow::Result<()> {
 
     let start = Instant::now();
     let mut display = Display::new(true);
+    // Said again where the grouping is told.
+    let kept = Arc::new(OnceLock::new());
+    let told = Arc::clone(&kept);
     let show = move |event: Event<'_>| {
+        if let Event::CoinJoinKept { asked, stored } = event {
+            let _ = told.set((asked, stored));
+        }
         let opened = matches!(event, Event::Opened(_));
         display.show(&event);
         if opened {
@@ -192,22 +243,15 @@ async fn run_engine(args: EngineArgs) -> anyhow::Result<()> {
             eprintln!("Connecting, {known} known peer(s)...");
         }
     };
-    let grouped = follow_engine(config, &args.folder, ctrl_c(), show)
+    let grouped = follow_engine(config, &args.folder, args.coinjoin_min, ctrl_c(), show)
         .await
         .context("following the chain")?;
 
-    match grouped {
-        None => {}
-        Some(Grouped::TooShort) => println!("{}", progress::clusters_too_short()),
-        Some(Grouped::Unchanged(through)) => println!("{}", progress::clusters_unchanged(through)),
-        Some(Grouped::New {
-            through,
-            coinjoins,
-            coinjoin_min,
-        }) => println!(
-            "{}",
-            progress::clusters_grouped(through, coinjoins, coinjoin_min)
-        ),
+    if let Some(grouped) = grouped {
+        tell_grouped(grouped);
+        if let Some(&(asked, stored)) = kept.get() {
+            println!("{}", progress::coinjoin_kept(asked, stored));
+        }
     }
 
     println!(

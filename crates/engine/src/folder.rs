@@ -57,6 +57,13 @@ pub(crate) fn claim(dir: &Path) -> Result<(), Error> {
     Err(Error::NotEngineFolder(dir.to_path_buf()))
 }
 
+/// Whether `dir` is a folder the engine made. This only reads.
+#[must_use]
+pub fn is_engine_folder(dir: &Path) -> bool {
+    matches!(fs::read(dir.join(MARKER)), Ok(text) if text == TEXT)
+        || Logs::holds_list(dir).unwrap_or(false)
+}
+
 /// Writes the mark and syncs it, making the folder first if it is not there.
 fn mark(dir: &Path) -> Result<(), Error> {
     let write = || -> io::Result<()> {

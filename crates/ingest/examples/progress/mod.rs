@@ -67,6 +67,15 @@ pub fn clusters_too_short() -> String {
     "Clusters: the chain is too short to group".to_string()
 }
 
+/// Printed when the groups keep another `CoinJoin` limit than the one asked
+/// for.
+pub fn coinjoin_kept(asked: u32, stored: u32) -> String {
+    format!(
+        "Clusters: the config file asks for a CoinJoin limit of {asked}, the groups were made \
+         with {stored} and are kept. Run `index_chain regroup` to make them again."
+    )
+}
+
 /// Printed when the groups already go through block `through`.
 pub fn clusters_unchanged(through: u32) -> String {
     format!("Clusters: already grouped up to block {through}")
@@ -234,6 +243,7 @@ impl Display {
                 ));
             }
             Event::Opened(memory) => self.line(&memory.to_string()),
+            Event::CoinJoinKept { asked, stored } => self.line(&coinjoin_kept(*asked, *stored)),
             Event::FewerPeers { fit, wanted } => self.line(&format!(
                 "Memory: the limit holds {fit} downloads of large blocks at once, fewer than the {wanted} peers asked for. The others wait when blocks are large."
             )),

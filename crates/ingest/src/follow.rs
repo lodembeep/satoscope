@@ -145,6 +145,16 @@ pub enum Event<'a> {
     /// start of a run into it.
     Opened(EngineMemory),
 
+    /// The engine's folder has groups made with another `CoinJoin` limit than
+    /// the one asked for, and keeps them. Sent once, after
+    /// [`Event::Opened`].
+    CoinJoinKept {
+        /// The limit asked for.
+        asked: u32,
+        /// The limit of the groups.
+        stored: u32,
+    },
+
     /// The memory limit holds fewer downloads at once than the peers asked
     /// for, when blocks are large. Sent once.
     FewerPeers { fit: usize, wanted: usize },
@@ -283,6 +293,10 @@ pub enum Grouped {
 /// shared by the engine ([`engine::ram::split`]), and nothing else of
 /// `config.memory` is used.
 ///
+/// `coinjoin_min` is the `CoinJoin` limit asked for, if one is: it is used
+/// for a folder with no groups yet. A folder with groups keeps its own, which
+/// [`Event::CoinJoinKept`] tells.
+///
 /// However it ends, what was appended is saved. A run that reached its
 /// last height also waits for the days that have closed and groups the
 /// addresses, and says what that did: `None` for a run that stopped before.
@@ -298,15 +312,19 @@ pub enum Grouped {
 pub async fn follow_engine(
     config: Config,
     dir: &Path,
+    coinjoin_min: Option<u32>,
     shutdown: impl Future<Output = ()>,
     mut on_event: impl FnMut(Event<'_>) + Send + 'static,
 ) -> Result<Option<Grouped>, FollowError> {
     let limit = config.memory.target_bytes();
-    let store = EngineStore::open(dir, limit)?;
+    let store = EngineStore::open(dir, limit, coinjoin_min)?;
     on_event(Event::Opened(EngineMemory {
         limit,
         shares: store.shares(),
     }));
+    if let (Some(asked), Some(stored)) = (coinjoin_min, store.kept_coinjoin_min()) {
+        on_event(Event::CoinJoinKept { asked, stored });
+    }
     // Boxed: the engine is large, and the future holds it.
     let (store, result) = Box::pin(follow_in(config, store, shutdown, on_event)).await;
     match result {
@@ -317,6 +335,22 @@ pub async fn follow_engine(
             Err(error)
         }
     }
+}
+
+/// Makes the groups of the engine's folder at `dir` again, with no peer and
+/// no new block: with `coinjoin_min` if one is asked for, else with the limit
+/// they have.
+///
+/// # Errors
+///
+/// [`FollowError::Engine`] if the folder cannot be opened, read or written,
+/// or the limit is too small for it.
+pub fn regroup_engine(
+    dir: &Path,
+    memory: &Memory,
+    coinjoin_min: Option<u32>,
+) -> Result<Grouped, FollowError> {
+    EngineStore::open(dir, memory.target_bytes(), coinjoin_min)?.regroup()
 }
 
 /// [`follow`], whatever holds the index. It gives the store back, and says
