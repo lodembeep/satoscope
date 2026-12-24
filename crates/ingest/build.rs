@@ -48,6 +48,7 @@ fn commit(root: &Path) -> Option<String> {
 /// What `git` prints, run in `dir`, or `None` if it fails.
 fn git(dir: &Path, args: &[&str]) -> Option<String> {
     let output = Command::new("git")
+        .arg("--no-optional-locks")
         .arg("-C")
         .arg(dir)
         .args(args)
