@@ -10,14 +10,14 @@ Settled decisions. Do not reopen them, ask about them, or plan around them.
 - **`OP_RETURN` is never indexed.** An output whose script starts with
   `OP_RETURN` is not an address: no `addr_id`, no row in any table, no UTXO
   entry, not listed among a transaction's outputs.
-- **Amounts and balances are stored (schema v4).** Decided on 2026-12-22:
-  the person lifted the old rule that none were stored. `links` keeps the
-  amount of each address per transaction, `threads` the balance after it,
-  the sync UTXO map the value of each coin, and undo records the value of
-  each spent coin. There is no separate balance table. Fees and the amounts
-  of `OP_RETURN` outputs are not stored. The detail is in
-  `docs/database-schema.md`. Schema v4 is approved and built on branch `m3`
-  (reviewed), and a v3 index is refused, not migrated.
+- **Amounts and balances are stored (schema v4).** Decided on 2026-12-22: the
+  old rule that none were stored is lifted. `links` keeps the amount of each
+  address per transaction, `threads` the balance after it, the sync UTXO map
+  the value of each coin, and undo records the value of each spent coin. There
+  is no separate balance table. Fees and the amounts of `OP_RETURN` outputs
+  are not stored. The detail is in `docs/database-schema.md`. Schema v4 is
+  approved and built on branch `m3` (reviewed), and a v3 index is refused, not
+  migrated.
 - **No full node.** Satoscope never requires or suggests running a Bitcoin
   node. It syncs from public peers via the chainparams DNS seeds, and
   `seeds` is the only sync path. A single peer address exists only as a
@@ -71,19 +71,16 @@ document in the same change.
   fork with more work stops the follower. Blocks indexed before the
   undo records existed cannot be rolled back.
 - Build order: sync to height 100,000 first, fast and solid, with minimal
-  data. Range and fast scan modes and other toggles come after.
-  Approved on 2026-12-22 and added to this scope: schema v4 (amounts and
-  balances), built on `m3` after the docs.
-  Part of the v4 plan the person approved: the lookup stage also reads
-  the last `threads` row of each address it finds, which holds the balance
-  the writer starts from (`crates/ingest/src/sync.rs`).
-- The goal of M4, from the person on 2026-12-23: "since M5 is about pixels,
-  we should build the prject properly and use it as a cli by the end of m4"
-  (quoted as typed). By the end of M4 the project is built properly and used
-  as a real command line program, before M5 starts on pixels. It is planned
-  in #66, which ties together #64 (a config file), #65 (versioning) and the
-  queries. The names and commands in those issues are proposals: plan first,
-  and the person decides.
+  data. Range and fast scan modes and other toggles come after. Approved on
+  2026-12-22 and added to this scope: schema v4 (amounts and balances), built
+  on `m3` after the docs. Part of the approved v4 plan: the lookup stage also
+  reads the last `threads` row of each address it finds, which holds the
+  balance the writer starts from (`crates/ingest/src/sync.rs`).
+- The goal of M4, decided on 2026-12-23: by the end of M4 the project is built
+  properly and used as a real command line program, before M5 starts on
+  pixels. It is planned in #66, which ties together #64 (a config file), #65
+  (versioning) and the queries. The names and commands in those issues are
+  proposals: plan first, and they need a maintainer decision.
 
 ## Working here
 
@@ -117,9 +114,8 @@ document in the same change.
   - `dump_blocks` printing block hashes in explorer order, the reverse of
     the stored bytes (`crates/index/examples/dump_blocks.rs`).
 
-  From the faster sync, approved on 2026-12-22 (the person said "use 42gb
-  of ram, let's go improve sync" and asked for the RAM to be easy to
-  configure):
+  From the faster sync, approved on 2026-12-22, with the requirement that the
+  RAM be easy to configure:
   - a stage that looks up addresses and coins ahead of the writer
     (`crates/ingest/src/sync.rs`),
   - the memory target in GB, the seventh argument of `index_chain`, which
@@ -127,14 +123,13 @@ document in the same change.
     `script_cache.rs` and `crates/ingest/examples/index_chain.rs`),
   - LMDB `NO_READ_AHEAD` on both environments (`crates/index/src/lib.rs`
     and `utxo.rs`),
-  - reading the pages of the sorted `threads` rows on every core at the
-    start of a save, before they are written (`crates/ingest/src/indexer.rs`
-    and `crates/index/src/threads.rs`). The person said "ok go" to it on
-    2026-12-22.
+  - reading the pages of the sorted `threads` rows on every core at the start
+    of a save, before they are written (`crates/ingest/src/indexer.rs` and
+    `crates/index/src/threads.rs`). Approved on 2026-12-22.
 
-  From the progress display, asked for by the person on 2026-12-22 (the
-  block being indexed, its share of the chain and its transactions, because
-  the bar only moved at each save):
+  From the progress display, requested on 2026-12-22 (the block being indexed,
+  its share of the chain and its transactions, because the bar only moved at
+  each save):
   - the `Indexing` event, and the line under the bar or every 5 seconds in a
     log: `Indexing block <h>/<target> (<p>%): <done>/<txs> txs`, or `Saving
     the blocks up to <h>/<target> (<p>%)...` (`crates/ingest/src/follow.rs`,
@@ -142,15 +137,15 @@ document in the same change.
   - the time of each save on the commit line, split into its four parts
     (`threads`, coins, index commit, coin commit).
 
-  From the save size, after the person asked on 2026-12-22 to try more than
-  200,000 transactions per save (making it an argument was the
-  coordinator's choice, and it passed review):
+  From the save size, after a request on 2026-12-22 to try more than 200,000
+  transactions per save (making it an argument was not part of the request,
+  and it passed review):
   - the transactions per save as the eighth argument of `index_chain`,
     default 200,000 (`crates/ingest/examples/index_chain.rs`).
 
-  From #23 (the day rollups), where the person said "let's go, bold" on
-  2026-12-22 after the plan was posted. The sweep and the catch-up are how
-  #23 is built, not separate approvals:
+  From #23 (the day rollups), approved on 2026-12-22 after the plan was
+  posted. The sweep and the catch-up are how #23 is built, not separate
+  approvals:
   - `day_rollups`, its mark and the sweep that counts finished days before
     each save, whose time is part of the `threads` part of the save time
     (`crates/ingest/src/indexer.rs`, `sync.rs`, `crates/index/src/rollups.rs`),
@@ -159,15 +154,14 @@ document in the same change.
   - a rollback to the mark's block or below it is refused
     (`crates/ingest/src/rollback.rs`).
 
-  From #24 (weeks, months and years), where the person said "Yeah" on
-  2026-12-22 to the question whether to build it now:
+  From #24 (weeks, months and years), where building it now was approved on
+  2026-12-22:
   - the levels are summed from `day_rollups` on request and nothing is
     stored (`crates/index/src/rollups.rs`, `crates/codec/src/records/rollups.rs`),
   - `IndexError::RollupOverflow` for a sum that does not fit in a u32
     (`crates/index/src/lib.rs`).
 
-  From #26 (miner tags), where the person said on 2026-12-22 to let Mr.
-  Meeseeks start on it:
+  From #26 (miner tags), where starting on it was approved on 2026-12-22:
   - the `addr_flags` database and its `MINER` bit, written with the day
     rollups by the same sweep (`crates/index/src/flags.rs`,
     `crates/codec/src/records/flags.rs`, `crates/ingest/src/indexer.rs`),
@@ -182,9 +176,9 @@ document in the same change.
     worked out on request (`crates/index/src/edges.rs`,
     `crates/codec/src/records/edges.rs`).
 
-  From #25, still waiting for the person's yes: the code is built on `m3`
-  and reviewed, but the person has not confirmed these mechanics yet, so
-  they are not approved. Do not treat them as settled until they are:
+  From #25, still waiting for maintainer approval: the code is built on `m3`
+  and reviewed, but these mechanics are not confirmed yet, so they are not
+  approved. Do not treat them as settled until they are:
   - the edges of a day written in slices of input addresses, each slice up
     to a fiftieth of the entered RAM limit (`crates/ingest/src/memory.rs`,
     `crates/ingest/src/indexer.rs`),
@@ -205,9 +199,9 @@ document in the same change.
     (`crates/index/src/clusters.rs`, `crates/ingest/src/rollback.rs`).
 
   From #27 (clusters), #28 (the CoinJoin rule) and #29 (cluster rollups),
-  still waiting for the person's yes: the code is built on `m3` and
-  reviewed, but the person has not confirmed these mechanics yet, so they
-  are not approved. Do not treat them as settled until they are:
+  still waiting for maintainer approval: the code is built on `m3` and
+  reviewed, but these mechanics are not confirmed yet, so they are not
+  approved. Do not treat them as settled until they are:
   - `addr_clusters`, the generation byte in the keys of it and of
     `cluster_members`, and the `clusters_state` value in `metadata`
     (generation, through height, filter version, covered day, CoinJoin
@@ -269,22 +263,18 @@ document in the same change.
   2026-12-23:
   - the peer count is steered by the speed of the peers
     (`crates/ingest/src/multi_fetch.rs`). A slow peer is replaced only while
-    the reader has to wait for blocks (approved by the person on
-    2026-12-22). Each peer was expected to send at least 0.5 MB/s (first set
-    at 1 MB/s, lowered by the person on 2026-12-22). That rule is replaced:
-    the person chose on 2026-12-23, on a card, to fix the slow peers after
-    the merge, so that a peer is judged after its first blocks and very slow
-    ones are replaced much sooner (the card was a tap, reported by the
-    coordinator, and its finer mechanics are listed below as waiting for the
-    person's yes),
-  - at least 100 peers download at once, where the limit was at most 50. The
-    person said on 2026-12-23: "a new test with proper progress and 100
-    peers minimum" (`crates/ingest/src/multi_fetch.rs`).
+    the reader has to wait for blocks (approved on 2026-12-22). Each peer was
+    expected to send at least 0.5 MB/s (first set at 1 MB/s, lowered on
+    2026-12-22). That rule is replaced: it was decided on 2026-12-23 to fix
+    the slow peers after the merge, so that a peer is judged after its first
+    blocks and very slow ones are replaced much sooner (its finer mechanics
+    are listed below as waiting for maintainer approval),
+  - at least 100 peers download at once, where the limit was at most 50.
+    Decided on 2026-12-23 (`crates/ingest/src/multi_fetch.rs`).
 
-  From the slow peer fix (`3e09660`), built on `engine`, reviewed, and
-  waiting for the person's yes. The person chose the fix on 2026-12-23 (see
-  above), and not these mechanics. Do not treat them as settled until they
-  are:
+  From the slow peer fix (`3e09660`), built on `engine`, reviewed, and waiting
+  for maintainer approval. The fix was decided on 2026-12-23 (see above), and
+  these mechanics were not. Do not treat them as settled until they are:
   - a peer's speed taken from its chunks of 100 kB or more, and fast meaning
     at or above the median of the measured peers, so that when all are slow
     the best still count as fast,
@@ -295,8 +285,8 @@ document in the same change.
     address is ready, and any peer that is not fast leaving after its chunk
     when the peer count is cut,
   - a late next chunk (twice what the median peer needs, at least 3 seconds)
-    given to one fast helper at a time, three workers on a chunk at most.
-    One part of the card was left out on purpose: the next blocks do not go
+    given to one fast helper at a time, three workers on a chunk at most. One
+    part of that decision was left out on purpose: the next blocks do not go
     only to fast peers. Any peer may take them, because the strict rule could
     stall the download in the simulation,
   - an address that failed, closed or was replaced resting 30 seconds,
@@ -304,9 +294,9 @@ document in the same change.
     connection to each address made at once, the others at most 10 a second
     (`crates/ingest/src/multi_fetch.rs`).
 
-  From the 100 peers, built on `engine` and reviewed, but the person has not
-  confirmed these mechanics yet, so they are not approved. Do not treat
-  them as settled until they are:
+  From the 100 peers, built on `engine` and reviewed, but these mechanics are
+  not confirmed yet, so they are not approved. Do not treat them as settled
+  until they are:
   - the number of peers as an argument of `index_chain` (the ninth, and the
     eighth of its `engine` form), 100 by default, and a download that adds
     at most as many peers again as that number
@@ -325,9 +315,9 @@ document in the same change.
   - the display that the LMDB index and the engine share, from one module
     (`crates/ingest/examples/progress/mod.rs`).
 
-  From the engine (#59), built on `engine` and reviewed, but the person has
-  not confirmed these mechanics yet, so they are not approved. Do not treat
-  them as settled until they are:
+  From the engine (#59), built on `engine` and reviewed, but these mechanics
+  are not confirmed yet, so they are not approved. Do not treat them as
+  settled until they are:
   - `index_chain engine <addr> <window> <folder> <network> <last-height|tip>
     <memory-gb> [batch-txs] [peers]`, which indexes into an engine folder
     and replaced the `engine_sync` example. The LMDB command is unchanged
@@ -356,12 +346,11 @@ document in the same change.
 
   This list is closed. Anything else beyond the issue text needs a decision.
 - The RAM limit is the one entered when the program starts (the memory
-  argument of `index_chain`). No code or doc treats a number such as 42 GB
-  as fixed: it is only an example value. Standing rule from the person,
-  2026-12-22, as the coordinator read it.
-- The person runs every sync. Threads never sync from or benchmark against
-  real peers, not even briefly. Tests use the fake peers and the regtest
-  fixture. Decided on 2026-12-22.
+  argument of `index_chain`). No code or doc treats a number such as 42 GB as
+  fixed: it is only an example value. Standing rule, 2026-12-22, as recorded.
+- Every real sync is started by hand by a maintainer. Threads never sync from
+  or benchmark against real peers, not even briefly. Tests use the fake peers
+  and the regtest fixture. Decided on 2026-12-22.
 - Ingest talks P2P through `BlockSource`, never RPC. RPC is only for the
   regtest dev scripts.
 - Mainnet peers come only from the DNS seeds in Bitcoin Core's chainparams,

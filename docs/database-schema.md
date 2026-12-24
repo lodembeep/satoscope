@@ -1,8 +1,8 @@
 # Satoscope Database Schema
 
 Version: 4
-Status: Approved by the person on 2026-12-22. Built on branch `m3`, where the
-code writes it, and reviewed. Frozen once it is merged.
+Status: Approved on 2026-12-22. Built on branch `m3`, where the code writes
+it, and reviewed. Frozen once it is merged.
 
 v4 adds amounts and balances to v3. A v3 index or UTXO map is not migrated:
 it is refused (see "Layout version"). `docs/Phase 2.md` describes the v4
@@ -265,10 +265,10 @@ txids beyond what the coin map keys need.
 ## Rollup buckets (issue #20)
 
 The rollups of milestone M3 (#23 and the ones after it) add up activity per
-bucket. The base bucket is one day. The person chose it in the plan for M3
-("issue 20: day is the choice"). The rest of this section (UTC, the rule for
-the day, the u32 width, the key order) was recommended in the plan for #20
-and accepted on 2026-12-22. The person has not confirmed it word by word.
+bucket. The base bucket is one day. It was chosen in the plan for M3 (issue
+20). The rest of this section (UTC, the rule for the day, the u32 width, the
+key order) was recommended in the plan for #20 and accepted on 2026-12-22. It
+is not confirmed word by word.
 
 Why one day and not one block: `threads` and `links` already hold the detail
 of every block. `threads` keys carry the height, so the blocks of one
@@ -451,16 +451,16 @@ A row of `day_edges` is 16 B raw, and about 26 B in the database with its
 own overhead (an estimate, not a measurement).
 
 - **What counts as a link.** `from` is an address among the transaction's
-  inputs and `to` an address among its outputs. An address to itself
-  (`from` equal to `to`) is not a link: that is a self link, and only that
-  is skipped. Change that goes to another address than the inputs is a link
-  like any other. The transaction at `tx_index` 0 makes none. This reading
-  of "self link" is how it is built, and the person has not confirmed it yet.
-- **Big transactions.** A transaction with more than `MAX_EDGE_PAIRS`
-  (10,000) links has no `day_edges` rows. It gets a `big_edge_txs` row, and
-  its links are worked out from its `links` row when they are read, one at a
-  time, never held as a list. The 10,000 is how it is built, and the person
-  has not confirmed it yet either.
+  inputs and `to` an address among its outputs. An address to itself (`from`
+  equal to `to`) is not a link: that is a self link, and only that is skipped.
+  Change that goes to another address than the inputs is a link like any
+  other. The transaction at `tx_index` 0 makes none. This reading of "self
+  link" is how it is built, and it is not confirmed yet.
+- **Big transactions.** A transaction with more than `MAX_EDGE_PAIRS` (10,000)
+  links has no `day_edges` rows. It gets a `big_edge_txs` row, and its links
+  are worked out from its `links` row when they are read, one at a time, never
+  held as a list. The 10,000 is how it is built, and it is not confirmed yet
+  either.
 - **Reading.** `EdgesDb::bucket` is the one reader. For a day, week, month
   or year it adds the `day_edges` rows and the links of the big
   transactions, up to the mark's day, and says whether the bucket is
@@ -630,18 +630,18 @@ main environment (`MAX_DBS` is 13), and one key in `metadata`.
 - 2026-12-21: the sync state stores the height of its last applied block,
   for crash resume (#13). The index tables are unchanged, so the version
   stays 3.
-- 2026-12-22: ids are no longer "never reused". A rollback gives back the
-  ids of the blocks it removes, so ids keep following chain order (decided
-  by the person, matching the plan in #15). Rollback is built. The index
-  tables are unchanged, so the version stays 3. The undo records it needs
-  live in their own `undo` database in the same environment. They are not
-  part of this schema and are described in `docs/Phase 2.md`, section 6.
+- 2026-12-22: ids are no longer "never reused". A rollback gives back the ids
+  of the blocks it removes, so ids keep following chain order (a decision,
+  matching the plan in #15). Rollback is built. The index tables are
+  unchanged, so the version stays 3. The undo records it needs live in their
+  own `undo` database in the same environment. They are not part of this
+  schema and are described in `docs/Phase 2.md`, section 6.
 
-- 2026-12-22: schema v4. The person approved storing amounts and balances,
-  lifting the rule that nothing of the kind is stored. `links` entries gain
-  an amount, `threads` rows gain the balance after the transaction, and the
-  coin map gains the coin's value. A v3 index is refused, not migrated.
-  Approved, built on branch `m3` and reviewed.
+- 2026-12-22: schema v4. Storing amounts and balances was approved, lifting
+  the rule that nothing of the kind is stored. `links` entries gain an amount,
+  `threads` rows gain the balance after the transaction, and the coin map
+  gains the coin's value. A v3 index is refused, not migrated. Approved, built
+  on branch `m3` and reviewed.
 - 2026-12-22: issue #20 is decided, the base bucket of the rollups is one
   day. See "Rollup buckets". No table changes, so the version stays 4.
 - 2026-12-22: `day_rollups` (#23), a derived table of daily activity counts

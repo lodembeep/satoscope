@@ -12,11 +12,11 @@ Two rules apply everywhere:
 
 - `OP_RETURN` outputs are not addresses. They get no `addr_id` and appear
   in no table.
-- Amounts and balances are stored (schema v4, approved by the person on
-  2026-12-22): the amount of each address per transaction in `links`, its
-  balance after the transaction in `threads`, and the value of each coin in
-  the UTXO map and in the undo records. Fees and the amounts of `OP_RETURN`
-  outputs are not stored. Schema v4 is built on branch `m3` and reviewed.
+- Amounts and balances are stored (schema v4, approved on 2026-12-22): the
+  amount of each address per transaction in `links`, its balance after the
+  transaction in `threads`, and the value of each coin in the UTXO map and in
+  the undo records. Fees and the amounts of `OP_RETURN` outputs are not
+  stored. Schema v4 is built on branch `m3` and reviewed.
 
 ## 2. The UTXO map
 
@@ -109,19 +109,18 @@ target:
   entered is used as it is. The day rollups' catch-up in `Syncer::open`
   commits a tenth of what the limit leaves after the first four parts, over
   `TYPICAL_TX`, between 1 and a million transactions.
-- **Refusals,** approved by the person on 2026-12-23, like the early save
-  above and the memory line of section 7: the smallest limit is
-  `smallest_limit()`, the first four parts and a save of one heaviest block,
-  under 0.7 GB (the message prints the exact bytes), so `MIN_GB` is 1. A
-  target below it is refused with
+- **Refusals,** approved on 2026-12-23, like the early save above and the
+  memory line of section 7: the smallest limit is `smallest_limit()`, the
+  first four parts and a save of one heaviest block, under 0.7 GB (the message
+  prints the exact bytes), so `MIN_GB` is 1. A target below it is refused with
   `<n> GB of memory is too little: the sync needs at least <m> MB, so 1 GB or
   more` (`MemoryError::TooSmall`). A count of transactions per save that does
-  not fit the target is refused at the start, before any work, with
-  `<t> transactions per save do not fit in <n> GB of memory: the largest that
-  fits is <k>` (`MemoryError::SaveTooLarge`). A target over the machine's
-  memory, read from `/proc/meminfo`, is refused with `<n> GB of memory is
-  more than this machine's <m> GB`. Without a target, the sync assumes
-  `DEFAULT_GB`, 10 GB, for the jobs sized from it.
+  not fit the target is refused at the start, before any work, with `<t>
+  transactions per save do not fit in <n> GB of memory: the largest that fits
+  is <k>` (`MemoryError::SaveTooLarge`). A target over the machine's memory,
+  read from `/proc/meminfo`, is refused with `<n> GB of memory is more than
+  this machine's <m> GB`. Without a target, the sync assumes `DEFAULT_GB`, 10
+  GB, for the jobs sized from it.
 - **What does not follow the limit yet,** all small by height 100,000
   (sizes by reading the code, not measured on a real day): the maps of
   `write_day` (the counts and the miner set of a day, one entry per address
@@ -332,8 +331,8 @@ is built on `m3` and reviewed. It is a batch job, not part of the sync:
   number on the printed line. The state records the filter version
   (`FILTER_VERSION`, 1; 0 was none), so a grouping made with another version
   is made again, and it is raised with any change to the rule.
-- **The CoinJoin limit N (#22).** Decided by the person on 2026-12-23: it must
-  be configurable, with 5 as the default. It is a parameter of `regroup(env,
+- **The CoinJoin limit N (#22).** Decided on 2026-12-23: it must be
+  configurable, with 5 as the default. It is a parameter of `regroup(env,
   limit, coinjoin_min)`: `DEFAULT_COINJOIN_MIN` is 5, and a value under
   `LEAST_COINJOIN_MIN`, 2, is refused with `ClusterError::CoinJoinMinTooSmall`
   before anything changes, since every transaction would be a CoinJoin. The
@@ -585,14 +584,13 @@ Decisions of 2026-12-21:
   gossip and no other list. The seed operators are mostly Bitcoin Core
   developers, and that trust is accepted. A single address still works
   as one peer, as a debugging option only.
-- **Known, accepted gap: blocks and headers are not verified beyond
-  linking.** A header must continue the previous one (see below), but its
-  proof of work is not checked, and a block is not checked against the
-  merkle root of its header. A peer could therefore send altered
-  transactions under a header that links. This was weighed and declined on
-  purpose, because of the trust above, and on 2026-12-22 the person
-  postponed both checks again, knowing their cost. Nothing should be added
-  for them unasked.
+- **Known, accepted gap: blocks and headers are not verified beyond linking.**
+  A header must continue the previous one (see below), but its proof of work
+  is not checked, and a block is not checked against the merkle root of its
+  header. A peer could therefore send altered transactions under a header that
+  links. This was weighed and declined on purpose, because of the trust above,
+  and on 2026-12-22 both checks were postponed again, at a known cost. Nothing
+  should be added for them unasked.
 - **What the gap means for rollback.** The work of a peer's branch is read
   from the `bits` of its headers, and those are not checked against their
   hashes. Until proof of work is checked, a peer that lies about the work
@@ -633,11 +631,11 @@ With several, `follow` downloads blocks from many at once. The code is in
   one slow peer. A peer with a speed gets what it sends in about 5 seconds
   (`CHUNK_TIME`), from 1 to 16 blocks, so a slow peer holds one block and
   never a minute of them (`3e09660`, built on `engine` and reviewed, and the
-  finer mechanics wait for the person's yes). Until a block has arrived and
-  said how large blocks are (`1795e00`), a chunk is one block. Each worker
-  has one peer and one chunk at a time. Blocks are handed out ahead of the
-  next block the indexer needs up to a window of 250, or two chunks of 16 for
-  each peer if that is more (`BLOCKS_AHEAD`), so that every peer has work, and
+  finer mechanics wait for maintainer approval). Until a block has arrived and
+  said how large blocks are (`1795e00`), a chunk is one block. Each worker has
+  one peer and one chunk at a time. Blocks are handed out ahead of the next
+  block the indexer needs up to a window of 250, or two chunks of 16 for each
+  peer if that is more (`BLOCKS_AHEAD`), so that every peer has work, and
   `follow` also gives the download a share of bytes from the split. A worker
   at work counts as its chunk at the size expected from the recent blocks (a
   moving average), decoded (`DECODED` times its size), so with more peers, or
@@ -657,8 +655,8 @@ With several, `follow` downloads blocks from many at once. The code is in
   can send 4 MB for any header, the merkle root being unchecked. The source
   returns the blocks in order, so the indexer does not change. The 100 peers,
   the window, the counting by recent sizes and the wait for room are built on
-  `engine` and reviewed. Only the 100 peers at least are the person's words
-  (2026-12-23). The rest waits for their yes (see `CLAUDE.md`).
+  `engine` and reviewed. Only the minimum of 100 peers is a decision
+  (2026-12-23). The rest waits for maintainer approval (see `CLAUDE.md`).
 - **A peer is replaced when:**
   - it fails in any way: it does not connect, the handshake or a read
     fails, or it sends something wrong. Connecting gives up after 5 seconds
@@ -675,7 +673,7 @@ With several, `follow` downloads blocks from many at once. The code is in
   goes to the back of the list and is tried again once all the others were. A worker waits half a second between peers.
 - **Slow chunks.** A chunk can still take a long time even from a good peer,
   so slow has to be measured against what is usual. Since `3e09660` (built on
-  `engine`, reviewed, and waiting for the person's yes, see "Peer speed"):
+  `engine`, reviewed, and waiting for maintainer approval, see "Peer speed"):
   - The chunk the indexer is waiting for is late once it has taken twice what
     the median peer needs for it, going by the recent block sizes and the
     median speed, and never under 3 seconds (`MIN_SLOW_AFTER`). While no peer
@@ -691,25 +689,24 @@ With several, `follow` downloads blocks from many at once. The code is in
     replaced. If the first worker wins, the helper keeps its peer and connects
     to it again, since the rest of the chunk is still on its way on the old
     connection, then takes another chunk.
-- **Peer speed.** The person asked for each peer at 0.5 MB/s or more
+- **Peer speed.** The requirement was each peer at 0.5 MB/s or more
   (2026-12-22, first set at 1 MB/s and lowered the same day), and on
-  2026-12-22 for at most 50 peers, which became at least 100 on 2026-12-23.
-  How the number of peers is steered is the code's design, in
-  `multi_fetch.rs`. On 2026-12-23 the person chose, on a card, to fix the slow
-  peers after the merge: a peer is judged after its first blocks, and very
-  slow ones are replaced much sooner than before. That ends the fixed 0.5 MB/s
-  rule (`MIN_SPEED`, gone in `3e09660`). The card was a tap, and the
-  coordinator reported it. The finer mechanics below were not on it, and wait
-  for the person's yes (see `CLAUDE.md`). One part of the card was left out
-  on purpose: the next blocks the indexer needs do not go only to fast peers.
-  Any peer may take them, and a late one gets a fast helper, because the
-  strict rule could stall the download in the simulation:
+  2026-12-22 at most 50 peers, which became at least 100 on 2026-12-23. How
+  the number of peers is steered is the code's design, in `multi_fetch.rs`. On
+  2026-12-23 it was decided to fix the slow peers after the merge: a peer is
+  judged after its first blocks, and very slow ones are replaced much sooner
+  than before. That ends the fixed 0.5 MB/s rule (`MIN_SPEED`, gone in
+  `3e09660`). The finer mechanics below were not part of that decision, and
+  wait for maintainer approval (see `CLAUDE.md`). One part of that decision
+  was left out on purpose: the next blocks the indexer needs do not go only to
+  fast peers. Any peer may take them, and a late one gets a fast helper,
+  because the strict rule could stall the download in the simulation:
   - The download starts with the number of peers asked for, 100 by default
     (`DEFAULT_PEERS`, an optional argument of `index_chain`, in both of its
     forms), never goes below it, and adds at most as many again, so at most
-    200 with the default. It never uses more than the known peers or chunks
-    to fetch. The person asked for at least 100 on 2026-12-23. The
-    cap of twice that number, and the argument, wait for their yes.
+    200 with the default. It never uses more than the known peers or chunks to
+    fetch. At least 100 was requested on 2026-12-23. The cap of twice that
+    number, and the argument, wait for maintainer approval.
   - **A peer's speed** comes from its chunks of at least 100 kB
     (`RANKED_CHUNK`, smaller ones take mostly the round trip), taken from the
     request to the last byte with the time it waited for room left out. It is
@@ -726,7 +723,7 @@ With several, `follow` downloads blocks from many at once. The code is in
     indexer sets the pace, the download buffer is full and the peers wait.
     They then share the connection in bursts whenever the indexer takes
     blocks, so their speed says nothing about them, and good peers would be
-    replaced. The person approved the rule "only while the reader waits" on
+    replaced. The rule "only while the reader waits" was approved on
     2026-12-22. The line says `<x> MB/s, under a quarter of the median <y>
     MB/s`. When all the peers are slow the median is slow too, so none is
     replaced for being slow among equals.
@@ -925,11 +922,11 @@ sync on mainnet, are in `README.md`.
 
 **Comparing the engine with the LMDB index (#59).**
 `crates/ingest/examples/hash_store.rs` prints a SHA-256 of each table of an
-LMDB index or of an engine folder, hashed alike, or compares the two and
-names each table that differs, with the first key that does. It is built on
-`engine` and waits for the person's yes (see `CLAUDE.md`). Both stores are
-opened for reading only. Run it with the `profiling` profile, on two stores
-that end at the same block and that no sync is writing to:
+LMDB index or of an engine folder, hashed alike, or compares the two and names
+each table that differs, with the first key that does. It is built on `engine`
+and waits for maintainer approval (see `CLAUDE.md`). Both stores are opened
+for reading only. Run it with the `profiling` profile, on two stores that end
+at the same block and that no sync is writing to:
 
 ```
 cargo run --profile profiling -p ingest --example hash_store -- lmdb <main-db-dir> <utxo-db-dir> <GB>
@@ -970,12 +967,12 @@ transactions.
 (`bitcoin`), last height (none), memory in GB (none), transactions per save
 (`200000`, or fewer when the memory is small) and peers (`100`, the fewest to
 download from at once, see section 6, "Peer speed"; the argument waits for
-the person's yes, see `CLAUDE.md`). A later argument needs the ones before
-it. The last height maps to `Config::last_height` (section 6). The
-memory maps to `Config::memory` and sizes the address cache (section 3). It
-prints one line at the start: `Memory: <n> GB in all, as a target, not a hard
-limit. address cache <x> GB, blocks in flight up to <y> GB, a save up to <z>
-GB (a size under 1 GB is shown in MB). What a save does not use is left to the
+maintainer approval, see `CLAUDE.md`). A later argument needs the ones before
+it. The last height maps to `Config::last_height` (section 6). The memory maps
+to `Config::memory` and sizes the address cache (section 3). It prints one
+line at the start: `Memory: <n> GB in all, as a target, not a hard limit.
+address cache <x> GB, blocks in flight up to <y> GB, a save up to <z> GB (a
+size under 1 GB is shown in MB). What a save does not use is left to the
 system's file cache.`, or `Memory: no target given, address cache <x> GB.`
 without it. A target or a save size that does not fit is refused with the
 messages of section 3. With no argument at all it starts a full mainnet sync
@@ -990,7 +987,7 @@ give the later arguments their position: `seeds 128 ./db ./utxo bitcoin
 
 **The engine form (#59).** With `engine` as the first argument, `index_chain`
 indexes into an engine folder instead of the LMDB index (`6e448f9`, built on
-`engine`, waiting for the person's yes, see `CLAUDE.md`). It replaced the
+`engine`, waiting for maintainer approval, see `CLAUDE.md`). It replaced the
 `engine_sync` example:
 
 ```
@@ -1030,17 +1027,17 @@ stage.
 - **Headers**, until the target is reached. On mainnet this phase took
   about 75 seconds in the first run, and nothing is stored yet, so stopping
   with Ctrl+C then is safe.
-- **Blocks**, from the first block to fetch up to the target. The speed is what
-  arrived from all peers in the last 5 seconds (`SPEED_WINDOW`), in megabytes
-  per second, and the blocks a second and the time left go by the last minute
-  (`PACE_WINDOW`, as the headers a second does), so they follow the run and
-  not its whole average (`1795e00`, built on `engine`, waiting for the
-  person's yes, see `CLAUDE.md`). The peers are shown as `<connected>/<wanted>
-  peers`. Wanted is the number of workers, between the number of peers asked
-  for and twice that as the connection allows (see "Peer speed"), and fewer if
-  there are fewer known peers or fewer chunks left. Connected is how many of
-  them have a connection now, so it drops while peers are being replaced. A
-  single address shows `1/1 peers`.
+- **Blocks**, from the first block to fetch up to the target. The speed is
+  what arrived from all peers in the last 5 seconds (`SPEED_WINDOW`), in
+  megabytes per second, and the blocks a second and the time left go by the
+  last minute (`PACE_WINDOW`, as the headers a second does), so they follow
+  the run and not its whole average (`1795e00`, built on `engine`, waiting for
+  maintainer approval, see `CLAUDE.md`). The peers are shown as
+  `<connected>/<wanted> peers`. Wanted is the number of workers, between the
+  number of peers asked for and twice that as the connection allows (see "Peer
+  speed"), and fewer if there are fewer known peers or fewer chunks left.
+  Connected is how many of them have a connection now, so it drops while peers
+  are being replaced. A single address shows `1/1 peers`.
 - `Peer <address> replaced: <reason>`, one line for each peer that was
   connected and gave up its place. The reason is `too slow`, which is the
   slow chunk rule (section 6), or the error that made it fail, such as
@@ -1079,10 +1076,9 @@ stage.
 
   Pages that the write transactions write to disk while blocks are being
   indexed, before the save starts, are not in these four times.
-- `Reorg: rolled back <n> block(s), now at height <h>`, when the peer's
-  chain has more work and the blocks that left it are rolled back
-  (section 6). Approved by the person on 2026-12-22 and on the closed list
-  in `CLAUDE.md`.
+- `Reorg: rolled back <n> block(s), now at height <h>`, when the peer's chain
+  has more work and the blocks that left it are rolled back (section 6).
+  Approved on 2026-12-22 and on the closed list in `CLAUDE.md`.
 - `Up to date at height <h>`, when the catch-up is done. With a last
   height, `<h>` is that limit or the tip if lower.
 - `<error>, retrying`, when a connection is lost (section 6). A slow header

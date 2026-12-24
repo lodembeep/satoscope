@@ -18,10 +18,10 @@ bucket read in passes, and the frames of a day's links, sections 2.6 and 6.1).
 `ac8cbc4` and its fix `e80e18f` are reviewed and approved. `ae6e589`,
 `5a5609a`, `d8cbbb0` and the later commits up to `d66b5b2` (the disk and RAM
 fixes of section 5.1 and 9) are reviewed and approved too. Not covered: work
-that is not committed. Nothing here is on `m3` or `main`, and the person has
-not merged the engine. Where this document and the code differ, the code wins,
-and the document is wrong. The joining layer (`crates/engine`) is still
-changing: see section 9.
+that is not committed. Nothing here is on `m3` or `main`, and the engine is
+not merged. Where this document and the code differ, the code wins, and the
+document is wrong. The joining layer (`crates/engine`) is still changing: see
+section 9.
 
 The examples are worked out from the code by hand (a script that follows
 the encoders). Tests write them with the real code and compare them with
@@ -525,17 +525,16 @@ it. A reader opens each table with `sorted::Snapshot::open` and the section.
 
 ### 4.1 The groupings of addresses (`clusters/<n>/`)
 
-A grouping says which addresses were spent together (#27): the input
-addresses of a transaction are joined, except those of a coinbase
-(`tx_index` 0) and those of a likely CoinJoin (the rule of #28:
-at least N distinct input addresses and N outputs of one amount, in
-`codec::coinjoin`, which `ingest` uses too). N is a setting (#22, decided by
-the person on 2026-12-23): `DEFAULT_COINJOIN_MIN`, 5, unless another is
-given, and under `LEAST_COINJOIN_MIN`, 2, it is refused. A group is named by
-its smallest `addr_id`. The grouping is made from
-the blocks that are **saved**, up to the block 101 below the last saved one
-(`blocks - 102`), never from blocks only in memory, so no reorg after a crash
-can reach it.
+A grouping says which addresses were spent together (#27): the input addresses
+of a transaction are joined, except those of a coinbase (`tx_index` 0) and
+those of a likely CoinJoin (the rule of #28: at least N distinct input
+addresses and N outputs of one amount, in `codec::coinjoin`, which `ingest`
+uses too). N is a setting (#22, decided on 2026-12-23):
+`DEFAULT_COINJOIN_MIN`, 5, unless another is given, and under
+`LEAST_COINJOIN_MIN`, 2, it is refused. A group is named by its smallest
+`addr_id`. The grouping is made from the blocks that are **saved**, up to the
+block 101 below the last saved one (`blocks - 102`), never from blocks only in
+memory, so no reorg after a crash can reach it.
 
 A grouping has a number (each rebuild that starts takes the next, which is 1
 at first and, after the folder is opened, the listed number plus one) and a folder of its own, `clusters/<number>/` (the number in decimal,
@@ -1329,56 +1328,55 @@ it. It moves with the rest of this section.
   was not run against real peers, and the Scribe did not run it.
 - **`index_chain engine`** (`crates/ingest/examples/index_chain.rs`,
   `crates/ingest/src/command.rs`, `6e448f9`, reviewed and approved, and
-  waiting for the person's yes). The command is `cargo run --release -p
+  waiting for maintainer approval). The command is `cargo run --release -p
   ingest --example index_chain -- engine <addr> <window> <folder> <network>
   <last-height|tip> <memory-gb> [batch-txs] [peers]`, and it indexes into an
-  engine folder. It replaced the example
-  `engine_sync` (`ac67833`, reviewed), whose arguments `489b486` (reviewed)
-  had made those of `index_chain`, in its order, with one folder for its two
-  folders. Any first argument but `engine` is the LMDB command, unchanged.
-  `Engine` or `engines` is answered with a "did you mean `engine`?", and a
-  missing required argument is named. An LMDB folder that holds `data.mdb`
-  opens as before, a missing or empty one (a lone `lock.mdb` counts as empty)
-  is made, and one with other files in it, such as an engine folder, is
-  refused before anything is written. The engine's folder, for its part, is
-  refused if it is not one an engine made and is not empty (section 1). With
-  `seeds` as the address it syncs from the peers of the DNS seeds, on
-  `bitcoin` only. Any other address is a single peer, and the window is how
-  many blocks to ask it for at once. With `tip` as the last height it follows
-  the chain. The batch is the save size, as for the LMDB command (`7ef8188`,
-  reviewed): by default 200,000 transactions or fewer if the limit is too
-  small for them, and a batch the limit cannot hold is refused. The peers are
-  how many to download from at once, at least: 100 if the argument is left out
-  (the download is described in `docs/Phase 2.md`, section 6). It shows the
-  same progress display as the LMDB command, from one module they share
-  (`crates/ingest/examples/progress`, `73a5ec2`, reviewed): the bars, the
-  `Peer <address> replaced` lines, the memory line that says how the engine
-  shares the limit, and a save line that names the engine's own parts and
-  shows how many spent coins were found in memory and how many were read from
-  its files. It leaves out the coin commit time, which the engine has no
-  counterpart of. It also prints what the engine's appends are paused for,
-  which comes from `Writing::pausing` and `WritingNow::paused`, with the
+  engine folder. It replaced the example `engine_sync` (`ac67833`, reviewed),
+  whose arguments `489b486` (reviewed) had made those of `index_chain`, in its
+  order, with one folder for its two folders. Any first argument but `engine`
+  is the LMDB command, unchanged. `Engine` or `engines` is answered with a
+  "did you mean `engine`?", and a missing required argument is named. An LMDB
+  folder that holds `data.mdb` opens as before, a missing or empty one (a lone
+  `lock.mdb` counts as empty) is made, and one with other files in it, such as
+  an engine folder, is refused before anything is written. The engine's
+  folder, for its part, is refused if it is not one an engine made and is not
+  empty (section 1). With `seeds` as the address it syncs from the peers of
+  the DNS seeds, on `bitcoin` only. Any other address is a single peer, and
+  the window is how many blocks to ask it for at once. With `tip` as the last
+  height it follows the chain. The batch is the save size, as for the LMDB
+  command (`7ef8188`, reviewed): by default 200,000 transactions or fewer if
+  the limit is too small for them, and a batch the limit cannot hold is
+  refused. The peers are how many to download from at once, at least: 100 if
+  the argument is left out (the download is described in `docs/Phase 2.md`,
+  section 6). It shows the same progress display as the LMDB command, from one
+  module they share (`crates/ingest/examples/progress`, `73a5ec2`, reviewed):
+  the bars, the `Peer <address> replaced` lines, the memory line that says how
+  the engine shares the limit, and a save line that names the engine's own
+  parts and shows how many spent coins were found in memory and how many were
+  read from its files. It leaves out the coin commit time, which the engine
+  has no counterpart of. It also prints what the engine's appends are paused
+  for, which comes from `Writing::pausing` and `WritingNow::paused`, with the
   reasons of section 5.1 (`PauseReason`). The engine refuses to open if the
   process may open fewer than 2048 files, and its error says which `ulimit -n`
   to use. That is advice for a limit that is too low, not a step every run
-  needs. Ctrl+C saves what is done and exits.
-  One run of it was measured, by the person, on 2026-12-23 (the coordinator
-  reported it, and the Scribe did not run it), as the example `engine_sync` at
-  `489b486`: blocks 0 to 250,000 from public peers, with 8 GB and 100 peers,
-  took 5,094 s in all (about 85 minutes), the grouping of the addresses
-  included. Its saves took 0.5 to 0.6 s. Of the spent coins, 84% were found in
-  memory (38,373,288 found, 7,206,144 read from the files). That is one run on
-  one machine. It is not compared with the LMDB command: no run of the LMDB
-  index on the same blocks has been measured, so nothing here says which is
-  faster. The person runs every sync, and nobody else syncs from real peers.
+  needs. Ctrl+C saves what is done and exits. One run of it was measured on
+  2026-12-23 (a reported figure, not reproduced here), as the example
+  `engine_sync` at `489b486`: blocks 0 to 250,000 from public peers, with 8 GB
+  and 100 peers, took 5,094 s in all (about 85 minutes), the grouping of the
+  addresses included. Its saves took 0.5 to 0.6 s. Of the spent coins, 84%
+  were found in memory (38,373,288 found, 7,206,144 read from the files). That
+  is one run on one machine. It is not compared with the LMDB command: no run
+  of the LMDB index on the same blocks has been measured, so nothing here says
+  which is faster. Every real sync is started by hand by a maintainer, and
+  nothing else syncs from real peers.
 - **`hash_store`** (`crates/ingest/examples/hash_store.rs`,
   `crates/ingest/src/store_digest.rs`, `63c23b4` and `29f3127`, reviewed and
-  approved, and waiting for the person's yes) prints a SHA-256 of every table of an LMDB
-  index or of an engine folder, or compares the two and names each table that
-  differs, with the first key that does, so that one can tell whether both
-  hold the same chain. Both are opened for reading only. It is run with the
-  `profiling` profile, on two stores that end at the same block and that no
-  sync is writing to:
+  approved, and waiting for maintainer approval) prints a SHA-256 of every
+  table of an LMDB index or of an engine folder, or compares the two and names
+  each table that differs, with the first key that does, so that one can tell
+  whether both hold the same chain. Both are opened for reading only. It is
+  run with the `profiling` profile, on two stores that end at the same block
+  and that no sync is writing to:
 
   ```
   cargo run --profile profiling -p ingest --example hash_store -- lmdb <main-db-dir> <utxo-db-dir> <GB>
