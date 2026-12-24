@@ -11,7 +11,8 @@ use bitcoin::p2p::message::{NetworkMessage, RawNetworkMessage};
 use bitcoin::p2p::message_network::VersionMessage;
 use bitcoin::p2p::{Magic, ServiceFlags};
 
-const USER_AGENT: &str = "/satoscope:0.0.0/";
+/// What peers are told this program is, in the form of BIP 14.
+const USER_AGENT: &str = concat!("/satoscope:", env!("CARGO_PKG_VERSION"), "/");
 const START_HEIGHT: i32 = 0;
 
 /// A peer stays silent when asked for a block it does not have, so reads

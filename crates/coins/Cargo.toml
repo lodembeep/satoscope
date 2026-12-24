@@ -3,12 +3,13 @@ workspace = true
 
 [package]
 name = "coins"
+version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [dependencies]
-codec = { version = "0.0.0", path = "../codec" }
-sorted = { version = "0.0.0", path = "../sorted" }
+codec = { path = "../codec" }
+sorted = { path = "../sorted" }
 thiserror = "2.0.21"
 
 [dev-dependencies]

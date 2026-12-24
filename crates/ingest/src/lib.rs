@@ -55,3 +55,6 @@ pub mod store_digest;
 
 /// The two forms of `index_chain`, and the folders each accepts.
 pub mod command;
+
+/// The version of the program and the commit it was built from.
+pub mod version;

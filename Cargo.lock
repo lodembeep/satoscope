@@ -210,14 +210,14 @@ dependencies = [
 
 [[package]]
 name = "codec"
-version = "0.0.0"
+version = "0.4.0-dev"
 dependencies = [
  "proptest",
 ]
 
 [[package]]
 name = "coins"
-version = "0.0.0"
+version = "0.4.0-dev"
 dependencies = [
  "codec",
  "proptest",
@@ -330,7 +330,7 @@ checksum = "34aa73646ffb006b8f5147f3dc182bd4bcb190227ce861fc4a4844bf8e3cb2c0"
 
 [[package]]
 name = "engine"
-version = "0.0.0"
+version = "0.4.0-dev"
 dependencies = [
  "bitcoin",
  "codec",
@@ -368,7 +368,7 @@ checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 
 [[package]]
 name = "faults"
-version = "0.0.0"
+version = "0.4.0-dev"
 dependencies = [
  "tempfile",
 ]
@@ -604,7 +604,7 @@ dependencies = [
 
 [[package]]
 name = "index"
-version = "0.0.0"
+version = "0.4.0-dev"
 dependencies = [
  "anyhow",
  "bitcoin_hashes",
@@ -638,7 +638,7 @@ dependencies = [
 
 [[package]]
 name = "ingest"
-version = "0.0.0"
+version = "0.4.0-dev"
 dependencies = [
  "anyhow",
  "bitcoin",
@@ -702,7 +702,7 @@ dependencies = [
 
 [[package]]
 name = "logs"
-version = "0.0.0"
+version = "0.4.0-dev"
 dependencies = [
  "codec",
  "faults",
@@ -711,7 +711,7 @@ dependencies = [
 
 [[package]]
 name = "map"
-version = "0.0.0"
+version = "0.4.0-dev"
 
 [[package]]
 name = "memchr"
@@ -864,7 +864,7 @@ dependencies = [
 
 [[package]]
 name = "query"
-version = "0.0.0"
+version = "0.4.0-dev"
 
 [[package]]
 name = "quick-error"
@@ -1092,7 +1092,7 @@ dependencies = [
 
 [[package]]
 name = "sorted"
-version = "0.0.0"
+version = "0.4.0-dev"
 dependencies = [
  "anyhow",
  "codec",
@@ -1164,7 +1164,7 @@ dependencies = [
 
 [[package]]
 name = "testkit"
-version = "0.0.0"
+version = "0.4.0-dev"
 dependencies = [
  "bitcoin",
  "codec",

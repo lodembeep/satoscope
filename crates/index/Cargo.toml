@@ -3,11 +3,12 @@ workspace = true
 
 [package]
 name = "index"
+version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [dependencies]
-codec = { version = "0.0.0", path = "../codec" }
+codec = { path = "../codec" }
 bitcoin_hashes = "0.14.101"
 heed = "0.23.1"
 

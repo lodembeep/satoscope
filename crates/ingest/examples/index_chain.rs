@@ -4,6 +4,9 @@
 //!
 //! Ctrl+C commits what is done and exits. Running it again resumes.
 //!
+//! With `--version` alone, it prints the version and the commit it was built
+//! from, and does nothing else.
+//!
 //! Usage: `cargo run -p ingest --example index_chain -- [addr] [window] [main-db-dir] [utxo-db-dir] [network] [last-height] [memory-gb] [batch-txs] [peers]`
 //! or `cargo run --release -p ingest --example index_chain -- engine <addr> <window> <folder> <network> <last-height|tip> <memory-gb> [batch-txs] [peers]`
 //!
@@ -114,6 +117,10 @@ fn memory_and_batch(
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let mut args = std::env::args().skip(1).peekable();
+    if args.peek().is_some_and(|arg| arg == "--version") {
+        println!("{}", ingest::version::LINE);
+        return Ok(());
+    }
     if command::is_engine(args.peek().map(String::as_str))? {
         args.next();
         run_engine(command::engine_args(args)?).await

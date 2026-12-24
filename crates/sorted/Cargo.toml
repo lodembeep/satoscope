@@ -3,11 +3,12 @@ workspace = true
 
 [package]
 name = "sorted"
+version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [dependencies]
-codec = { version = "0.0.0", path = "../codec" }
+codec = { path = "../codec" }
 thiserror = "2.0.21"
 
 [dev-dependencies]
