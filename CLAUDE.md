@@ -347,7 +347,7 @@ document in the same change.
   This list is closed. Anything else beyond the issue text needs a decision.
 - The RAM limit is the one entered when the program starts (the memory
   argument of `index_chain`). No code or doc treats a number such as 42 GB as
-  fixed: it is only an example value. Standing rule, 2026-12-22, as recorded.
+  fixed: it is only an example value. Standing rule, 2026-12-22, as interpreted.
 - Every real sync is started by hand by a maintainer. Threads never sync from
   or benchmark against real peers, not even briefly. Tests use the fake peers
   and the regtest fixture. Decided on 2026-12-22.
