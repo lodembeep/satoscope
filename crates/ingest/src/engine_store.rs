@@ -757,6 +757,20 @@ mod tests {
         then: impl FnMut() -> io::Result<()> + Send,
         on_save: impl FnMut(Saved),
     ) -> Result<(), SyncError<io::Error>> {
+        let stop = AtomicBool::new(false);
+        run_until(store, chain, end, batch_txs, &stop, then, on_save)
+    }
+
+    /// As [`run`], until `stop` is set.
+    fn run_until(
+        store: &mut EngineStore,
+        chain: &[bitcoin::Block],
+        end: usize,
+        batch_txs: usize,
+        stop: &AtomicBool,
+        then: impl FnMut() -> io::Result<()> + Send,
+        on_save: impl FnMut(Saved),
+    ) -> Result<(), SyncError<io::Error>> {
         let hashes: Vec<BlockHash> = chain.iter().map(bitcoin::Block::block_hash).collect();
         let writer = store.writer(hashes.len()).unwrap();
         let next = hashes.len() - writer.missing(&hashes).unwrap().len();
@@ -765,13 +779,79 @@ mod tests {
             then,
         };
 
-        writer.run(
-            &mut source,
-            batch_txs,
-            &AtomicBool::new(false),
-            |_| {},
-            on_save,
-        )
+        writer.run(&mut source, batch_txs, stop, |_| {}, on_save)
+    }
+
+    #[test]
+    fn the_writer_tells_which_block_it_is_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = EngineStore::open(dir.path(), 1_000_000_000, None).unwrap();
+        let chain = chain(10);
+        let writer = store.writer(chain.len()).unwrap();
+        let writing = writer.writing();
+        let mut source = Source {
+            blocks: chain.into(),
+            then: || Ok(()),
+        };
+        let stop = AtomicBool::new(false);
+        writer
+            .run(&mut source, 1_000, &stop, |_| {}, |_| {})
+            .unwrap();
+
+        let now = writing.now();
+        assert_eq!((now.height, now.txs, now.done), (9, 1, 1));
+        assert!(!now.saving, "the save is over");
+    }
+
+    #[test]
+    fn a_stop_is_no_error_and_keeps_what_was_appended() {
+        let dir = tempfile::tempdir().unwrap();
+        let chain = chain(40);
+        let ram = 1_000_000_000;
+        let mut store = EngineStore::open(dir.path(), ram, None).unwrap();
+        let stop = AtomicBool::new(false);
+
+        // A connection cut by Ctrl+C: the source fails after the stop.
+        let cut = || {
+            stop.store(true, Ordering::Relaxed);
+            Err(io::ErrorKind::ConnectionReset.into())
+        };
+        run_until(&mut store, &chain, 25, 10, &stop, cut, |_| {}).unwrap();
+
+        let appended = store.engine.tip().unwrap();
+        drop(store);
+        let mut store = EngineStore::open(dir.path(), ram, None).unwrap();
+        assert_eq!(store.engine.tip().unwrap(), appended, "it was saved");
+        run(&mut store, &chain, chain.len(), 10, || Ok(()), |_| {}).unwrap();
+        assert_eq!(store.engine.next_addr_id().unwrap(), AddrId(40));
+    }
+
+    #[test]
+    fn a_block_that_spends_an_unknown_coin_stops_every_stage() {
+        let dir = tempfile::tempdir().unwrap();
+        let good = chain(200);
+        let mut bad = good.clone();
+        let mut spend = bad[150].txdata[0].clone();
+        spend.input[0].previous_output = OutPoint::new(spend.compute_txid(), 7);
+        bad[150].txdata.push(spend);
+        let ram = 1_000_000_000;
+        let mut store = EngineStore::open(dir.path(), ram, None).unwrap();
+
+        let result = run(&mut store, &bad, bad.len(), 10, || Ok(()), |_| {});
+        assert!(
+            matches!(
+                result,
+                Err(SyncError::Indexer(IndexerError::MissingCoin { .. }))
+            ),
+            "{result:?}"
+        );
+        drop(store);
+
+        // What was saved before it is a part of the chain, and it goes on.
+        let mut store = EngineStore::open(dir.path(), ram, None).unwrap();
+        assert!(store.engine.tip().unwrap() < Some(Height(150)));
+        run(&mut store, &good, good.len(), 10, || Ok(()), |_| {}).unwrap();
+        assert_eq!(store.engine.next_addr_id().unwrap(), AddrId(200));
     }
 
     #[test]
