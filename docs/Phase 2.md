@@ -600,7 +600,7 @@ Decisions of 2026-12-21:
   blocks with blocks that are not real. This is accepted for now.
 - **Multi-peer download** and **`indicatif` progress bars** (plain lines
   when the output is not a terminal) are approved. Both are on the closed
-  list of exceptions in `CLAUDE.md`, and are described below and in
+  list of exceptions (section 9), and are described below and in
   section 7.
 
 ### Several peers
@@ -658,7 +658,7 @@ With several, `follow` downloads blocks from many at once. The code is in
   returns the blocks in order, so the indexer does not change. The 100 peers,
   the window, the counting by recent sizes and the wait for room are built on
   `engine` and reviewed. Only the minimum of 100 peers is a decision
-  (2026-12-23). The rest waits for maintainer approval (see `CLAUDE.md`).
+  (2026-12-23). The rest waits for maintainer approval (see section 9).
 - **A peer is replaced when:**
   - it fails in any way: it does not connect, the handshake or a read
     fails, or it sends something wrong. Connecting gives up after 5 seconds
@@ -699,7 +699,7 @@ With several, `follow` downloads blocks from many at once. The code is in
   judged after its first blocks, and very slow ones are replaced much sooner
   than before. That ends the fixed 0.5 MB/s rule (`MIN_SPEED`, gone in
   `3e09660`). The finer mechanics below were not part of that decision, and
-  wait for maintainer approval (see `CLAUDE.md`). One part of that decision
+  wait for maintainer approval (see section 9). One part of that decision
   was left out on purpose: the next blocks the indexer needs do not go only to
   fast peers. Any peer may take them, and a late one gets a fast helper,
   because the strict rule could stall the download in the simulation:
@@ -825,8 +825,8 @@ With several, `follow` downloads blocks from many at once. The code is in
 
 Issue #16 asked for following the tip. The five items below go beyond its
 text. They were kept on purpose (decision of 2026-12-21), because a
-follower that runs for days on mainnet needs them. They are the approved
-exceptions to "no extra mechanics" in `CLAUDE.md`, and nothing more of the
+follower that runs for days on mainnet needs them. They are approved
+exceptions to "no extra mechanics" (section 9), and nothing more of the
 kind is approved.
 
 - **Reconnect retry, every second.**
@@ -921,13 +921,13 @@ sync on mainnet, are in `README.md`.
 - **The `profiling` profile** in the workspace `Cargo.toml` (release with
   debug info, built into `target/profiling`, so `target/release` is never
   rebuilt next to a running sync) is approved, on 2026-12-23. See
-  `CLAUDE.md`.
+  section 9.
 
 **Comparing the engine with the LMDB index (#59).**
 `crates/ingest/examples/hash_store.rs` prints a SHA-256 of each table of an
 LMDB index or of an engine folder, hashed alike, or compares the two and names
 each table that differs, with the first key that does. It is built on `engine`
-and waits for maintainer approval (see `CLAUDE.md`). Both stores are opened
+and waits for maintainer approval (see section 9). Both stores are opened
 for reading only. Run it with the `profiling` profile, on two stores that end
 at the same block and that no sync is writing to:
 
@@ -968,7 +968,7 @@ transactions.
 **The command and the config file (#64, #59).** `index_chain` indexes into an
 engine folder (the engine is #59, see `docs/engine-file-formats.md`). The
 config file was decided on 2026-12-24 and is built on `m4`. Which of its
-mechanics are approved is in `CLAUDE.md`.
+mechanics are approved is in section 9.
 
 ```
 index_chain [addr] [window] [folder] [network] [last-height|tip] [memory-gb] [batch-txs] [peers]
@@ -1019,7 +1019,7 @@ order, each optional: peer address
 (`bitcoin`), last height (none), memory in GB (none), transactions per save
 (`200000`, or fewer when the memory is small) and peers (`100`, the fewest to
 download from at once, see section 6, "Peer speed"; the argument waits for
-maintainer approval, see `CLAUDE.md`). A later argument needs the ones before
+maintainer approval, see section 9). A later argument needs the ones before
 it. The last height maps to `Config::last_height` (section 6). The memory maps
 to `Config::memory` and sizes the address cache (section 3). It prints one
 line at the start: `Memory: <n> GB in all, as a target, not a hard limit.
@@ -1088,7 +1088,7 @@ stage.
   megabytes per second, and the blocks a second and the time left go by the
   last minute (`PACE_WINDOW`, as the headers a second does), so they follow
   the run and not its whole average (`1795e00`, built on `engine`, waiting for
-  maintainer approval, see `CLAUDE.md`). The peers are shown as
+  maintainer approval, see section 9). The peers are shown as
   `<connected>/<wanted> peers`. Wanted is the number of workers, between the
   number of peers asked for and twice that as the connection allows (see "Peer
   speed"), and fewer if there are fewer known peers or fewer chunks left.
@@ -1134,7 +1134,7 @@ stage.
   indexed, before the save starts, are not in these four times.
 - `Reorg: rolled back <n> block(s), now at height <h>`, when the peer's chain
   has more work and the blocks that left it are rolled back (section 6).
-  Approved on 2026-12-22 and on the closed list in `CLAUDE.md`.
+  Approved on 2026-12-22 and on the closed list in section 9.
 - `Up to date at height <h>`, when the catch-up is done. With a last
   height, `<h>` is that limit or the tip if lower.
 - `<error>, retrying`, when a connection is lost (section 6). A slow header
@@ -1355,3 +1355,303 @@ peers are among them (at most 1.05 bytes sent for a byte read), and few peers
 are replaced when all are slow. One normal test there, that peers that stop
 sending hold nothing up, checks the same rules, the copies and the
 reconnections included.
+
+## 9. Approved mechanics, and the ones waiting
+
+The rule is to do exactly what was asked (`CLAUDE.md`, "Working here"). This
+is the closed list of what goes beyond the issue texts: what is approved, and
+what is built and still waits for a yes or no. It stands with `CLAUDE.md`.
+
+Approved exceptions, kept by decision on 2026-12-21 (what each does and
+why is in sections 6 and 7). From #16:
+- a 1 second reconnect retry loop (`crates/ingest/src/follow.rs`),
+- a 5 minute listener silence limit (`crates/ingest/src/follow.rs`),
+- a 30 second read timeout on handshake streams
+  (`crates/ingest/src/handshake.rs`),
+- header chain validation, `NotOnChain` (`crates/ingest/src/header_sync.rs`),
+- the `network` argument of `index_chain`
+  (`crates/ingest/examples/index_chain.rs`).
+
+From #17, approved the same day:
+- the optional last height that stops a run, `Config::last_height`
+  (`crates/ingest/src/follow.rs`) and the sixth argument of `index_chain`,
+- the progress events and the lines `index_chain` prints for them
+  (`crates/ingest/src/follow.rs`, `crates/ingest/examples/index_chain.rs`),
+- downloading blocks from several peers at once, with its peer rules and
+  the 5 second connection limit (`crates/ingest/src/multi_fetch.rs`,
+  `peers.rs`, `follow.rs` and `handshake.rs`),
+- a 2 second limit on header replies when there are several peers, so a
+  slow header peer is left for the next one (`crates/ingest/src/follow.rs`
+  and `header_sync.rs`),
+- the connected and wanted peer count in the block progress, and the
+  `Peer <address> replaced: <reason>` lines (`crates/ingest/src/follow.rs`,
+  `multi_fetch.rs` and `crates/ingest/examples/index_chain.rs`),
+- `indicatif` progress bars, which fall back to plain lines when the
+  output is not a terminal (`crates/ingest/examples/index_chain.rs`),
+- `dump_blocks` printing block hashes in explorer order, the reverse of
+  the stored bytes (`crates/index/examples/dump_blocks.rs`).
+
+From the faster sync, approved on 2026-12-22, with the requirement that the
+RAM be easy to configure:
+- a stage that looks up addresses and coins ahead of the writer
+  (`crates/ingest/src/sync.rs`),
+- the memory target in GB, the seventh argument of `index_chain`, which
+  sizes the address cache (`crates/ingest/src/memory.rs`,
+  `script_cache.rs` and `crates/ingest/examples/index_chain.rs`),
+- LMDB `NO_READ_AHEAD` on both environments (`crates/index/src/lib.rs`
+  and `utxo.rs`),
+- reading the pages of the sorted `threads` rows on every core at the start
+  of a save, before they are written (`crates/ingest/src/indexer.rs` and
+  `crates/index/src/threads.rs`). Approved on 2026-12-22.
+
+From the progress display, requested on 2026-12-22 (the block being indexed,
+its share of the chain and its transactions, because the bar only moved at
+each save):
+- the `Indexing` event, and the line under the bar or every 5 seconds in a
+  log: `Indexing block <h>/<target> (<p>%): <done>/<txs> txs`, or `Saving
+  the blocks up to <h>/<target> (<p>%)...` (`crates/ingest/src/follow.rs`,
+  `sync.rs` and `crates/ingest/examples/index_chain.rs`),
+- the time of each save on the commit line, split into its four parts
+  (`threads`, coins, index commit, coin commit).
+
+From the save size, after a request on 2026-12-22 to try more than 200,000
+transactions per save (making it an argument was not part of the request,
+and it passed review):
+- the transactions per save as the eighth argument of `index_chain`,
+  default 200,000 (`crates/ingest/examples/index_chain.rs`).
+
+From #23 (the day rollups), approved on 2026-12-22 after the plan was
+posted. The sweep and the catch-up are how #23 is built, not separate
+approvals:
+- `day_rollups`, its mark and the sweep that counts finished days before
+  each save, whose time is part of the `threads` part of the save time
+  (`crates/ingest/src/indexer.rs`, `sync.rs`, `crates/index/src/rollups.rs`),
+- an index without rollups gets them when `Syncer::open` runs the same
+  sweep, a million transactions per commit (`crates/ingest/src/sync.rs`),
+- a rollback to the mark's block or below it is refused
+  (`crates/ingest/src/rollback.rs`).
+
+From #24 (weeks, months and years), where building it now was approved on
+2026-12-22:
+- the levels are summed from `day_rollups` on request and nothing is
+  stored (`crates/index/src/rollups.rs`, `crates/codec/src/records/rollups.rs`),
+- `IndexError::RollupOverflow` for a sum that does not fit in a u32
+  (`crates/index/src/lib.rs`).
+
+From #26 (miner tags), where starting on it was approved on 2026-12-22:
+- the `addr_flags` database and its `MINER` bit, written with the day
+  rollups by the same sweep (`crates/index/src/flags.rs`,
+  `crates/codec/src/records/flags.rs`, `crates/ingest/src/indexer.rs`),
+- an index with day rollups but no tags is refused with
+  `ResumeError::NoMinerTags` (`crates/ingest/src/sync.rs`), and `follow`
+  makes the same check first of all (`crates/ingest/src/follow.rs`). The
+  "From #25" entry below replaced this check.
+
+From #25 (edges between addresses), approved on 2026-12-23:
+- `day_edges` and `big_edge_txs`, with a transaction of more than 10,000
+  links (`MAX_EDGE_PAIRS`) kept as a `big_edge_txs` row whose links are
+  worked out on request (`crates/index/src/edges.rs`,
+  `crates/codec/src/records/edges.rs`).
+
+From #25, still waiting for maintainer approval: the code is built on `m3`
+and reviewed, but these mechanics are not confirmed yet, so they are not
+approved. Do not treat them as settled until they are:
+- the edges of a day written in slices of input addresses, each slice up
+  to a fiftieth of the entered RAM limit (`crates/ingest/src/memory.rs`,
+  `crates/ingest/src/indexer.rs`),
+- the sweep running after the save, in its own commits, and no longer
+  inside the save (`crates/ingest/src/sync.rs`),
+- the derived version, `DERIVED_VERSION` in `metadata` (in
+  `crates/index/src/rollups.rs`), which replaced #26's tag check: an
+  index whose rollups, tags and edges are from another version of the
+  program is refused with `ResumeError::Outdated`
+  (`crates/ingest/src/sync.rs`), and `follow` makes the same check first
+  of all (`crates/ingest/src/follow.rs`).
+
+From #27 (clusters), approved on 2026-12-23:
+- the `cluster_members` table, which lists the addresses of a group
+  (`crates/index/src/clusters.rs`, `crates/codec/src/records/clusters.rs`),
+- a grouping stops 101 blocks below the tip (`UNDO_BLOCKS` + 1), so a
+  reorg, which can undo up to 100 blocks, never breaks a group
+  (`crates/index/src/clusters.rs`, `crates/ingest/src/rollback.rs`).
+
+From #27 (clusters), #28 (the CoinJoin rule) and #29 (cluster rollups),
+still waiting for maintainer approval: the code is built on `m3` and
+reviewed, but these mechanics are not confirmed yet, so they are not
+approved. Do not treat them as settled until they are:
+- `addr_clusters`, the generation byte in the keys of it and of
+  `cluster_members`, and the `clusters_state` value in `metadata`
+  (generation, through height, filter version, covered day, CoinJoin
+  limit; 17 bytes) (`crates/index/src/clusters.rs`,
+  `crates/codec/src/records/clusters.rs`),
+- the grouping run once at the end of an `index_chain` run that reached
+  its last height, with the line `Clusters: grouped up to block <h>, <n>
+  likely CoinJoins left out` (or `Clusters: already grouped up to block
+  <h>` when nothing changed) and a memory check of 13 bytes per address
+  against the entered RAM limit (`crates/ingest/src/clusters.rs`,
+  `crates/ingest/src/memory.rs`, `crates/ingest/examples/index_chain.rs`),
+- the likely CoinJoin rule, `FILTER_VERSION` = 1: a transaction with at
+  least N distinct input addresses and at least N outputs of the same
+  amount joins no addresses into a group, and is still indexed and counted
+  like any other (`crates/codec/src/coinjoin.rs`,
+  `crates/ingest/src/clusters.rs`). N is configurable, 5 by default
+  (`DEFAULT_COINJOIN_MIN`), refused under 2 (`LEAST_COINJOIN_MIN`) and
+  stored in `clusters_state`: decided on 2026-12-23 (#22), and built on
+  `m3`. A different N regroups from the existing data, never a new sync,
+  and a run keeps the stored N,
+- `cluster_day_rollups` (#29), a database of what each group of two or
+  more did each day, counted in a second pass over `links` after the groups
+  are written, with the covered day in the state and a transaction counted
+  once per group and side, CoinJoins included. An address in no group is
+  read from `day_rollups`, cut at the same covered day
+  (`crates/index/src/clusters.rs`, `crates/ingest/src/clusters.rs`,
+  `crates/codec/src/records/rollups.rs`).
+
+From #60 (the sync follows the entered RAM limit), approved on
+2026-12-23 (the code is built on `m3` and reviewed):
+- the smallest limit is 1 GB (`MIN_GB`, from `smallest_limit()` in
+  `crates/ingest/src/memory.rs`), where it was 10 GB, and a target under
+  it is refused with `MemoryError::TooSmall`,
+- a number of transactions per save entered that does not fit the limit
+  is refused at the start, naming the largest that does
+  (`MemoryError::SaveTooLarge`, `crates/ingest/src/memory.rs`),
+- a save that ends early, before a block whose priced bytes would take it
+  past its share of the limit, besides ending at the number of
+  transactions entered (`save_price` in `crates/ingest/src/memory.rs`,
+  `crates/ingest/src/sync.rs`),
+- the memory line of `index_chain` naming the split: the address cache,
+  the blocks in flight and the most a save may take
+  (`impl Display for Memory` in `crates/ingest/src/memory.rs`, printed by
+  `crates/ingest/examples/index_chain.rs`).
+
+From #30 (the index is the same bytes however it is built), approved on
+2026-12-23:
+- the `profiling` profile in the workspace `Cargo.toml` (release with
+  debug info, built into `target/profiling`), which the `hash_index` and
+  `profile_rollups` examples are run with, so that nothing rebuilds
+  `target/release` next to a running sync.
+
+From the restart speed-up, approved on 2026-12-22:
+- asking peers only for the headers after the last indexed block when
+  `follow` starts, instead of from the genesis
+  (`crates/ingest/src/follow.rs`).
+
+From the peer count rule, approved on 2026-12-22 and changed on
+2026-12-23:
+- the peer count is steered by the speed of the peers
+  (`crates/ingest/src/multi_fetch.rs`). A slow peer is replaced only while
+  the reader has to wait for blocks (approved on 2026-12-22). Each peer was
+  expected to send at least 0.5 MB/s (first set at 1 MB/s, lowered on
+  2026-12-22). That rule is replaced: it was decided on 2026-12-23 to fix
+  the slow peers after the merge, so that a peer is judged after its first
+  blocks and very slow ones are replaced much sooner (its finer mechanics
+  are listed below as waiting for maintainer approval),
+- at least 100 peers download at once, where the limit was at most 50.
+  Decided on 2026-12-23 (`crates/ingest/src/multi_fetch.rs`).
+
+From the slow peer fix (`3e09660`), built on `engine`, reviewed, and waiting
+for maintainer approval. The fix was decided on 2026-12-23 (see above), and
+these mechanics were not. Do not treat them as settled until they are:
+- a peer's speed taken from its chunks of 100 kB or more, and fast meaning
+  at or above the median of the measured peers, so that when all are slow
+  the best still count as fast,
+- a chunk of the length a peer sends in about 5 seconds (1 to 16 blocks),
+  and one block or just enough to measure a peer with no speed yet,
+- a slow peer, under a quarter of the median, replaced after 2 ranked
+  chunks or 10 seconds, only if the reader waited since it connected and an
+  address is ready, and any peer that is not fast leaving after its chunk
+  when the peer count is cut,
+- a late next chunk (twice what the median peer needs, at least 3 seconds)
+  given to one fast helper at a time, three workers on a chunk at most. One
+  part of that decision was left out on purpose: the next blocks do not go
+  only to fast peers. Any peer may take them, because the strict rule could
+  stall the download in the simulation,
+- an address that failed, closed or was replaced resting 30 seconds,
+  doubled each time up to 10 minutes, until a good chunk, and the first
+  connection to each address made at once, the others at most 10 a second
+  (`crates/ingest/src/multi_fetch.rs`).
+
+From the 100 peers, built on `engine` and reviewed, but these mechanics are
+not confirmed yet, so they are not approved. Do not treat them as settled
+until they are:
+- the number of peers as an argument of `index_chain` (the ninth, and the
+  eighth of its `engine` form), 100 by default, and a download that adds
+  at most as many peers again as that number
+  (`crates/ingest/src/follow.rs`, `multi_fetch.rs` and
+  `crates/ingest/examples/index_chain.rs`),
+- the blocks handed out ahead following the number of peers (250 or two
+  chunks a peer, whichever is more), a block on its way counted at the
+  size of the recent ones and at its own size once the peer says it,
+  before it is read, and a peer whose block does not fit the memory
+  keeping its connection and waiting until it does (`FetchError::NoRoom`,
+  `fa37078`), and a helper for a slow next chunk while there is still new
+  work (`crates/ingest/src/multi_fetch.rs` and `fetch.rs`),
+- the `FewerPeers` event and the `Memory:` line that says the limit holds
+  fewer downloads of large blocks than the peers asked for
+  (`crates/ingest/src/follow.rs`, `crates/ingest/examples/progress/mod.rs`),
+- the display that the LMDB index and the engine share, from one module
+  (`crates/ingest/examples/progress/mod.rs`).
+
+From the engine (#59), built on `engine` and reviewed, but these mechanics
+are not confirmed yet, so they are not approved. Do not treat them as
+settled until they are:
+- `index_chain engine <addr> <window> <folder> <network> <last-height|tip>
+  <memory-gb> [batch-txs] [peers]`, which indexes into an engine folder
+  and replaced the `engine_sync` example. The LMDB command is unchanged
+  and is any command that does not start with `engine` (replaced by #64,
+  below: the engine needs no word, and the LMDB command comes after
+  `lmdb`). A folder given for an LMDB index that holds other files, such as
+  an engine folder, is refused and left as it is, and one with only a
+  `lock.mdb` counts as empty (`crates/ingest/src/command.rs`,
+  `crates/ingest/examples/index_chain.rs`),
+- the speed shown in the block progress: the MB/s received from all peers
+  in the last 5 seconds, and the blocks and headers a second and the time
+  left over the last minute, where they were taken over the whole run, and
+  chunks of one block until a block has said how large they are
+  (`crates/ingest/examples/progress/mod.rs`, `crates/ingest/src/follow.rs`
+  and `multi_fetch.rs`),
+- the `hash_store` example, which prints a SHA-256 of each table of an LMDB
+  index or an engine folder, or compares the two and names each table
+  that differs, with the first key that does
+  (`crates/ingest/examples/hash_store.rs` and
+  `crates/ingest/src/store_digest.rs`), run with the `profiling` profile
+  on two stores that end at the same block and that no sync is writing
+  to.
+
+From #15, approved on 2026-12-22:
+- the `Reorg: rolled back N block(s), now at height H` line that
+  `index_chain` prints (`crates/ingest/examples/index_chain.rs`).
+
+From #64 (the config file), decided on 2026-12-24:
+- one TOML file, `~/.config/satoscope/satoscope.toml`, holds every setting
+  and is the one source for them. It is only ever read, never written or
+  made (`crates/ingest/src/config.rs`),
+- the engine is the default, with no word typed. The LMDB index gets no
+  more work. Its removal is expected and not decided, so nothing of it is
+  removed (`crates/ingest/src/command.rs`),
+- the address defaults to `seeds` and the window to 16,
+- the LMDB index comes after the word `lmdb` and reads no config file,
+- `index_chain regroup [folder] [memory-gb]` makes the groups again with the
+  file's `coinjoin_min` and syncs nothing. A run keeps the limit the groups
+  were made with and says so when the file asks for another
+  (`crates/ingest/src/follow.rs`, `engine_store.rs`),
+- `folder` in the file is a full path or starts with `~/`.
+
+The argument positions named above for `index_chain` are those of the LMDB
+command, which since #64 comes after `lmdb`.
+
+From #64, built on `m4`, but these mechanics are not confirmed yet, so they
+are not approved. Do not treat them as settled until they are:
+- what is typed wins over the file, and the file over the defaults,
+- a wrong file, unknown setting or bad value is refused with its line, and
+  a run that takes settings from the file prints which,
+- an LMDB command from before, without `lmdb`, is stopped when its fourth
+  argument is not a network or its folder holds an LMDB index, and the word
+  `engine` in front is still accepted and means nothing,
+- the `toml` and `serde` dependencies of `ingest`.
+
+This list is closed. Anything else beyond the issue text needs a decision.
+
+Part of the approved schema v4 plan (2026-12-22): the lookup stage also reads
+the last `threads` row of each address it finds, which holds the balance the
+writer starts from (`crates/ingest/src/sync.rs`).

@@ -458,8 +458,7 @@ own overhead (an estimate, not a measurement).
 - **Big transactions.** A transaction with more than `MAX_EDGE_PAIRS` (10,000)
   links has no `day_edges` rows. It gets a `big_edge_txs` row, and its links
   are worked out from its `links` row when they are read, one at a time, never
-  held as a list. The 10,000 is how it is built, and it is not confirmed yet
-  either.
+  held as a list. The 10,000 was approved on 2026-12-23.
 - **Reading.** `EdgesDb::bucket` is the one reader. For a day, week, month
   or year it adds the `day_edges` rows and the links of the big
   transactions, up to the mark's day, and says whether the bucket is
