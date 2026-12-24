@@ -1328,7 +1328,7 @@ document. It moves with the rest of this section.
   against real peers, and not for this document.
 - **`index_chain`** (`crates/ingest/examples/index_chain.rs`,
   `crates/ingest/src/command.rs`) indexes into an engine folder. It came as
-  `index_chain engine` (`6e448f9`, reviewed and approved) and replaced the
+  `index_chain engine` (`6e448f9`, reviewed) and replaced the
   example `engine_sync` (`ac67833`). Since #64 (built on `m4`) it needs no
   word, the LMDB command comes after `lmdb`, and what is not typed is read
   from the config file: the command is in `docs/Phase 2.md`, section 7. An

@@ -951,8 +951,9 @@ section 9.1.
 **Commit size.** `index_chain` commits every 200,000 transactions by default
 (`SAVE_TXS` in `crates/ingest/src/memory.rs`, fewer when the memory is small),
 or earlier when the priced bytes of a save would pass its share of the limit
-(section 3), or when it stops. It is the optional eighth argument, so that
-save sizes can be compared without a rebuild. It prints `Saving every <n>
+(section 3), or when it stops. It is the optional seventh argument (the
+eighth after `lmdb`), or `batch_txs` in the config file, so that save sizes
+can be compared without a rebuild. It prints `Saving every <n>
 transactions.` at the start, and 0 is refused. Indexing stops during a save,
 so a bigger batch means fewer and longer pauses, and a crash loses at most one
 batch of work. A smaller batch is not necessarily faster: in a trial on

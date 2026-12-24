@@ -347,17 +347,18 @@ document in the same change.
   - one TOML file, `~/.config/satoscope/satoscope.toml`, holds every setting
     and is the one source for them. It is only ever read, never written or
     made (`crates/ingest/src/config.rs`),
-  - `index_chain` indexes into the engine with no word typed. The LMDB index
-    comes after the word `lmdb`, reads no file and gets no more work. Its
-    removal is expected and not decided, so nothing of it is removed
-    (`crates/ingest/src/command.rs`),
+  - the engine is the default, with no word typed. The LMDB index gets no
+    more work. Its removal is expected and not decided, so nothing of it is
+    removed (`crates/ingest/src/command.rs`),
   - the address defaults to `seeds` and the window to 16.
 
   The argument positions named above for `index_chain` are those of the LMDB
-  command, after `lmdb`.
+  command, which since #64 comes after `lmdb` (the word waits for approval,
+  below).
 
   From #64, built on `m4`, but these mechanics are not confirmed yet, so they
   are not approved. Do not treat them as settled until they are:
+  - the LMDB index comes after the word `lmdb` and reads no config file,
   - what is typed wins over the file, and the file over the defaults,
   - `index_chain regroup [folder] [memory-gb]`, which makes the groups again
     with the file's `coinjoin_min` and syncs nothing. A run keeps the limit
@@ -374,7 +375,8 @@ document in the same change.
   This list is closed. Anything else beyond the issue text needs a decision.
 - The RAM limit is the one entered when the program starts (the memory
   argument of `index_chain`, or `memory_gb` in the config file). No code or
-  doc treats a number such as 42 GB as fixed: it is only an example value. Standing rule, 2026-12-22, as interpreted.
+  doc treats a number such as 42 GB as fixed: it is only an example value.
+  Standing rule, 2026-12-22, as interpreted.
 - Every real sync is started by hand by a maintainer. Threads never sync from
   or benchmark against real peers, not even briefly. Tests use the fake peers
   and the regtest fixture. Decided on 2026-12-22.
