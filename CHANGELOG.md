@@ -17,8 +17,8 @@ number was introduced after it.
 - Miner tags on addresses.
 - The links between addresses for each day.
 - Groups of addresses that are spent together, with likely CoinJoins left out
-  (the limit is 5 by default and can be changed), and the counts of each group
-  for each day.
+  (the limit is 5 by default, and no command changes it yet), and the counts
+  of each group for each day.
 - A storage engine of its own, as `index_chain engine`, next to the LMDB index.
 - `hash_index` and `hash_store`, which compare what two indexes hold.
 
