@@ -1004,6 +1004,29 @@ refused, before anything is written, if it holds other files, such as an
 engine folder. The engine's own folder is described in
 `docs/engine-file-formats.md`, section 9.1.
 
+**The version (#65),** approved on 2026-12-24. The number is written once, in
+`[workspace.package]` of the root `Cargo.toml`, and every crate takes it. It
+follows the milestones: `0.<milestone>.0` for a finished one, and `-dev` after
+it while one is being built, so M4 builds are `0.4.0-dev`. When `1.0.0` comes
+is not decided. `CHANGELOG.md` has a section for each finished milestone, with
+its data format versions.
+
+With `--version` as the first argument, `index_chain` prints one line and
+exits, touching nothing: `satoscope <number> (<commit>)`, the commit being the
+first 12 characters of its hash, or more if `git` needs them. A build script
+(`crates/ingest/build.rs`) asks `git` for it when `ingest` is built. It ends
+in `-dirty` if the tracked files under `crates/`, `Cargo.toml` or
+`Cargo.lock` differ from that commit (a new file that `git` does not track
+yet is not seen). It reads `unknown commit` without `git`, or in a copy of the
+source that is not the top of a repository of its own. The script runs again
+when those files or the refs change, so the line does not go stale. The line
+is `ingest::version::LINE` (`crates/ingest/src/version.rs`).
+
+Peers are told `/satoscope:<number>/`, without the commit
+(`crates/ingest/src/handshake.rs`). Data folders do not record the program's
+version: their format versions decide whether they open, and two builds of one
+chain stay the same bytes (#30).
+
 **Progress** comes from `follow` as events, and `index_chain` shows it on
 stderr. On a terminal (stdout is one and stderr can draw) it draws
 `indicatif` bars. Anywhere else, such as `| tee run.log`, it prints plain
