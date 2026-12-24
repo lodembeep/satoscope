@@ -751,8 +751,8 @@ With several, `follow` downloads blocks from many at once. The code is in
     commit's figures on fake peers, which the Scribe did not run, and not a
     measure on real peers. The tests are in
     `crates/ingest/tests/multi_fetch_mixed.rs` (three long ones, ignored, run
-    with `--include-ignored`, and one normal) and unit tests in
-    `multi_fetch.rs`.
+    with `--include-ignored`, and one normal), which check rules and only
+    print the speeds, and unit tests in `multi_fetch.rs`.
   - **When the number of peers is judged:** each time the peers have sent 8 MB in
     chunks of at least 0.5 MB (`JUDGE_AFTER`, `MEASURED_CHUNK`), see below.
   - **The number of peers** is steered by the bytes received from all peers
@@ -1284,13 +1284,18 @@ reader rule above: a fast indexer that saves for 20 to 60 seconds every 40
 to 90 fills the queue during every save, and in all 48 runs (four patterns of
 saves, twelve seeds each) the count still reaches 40 peers or more. Other tests
 check that a chunk holds about a megabyte and the slow chunk rule.
-The test `a_hundred_peers_all_have_work_and_are_faster_than_25_within_the_budget`
-in `crates/ingest/tests/multi_fetch.rs`
-serves 1,200 blocks from fake peers that each send 70 to 200 kB/s and share
-no connection, once to 25 and once to 100 peers, with a share of bytes of
-100 MB. It checks that every peer was asked for blocks, that the download
-never held more than the share, and that 100 peers take less than two
-thirds of the time of 25. The fake peers do not share a link, and the test
-compares times, so a busy machine can fail it. A reviewer reported 11.1 s
-for 25 peers and 5.7 s for 100 on the fake peers, which the Scribe did not
-run.
+The test `a_hundred_peers_all_have_work_within_the_budget` in
+`crates/ingest/tests/multi_fetch.rs` serves 1,200 blocks from fake peers that
+each send 70 to 200 kB/s and share no connection, once to 25 and once to 100
+peers, with a share of bytes of 100 MB. It checks that every peer was asked
+for blocks and that the download never held more than the share. It prints the
+times and checks none. No normal test checks a speed, a ratio of speeds or a
+duration: a machine that is small or busy must not fail one (a test of that
+kind failed the first CI run on a small machine, and was changed). The long
+tests of `crates/ingest/tests/multi_fetch_mixed.rs` are ignored and run by
+hand with `--include-ignored`. They only print the speeds they reach, and
+check rules: every block arrives, each is sent whole at most three times, no
+peer is asked for more than it sends in about 5 seconds, the memory held stays
+in the share, reconnections stay at 10 a second or fewer, few bytes are copies
+when fast peers are among them, and few peers are replaced when all are slow.
+One normal test there checks that peers that stop sending hold nothing up.
