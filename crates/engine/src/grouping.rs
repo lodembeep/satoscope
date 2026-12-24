@@ -1055,6 +1055,24 @@ mod tests {
     }
 
     #[test]
+    fn a_grouping_made_by_another_rule_is_made_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut engine = Engine::open(dir.path(), RAM).unwrap();
+        grow(&mut engine, 150);
+        engine.save().unwrap();
+        assert_eq!(group(&mut engine), Some(Height(48)));
+        assert_eq!(start(&mut engine), None);
+
+        // As a program with the next rule would find what this one made.
+        let listed = engine.grouping.listed.as_mut().unwrap();
+        listed.rule = FILTER_VERSION + 1;
+
+        assert_eq!(group(&mut engine), Some(Height(48)));
+        check(&named(dir.path()).unwrap(), 48);
+        assert_eq!(folders(dir.path()), ["2"]);
+    }
+
+    #[test]
     fn another_limit_groups_the_same_blocks_again() {
         let dir = tempfile::tempdir().unwrap();
         let mut engine = Engine::open(dir.path(), 1 << 30).unwrap();
