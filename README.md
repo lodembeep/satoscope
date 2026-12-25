@@ -15,11 +15,12 @@ It reads blocks from public Bitcoin peers.
   blocks.
 - Counts what each address did by day, week, month and year, and tags miners.
 - Groups addresses that are spent together, leaving likely CoinJoins out.
+- Looks an address up: its transactions, who may have fed it and whom it may
+  have fed.
 - You set how much memory it may use, from 1 GB up.
 
 ## What does not work yet
 
-- You can build an index, but no command looks up an address in it yet.
 - There is no map and no window yet.
 - The whole chain has not been synced. The target so far is the first 100,000
   blocks.
@@ -41,8 +42,9 @@ reviewed the code.
 ## Requirements
 
 - Rust, the current stable release.
-- An open file limit of 2048 or more (`ulimit -n`).
-- Tested on Linux only.
+- Linux or Windows. On Windows, Rust with the MSVC toolchain. The tests that
+  crash the engine or fill its disk only run on Linux.
+- On Linux, an open file limit of 2048 or more (`ulimit -n`).
 - Disk space for the index: not measured yet.
 
 ## Sync mainnet
@@ -68,7 +70,7 @@ In order: `seeds`, the window (`16`, which `seeds` ignores), the folder of
 the index, the network, the last height and the memory in GB. The folder is
 a new one, or one an earlier run made. The memory is the limit of the whole
 run: `8` is only an example, and any whole number from 1 up to the machine's
-memory works. The index needs an open file limit of 2048 or more: a run
+memory works. On Linux the index needs an open file limit of 2048 or more: a run
 that has less stops and says which `ulimit -n` to use. To keep a log, pipe
 it:
 
@@ -176,9 +178,24 @@ last indexed block. Delete the folder and start again.
 An index made by the earlier LMDB version of satoscope cannot be opened.
 Give a new folder: the old directories are left as they are.
 
+## Look up an address
+
+```
+cargo run --release -p query -- <address|id> [folder] [memory-gb]
+```
+
+It prints the balance, the transactions, and the addresses that may have fed
+this one or been fed by it, up to 3 hops away. The folder and the memory come
+from the config file if they are not typed. An address is found only if it was
+used up to the last block of the index.
+
+The index holds no address as text, so other addresses are printed as ids, and
+an id can be looked up too. With `--details` their text and the txids are
+fetched from public peers, on mainnet only. `--all` prints every row. The rest
+is in `docs/Phase 3.md`.
+
 ## Inspect the index
 
-Nothing prints the rows of an index yet: that comes with the queries.
 `hash_store` prints where an index ends, and a SHA-256 of each of its tables,
 and it compares two indexes table by table. The memory it may use is given in
 GB:

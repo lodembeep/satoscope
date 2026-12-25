@@ -1,3 +1,4 @@
+#![cfg(target_os = "linux")]
 #![deny(missing_docs)]
 
 //! Crash and full-disk injection for the tests of the storage engine

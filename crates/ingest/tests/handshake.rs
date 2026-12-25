@@ -1,5 +1,6 @@
-use std::net::SocketAddr;
-use std::os::unix::net::UnixStream;
+mod common;
+
+use std::net::{SocketAddr, TcpStream};
 use std::thread;
 
 use bitcoin::consensus::{Decodable, Encodable};
@@ -13,7 +14,7 @@ fn fake_addr() -> SocketAddr {
 
 /// Plays the peer side of a handshake over `stream`: reads a `version`,
 /// replies with `version` then `verack`, and expects a `verack` back.
-fn play_good_peer(mut stream: UnixStream, magic: Magic) {
+fn play_good_peer(mut stream: TcpStream, magic: Magic) {
     let message = RawNetworkMessage::consensus_decode(&mut stream).unwrap();
     let NetworkMessage::Version(theirs) = message.payload() else {
         panic!("not a version message: {message:?}");
@@ -46,7 +47,7 @@ fn play_good_peer(mut stream: UnixStream, magic: Magic) {
 
 #[test]
 fn handshake_succeeds_against_a_well_behaved_peer() {
-    let (mut ours, theirs) = UnixStream::pair().unwrap();
+    let (mut ours, theirs) = common::pair();
     let magic = Magic::REGTEST;
 
     let peer = thread::spawn(move || play_good_peer(theirs, magic));
@@ -59,7 +60,7 @@ fn handshake_succeeds_against_a_well_behaved_peer() {
 
 #[test]
 fn wrong_magic_is_a_typed_error() {
-    let (mut ours, mut theirs) = UnixStream::pair().unwrap();
+    let (mut ours, mut theirs) = common::pair();
 
     let peer = thread::spawn(move || {
         // Drain our version message, then reply on the wrong network.

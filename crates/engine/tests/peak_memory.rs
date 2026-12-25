@@ -9,6 +9,9 @@
 //! this test does not have. So each peak of the engine is also held against
 //! its own part: the limit less what those two may take.
 
+// It reads `/proc`, which only Linux has.
+#![cfg(target_os = "linux")]
+
 use std::process::{Child, Command, Stdio};
 use std::time::Instant;
 use std::{env, fs};

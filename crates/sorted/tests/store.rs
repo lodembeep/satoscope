@@ -95,8 +95,16 @@ fn size(dir: &Path) -> Result<u64> {
     Ok(size)
 }
 
+/// The files of the table. Other programs on Windows may put a
+/// `<name>.SORTED.tmp` beside one for a moment, which is not one of them.
 fn files(dir: &Path) -> Result<usize> {
-    Ok(fs::read_dir(dir)?.count())
+    let mut count = 0;
+    for entry in fs::read_dir(dir)? {
+        let name = entry?.file_name();
+        count += usize::from(!name.to_string_lossy().ends_with(".SORTED.tmp"));
+    }
+
+    Ok(count)
 }
 
 proptest! {

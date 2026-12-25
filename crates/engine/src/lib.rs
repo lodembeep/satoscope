@@ -188,26 +188,13 @@ fn after(count: u32, new: usize) -> Result<u32, Error> {
         .ok_or(Error::AddrIdsFull)
 }
 
-/// The soft limit of open files in what Linux says of a process, or `None`
-/// if it has none or it is not said.
-fn open_files_allowed(limits: &str) -> Option<u64> {
-    limits
-        .lines()
-        .find_map(|line| line.strip_prefix("Max open files"))?
-        .split_whitespace()
-        .next()?
-        .parse()
-        .ok()
-}
-
 /// The most files the tables may have under the open file limit of the
 /// process: half of it. Each file is held open, a merged one for a moment
 /// longer by what still reads it, and the logs, the peers and the files
 /// being written need the rest. A limit so low that they could run out later
 /// is refused at the start.
 fn files_for_tables() -> Result<usize, Error> {
-    let limits = fs::read_to_string("/proc/self/limits").unwrap_or_default();
-    let limit = open_files_allowed(&limits).unwrap_or(OPEN_FILES);
+    let limit = os::open_files_allowed().unwrap_or(OPEN_FILES);
     if limit < OPEN_FILES {
         return Err(Error::OpenFiles {
             limit,
@@ -2146,19 +2133,5 @@ mod tests {
             keep_coins(shares, floor, 1 << 30),
             Err(Error::Ram(_))
         ));
-    }
-
-    #[test]
-    fn the_open_file_limit_is_read_from_the_soft_column() {
-        let limits = "Limit                     Soft Limit           Hard Limit           Units\n\
-                      Max processes             1000                 2000                 processes\n\
-                      Max open files            1024                 524288               files\n";
-
-        assert_eq!(open_files_allowed(limits), Some(1024));
-        assert_eq!(
-            open_files_allowed("Max open files unlimited unlimited files"),
-            None
-        );
-        assert_eq!(open_files_allowed(""), None);
     }
 }

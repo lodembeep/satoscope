@@ -1,4 +1,6 @@
-use std::os::unix::net::UnixStream;
+mod common;
+
+use std::net::TcpStream;
 use std::thread;
 
 use bitcoin::block::{Header, Version};
@@ -30,7 +32,7 @@ fn block(prev_blockhash: BlockHash, time: u32) -> Block {
 /// `getdata`, in request order, with an unsolicited `ping` thrown in
 /// before each block, which must get its `pong`. Stops once it has
 /// served `total` blocks.
-fn play_peer(mut stream: UnixStream, magic: Magic, blocks: &[Block]) {
+fn play_peer(mut stream: TcpStream, magic: Magic, blocks: &[Block]) {
     let mut served = 0;
     let mut pongs = Vec::new();
 
@@ -84,7 +86,7 @@ fn fetch_pipelines_getdata_and_skips_other_messages() {
         blocks.push(b);
     }
 
-    let (mut ours, theirs) = UnixStream::pair().unwrap();
+    let (mut ours, theirs) = common::pair();
     let magic = Magic::REGTEST;
 
     let hashes: Vec<BlockHash> = blocks.iter().map(Block::block_hash).collect();

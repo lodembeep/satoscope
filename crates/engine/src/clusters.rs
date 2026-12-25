@@ -31,7 +31,6 @@ use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Write};
 use std::ops::Range;
-use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -43,6 +42,7 @@ use codec::records::rollups::{Day, DayRollupValue, Level};
 use codec::records::undo::UNDO_BLOCKS;
 use codec::union_find::UnionFind;
 use logs::{LogError, Logs, Snapshot};
+use os::{FileExt, sync_dir};
 
 use crate::days::{Bucket, Rows, Smallest, add_counts};
 
@@ -808,10 +808,6 @@ fn count_day(
     }
 }
 
-fn sync_dir(dir: &Path) -> io::Result<()> {
-    File::open(dir)?.sync_all()
-}
-
 /// The files of one grouping, open to read. They stay readable while this is
 /// held, also after they are deleted.
 #[derive(Debug)]
@@ -834,7 +830,8 @@ impl Groups {
         let number = files.number;
         let folder = dir.join(number.to_string());
         let open = |kind: Kind, entries| {
-            let file = File::open(folder.join(kind.name)).map_err(|error| {
+            let path = folder.join(kind.name);
+            let file = os::open(File::options().read(true), &path).map_err(|error| {
                 if error.kind() == io::ErrorKind::NotFound {
                     GroupsError::Gone { number }
                 } else {
@@ -1354,6 +1351,7 @@ mod tests {
             groups.group_of(AddrId(1_100)),
             Err(GroupsError::Damaged { file: "roots", .. })
         ));
+        drop(groups);
 
         // The first page in the place of the second.
         let mut moved = good.clone();
@@ -1361,6 +1359,8 @@ mod tests {
         fs::write(&roots, &moved).unwrap();
         let groups = Groups::open(temp.path(), files).unwrap();
         assert!(groups.group_of(AddrId(1_100)).is_err());
+        // Windows renames no folder whose files are open.
+        drop(groups);
 
         fs::write(&roots, &good[..good.len() - 1]).unwrap();
         assert!(matches!(

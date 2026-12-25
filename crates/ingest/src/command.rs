@@ -1,4 +1,4 @@
-//! What `index_chain` is asked to do, read from its arguments and the config
+//! What `index_chain` and `query` are asked to do, read from its arguments and the config
 //! file, and whether the folders it is given are of the kind it is asked to
 //! write.
 //!
@@ -23,10 +23,11 @@ pub const REGROUP: &str = "regroup";
 /// Blocks asked of a single peer at once, when none is set.
 const WINDOW: usize = 16;
 
-/// Every form of the command.
+/// Every form of the two commands.
 pub const USAGE: &str = "usage:
   index_chain [addr] [window] [folder] [network] [last-height|tip] [memory-gb] [batch-txs] [peers]
   index_chain regroup [folder] [memory-gb]
+  query <address|id> [folder] [memory-gb] [--all] [--details]
 What is not typed is read from ~/.config/satoscope/satoscope.toml.";
 
 /// Why the arguments or a folder were refused.
@@ -48,7 +49,7 @@ pub enum CommandError {
     Config(#[from] ConfigError),
 
     /// The folder to group holds no index of the engine.
-    #[error("{} is no engine folder: there is nothing to group", .0.display())]
+    #[error("{} is no engine folder: there is no index in it", .0.display())]
     NoEngineFolder(PathBuf),
 
     /// An argument is not what it should be.
@@ -59,6 +60,14 @@ pub enum CommandError {
         /// What was entered.
         arg: String,
     },
+
+    /// `query` was not told which address.
+    #[error("the address is missing\n{USAGE}")]
+    NoAddress,
+
+    /// An option that `query` does not have.
+    #[error("unknown option: {0}\n{USAGE}")]
+    UnknownOption(String),
 
     /// More arguments than the form takes.
     #[error("too many arguments: {0}\n{USAGE}")]
@@ -101,6 +110,23 @@ pub struct Regroup {
     pub memory_gb: u64,
     /// The `CoinJoin` limit the file asks for, if it does.
     pub coinjoin_min: Option<u32>,
+}
+
+/// What `query` needs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueryArgs {
+    /// The address as typed, or its id in the index.
+    pub address: String,
+    /// The engine's folder.
+    pub folder: PathBuf,
+    /// The memory limit, in GB.
+    pub memory_gb: u64,
+    /// The chain the file names, if it does.
+    pub network: Option<Network>,
+    /// Whether to print every row.
+    pub all: bool,
+    /// Whether to fetch what the index does not hold.
+    pub details: bool,
 }
 
 /// What was taken from the config file. It displays as the line that says so.
@@ -162,6 +188,7 @@ fn number<T: std::str::FromStr>(arg: String, what: &'static str) -> Result<T, Co
 struct File {
     settings: config::Settings,
     path: Option<PathBuf>,
+    home: Option<PathBuf>,
     taken: Vec<&'static str>,
 }
 
@@ -172,6 +199,7 @@ impl File {
         Ok(Self {
             settings: home.map(config::read).transpose()?.unwrap_or_default(),
             path: home.map(config::path),
+            home: home.map(Path::to_path_buf),
             taken: Vec::new(),
         })
     }
@@ -208,7 +236,16 @@ impl File {
 
     fn folder(&mut self, typed: Option<String>) -> Result<PathBuf, CommandError> {
         let written = self.settings.folder.clone();
-        self.or(typed, |arg| Ok(PathBuf::from(arg)), written, "folder")?
+        // A Linux shell turns `~/` into the home folder before it gets here.
+        // PowerShell and cmd leave it to the program.
+        let home = self.home.clone().filter(|_| cfg!(windows));
+        let read = |arg: String| {
+            let rest = arg.strip_prefix("~/").or_else(|| arg.strip_prefix("~\\"));
+            Ok(home
+                .zip(rest)
+                .map_or_else(|| PathBuf::from(&arg), |(home, rest)| home.join(rest)))
+        };
+        self.or(typed, read, written, "folder")?
             .ok_or_else(|| self.missing("folder", "folder"))
     }
 
@@ -379,4 +416,54 @@ pub fn regroup_args(
     };
 
     Ok((regroup, file.told()))
+}
+
+/// Reads the arguments of `query`. The options can be anywhere. It makes no
+/// folder.
+///
+/// # Errors
+///
+/// As [`regroup_args`], and [`CommandError::NoAddress`] or
+/// [`CommandError::UnknownOption`].
+pub fn query_args(
+    args: impl IntoIterator<Item = String>,
+    home: Option<&Path>,
+) -> Result<(QueryArgs, Option<FromFile>), CommandError> {
+    let (options, typed): (Vec<_>, Vec<_>) =
+        args.into_iter().partition(|arg| arg.starts_with("--"));
+    let (mut all, mut details) = (false, false);
+    for option in options {
+        match option.as_str() {
+            "--all" => all = true,
+            "--details" => details = true,
+            _ => return Err(CommandError::UnknownOption(option)),
+        }
+    }
+
+    let mut args = typed.into_iter();
+    let address = args.next().ok_or(CommandError::NoAddress)?;
+    let mut file = File::read(home)?;
+    let folder = file.folder(args.next())?;
+    let memory_gb = file.memory_gb(args.next())?;
+    if let Some(extra) = args.next() {
+        return Err(CommandError::TooMany(extra));
+    }
+    if !engine::is_engine_folder(&folder) {
+        return Err(CommandError::NoEngineFolder(folder));
+    }
+    let network = file.settings.network;
+    if network.is_some() {
+        file.taken.push("network");
+    }
+
+    let query = QueryArgs {
+        address,
+        folder,
+        memory_gb,
+        network,
+        all,
+        details,
+    };
+
+    Ok((query, file.told()))
 }

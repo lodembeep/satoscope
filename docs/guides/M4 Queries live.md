@@ -4,6 +4,8 @@
 > storage engine (`docs/engine-file-formats.md`) is the only index, so what
 > this file says about LMDB, `heed` and read transactions no longer applies.
 
+> Built. What is built today is in `docs/Phase 3.md`.
+
 > How-to notes, not decisions. `CLAUDE.md`, `docs/database-schema.md` and the GitHub issues win over this file. `OP_RETURN` is never indexed. Amounts and balances are stored from schema v4 on (approved on 2026-12-22, built on `m3`), see `CLAUDE.md`.
 
 Goal of the milestone: ask about any address and get its life and its family tree, fast enough to feel instant.

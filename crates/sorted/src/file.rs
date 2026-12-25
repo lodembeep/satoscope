@@ -14,11 +14,11 @@
 
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Write};
-use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::{PoisonError, RwLock, TryLockError};
 
 use codec::checksum::crc32c;
+use os::FileExt;
 
 use crate::table::{FilterKeys, Table};
 use crate::{Error, Options, filter};
@@ -230,7 +230,7 @@ impl<T: Table> Reader<T> {
             path: path.clone(),
             what,
         };
-        let file = File::open(&path).map_err(|error| {
+        let file = os::open(File::options().read(true), &path).map_err(|error| {
             if error.kind() == io::ErrorKind::NotFound {
                 Error::Gone(path.clone())
             } else {

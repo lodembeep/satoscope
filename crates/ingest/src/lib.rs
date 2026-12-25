@@ -9,6 +9,9 @@ pub mod budget;
 /// P2P impl of `BlockSource`: pipelined `getdata` block fetch.
 pub mod fetch;
 
+/// Single blocks, by hash, from public peers.
+pub mod single_fetch;
+
 /// `version` / `verack` handshake with a Bitcoin P2P peer.
 pub mod handshake;
 

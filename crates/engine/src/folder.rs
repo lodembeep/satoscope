@@ -71,7 +71,7 @@ fn mark(dir: &Path) -> Result<(), Error> {
         let mut file = File::create(dir.join(MARKER))?;
         file.write_all(TEXT)?;
         file.sync_all()?;
-        File::open(dir)?.sync_all()
+        os::sync_dir(dir)
     };
 
     write().map_err(|error| LogError::from(error).into())

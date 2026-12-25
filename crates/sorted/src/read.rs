@@ -415,8 +415,9 @@ impl<T: Table> Iterator for Scan<'_, T> {
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::os::unix::fs::FileExt;
     use std::path::Path;
+
+    use os::FileExt;
 
     use super::*;
     use crate::{FAN_IN, Options, Store, filter};

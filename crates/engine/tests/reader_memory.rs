@@ -2,6 +2,9 @@
 //! the limit it is given. It measures a process of its own, whose memory
 //! nothing else has used.
 
+// It reads `/proc`, which only Linux has.
+#![cfg(target_os = "linux")]
+
 use std::env;
 use std::fs;
 use std::path::Path;

@@ -38,7 +38,7 @@ mod table;
 mod varint;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs::{self, File};
+use std::fs;
 use std::io::ErrorKind;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
@@ -822,9 +822,7 @@ fn file_number(path: &Path) -> Option<(u64, bool)> {
 }
 
 fn sync_dir(dir: &Path) -> Result<(), Error> {
-    File::open(dir)
-        .and_then(|dir| dir.sync_all())
-        .map_err(Error::io(dir))
+    os::sync_dir(dir).map_err(Error::io(dir))
 }
 
 /// Writes rows as the files of one run, taking numbers from `next_id` and

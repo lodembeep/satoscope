@@ -8,3 +8,21 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+anyhow = "1.0.105"
+bitcoin = "0.32.103"
+bytemuck = { version = "1.25.2", features = ["derive"] }
+codec = { path = "../codec" }
+engine = { path = "../engine" }
+ingest = { path = "../ingest" }
+lru = "0.19.2"
+thiserror = "2.0.21"
+
+[dev-dependencies]
+criterion = "0.8.2"
+tempfile = "3.27.0"
+logs = { path = "../logs" }
+testkit = { path = "../testkit" }
+
+[[bench]]
+name = "queries"
+harness = false

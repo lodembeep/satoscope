@@ -9,6 +9,7 @@ license.workspace = true
 
 [dependencies]
 codec = { path = "../codec" }
+os = { path = "../os" }
 
 [dev-dependencies]
 faults = { path = "../faults" }

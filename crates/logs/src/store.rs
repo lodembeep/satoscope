@@ -4,7 +4,6 @@ use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io;
 use std::ops::Deref;
-use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 
@@ -13,7 +12,9 @@ use codec::records::links::LinksValue;
 use codec::records::rollups::{Day, DayRollupValue};
 use codec::records::undo::UNDO_BLOCKS;
 use codec::records::utxo::{UtxoKey, UtxoValue};
+use os::{FileExt, sync_dir};
 
+use crate::LogError;
 use crate::frames::{
     BlockRecord, DayLinks, DayRecord, List, Marks, Section, checksum, encode_coins, encode_day,
     encode_day_links, encode_links,
@@ -23,7 +24,6 @@ use crate::snapshot::{
     ADDRS, BLOCKS, COINS, DAYS, DayAt, HASH_LEN, LINKS, LIST, SEGMENT_BYTES, Snapshot,
     check_window, decode_list, holds_nothing, list_bytes, load, record_offset,
 };
-use crate::{LogError, sync_dir};
 
 const NEW_LIST: &str = "list.tmp";
 const LOCK: &str = "lock";

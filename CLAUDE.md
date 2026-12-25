@@ -53,8 +53,9 @@ document in the same change.
   rolls back a reorg of up to 100 blocks (#15, #19).
   `docs/Phase 2.md` describes all of it.
 - M4 is being built on `m4` (pull request #67). In so far: the version (#65),
-  the config file (#64), the first step of #63 and the removal of LMDB
-  (#68). The queries are not built yet.
+  the config file (#64), the first step of #63, the removal of LMDB (#68) and
+  the queries (#31 to #36) with the command `query`, in `docs/Phase 3.md`.
+  They were not timed on mainnet data yet.
 - Build order: a fast and solid sync with minimal data first. Range and fast
   scan modes and other toggles come after.
 - Decided on 2026-12-22: 100,000 blocks are enough, so a full mainnet sync is
@@ -82,7 +83,8 @@ document in the same change.
     the wait for room, the fewer-downloads line,
   - the engine (#59): the speed shown and `hash_store`,
   - the config file (#64): what wins, how a wrong file is refused, the old
-    word `engine`, and the `toml` and `serde` dependencies.
+    word `engine`, and the `toml` and `serde` dependencies,
+  - the queries (#31 to #36): the choices in `docs/Phase 3.md`, section 8.
 - `index_chain` indexes into an engine folder, the only index: LMDB was
   removed in M4 (decided on 2026-12-24, #68). Settings are in
   `~/.config/satoscope/satoscope.toml`, which is only ever read.

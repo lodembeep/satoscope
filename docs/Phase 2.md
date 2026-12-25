@@ -62,7 +62,7 @@ nine tenths of its share.
   memory is too little: the sync needs at least <m> MB, so 1 GB or more`; a
   number of transactions per save that does not fit, with `<t> transactions
   per save do not fit in <n> GB of memory: the largest that fits is <k>`; and
-  a limit over the machine's memory, read from `/proc/meminfo`, with `<n> GB
+  a limit over the machine's memory, asked of the system (`crates/os`), with `<n> GB
   of memory is more than this machine's <m> GB`. The engine also refuses, as
   it opens, a limit too small for what its folder holds.
 - **The save size** is 200,000 transactions, or fewer when the limit is
@@ -675,11 +675,21 @@ index_chain regroup [folder] [memory-gb]
   grouping when the file asks for another. `regroup` makes the groups of what
   is saved again, with the file's limit or else their own, with no peer and no
   new block. It makes no folder.
-- **The engine** needs an open file limit of 2048 or more and says which
-  `ulimit -n` to use. With `seeds` it syncs from the peers of the DNS seeds,
+- **The engine** needs an open file limit of 2048 or more on Linux and says
+  which `ulimit -n` to use. Windows has no such limit. With `seeds` it syncs from the peers of the DNS seeds,
   on `bitcoin` only, and the window is ignored. With one address, the window
   is how many blocks to ask it for at once. Ctrl+C saves what is done and
   exits.
+
+**Linux and Windows.** What the two do differently is in `crates/os`: reads and
+writes at an offset, the sync of a folder, the free disk space, the machine's
+memory and the open file limit. The formats are the same. On Windows the home
+folder is `USERPROFILE`, and a typed folder that starts with `~/` is taken as
+in the home folder, since no Windows shell does that for a program. While the
+writer deletes or replaces a file, Windows may deny it or not find it for a
+moment (12 ms at most in a test), so a reader tries again for up to 200 ms.
+The crash and full disk tests (`crates/faults`) and the memory measurements
+only run on Linux: what a power cut leaves on Windows is not tested.
 
 The file is read by `crates/ingest/src/config.rs`, and
 `crates/ingest/src/command.rs` puts it together with what is typed, with
