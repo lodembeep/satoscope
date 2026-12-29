@@ -30,6 +30,9 @@ pub struct Block {
     pub gap: u32,
     /// How many transactions it has.
     pub txs: u32,
+    /// The satoshis of all its outputs, `OP_RETURN` excluded, at most
+    /// [`u64::MAX`].
+    pub out: u64,
 }
 
 /// What the loader tells the window.
@@ -260,6 +263,10 @@ fn read(
             gap: before.map_or(0, |before| time - before.time),
             // A block has far fewer transactions than that.
             txs: u32::try_from(links.len()).unwrap_or(u32::MAX),
+            out: links
+                .iter()
+                .flat_map(|tx| &tx.outputs)
+                .fold(0, |sum, output| sum.saturating_add(output.amount)),
         });
         before = Some(Sent {
             height,
@@ -275,7 +282,8 @@ fn read(
 mod tests {
     use std::sync::mpsc::Receiver;
 
-    use codec::records::links::LinksValue;
+    use codec::primitives::AddrId;
+    use codec::records::links::{LinksEntry, LinksValue};
     use engine::Engine;
 
     use super::*;
@@ -284,26 +292,43 @@ mod tests {
 
     /// Appends a block of `txs` transactions that move no coin, and saves.
     fn append(engine: &mut Engine, branch: u8, time: u32, txs: usize) {
+        paying(engine, branch, time, &vec![&[][..]; txs]);
+    }
+
+    /// Appends a block with a transaction for each of `txs`, which pays each
+    /// of its amounts to an address of its own, and saves.
+    fn paying(engine: &mut Engine, branch: u8, time: u32, txs: &[&[u64]]) {
         let height = engine.tip().unwrap().map_or(0, |tip| tip.0 + 1);
         let mut hash = [branch; 32];
         hash[..4].copy_from_slice(&height.to_be_bytes());
-        let links = vec![
-            LinksValue {
+        let mut new_addresses = Vec::new();
+        let first = engine.next_addr_id().unwrap().0;
+        let links: Vec<_> = txs
+            .iter()
+            .map(|amounts| LinksValue {
                 inputs: Vec::new(),
-                outputs: Vec::new(),
-            };
-            txs
-        ];
+                outputs: amounts
+                    .iter()
+                    .map(|&amount| {
+                        let mut script_hash = hash;
+                        script_hash[4] = u8::try_from(new_addresses.len()).unwrap();
+                        let addr_id = AddrId(first + u32::try_from(new_addresses.len()).unwrap());
+                        new_addresses.push(script_hash);
+                        LinksEntry { addr_id, amount }
+                    })
+                    .collect(),
+            })
+            .collect();
         engine
             .append(engine::Block {
                 hash,
                 header_time: time,
                 bits: 0,
                 links: &links,
-                new_addresses: &[],
+                new_addresses: &new_addresses,
                 created: &[],
                 spent: &[],
-                sources: &vec![Vec::new(); txs],
+                sources: &vec![Vec::new(); txs.len()],
             })
             .unwrap();
         engine.save().unwrap();
@@ -315,6 +340,7 @@ mod tests {
             time,
             gap,
             txs,
+            out: 0,
         }
     }
 
@@ -354,6 +380,36 @@ mod tests {
                 block(1, 1_600, 600, 3),
                 block(2, 1_600, 0, 2),
                 block(3, 2_000, 400, 1),
+            ]
+        );
+    }
+
+    #[test]
+    fn it_adds_up_the_outputs_of_each_block() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut engine = Engine::open(dir.path(), RAM).unwrap();
+        paying(&mut engine, 0, 1_000, &[&[50]]);
+        paying(&mut engine, 0, 1_600, &[&[50], &[7, 3], &[]]);
+        paying(&mut engine, 0, 2_200, &[&[u64::MAX], &[1]]);
+
+        let (send, updates) = mpsc::channel();
+        let _loader = Loader::spawn(dir.path().into(), RAM, send, || {});
+
+        assert_eq!(
+            blocks(&updates, 3),
+            [
+                Block {
+                    out: 50,
+                    ..block(0, 1_000, 0, 1)
+                },
+                Block {
+                    out: 60,
+                    ..block(1, 1_600, 600, 3)
+                },
+                Block {
+                    out: u64::MAX,
+                    ..block(2, 2_200, 600, 2)
+                },
             ]
         );
     }
