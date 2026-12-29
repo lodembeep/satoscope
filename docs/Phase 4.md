@@ -4,8 +4,8 @@
 
 Phase 4 draws the index as a 2D map of the whole chain. It is milestone M5, the
 first map, in eight steps (section 8). This records what was approved on
-2026-12-29. What is built is in `CHANGELOG.md`: so far the window opens and
-shows no chain data.
+2026-12-29. What is built is in `CHANGELOG.md`: so far the window draws every
+transaction of an index as a dot, with zoom and a timeline.
 
 100,000 blocks is the goal. That is 216,577 transactions (measured).
 
@@ -71,8 +71,8 @@ The map reads through the same read-only `engine::Reader` as `satoscope query`
 (`docs/engine-file-formats.md`, section 6.1). It works while a sync writes, and
 takes in new saves. Neither one waits for the other.
 
-It needs no schema change and no new sync. The `Reader` needs one addition: a
-way to read all the links and sources of a block.
+It needs no schema change and no new sync. The `Reader` got one addition for
+it: `links_block`, all the links of a block.
 
 Dots and folds are built block by block, only adding, so that a saved map can
 later catch up.

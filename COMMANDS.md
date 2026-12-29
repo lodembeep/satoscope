@@ -8,6 +8,7 @@ project folder. Replace what is between `<...>`. On Linux, see `README.md`.
 | Install the program | `cargo install` (below) |
 | Download blocks | `satoscope sync` (section 1) |
 | Look up an address | `satoscope query` (section 2) |
+| Open the map | `satoscope-ui` (section 9) |
 | Make the address groups again | `satoscope regroup` (section 3) |
 | Check or compare indexes | `hash_store` (section 4) |
 | Measure the speed | `time_queries`, `cargo bench` (section 5) |
@@ -175,11 +176,11 @@ What is typed wins over the file. The other settings are `network`, `addr`,
 transaction of an index, placed in time. It only reads the index, also while a
 sync writes to it, and new blocks appear as they are saved.
 
-```bash
+```powershell
 cargo install --locked --path crates/satoscope-ui
 ```
 
-```bash
+```powershell
 satoscope-ui
 ```
 
@@ -188,5 +189,3 @@ The folder and the memory limit come from the config file (section 8), or from
 
 Drag to move, turn the wheel to zoom in time, point at a dot to see its date and
 block, and click or drag the timeline at the bottom to go elsewhere.
-
-On Linux it needs a graphics card with a Vulkan or OpenGL driver.

@@ -2,7 +2,7 @@
 
 Bitcoin indexer and map, in Rust. The program, `satoscope`, reads blocks from
 public peers over raw P2P, indexes which addresses each transaction links and
-with what amounts, and looks an address up. The map is not built yet.
+with what amounts, and looks an address up. The map, `satoscope-ui`, is being built.
 
 ## Hard rules
 

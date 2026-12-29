@@ -19,11 +19,13 @@ It reads blocks from public Bitcoin peers.
 - Looks an address up: its transactions, who may have fed it and whom it may
   have fed.
 - You set how much memory it may use, from 1 GB up.
+- `satoscope-ui`, a second program, shows an index as a window with one dot per
+  transaction, placed in time. It is the start of the map.
 
 ## What does not work yet
 
-- There is no map yet. Its window, `satoscope-ui`, is being built
-  (`docs/Phase 4.md`) and shows no chain data so far.
+- The map has no lines, folding or clicking yet, and its window does not sync
+  by itself (`docs/Phase 4.md`).
 - The whole chain has not been synced. The target so far is the first 100,000
   blocks.
 - Proof of work and merkle roots are not checked. This is a known gap, left on
@@ -210,6 +212,24 @@ The index holds no address as text, so other addresses are printed as ids, and
 an id can be looked up too. With `--details` their text and the txids are
 fetched from public peers, on mainnet only. `--all` prints every row. The rest
 is in `docs/Phase 3.md`.
+
+## Open the map
+
+```
+cargo install --locked --path crates/satoscope-ui
+```
+
+```
+satoscope-ui [--folder <dir>] [--memory <GB>]
+```
+
+It opens a window with one dot per transaction of an index, placed in time. It
+only reads the index, also while a sync writes to it, and new blocks appear as
+they are saved. The folder and the memory come from the config file if they are
+not typed, and the window takes a quarter of the limit. Drag to move, turn the
+wheel to zoom in time, point at a dot for its date and block, and click or drag
+the timeline to go elsewhere. On Linux it needs a graphics card with a Vulkan
+or OpenGL driver.
 
 ## Inspect the index
 
