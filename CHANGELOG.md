@@ -9,8 +9,14 @@ is a finished milestone, and `-dev` marks a build of one still being made.
 
 - A config file, `~/.config/satoscope/satoscope.toml`, for the settings typed
   in the command, and `index_chain regroup`.
+- The command `query`, which prints the transactions of an address, its
+  ancestors and its inheritors.
 - A version number, shown by `index_chain --version`.
+- It builds and runs on Windows. The formats are the same as on Linux.
 - A filter over the addresses of each history file of the engine.
+- The `query` library: everything an address or a group did, walks to its
+  ancestors and inheritors within limits that say what they cut, details of a
+  transaction fetched from a peer, and walks packed for the GPU. `cargo bench -p query` and the example `time_queries` time it.
 
 ### Removed
 

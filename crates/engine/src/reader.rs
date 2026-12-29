@@ -535,6 +535,26 @@ impl Reader {
         self.checked(rows)
     }
 
+    /// The rows of [`Reader::history`], read as they are asked for, so that
+    /// a long history takes no more memory than a short one.
+    ///
+    /// It looks for a reorg here and not at each row. The rows stay those of
+    /// the save the reader is on, and any answer asked for after them, such
+    /// as [`Reader::links_each`], says whether that still holds.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the history cannot be read, here or as the rows
+    /// are read, or after a reorg.
+    pub fn history_iter(
+        &self,
+        addr_id: AddrId,
+    ) -> Result<impl Iterator<Item = Result<(ThreadsKey, ThreadsValue), Error>> + '_, Error> {
+        let rows = self.tables.history_iter(addr_id)?;
+
+        self.checked(rows)
+    }
+
     /// An unspent coin, or `None` if it is unknown or spent.
     ///
     /// # Errors
@@ -573,6 +593,21 @@ impl Reader {
     /// Returns [`Error::Logs`] if it cannot be read, or after a reorg.
     pub fn links(&self, height: Height, tx: TxIndex) -> Result<Option<LinksValue>, Error> {
         Ok(self.logs.links(height, tx)?)
+    }
+
+    /// What `keep` makes of the addresses and amounts of each of `txs`, in
+    /// their order, or `None` for one that is not there:
+    /// [`Snapshot::links_each`], which looks for a reorg once.
+    ///
+    /// # Errors
+    ///
+    /// As [`Reader::links`].
+    pub fn links_each<T>(
+        &self,
+        txs: impl IntoIterator<Item = (Height, TxIndex)>,
+        keep: impl FnMut(LinksValue) -> T,
+    ) -> Result<Vec<Option<T>>, Error> {
+        Ok(self.logs.links_each(txs, keep)?)
     }
 
     /// The counts of the bucket of `level` that holds `day`, of the days

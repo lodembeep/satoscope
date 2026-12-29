@@ -6,6 +6,8 @@
 pub mod engine;
 pub mod node;
 
+use std::net::{TcpListener, TcpStream};
+
 use bitcoin::absolute::LockTime;
 use bitcoin::block::{Header, Version};
 use bitcoin::hashes::Hash;
@@ -17,6 +19,15 @@ use bitcoin::{
 };
 
 const MINER: &[u8] = b"miner";
+
+/// Two ends of one connection.
+pub fn pair() -> (TcpStream, TcpStream) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let ours = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (theirs, _) = listener.accept().unwrap();
+
+    (ours, theirs)
+}
 
 pub fn script(bytes: &[u8]) -> ScriptBuf {
     ScriptBuf::from_bytes(bytes.to_vec())

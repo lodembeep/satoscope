@@ -1,16 +1,17 @@
 //! Reading the logs.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
-use std::io;
+use std::io::{self, Read};
 use std::ops::Range;
-use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::sync::Arc;
 
 use codec::primitives::{AddrId, Height, TxIndex};
 use codec::records::links::LinksValue;
 use codec::records::rollups::{Day, RollupMark};
+use os::FileExt;
 
 use crate::LogError;
 use crate::frames::{
@@ -29,6 +30,10 @@ pub(crate) const COINS: &str = "coins";
 
 /// Size at which the address and coin logs start a new file.
 pub(crate) const SEGMENT_BYTES: u64 = 256 << 20;
+
+/// How much of a block's `links` frame is read at first for one of its rows.
+/// The header takes 4 bytes for 64 transactions.
+const FRAME_START: usize = 4096;
 
 /// How often a reader starts over when the list changes while it opens.
 const OPEN_TRIES: u32 = 16;
@@ -115,7 +120,7 @@ impl Snapshot {
                 // A file that is gone or short is an error only if the list
                 // still says it is there.
                 Err(error) => {
-                    if fs::read(&path)? == bytes {
+                    if read_list(&path)? == bytes {
                         return Err(error);
                     }
                 }
@@ -205,11 +210,25 @@ impl Snapshot {
         &self,
         height: Height,
     ) -> Result<Option<(BlockRecord, Option<BlockRecord>)>, LogError> {
-        let Some(record) = self.record(height)? else {
+        // The last block has none after it.
+        let Some(after) = self.marks.blocks.checked_sub(1) else {
             return Ok(None);
         };
+        if height.0 >= after {
+            return Ok(self.record(height)?.map(|record| (record, None)));
+        }
+        let mut both = [[0; RECORD_LEN]; 2];
+        let offset = record_offset(height.0);
+        read_at(&self.blocks, BLOCKS, offset, both.as_flattened_mut())?;
+        let decode = |height: u32, bytes| {
+            BlockRecord::decode(Height(height), bytes)
+                .map_err(|what| LogError::damaged(BLOCKS, record_offset(height), what))
+        };
 
-        Ok(Some((record, self.record(Height(height.0 + 1))?)))
+        Ok(Some((
+            decode(height.0, &both[0])?,
+            Some(decode(height.0 + 1, &both[1])?),
+        )))
     }
 
     /// Where the `links` frame of the block at `height` is.
@@ -234,6 +253,29 @@ impl Snapshot {
         self.read(|| self.row(height, tx.0 as usize))
     }
 
+    /// What `keep` makes of the `links` row of each of `txs`, in their order,
+    /// or `None` for one that is not there. One row is held at a time.
+    ///
+    /// It looks for a reorg once, after the last read, where
+    /// [`Snapshot::links`] does for every row. So `keep` may be given bytes
+    /// of another branch: what it noted elsewhere is worth nothing if this
+    /// returns an error.
+    ///
+    /// # Errors
+    ///
+    /// As [`Snapshot::links`].
+    pub fn links_each<T>(
+        &self,
+        txs: impl IntoIterator<Item = (Height, TxIndex)>,
+        mut keep: impl FnMut(LinksValue) -> T,
+    ) -> Result<Vec<Option<T>>, LogError> {
+        self.read(|| {
+            txs.into_iter()
+                .map(|(height, tx)| Ok(self.row(height, tx.0 as usize)?.map(&mut keep)))
+                .collect()
+        })
+    }
+
     fn row(&self, height: Height, tx: usize) -> Result<Option<LinksValue>, LogError> {
         let Some(frame) = self.links_frame(height)? else {
             return Ok(None);
@@ -241,31 +283,34 @@ impl Snapshot {
         let damaged = |what| LogError::damaged(LINKS, frame.start, what);
         let frame_len = len_of(&frame).ok_or(damaged("frame too long"))?;
 
-        let mut count = [0; 4];
-        if frame_len < count.len() {
-            return Err(damaged("frame too short"));
-        }
-        read_at(&self.links, LINKS, frame.start, &mut count)?;
-        let header_len = links_header_len(u32::from_be_bytes(count) as usize);
+        // The header, and in a small block the chunk too, in one read.
+        let mut start = vec![0; frame_len.min(FRAME_START)];
+        read_at(&self.links, LINKS, frame.start, &mut start)?;
+        let count = start.first_chunk().ok_or(damaged("frame too short"))?;
+        let header_len = links_header_len(u32::from_be_bytes(*count) as usize);
         if header_len > frame_len {
             return Err(damaged("header past the frame"));
         }
-        let mut header = vec![0; header_len];
-        read_at(&self.links, LINKS, frame.start, &mut header)?;
-        let header = LinksHeader::decode(height, &header, frame_len).map_err(damaged)?;
+        if header_len > start.len() {
+            start.resize(header_len, 0);
+            read_at(&self.links, LINKS, frame.start, &mut start)?;
+        }
+        let header =
+            LinksHeader::decode(height, &start[..header_len], frame_len).map_err(damaged)?;
 
         if tx >= header.txs {
             return Ok(None);
         }
         let index = tx / CHUNK_ROWS;
         let range = header.chunk(index);
-        let mut chunk = vec![0; range.len()];
-        read_at(
-            &self.links,
-            LINKS,
-            frame.start + range.start as u64,
-            &mut chunk,
-        )?;
+        let chunk = if let Some(chunk) = start.get(range.clone()) {
+            Cow::Borrowed(chunk)
+        } else {
+            let mut chunk = vec![0; range.len()];
+            let offset = frame.start + range.start as u64;
+            read_at(&self.links, LINKS, offset, &mut chunk)?;
+            Cow::Owned(chunk)
+        };
         let mut rows = header.rows(height, index, &chunk).map_err(damaged)?;
 
         Ok(Some(rows.swap_remove(tx % CHUNK_ROWS)))
@@ -637,9 +682,17 @@ pub(crate) fn record_offset(height: u32) -> u64 {
     u64::from(height) * RECORD_LEN as u64
 }
 
+/// The bytes of a list that the writer may replace meanwhile.
+fn read_list(path: &Path) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    os::open_replaced(path)?.read_to_end(&mut bytes)?;
+
+    Ok(bytes)
+}
+
 /// The bytes of the list of `dir`.
 pub(crate) fn list_bytes(dir: &Path, segment_bytes: u64) -> Result<Vec<u8>, LogError> {
-    match fs::read(dir.join(LIST)) {
+    match read_list(&dir.join(LIST)) {
         Ok(bytes) => Ok(bytes),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             if holds_nothing(dir, segment_bytes)? {
@@ -659,7 +712,7 @@ pub(crate) fn decode_list(bytes: &[u8]) -> Result<List, LogError> {
 /// The cut counter of the list as it is now.
 fn cuts_now(path: &Path) -> Result<u64, LogError> {
     let mut head = [0; LIST_HEAD_LEN];
-    read_at(&File::open(path)?, LIST, 0, &mut head)?;
+    read_at(&os::open_replaced(path)?, LIST, 0, &mut head)?;
 
     List::cuts_in(&head).ok_or_else(|| LogError::damaged(LIST, 0, "not a list"))
 }

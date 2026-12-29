@@ -1,0 +1,88 @@
+//! Linux.
+
+use std::fs::{self, File, OpenOptions};
+use std::io;
+use std::path::Path;
+
+/// Opens a file that another process may delete meanwhile: it is there, or it
+/// is [`std::io::ErrorKind::NotFound`].
+///
+/// # Errors
+///
+/// Returns an error if the file cannot be opened.
+pub fn open(options: &OpenOptions, path: &Path) -> io::Result<File> {
+    options.open(path)
+}
+
+/// Opens a file to read that another process may replace meanwhile, by a
+/// rename: it is the old one or the new one.
+///
+/// # Errors
+///
+/// Returns an error if the file cannot be opened.
+pub fn open_replaced(path: &Path) -> io::Result<File> {
+    File::open(path)
+}
+
+/// Makes the files created, renamed and deleted in `dir` durable.
+///
+/// # Errors
+///
+/// Returns an error if the folder cannot be opened or synced.
+pub fn sync_dir(dir: &Path) -> io::Result<()> {
+    File::open(dir)?.sync_all()
+}
+
+/// The bytes free for this user on the disk of `dir`.
+///
+/// # Errors
+///
+/// Returns an error if the system does not say.
+pub fn free_bytes(dir: &Path) -> io::Result<u64> {
+    let disk = rustix::fs::statvfs(dir)?;
+
+    Ok(disk.f_bavail.saturating_mul(disk.f_frsize))
+}
+
+/// The machine's memory in bytes, if the system says.
+#[must_use]
+pub fn machine_memory() -> Option<u64> {
+    let meminfo = fs::read_to_string("/proc/meminfo").ok()?;
+    let line = meminfo.lines().find(|line| line.starts_with("MemTotal:"))?;
+    let kb: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
+    kb.checked_mul(1024)
+}
+
+/// How many files this process may have open, or `None` if it has no limit or
+/// the system does not say.
+#[must_use]
+pub fn open_files_allowed() -> Option<u64> {
+    soft_limit(&fs::read_to_string("/proc/self/limits").ok()?)
+}
+
+/// The soft limit of open files in what Linux says of a process.
+fn soft_limit(limits: &str) -> Option<u64> {
+    limits
+        .lines()
+        .find_map(|line| line.strip_prefix("Max open files"))?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_open_file_limit_is_read_from_the_soft_column() {
+        let limits = "Limit                     Soft Limit           Hard Limit           Units\n\
+                      Max processes             1000                 2000                 processes\n\
+                      Max open files            1024                 524288               files\n";
+
+        assert_eq!(soft_limit(limits), Some(1024));
+        assert_eq!(soft_limit("Max open files unlimited unlimited files"), None);
+        assert_eq!(soft_limit(""), None);
+    }
+}

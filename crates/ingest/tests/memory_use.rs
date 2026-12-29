@@ -3,6 +3,9 @@
 //! serialized byte, for several shapes of transactions, and of a whole sync
 //! at the smallest limit. Each figure is taken in a process of its own.
 
+// It reads `/proc`, which only Linux has.
+#![cfg(target_os = "linux")]
+
 mod common;
 
 use std::fs;

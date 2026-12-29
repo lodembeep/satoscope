@@ -2,6 +2,9 @@
 //! measured in its own process: one that has freed memory would reuse it
 //! and seem to take less.
 
+// It reads `/proc`, which only Linux has.
+#![cfg(target_os = "linux")]
+
 use std::path::Path;
 use std::process::Command;
 use std::{env, fs};

@@ -26,8 +26,7 @@
 //! [`Commit::run`] on any thread, then [`Logs::finish_commit`].
 
 use std::fmt;
-use std::fs::File;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 mod frames;
 mod segments;
@@ -204,9 +203,4 @@ impl From<std::io::Error> for LogError {
     fn from(error: std::io::Error) -> Self {
         Self::Io(error)
     }
-}
-
-/// Makes the files created, renamed and deleted in `dir` durable.
-fn sync_dir(dir: &Path) -> std::io::Result<()> {
-    File::open(dir)?.sync_all()
 }

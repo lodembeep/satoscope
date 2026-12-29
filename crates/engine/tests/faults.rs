@@ -32,6 +32,9 @@
 //! which takes far longer, and fails if a kind of change that a run without
 //! faults makes was never hit. Each series prints what it hit.
 
+// It loads a library in front of the C library, which only Linux can.
+#![cfg(target_os = "linux")]
+
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};

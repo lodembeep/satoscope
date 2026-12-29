@@ -298,9 +298,8 @@ impl Merger {
         if let Some(free) = self.free_disk {
             return Ok(free);
         }
-        let disk = rustix::fs::statvfs(&self.dir).map_err(std::io::Error::from)?;
 
-        Ok(disk.f_bavail.saturating_mul(disk.f_frsize))
+        Ok(os::free_bytes(&self.dir)?)
     }
 
     /// The disk space the running merges may still take.

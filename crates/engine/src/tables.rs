@@ -173,17 +173,23 @@ impl Tables {
 
     /// The history of an address, oldest first.
     pub(crate) fn history(&self, addr_id: AddrId) -> Result<Vec<Row>, Error> {
-        let mut rows = self
-            .history
-            .history(addr_id)?
-            .collect::<Result<Vec<_>, _>>()?;
+        self.history_iter(addr_id)?.collect()
+    }
+
+    /// The history of an address, oldest first, read as it is asked for.
+    pub(crate) fn history_iter(
+        &self,
+        addr_id: AddrId,
+    ) -> Result<impl Iterator<Item = Result<Row, Error>> + '_, Error> {
         // A save that runs may have written its rows already, but the files
         // read here are those from before it.
-        for unsaved in [&self.frozen.rows, &self.rows] {
-            rows.extend(of_address(unsaved, addr_id).map(|(&key, &value)| (key, value)));
-        }
+        let unsaved = [&self.frozen.rows, &self.rows]
+            .into_iter()
+            .flat_map(move |rows| of_address(rows, addr_id))
+            .map(|(&key, &value)| Ok((key, value)));
+        let saved = self.history.history(addr_id)?;
 
-        Ok(rows)
+        Ok(saved.map(|row| row.map_err(Error::from)).chain(unsaved))
     }
 
     /// The last row of an address that is not in the files read here.

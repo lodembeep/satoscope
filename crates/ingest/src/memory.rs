@@ -381,10 +381,7 @@ pub fn split(limit: u64, save_txs: Option<u64>) -> Result<Split, TooLittle> {
 /// The machine's memory in bytes, if the system says.
 #[must_use]
 pub fn machine() -> Option<u64> {
-    let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
-    let line = meminfo.lines().find(|line| line.starts_with("MemTotal:"))?;
-    let kb: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
-    kb.checked_mul(1024)
+    os::machine_memory()
 }
 
 #[cfg(test)]

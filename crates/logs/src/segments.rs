@@ -7,11 +7,12 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io;
-use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::{LogError, sync_dir};
+use os::{FileExt, sync_dir};
+
+use crate::LogError;
 
 #[derive(Debug, Clone)]
 struct Segment {
@@ -56,7 +57,7 @@ impl Segments {
             let Some(start) = start_of(&path, unit) else {
                 continue;
             };
-            let file = match OpenOptions::new().read(true).write(write).open(&path) {
+            let file = match os::open(OpenOptions::new().read(true).write(write), &path) {
                 Ok(file) => file,
                 // The writer deleted it since it was listed. If the log
                 // still needs it, `check` says so.

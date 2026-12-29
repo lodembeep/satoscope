@@ -1,4 +1,6 @@
-use std::os::unix::net::UnixStream;
+mod common;
+
+use std::net::TcpStream;
 use std::thread;
 use std::time::Duration;
 
@@ -24,7 +26,7 @@ fn header(prev_blockhash: BlockHash, time: u32) -> Header {
 
 /// Plays a peer that serves `headers`, then reports no more on the next
 /// `getheaders`, checking that each request starts from the last header.
-fn play_peer(mut stream: UnixStream, magic: Magic, genesis: BlockHash, headers: Vec<Header>) {
+fn play_peer(mut stream: TcpStream, magic: Magic, genesis: BlockHash, headers: Vec<Header>) {
     let tip = headers.last().unwrap().block_hash();
 
     for (locator, reply) in [(genesis, headers), (tip, Vec::new())] {
@@ -42,7 +44,7 @@ fn play_peer(mut stream: UnixStream, magic: Magic, genesis: BlockHash, headers: 
 
 #[test]
 fn sync_headers_returns_every_hash_in_chain_order() {
-    let (mut ours, theirs) = UnixStream::pair().unwrap();
+    let (mut ours, theirs) = common::pair();
     let magic = Magic::REGTEST;
     let genesis = bitcoin::constants::genesis_block(bitcoin::Network::Regtest).block_hash();
 
@@ -70,7 +72,7 @@ fn sync_headers_returns_every_hash_in_chain_order() {
 
 #[test]
 fn a_slow_reply_fails_but_keeps_the_headers() {
-    let (mut ours, mut theirs) = UnixStream::pair().unwrap();
+    let (mut ours, mut theirs) = common::pair();
     let magic = Magic::REGTEST;
     let genesis = bitcoin::constants::genesis_block(bitcoin::Network::Regtest).block_hash();
     let first = header(genesis, 100);
@@ -99,7 +101,7 @@ fn a_slow_reply_fails_but_keeps_the_headers() {
 
 #[test]
 fn a_chain_that_leaves_ours_is_a_fork() {
-    let (mut ours, mut theirs) = UnixStream::pair().unwrap();
+    let (mut ours, mut theirs) = common::pair();
     let magic = Magic::REGTEST;
     let genesis = bitcoin::constants::genesis_block(bitcoin::Network::Regtest).block_hash();
     let first = header(genesis, 100);

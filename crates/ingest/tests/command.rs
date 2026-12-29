@@ -6,7 +6,10 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use bitcoin::Network;
-use ingest::command::{Command, CommandError, EngineArgs, FromFile, engine_args, is_engine, read};
+use ingest::command::{
+    Command, CommandError, EngineArgs, FromFile, QueryArgs, engine_args, is_engine, query_args,
+    read,
+};
 use ingest::config::{self, ConfigError};
 use ingest::multi_fetch::DEFAULT_PEERS;
 
@@ -200,6 +203,21 @@ fn a_file_alone_gives_what_typing_it_all_gives() {
     assert!(from_file.to_string().starts_with("From "));
 }
 
+/// No Windows shell does it, and a Linux one already has.
+#[test]
+fn a_typed_home_folder_is_opened_on_windows_only() {
+    let home = tempfile::tempdir().unwrap();
+    let line = "seeds 16 ~/index bitcoin 10 1";
+    let (read, _) = engine_args(args(line), Some(home.path())).unwrap();
+
+    let want = if cfg!(windows) {
+        home.path().join("index")
+    } else {
+        PathBuf::from("~/index")
+    };
+    assert_eq!(read.folder, want);
+}
+
 #[test]
 fn what_is_typed_wins_over_the_file() {
     let home = home_with(WHOLE);
@@ -298,4 +316,54 @@ fn regroup_takes_a_folder_of_the_engine_and_makes_none() {
         read(args("regroup"), Some(home.path())),
         Err(CommandError::Missing { key: "folder", .. })
     ));
+}
+
+#[test]
+fn query_takes_its_options_anywhere_and_the_rest_from_the_file() {
+    let home = home_with(WHOLE);
+    let folder = home.path().join("index");
+    drop(engine::Engine::open(&folder, 1 << 30).unwrap());
+    let before = contents(home.path());
+
+    let (got, from_file) = query_args(args("--all 1abc"), Some(home.path())).unwrap();
+    let want = QueryArgs {
+        address: "1abc".to_string(),
+        folder: folder.clone(),
+        memory_gb: 2,
+        network: Some(Network::Regtest),
+        all: true,
+        details: false,
+    };
+    assert_eq!(got, want);
+    let names = from_file.unwrap().names;
+    assert_eq!(names, ["folder", "memory_gb", "network"]);
+
+    // What is typed wins, and no file is needed.
+    let typed = |line: &str| {
+        let mut args = args(line);
+        args.insert(1, folder.display().to_string());
+        query_args(args, None)
+    };
+    let (got, from_file) = typed("17 3 --details").unwrap();
+    assert_eq!(
+        (got.address.as_str(), got.memory_gb, got.network),
+        ("17", 3, None)
+    );
+    assert!(got.details && !got.all);
+    assert_eq!(from_file, None);
+
+    let refused = |line: &str| query_args(args(line), None).unwrap_err();
+    assert_eq!(refused("--all"), CommandError::NoAddress);
+    let unknown = CommandError::UnknownOption("--al".to_string());
+    assert_eq!(refused("17 --al"), unknown);
+    assert!(matches!(refused("17"), CommandError::Missing { .. }));
+    let too_many = CommandError::TooMany("4".to_string());
+    assert_eq!(typed("17 3 4").unwrap_err(), too_many);
+    let nothing = home.path().join("nothing");
+    let folder = nothing.display().to_string();
+    assert_eq!(
+        query_args(["17".to_string(), folder, "1".to_string()], None).unwrap_err(),
+        CommandError::NoEngineFolder(nothing)
+    );
+    assert_eq!(contents(home.path()), before);
 }

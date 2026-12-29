@@ -197,6 +197,7 @@ fn merges_run_beside_saves() {
 /// A merge that finishes while a save has the tables goes in when they are
 /// back. An error there, other than a lack of room, is not lost.
 #[test]
+#[cfg_attr(windows, ignore = "Windows renames no folder whose files are open")]
 fn a_held_merge_that_cannot_go_in_is_told_at_the_next_save() {
     let root = tempfile::tempdir().unwrap();
     let dir = root.path().join("store");

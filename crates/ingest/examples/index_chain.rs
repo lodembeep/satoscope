@@ -56,7 +56,8 @@ async fn main() -> anyhow::Result<()> {
         println!("{}", ingest::version::LINE);
         return Ok(());
     }
-    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" });
+    let home = home.map(PathBuf::from);
     match command::read(args, home.as_deref())? {
         Command::Engine(engine, from_file) => {
             if let Some(from_file) = from_file {

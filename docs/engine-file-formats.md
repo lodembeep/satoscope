@@ -810,8 +810,8 @@ the inner one, and gives the outer back when it ends), so the totals of
 `waits()` can add up to more than the time that really passed.
 
 **Free disk space (`Engine::append`, and the merges).** Before each block the
-engine reads the free space of the folder's disk (`statvfs`, the space
-available to the process). If it is below `disk_needed`, or if the blocks are
+engine reads the free space of the folder's disk (`os::free_bytes`, the
+space available to the process). If it is below `disk_needed`, or if the blocks are
 stuck on a merge that does not fit (below), the block is not taken: what was
 appended before it is saved, which also deletes the files that the save
 replaced, and the free space is read again. If it is enough now, the block is
@@ -1004,6 +1004,11 @@ grouping, until `refresh` is called.
   limit and the memory needed. What is left for the filters of the tables is
   `ram_bytes` less the indexes, these blocks and the part set aside for a
   bucket (below).
+- **Reading many rows.** `history_iter` gives the rows of `history` as they are
+  asked for, and `links_each` reads the `links` rows of many transactions, one
+  held at a time, and looks for a reorg once, after the last. What was worked
+  out from them counts only if it returns no error. Both are for the queries
+  (`docs/Phase 3.md`).
 - **It notices a reorg.** Every answer that comes from the tables, the coins
   or the grouping looks at the cut counter of the list after it is read, and
   is `Error::Logs(Reorged)` if a reorg has cut the logs since the save the
@@ -1361,7 +1366,8 @@ document. It moves with the rest of this section.
   time, which the engine has no counterpart of. It also prints what the
   engine's appends are paused for, which comes from `Writing::pausing` and
   `WritingNow::paused`, with the reasons of section 5.1 (`PauseReason`). The
-  engine refuses to open if the process may open fewer than 2048 files, and
+  engine refuses to open if the process may open fewer than 2048 files
+  (Linux only: Windows has no such limit), and
   its error says which `ulimit -n` to use. That is advice for a limit that is
   too low, not a step every run needs. Ctrl+C saves what is done and exits.
   One run of it was measured on
