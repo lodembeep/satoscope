@@ -10,9 +10,9 @@ const RADIUS: f32 = 2.0;
 
 /// Behind the map.
 const BACKGROUND: wgpu::Color = wgpu::Color {
-    r: 0.006,
-    g: 0.007,
-    b: 0.009,
+    r: 0.075,
+    g: 0.08,
+    b: 0.09,
     a: 1.0,
 };
 

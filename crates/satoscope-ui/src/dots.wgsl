@@ -46,5 +46,5 @@ fn vertex(
 @fragment
 fn fragment(in: Out) -> @location(0) vec4<f32> {
     let cover = 1.0 - smoothstep(0.6, 1.0, length(in.from_middle));
-    return vec4<f32>(0.20, 0.55, 0.90, cover * 0.85);
+    return vec4<f32>(0.48, 0.77, 0.95, cover * 0.85);
 }
