@@ -41,48 +41,58 @@ reviewed the code.
 
 ## Requirements
 
-- Rust, the current stable release.
+- Rust, the current stable release, and a C compiler.
 - Linux or Windows. On Windows, Rust with the MSVC toolchain. The tests that
   crash the engine or fill its disk only run on Linux.
 - On Linux, an open file limit of 2048 or more (`ulimit -n`).
 - Disk space for the index: not measured yet.
 
+## Install
+
+In the project folder:
+
+```
+cargo install --locked --path crates/satoscope
+```
+
+This builds the program `satoscope` and puts it where Cargo keeps programs
+(`~/.cargo/bin`, which rustup adds to your `PATH`). Run it again after you
+update the code. `satoscope --help` lists the commands, `satoscope <command>
+--help` explains one, and `satoscope --version` prints the version and the
+commit it was built from.
+
 ## Sync mainnet
 
-With `seeds` as the address, `index_chain` finds public mainnet peers
-through the DNS seeds of Bitcoin Core and downloads blocks from at least 100
-of them at once (not the 7 seeds themselves, which are only asked for
-addresses), replacing the ones that fail, are pruned or are far slower than
-the rest. The block progress
-shows how many are connected, such as `100/100 peers`, and a
-line `Peer <address> replaced: <reason>` tells when one is swapped. It only
-works on `bitcoin`. Use `--release`.
+`satoscope sync` finds public mainnet peers through the DNS seeds of Bitcoin
+Core and downloads blocks from at least 100 of them at once (not the 7 seeds
+themselves, which are only asked for addresses), replacing the ones that fail,
+are pruned or are far slower than the rest. The block progress shows how many
+are connected, such as `100/100 peers`, and a line `Peer <address> replaced:
+<reason>` tells when one is swapped.
 
 Start with the first 10,000 blocks, so that a problem shows up in minutes
 and not days. With a last height, the run stops there and does not follow
 the tip:
 
 ```
-cargo run --release -p ingest --example index_chain -- seeds 16 ~/satoscope-index bitcoin 10000 8
+satoscope sync --folder ~/satoscope-index --memory 8 --last-height 10000
 ```
 
-In order: `seeds`, the window (`16`, which `seeds` ignores), the folder of
-the index, the network, the last height and the memory in GB. The folder is
-a new one, or one an earlier run made. The memory is the limit of the whole
-run: `8` is only an example, and any whole number from 1 up to the machine's
-memory works. On Linux the index needs an open file limit of 2048 or more: a run
-that has less stops and says which `ulimit -n` to use. To keep a log, pipe
-it:
+The folder of the index is a new one, or one an earlier run made. The memory,
+in GB, is the limit of the whole run: `8` is only an example, and any whole
+number from 1 up to the machine's memory works. On Linux the index needs an
+open file limit of 2048 or more: a run that has less stops and says which
+`ulimit -n` to use. To keep a log, pipe it:
 
 ```
-cargo run --release -p ingest --example index_chain -- seeds 16 ~/satoscope-index bitcoin 10000 8 2>&1 | tee run.log
+satoscope sync --folder ~/satoscope-index --memory 8 --last-height 10000 2>&1 | tee run.log
 ```
 
 The target is the first 100,000 blocks, which is enough (a full mainnet
 sync is not the goal). That is the same command with last height 100000:
 
 ```
-cargo run --release -p ingest --example index_chain -- seeds 16 ~/satoscope-index bitcoin 100000 8
+satoscope sync --folder ~/satoscope-index --memory 8 --last-height 100000
 ```
 
 ### The config file
@@ -92,15 +102,14 @@ instead of typed. You create the file: satoscope only reads it.
 
 ```toml
 folder = "~/satoscope-index"
-network = "bitcoin"
-last_height = 100000
 memory_gb = 8
+last_height = 100000
 ```
 
 With that file, the run above is:
 
 ```
-cargo run --release -p ingest --example index_chain
+satoscope sync
 ```
 
 What is typed wins over the file, and the file wins over the defaults. A run
@@ -108,21 +117,20 @@ that takes settings from the file says which. A file with an unknown setting
 or a bad value is refused before anything is made, with the line that is
 wrong.
 
-| # | Argument | Name in the file | Default |
-|---|----------|------------------|---------|
-| 1 | `seeds`, or one peer address, for debugging only | `addr` | `seeds` |
-| 2 | blocks asked of that one peer at once (window), ignored with `seeds` | `window` | `16` |
-| 3 | folder of the index | `folder` | none, needed |
-| 4 | network (`bitcoin` for mainnet) | `network` | none, needed |
-| 5 | last height to index, or `tip` to follow the chain | `last_height` | none, needed |
-| 6 | memory in GB | `memory_gb` | none, needed |
-| 7 | transactions per save | `batch_txs` | `200000`, or fewer when the memory is small |
-| 8 | peers to download from at once, at least | `peers` | `100` |
-| | CoinJoin limit of the address groups (file only) | `coinjoin_min` | `5` |
+| Option of `sync` | Name in the file | Default |
+|------------------|------------------|---------|
+| `--folder <dir>`: folder of the index | `folder` | none, needed |
+| `--memory <GB>`: memory limit | `memory_gb` | none, needed |
+| `--last-height <n\|tip>`: last height to index, or `tip` to follow the chain | `last_height` | none, needed |
+| `--network <name>` | `network` | `bitcoin` |
+| `--peers <n>`: peers to download from at once, at least | `peers` | `100` |
+| `--batch-txs <n>`: transactions per save | `batch_txs` | `200000`, or fewer when the memory is small |
+| `--addr <ip:port>`: one peer instead of the seeds, for debugging only | `addr` | `seeds` |
+| `--window <n>`: blocks asked of that one peer at once | `window` | `16` |
+| CoinJoin limit of the address groups (file only) | `coinjoin_min` | `5` |
 
-Typed arguments are positional: to pass one, pass the ones before it. In the
-file, `folder` is a full path or starts with `~/`, and `last_height` is a
-height or `"tip"`.
+In the file, `folder` is a full path or starts with `~/`, and `last_height` is
+a height or `"tip"`.
 
 A run that reaches its last height groups the addresses that are spent
 together. A transaction with at least `coinjoin_min` distinct input
@@ -132,10 +140,11 @@ groups keep the limit they were made with. To make them again with the one
 now in the file, with no peer and no new block:
 
 ```
-cargo run --release -p ingest --example index_chain -- regroup
+satoscope regroup
 ```
 
-`regroup` takes the folder and the memory, typed or from the file.
+`regroup` takes the folder and the memory, from `--folder` and `--memory` or
+from the file.
 
 A number of transactions per save that the memory cannot hold is refused,
 and the message names the largest that fits.
@@ -146,7 +155,7 @@ such as `Indexing block 43,125/100,000 (43.13%): 1,240/2,105 txs` or
 a save from a stall. Without a terminal, it is a plain line every 5
 seconds.
 
-With `tip` as the last height, the same command indexes to the tip and then
+With `--last-height tip`, the same command indexes to the tip and then
 keeps indexing new blocks as they come. That is possible, but not the goal, and
 a reorg at the tip is rolled back (see below).
 
@@ -182,7 +191,7 @@ Give a new folder: the old directories are left as they are.
 ## Look up an address
 
 ```
-cargo run --release -p query -- <address|id> [folder] [memory-gb]
+satoscope query <address|id> [--folder <dir>] [--memory <GB>] [--all] [--details]
 ```
 
 It prints the balance, the transactions, and the addresses found by following
@@ -202,9 +211,9 @@ is in `docs/Phase 3.md`.
 
 ## Inspect the index
 
-`hash_store` prints where an index ends, and a SHA-256 of each of its tables,
-and it compares two indexes table by table. The memory it may use is given in
-GB:
+A developer tool, not part of the program: `hash_store` prints where an index
+ends, and a SHA-256 of each of its tables, and it compares two indexes table by
+table. The memory it may use is given in GB:
 
 ```
 cargo run --profile profiling -p ingest --example hash_store -- engine ~/satoscope-index 1
@@ -277,10 +286,11 @@ cargo run -p ingest --example fetch -- 127.0.0.1:18444 16
 ```
 
 Index its chain with one peer address, then keep indexing new blocks as they
-come. This is the single-address debugging path of `index_chain`:
+come. This is the single-address debugging path of `satoscope sync`:
 
 ```
-cargo run -p ingest --example index_chain -- 127.0.0.1:18444 16 ~/satoscope-regtest regtest tip 1
+cargo run -p satoscope -- sync --addr 127.0.0.1:18444 --network regtest \
+  --folder ~/satoscope-regtest --last-height tip --memory 1
 ```
 
 A config file on the machine also applies here, for what is not typed.

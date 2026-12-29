@@ -163,7 +163,7 @@ grouped as a batch job, on a thread of its own, from the saved blocks up to
 cluster_day_rollups".
 
 - **When it runs.** At the end of a run that reached its last height, and
-  with `index_chain regroup` (section 7). A run stopped before that height,
+  with `satoscope regroup` (section 7). A run stopped before that height,
   such as with Ctrl+C, keeps the groups it had. A run that follows the tip
   never groups.
 - **What it prints.** `Clusters: grouped up to block <h>, <n> likely CoinJoins
@@ -302,7 +302,7 @@ from the peer that leave the chain we know, so that is how it is noticed.
   back than the last 100 blocks fails with `RollbackError::TooDeep`: `could
   not roll back: block N cannot be rolled back: only the last 100 blocks can`
   (`FollowError::Rollback`). It is not a connection error, so the run ends and
-  `index_chain` exits with nothing changed. A branch with no more work is
+  `satoscope sync` exits with nothing changed. A branch with no more work is
   skipped at any depth. One limit: our side of the work comparison counts only
   the last 100 blocks. So a competing branch that forks more than 100 blocks
   back can stop the follower with `TooDeep` even if its work is less than that
@@ -349,8 +349,8 @@ With several, `follow` downloads blocks from many at once. The code is in
   seeds of Bitcoin Core v32.1 (`src/kernel/chainparams.cpp`, listed in
   `peers.rs`) for addresses, port 8333. It takes them in turn from each
   seed, so that no seed supplies all the first peers, and drops duplicates.
-  A seed that does not answer is skipped. If none answers, `index_chain`
-  stops with an error. There is no other source. `index_chain` uses it when
+  A seed that does not answer is skipped. If none answers, `satoscope sync`
+  stops with an error. There is no other source. `satoscope sync` uses it when
   its address is `seeds`, on mainnet only.
 
   Do not confuse the two numbers. The 7 DNS seeds are host names that are
@@ -439,11 +439,10 @@ With several, `follow` downloads blocks from many at once. The code is in
   fast peers. Any peer may take them, and a late one gets a fast helper,
   because the strict rule could stall the download in the simulation:
   - The download starts with the number of peers asked for, 100 by default
-    (`DEFAULT_PEERS`, an optional argument of `index_chain`, in both of its
-    forms), never goes below it, and adds at most as many again, so at most
+    (`DEFAULT_PEERS`, `--peers` of `satoscope sync`), never goes below it, and adds at most as many again, so at most
     200 with the default. It never uses more than the known peers or chunks to
     fetch. At least 100 was requested on 2026-12-23. The cap of twice that
-    number, and the argument, were approved on 2026-12-29.
+    number, and the option, were approved on 2026-12-29.
   - **A peer's speed** comes from its chunks of at least 100 kB
     (`RANKED_CHUNK`, smaller ones take mostly the round trip), taken from the
     request to the last byte with the time it waited for room left out. It is
@@ -607,19 +606,24 @@ kind is approved.
     do not continue the index would be indexed on top of it.
   - Where: `sync_headers` and `HeaderSyncError::NotOnChain`, in
     `crates/ingest/src/header_sync.rs`.
-- **`network` argument of `index_chain`.**
-  - What: the argument that names the network: `bitcoin`, `regtest` and so
-    on. It is the fourth, with no default (section 7). It sets the magic and the genesis hash
-    passed to `follow_engine`.
-  - Why: the same example runs the mainnet sync (#17) and the dev tests
+- **`--network` of `satoscope sync`.**
+  - What: the option that names the network: `bitcoin`, `regtest` and so on.
+    It is `bitcoin` unless another is given (section 7). It sets the magic and
+    the genesis hash passed to `follow_engine`.
+  - Why: the same command runs the mainnet sync (#17) and the dev tests
     against the regtest fixture.
-  - Where: `crates/ingest/examples/index_chain.rs`. The command is in
-    `README.md`.
+  - Where: `crates/satoscope/src/sync.rs`. The command is in `README.md`.
 
 ## 7. Dev tools
 
-`crates/ingest/examples/index_chain.rs` indexes a chain from public peers
-(`seeds`) into an engine folder, then follows the tip. A single address is for
+**The program (#66).** `satoscope` (`crates/satoscope`) is the one program,
+installed with `cargo install`. It has three commands, `sync`, `regroup` and
+`query` (`docs/Phase 3.md`, section 9). `--help` describes each, `--version`
+prints the version, and `satoscope` alone lists them. The other tools here are
+developer tools, run with `cargo run`.
+
+`satoscope sync` indexes a chain from public peers (`seeds`) into an engine
+folder, up to its last height, or follows the tip. A single address is for
 debugging only. Ctrl+C saves and exits, and running it again resumes. When a
 run reaches its last height it also groups the addresses (section 4,
 "Clusters"). The commands, and how to run a test sync on mainnet, are in
@@ -644,21 +648,23 @@ bytes. The details, which tables are compared and how, are in
 info, built into `target/profiling`, so `target/release` is never rebuilt next
 to a running sync) is approved, on 2026-12-23. See section 9.
 
-**Save size.** `index_chain` asks for a save every 200,000 transactions by
+**Save size.** `satoscope sync` asks for a save every 200,000 transactions by
 default (`SAVE_TXS` in `crates/ingest/src/memory.rs`, fewer when the memory is
-small). It is the optional seventh argument, or `batch_txs` in the config
+small). It is `--batch-txs`, or `batch_txs` in the config
 file, so that save sizes can be compared without a rebuild. It prints `Saving
 every <n> transactions.` at the start, and 0 is refused. A crash loses at most
 what was appended since the last finished save.
 
-**The command and the config file (#64, #59).** `index_chain` indexes into an
-engine folder (see `docs/engine-file-formats.md`). The config file was decided
+**The command and the config file (#64, #59).** `satoscope sync` indexes into
+an engine folder (see `docs/engine-file-formats.md`). The config file was decided
 on 2026-12-24 and is built on `m4`. Which of its mechanics are approved is in
 section 9.
 
 ```
-index_chain [addr] [window] [folder] [network] [last-height|tip] [memory-gb] [batch-txs] [peers]
-index_chain regroup [folder] [memory-gb]
+satoscope sync [--folder <dir>] [--memory <GB>] [--last-height <n|tip>] [--network <name>]
+               [--addr <ip:port>] [--window <n>] [--peers <n>] [--batch-txs <n>]
+satoscope regroup [--folder <dir>] [--memory <GB>]
+satoscope query <address|id> [--folder <dir>] [--memory <GB>] [--all] [--details]
 ```
 
 - **The file** is `~/.config/satoscope/satoscope.toml`
@@ -670,10 +676,10 @@ index_chain regroup [folder] [memory-gb]
   `query` also reads its limits from it, the `query_*` settings
   (`docs/Phase 3.md`, section 3), which cannot be typed.
 - **What wins.** What is typed, then the file, then the default: `seeds`,
-  window 16, 100 peers, a save size that suits the memory, and a CoinJoin
-  limit of 5. `folder`, `network`, the last height and the memory have no
-  default: a run without one stops and names it and the file. A run that
-  takes settings from the file prints `From <path>: <names>`.
+  `bitcoin`, window 16, 100 peers, a save size that suits the memory, and a
+  CoinJoin limit of 5. `folder`, the last height and the memory have no
+  default: a run without one stops and names it, its option and the file. A
+  run that takes settings from the file prints `From <path>: <names>`.
 - **A wrong file** (unknown setting, wrong type, a value no run could take, a
   file that cannot be read) is refused before anything is made or connected
   to, with the file and the line, even for a value that is also typed.
@@ -701,9 +707,10 @@ moment (12 ms at most in a test), so a reader tries again for up to 200 ms.
 The crash and full disk tests (`crates/faults`) and the memory measurements
 only run on Linux: what a power cut leaves on Windows is not tested.
 
-The file is read by `crates/ingest/src/config.rs`, and
-`crates/ingest/src/command.rs` puts it together with what is typed, with
-`toml` and `serde`.
+The file is read by `crates/ingest/src/config.rs`, with `toml` and `serde`,
+and `crates/ingest/src/command.rs` puts it together with what is typed. The
+options are read, and the help written, by `clap`
+(`crates/satoscope/src/main.rs`).
 
 **The version (#65),** approved on 2026-12-24. The number is written once, in
 `[workspace.package]` of the root `Cargo.toml`, and every crate takes it. It
@@ -712,7 +719,7 @@ it while one is being built, so M4 builds are `0.4.0-dev`. When `1.0.0` comes
 is not decided. `CHANGELOG.md` has a section for each finished milestone, with
 its data format versions.
 
-With `--version` as the first argument, `index_chain` prints one line and
+`satoscope --version` prints one line and
 exits, touching nothing: `satoscope <number> (<commit>)`, the commit being the
 first 12 characters of its hash, or more if `git` needs them. A build script
 (`crates/ingest/build.rs`) asks `git` for it when `ingest` is built. It ends
@@ -728,8 +735,8 @@ Peers are told `/satoscope:<number>/`, without the commit
 version: their format versions decide whether they open, and two builds of one
 chain stay the same bytes (#30).
 
-**Progress** comes from `follow_engine` as events, and `index_chain` shows it on
-stderr. On a terminal (stdout is one and stderr can draw) it draws
+**Progress** comes from `follow_engine` as events, and `satoscope sync` shows
+it on stderr. On a terminal (stdout is one and stderr can draw) it draws
 `indicatif` bars. Anywhere else, such as `| tee run.log`, it prints plain
 lines, so that a log stays readable: at most one line every 5 seconds for
 the headers and one for the blocks, and one more when a stage ends. The
@@ -740,9 +747,9 @@ about every 200 milliseconds while blocks arrive (`PROGRESS_INTERVAL` in
 `follow.rs`), and `Headers` after each reply of the peer, so a bar moves
 smoothly. It also sends `Indexing`, with what the writer is doing, at the
 same interval while blocks are being indexed, even when nothing arrives,
-for instance during a save. `index_chain` keeps one line in 5 seconds when it prints lines
-(`LINE_INTERVAL` in `index_chain.rs`), and always prints the last one of a
-stage.
+for instance during a save. `satoscope sync` keeps one line in 5 seconds when
+it prints lines (`LINE_INTERVAL` in `crates/satoscope/src/progress/mod.rs`),
+and always prints the last one of a stage.
 
 - `Connecting, <n> known peer(s)...`, once at the start.
 - `Connected to <user agent>, its tip is at height <n>`, after each
@@ -992,14 +999,14 @@ why is in sections 6 and 7). From #16:
 - a 30 second read timeout on handshake streams
   (`crates/ingest/src/handshake.rs`),
 - header chain validation, `NotOnChain` (`crates/ingest/src/header_sync.rs`),
-- the `network` argument of `index_chain`
-  (`crates/ingest/examples/index_chain.rs`).
+- the network being named, now `--network` of `satoscope sync`
+  (`crates/satoscope/src/sync.rs`).
 
 From #17, approved the same day:
 - the optional last height that stops a run, `Config::last_height`
-  (`crates/ingest/src/follow.rs`) and the fifth argument of `index_chain`,
-- the progress events and the lines `index_chain` prints for them
-  (`crates/ingest/src/follow.rs`, `crates/ingest/examples/index_chain.rs`),
+  (`crates/ingest/src/follow.rs`), now `--last-height`,
+- the progress events and the lines `satoscope sync` prints for them
+  (`crates/ingest/src/follow.rs`, `crates/satoscope/src/sync.rs`),
 - downloading blocks from several peers at once, with its peer rules and
   the 5 second connection limit (`crates/ingest/src/multi_fetch.rs`,
   `peers.rs`, `follow.rs` and `handshake.rs`),
@@ -1008,17 +1015,17 @@ From #17, approved the same day:
   and `header_sync.rs`),
 - the connected and wanted peer count in the block progress, and the
   `Peer <address> replaced: <reason>` lines (`crates/ingest/src/follow.rs`,
-  `multi_fetch.rs` and `crates/ingest/examples/index_chain.rs`),
+  `multi_fetch.rs` and `crates/satoscope/src/sync.rs`),
 - `indicatif` progress bars, which fall back to plain lines when the
-  output is not a terminal (`crates/ingest/examples/index_chain.rs`).
+  output is not a terminal (`crates/satoscope/src/sync.rs`).
 
 From the faster sync, approved on 2026-12-22, with the requirement that the
 RAM be easy to configure:
 - a stage that looks up addresses and coins ahead of the writer
   (`crates/ingest/src/engine_store.rs`),
-- the memory in GB, the sixth argument of `index_chain`
+- the memory in GB, now `--memory`
   (`crates/ingest/src/memory.rs` and
-  `crates/ingest/examples/index_chain.rs`).
+  `crates/satoscope/src/sync.rs`).
 
 From the progress display, requested on 2026-12-22 (the block being indexed,
 its share of the chain and its transactions, because the bar only moved at
@@ -1026,14 +1033,14 @@ each save):
 - the `Indexing` event, and the line under the bar or every 5 seconds in a
   log: `Indexing block <h>/<target> (<p>%): <done>/<txs> txs`, or `Saving
   the blocks up to <h>/<target> (<p>%)...` (`crates/ingest/src/follow.rs`,
-  `engine_store.rs` and `crates/ingest/examples/index_chain.rs`),
+  `engine_store.rs` and `crates/satoscope/src/sync.rs`),
 - the time of each save on the commit line, split into its parts.
 
 From the save size, after a request on 2026-12-22 to try more than 200,000
 transactions per save (making it an argument was not part of the request,
 and it passed review):
-- the transactions per save as the seventh argument of `index_chain`,
-  default 200,000 (`crates/ingest/examples/index_chain.rs`).
+- the transactions per save as an argument, now `--batch-txs`,
+  default 200,000 (`crates/satoscope/src/sync.rs`).
 
 From #23 (the day rollups), approved on 2026-12-22 after the plan was
 posted:
@@ -1072,13 +1079,13 @@ From #27 (clusters), approved on 2026-12-23:
 
 Also from #27 (clusters), #28 (the CoinJoin rule) and #29 (cluster
 rollups), approved on 2026-12-29:
-- the grouping run once at the end of an `index_chain` run that reached
+- the grouping run once at the end of a `satoscope sync` run that reached
   its last height, with the line `Clusters: grouped up to block <h>, <n>
   likely CoinJoins left out` (or `Clusters: already grouped up to block
   <h>` when nothing changed) and a memory check against the address cache's
   share of the entered RAM limit (`crates/engine/src/grouping.rs`,
   `crates/ingest/src/engine_store.rs`,
-  `crates/ingest/examples/index_chain.rs`),
+  `crates/satoscope/src/sync.rs`),
 - the likely CoinJoin rule, `FILTER_VERSION` = 1: a transaction with at
   least N distinct input addresses and at least N outputs of the same
   amount joins no addresses into a group, and is still indexed and counted
@@ -1100,9 +1107,9 @@ From #60 (the sync follows the entered RAM limit), approved on
 - a number of transactions per save entered that does not fit the limit
   is refused at the start, naming the largest that does
   (`MemoryError::SaveTooLarge`),
-- the memory line of `index_chain` naming how the limit is split
+- the memory line of `satoscope sync` naming how the limit is split
   (`crates/ingest/src/memory.rs`, printed by
-  `crates/ingest/examples/index_chain.rs`).
+  `crates/satoscope/src/sync.rs`).
 
 From #30 (the index is the same bytes however it is built), approved on
 2026-12-23:
@@ -1150,10 +1157,10 @@ above), and these mechanics were approved on 2026-12-29:
   (`crates/ingest/src/multi_fetch.rs`).
 
 From the 100 peers, approved on 2026-12-29:
-- the number of peers as the eighth argument of `index_chain`, 100 by
+- the number of peers as an argument, now `--peers`, 100 by
   default, and a download that adds at most as many peers again as that
   number (`crates/ingest/src/follow.rs`, `multi_fetch.rs` and
-  `crates/ingest/examples/index_chain.rs`),
+  `crates/satoscope/src/sync.rs`),
 - the blocks handed out ahead following the number of peers (250 or two
   chunks a peer, whichever is more), a block on its way counted at the
   size of the recent ones and at its own size once the peer says it,
@@ -1163,14 +1170,14 @@ From the 100 peers, approved on 2026-12-29:
   work (`crates/ingest/src/multi_fetch.rs` and `fetch.rs`),
 - the `FewerPeers` event and the `Memory:` line that says the limit holds
   fewer downloads of large blocks than the peers asked for
-  (`crates/ingest/src/follow.rs`, `crates/ingest/examples/progress/mod.rs`).
+  (`crates/ingest/src/follow.rs`, `crates/satoscope/src/progress/mod.rs`).
 
 From the engine (#59), approved on 2026-12-29:
 - the speed shown in the block progress: the MB/s received from all peers
   in the last 5 seconds, and the blocks and headers a second and the time
   left over the last minute, where they were taken over the whole run, and
   chunks of one block until a block has said how large they are
-  (`crates/ingest/examples/progress/mod.rs`, `crates/ingest/src/follow.rs`
+  (`crates/satoscope/src/progress/mod.rs`, `crates/ingest/src/follow.rs`
   and `multi_fetch.rs`),
 - the `hash_store` example, which prints a SHA-256 of each table of an
   engine folder, or compares two folders and names each table that differs,
@@ -1180,7 +1187,7 @@ From the engine (#59), approved on 2026-12-29:
 
 From #15, approved on 2026-12-22:
 - the `Reorg: rolled back N block(s), now at height H` line that
-  `index_chain` prints (`crates/ingest/examples/index_chain.rs`).
+  `satoscope sync` prints (`crates/satoscope/src/sync.rs`).
 
 From #64 (the config file), decided on 2026-12-24:
 - one TOML file, `~/.config/satoscope/satoscope.toml`, holds every setting
@@ -1189,7 +1196,7 @@ From #64 (the config file), decided on 2026-12-24:
 - the engine is the default, with no word typed (since #68 it is the only
   index, and the `lmdb` word went with it),
 - the address defaults to `seeds` and the window to 16,
-- `index_chain regroup [folder] [memory-gb]` makes the groups again with the
+- `satoscope regroup` makes the groups again with the
   file's `coinjoin_min` and syncs nothing. A run keeps the limit the groups
   were made with and says so when the file asks for another
   (`crates/ingest/src/follow.rs`, `engine_store.rs`),
@@ -1202,8 +1209,8 @@ Also from #64, approved on 2026-12-29:
 - the `toml` and `serde` dependencies of `ingest`.
 
 From #64 and the queries, decided on 2026-12-29:
-- the word `engine` in front of `index_chain`'s arguments is no longer
-  accepted (`crates/ingest/src/command.rs`),
+- the word `engine` in front of the arguments is gone
+  (`crates/ingest/src/command.rs`),
 - the limits of `query` and the rows it prints are settings in the config
   file, `query_hops`, `query_fan_out`, `query_txs`, `query_nodes`,
   `query_dust` and `query_rows`, with the built-in values as their defaults
@@ -1226,6 +1233,15 @@ From the walks by coin, decided on 2026-12-29:
 - unspent coins have places of their own, as many as `fan_out` (50 by
   default), so they cannot push out the spent ones,
 - built before the next large sync.
+
+From #66 (one program), decided on 2026-12-29:
+- one program, `satoscope`, with `sync`, `regroup` and `query`, in place of the
+  `index_chain` example and the `query` program (`crates/satoscope`),
+- the form with arguments given by position is dropped,
+- the network is `bitcoin` unless another is given. The last height stays
+  needed, so that no full sync starts by accident,
+- `hash_store` stays a developer tool, not a command,
+- the `clap` library reads the options and writes the help.
 
 This list is closed. Anything else beyond the issue text needs a decision.
 

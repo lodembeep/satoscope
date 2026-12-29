@@ -1402,17 +1402,17 @@ document. It moves with the rest of this section.
   made while no block comes, and that what a run did not save is indexed
   again. The comparison passed on test blocks, as reported; it was not run
   against real peers, and not for this document.
-- **`index_chain`** (`crates/ingest/examples/index_chain.rs`,
-  `crates/ingest/src/command.rs`) indexes into an engine folder. It came as
-  `index_chain engine` (`6e448f9`, reviewed) and replaced the
-  example `engine_sync` (`ac67833`). Since #64 it needs no word, and what is
-  not typed is read from the config file: the command is in `docs/Phase 2.md`,
+- **`satoscope sync`** (`crates/satoscope/src/sync.rs`,
+  `crates/ingest/src/command.rs`) indexes into an engine folder. It was the
+  example `index_chain`, which came as `index_chain engine` (`6e448f9`,
+  reviewed) and replaced the example `engine_sync` (`ac67833`). What is not
+  typed is read from the config file (#64): the command is in `docs/Phase 2.md`,
   section 7. The engine's folder is refused if it is not one an engine made
   and is not empty (section 1). The batch is the save size (`7ef8188`,
   reviewed): by default 200,000 transactions or fewer if the limit is too small
   for them, and a batch the limit cannot hold is refused. The peers are how many to download from at once, at least (the
   download is described in `docs/Phase 2.md`, section 6). The progress display
-  is a module of its own (`crates/ingest/examples/progress`,
+  is a module of its own (`crates/satoscope/src/progress`,
   `73a5ec2`, reviewed): the bars, the `Peer <address> replaced` lines, the
   memory line that says how the engine shares the limit, and a save line that
   names the engine's own parts and shows how many spent coins were found in

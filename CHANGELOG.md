@@ -8,10 +8,12 @@ is a finished milestone, and `-dev` marks a build of one still being made.
 ### Added
 
 - A config file, `~/.config/satoscope/satoscope.toml`, for the settings typed
-  in the command, and `index_chain regroup`.
-- The command `query`, which prints the transactions of an address, its
+  in the command, and `satoscope regroup`.
+- A command that looks an address up, `satoscope query`, which prints the transactions of an address, its
   ancestors and its inheritors.
-- A version number, shown by `index_chain --version`.
+- One program, `satoscope`, with the commands `sync`, `regroup` and `query`,
+  named options and `--help` on each, installed with `cargo install`.
+- A version number, shown by `satoscope --version`.
 - It builds and runs on Windows. The formats are the same as on Linux.
 - A filter over the addresses of each history file of the engine.
 - The `query` library: everything an address or a group did, walks that follow
@@ -24,12 +26,14 @@ is a finished milestone, and `-dev` marks a build of one still being made.
 
 ### Changed
 
+- `--network` is `bitcoin` unless another is given.
 - The index is schema version 5. A folder made before, also by an earlier
   `0.4.0-dev`, is refused and not migrated: sync it again.
 
 ### Removed
 
-- The word `engine` in front of the arguments of `index_chain`.
+- The examples `index_chain` and the program `query`, with their arguments
+  given by position and the word `engine` in front. `satoscope` replaces them.
 - The LMDB index, with `dump_blocks`, `dump_links`, `hash_index` and
   `profile_rollups`. The storage engine is the only index. An index made with
   LMDB cannot be opened, and there is no migration: sync it again.

@@ -4,7 +4,7 @@
 
 Phase 3 answers questions about an address from the index: what it ever did,
 who fed it and whom it fed. It is milestone M4, issues #31 to #35, and lives in
-the `query` crate, a library and the command `query` (section 9). Its speed
+the `query` crate, a library, and the command `satoscope query` (section 9). Its speed
 target, #36 (section 6), moved to Mx.
 
 Every question reads through `engine::Reader` (`docs/engine-file-formats.md`,
@@ -204,7 +204,8 @@ The guide or the issues do not settle these. They are built, not approved:
   for the benchmarks, `criterion`.
 - what the command prints (10 rows unless `query_rows` says otherwise), its
   two options, and a quarter of the memory for fetched blocks. The command
-  itself and its name are approved (2026-12-25).
+  itself and its name are approved (2026-12-25). Since #66
+  it is `satoscope query`.
 
 The default limits and what the walk counts as one coin, as dust and as a
 place are approved (2026-12-29, `docs/Phase 2.md`, section 9).
@@ -212,7 +213,7 @@ place are approved (2026-12-29, `docs/Phase 2.md`, section 9).
 ## 9. The command
 
 ```
-cargo run --release -p query -- <address|id> [folder] [memory-gb] [--all] [--details]
+satoscope query <address|id> [--folder <dir>] [--memory <GB>] [--all] [--details]
 ```
 
 It prints the balance, the transactions, and the addresses of the ancestors
