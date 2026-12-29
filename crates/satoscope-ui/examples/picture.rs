@@ -1,19 +1,22 @@
 //! Draws the map of a made-up chain off screen, into a picture: a way to look
 //! at the drawing with no window and no index.
 //!
-//! `cargo run -p satoscope-ui --example picture -- map.ppm [zoom]`
+//! `cargo run -p satoscope-ui --example picture -- map.ppm [zoom] [x y]`
+//!
+//! `x` and `y` are where the mouse points, in the window.
 
 use std::sync::mpsc;
 
 use anyhow::Context;
 use satoscope_ui::draw::{Painter, lay_out};
-use satoscope_ui::load::{Block, Update};
+use satoscope_ui::load::{Block, Coin, Update};
 use satoscope_ui::ui::Shown;
 
 const WIDTH: u32 = 1280;
 const HEIGHT: u32 = 720;
 
-/// 100,000 blocks over about two years, with few transactions at first.
+/// 100,000 blocks over about two years, with few transactions at first. All but
+/// the first of a block spend the first of an earlier block, mostly a near one.
 fn made_up() -> Vec<Block> {
     let mut time = 1_231_006_505;
     let mut seed = 1_u64;
@@ -38,6 +41,18 @@ fn made_up() -> Vec<Block> {
                 gap,
                 txs,
                 out: u64::from(txs) * 5_000_000_000,
+                coins: (1..txs)
+                    .map(|tx| {
+                        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                        let far = if (seed >> 60) == 0 { 16_384 } else { 16 };
+                        let back = 1 + u32::try_from((seed >> 30) % far).unwrap_or(0);
+                        Coin {
+                            tx,
+                            maker: (height.saturating_sub(back), 0),
+                            amount: 1_000_000 + (seed >> 8) % 5_000_000_000,
+                        }
+                    })
+                    .collect(),
             }
         })
         .collect()
@@ -47,6 +62,10 @@ fn main() -> anyhow::Result<()> {
     let mut args = std::env::args().skip(1);
     let path = args.next().context("give the picture's path")?;
     let zoom: f64 = args.next().map_or(Ok(1.0), |zoom| zoom.parse())?;
+    let mouse = match (args.next(), args.next()) {
+        (Some(x), Some(y)) => Some(egui::pos2(x.parse()?, y.parse()?)),
+        _ => None,
+    };
 
     let instance =
         wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
@@ -98,6 +117,11 @@ fn main() -> anyhow::Result<()> {
         }
         painter.draw(&device, &queue, &view, [WIDTH, HEIGHT], laid, &shown);
     }
+    let mut pointed = input.clone();
+    pointed.events.extend(mouse.map(egui::Event::PointerMoved));
+    // The tooltip of what is pointed at shows from the frame after.
+    let (laid, _) = lay_out(&context, pointed, &mut shown);
+    painter.draw(&device, &queue, &view, [WIDTH, HEIGHT], laid, &shown);
     let (laid, _) = lay_out(&context, input, &mut shown);
     painter.draw(&device, &queue, &view, [WIDTH, HEIGHT], laid, &shown);
 

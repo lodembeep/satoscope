@@ -3,6 +3,7 @@
 use egui_wgpu::{Renderer, RendererOptions, ScreenDescriptor};
 
 use crate::dots::{Dots, View};
+use crate::lines::{self, Lines};
 use crate::ui::{self, Shown};
 
 /// Half a dot, in points.
@@ -57,6 +58,7 @@ pub fn lay_out(
 /// Draws frames on one device.
 pub struct Painter {
     dots: Dots,
+    lines: Lines,
     egui: Renderer,
 }
 
@@ -64,8 +66,12 @@ impl Painter {
     /// A painter for textures of `format`.
     #[must_use]
     pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
+        let dots = Dots::new(device, format);
+        let lines = Lines::new(device, format, dots.view());
+
         Self {
-            dots: Dots::new(device, format),
+            dots,
+            lines,
             egui: Renderer::new(device, format, RendererOptions::default()),
         }
     }
@@ -123,6 +129,13 @@ impl Painter {
         } else {
             shown.map.visible(left - spare, left + span + spare)
         };
+        // The coins of the transactions that show by themselves.
+        let coins = if range.is_empty() {
+            Vec::new()
+        } else {
+            lines::of(&shown.map, range.clone(), &shown.path, laid.scale)
+        };
+        self.lines.take(device, queue, &coins);
 
         Some(([x, y, width, height], range))
     }
@@ -176,6 +189,7 @@ impl Painter {
                 let [x, y, w, h] = [x, y, width, height].map(|side| side as f32);
                 pass.set_viewport(x, y, w, h, 0.0, 1.0);
                 pass.set_scissor_rect(x as u32, y as u32, width, height);
+                self.lines.draw(&mut pass);
                 self.dots.draw(&mut pass, range);
                 pass.set_viewport(0.0, 0.0, size[0] as f32, size[1] as f32, 0.0, 1.0);
                 pass.set_scissor_rect(0, 0, size[0], size[1]);

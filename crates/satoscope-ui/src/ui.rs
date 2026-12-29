@@ -1,10 +1,11 @@
 //! What egui draws over and around the map, and what the mouse does on it.
 
+use egui::epaint::CubicBezierShape;
 use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, pos2, vec2};
 
 use crate::axis::{date, ticks};
 use crate::camera::{Camera, Size};
-use crate::fold::{Fold, Level, btc, grouped, short};
+use crate::fold::{Fold, Folds, Level, Link, btc, grouped, short};
 use crate::load::Update;
 use crate::map::Map;
 use crate::syncer::Shared;
@@ -32,6 +33,9 @@ const LEAST_RING: f64 = 6.0;
 /// The least a period is wide to have its count written, in points.
 const LABELLED: f64 = 36.0;
 
+/// The most dots a lit path goes through.
+const MOST_LIT: usize = 500;
+
 /// The colour of dots and ring rims.
 const RIM: Color32 = Color32::from_rgb(122, 196, 242);
 
@@ -48,6 +52,9 @@ pub struct Shown {
     pub sync: String,
     /// Where the sync writes its status, if one runs.
     pub sync_status: Option<Shared>,
+    /// The coins on the ways into and out of the dot pointed at, as places in
+    /// [`Map::coins`].
+    pub path: Vec<u32>,
 }
 
 impl Shown {
@@ -60,6 +67,7 @@ impl Shown {
             waiting: None,
             sync: String::new(),
             sync_status: None,
+            path: Vec::new(),
         }
     }
 
@@ -153,36 +161,109 @@ struct Ring {
     radius: f32,
 }
 
+/// The ring of one period, in view or not.
+#[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+fn ring_of(map: &Map, camera: &Camera, level: Level, area: Rect, fold: Fold) -> Ring {
+    let size = size(area);
+    let (first, last) = map.times().unwrap_or_default();
+    // The first and newest rings stay inside the chain.
+    let time =
+        f64::midpoint(fold.start as f64, fold.end as f64).clamp(f64::from(first), f64::from(last));
+    let widest = (level.nominal() / camera.times().1 * size.width * 0.9).min(MOST_RING);
+    let most = map.folds().most(level).max(1) as f64;
+    let across = (widest * (fold.txs as f64 / most).sqrt()).max(LEAST_RING);
+    let y = area.min.y + camera.y(0.5, size) as f32;
+
+    Ring {
+        fold,
+        centre: pos2(area.min.x + camera.x(time, size) as f32, y),
+        radius: (across / 2.0) as f32,
+    }
+}
+
 /// The rings in view. Their size depends on the zoom alone, not on where the
 /// view stands.
-#[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
 fn rings(map: &Map, camera: &Camera, level: Level, area: Rect) -> Vec<Ring> {
-    let size = size(area);
     let (left, span) = camera.times();
-    let Some((first, last)) = map.times() else {
-        return Vec::new();
-    };
-    let (first, last) = (f64::from(first), f64::from(last));
-    let widest = (level.nominal() / span * size.width * 0.9).min(MOST_RING);
-    let most = map.folds().most(level).max(1) as f64;
     // A ring just outside still shows in part.
-    let spare = span / size.width * MOST_RING;
-    let y = area.min.y + camera.y(0.5, size) as f32;
+    let spare = span / size(area).width * MOST_RING;
 
     map.folds()
         .between(level, left - spare, left + span + spare)
         .iter()
-        .map(|&fold| {
-            // The first and newest rings stay inside the chain.
-            let time = f64::midpoint(fold.start as f64, fold.end as f64).clamp(first, last);
-            let across = (widest * (fold.txs as f64 / most).sqrt()).max(LEAST_RING);
-            Ring {
-                fold,
-                centre: pos2(area.min.x + camera.x(time, size) as f32, y),
-                radius: (across / 2.0) as f32,
-            }
-        })
+        .map(|&fold| ring_of(map, camera, level, area, fold))
         .collect()
+}
+
+/// The links shown as arcs. First the faint ones: the biggest out of each ring
+/// in view. Then the lit ones: all those of the ring pointed at.
+fn arcs(
+    folds: &Folds,
+    level: Level,
+    rings: &[Ring],
+    hovered: Option<Ring>,
+) -> (Vec<Link>, Vec<Link>) {
+    let faint = rings
+        .iter()
+        .filter_map(|ring| {
+            folds
+                .links_from(level, ring.fold.start)
+                .max_by_key(|link| link.amount)
+        })
+        .collect();
+    let lit = hovered.map_or_else(Vec::new, |ring| {
+        folds
+            .links_to(level, ring.fold.start)
+            .chain(folds.links_from(level, ring.fold.start))
+            .collect()
+    });
+
+    (faint, lit)
+}
+
+/// How thick the arc of a link is, in points: more money, thicker. `most` is
+/// the biggest link of its level.
+#[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+fn arc_width(amount: u64, most: u64) -> f32 {
+    1.0 + 5.0 * (amount as f64 / most.max(1) as f64).sqrt() as f32
+}
+
+/// Draws the arcs of the links over the middle line.
+#[allow(clippy::cast_precision_loss)]
+fn draw_arcs(
+    painter: &egui::Painter,
+    map: &Map,
+    camera: &Camera,
+    level: Level,
+    area: Rect,
+    links: &[Link],
+    colour: Color32,
+) {
+    let most = map.folds().most_link(level);
+    // The ring at an end of a link, which may be out of view.
+    let end = |start: i64| {
+        let fold = map
+            .folds()
+            .between(level, start as f64, start as f64 + 1.0)
+            .first()?;
+
+        Some(ring_of(map, camera, level, area, *fold))
+    };
+    for link in links {
+        let (Some(from), Some(to)) = (end(link.from), end(link.to)) else {
+            continue;
+        };
+        let ceiling = ((from.centre.y - area.min.y) * 0.6).max(0.0);
+        let rise = (14.0 + 0.34 * (to.centre.x - from.centre.x).abs()).min(ceiling) * 1.25;
+        let a = from.centre - vec2(0.0, from.radius);
+        let b = to.centre - vec2(0.0, to.radius);
+        painter.add(CubicBezierShape::from_points_stroke(
+            [a, a - vec2(0.0, rise), b - vec2(0.0, rise), b],
+            false,
+            Color32::TRANSPARENT,
+            Stroke::new(arc_width(link.amount, most), colour),
+        ));
+    }
 }
 
 /// The ring under the mouse, the nearest if two are.
@@ -221,9 +302,10 @@ fn draw_rings(
         let fill = Color32::from_rgba_unmultiplied(122, 196, 242, alpha);
         painter.circle(ring.centre, ring.radius, fill, Stroke::new(width, rim));
         if labelled {
+            // Under the ring: the arcs are over it.
             painter.text(
-                pos2(ring.centre.x, ring.centre.y - ring.radius - 7.0),
-                Align2::CENTER_BOTTOM,
+                pos2(ring.centre.x, ring.centre.y + ring.radius + 7.0),
+                Align2::CENTER_TOP,
                 short(ring.fold.txs),
                 FontId::proportional(11.0),
                 text,
@@ -253,6 +335,36 @@ fn about(level: Level, fold: &Fold) -> String {
         btc(fold.out),
         level.opens()
     )
+}
+
+/// Marks the dot pointed at and the dots on its ways.
+#[allow(clippy::cast_possible_truncation)]
+fn light(painter: &egui::Painter, map: &Map, camera: &Camera, area: Rect, at: u32, path: &[u32]) {
+    let size = size(area);
+    let place = |dot: u32| {
+        let dot = map.dots().get(dot as usize)?;
+        let time = f64::from(dot.time) + f64::from(dot.offset);
+
+        Some(
+            area.min
+                + vec2(
+                    camera.x(time, size) as f32,
+                    camera.y(f64::from(dot.height), size) as f32,
+                ),
+        )
+    };
+    let lit = Color32::from_rgb(235, 247, 255);
+    let ends = path
+        .iter()
+        .filter_map(|&coin| map.coins().get(coin as usize))
+        .flat_map(|coin| [coin.from, coin.to]);
+    for centre in ends.filter_map(place) {
+        painter.circle_filled(centre, 2.5, lit);
+    }
+    if let Some(centre) = place(at) {
+        painter.circle_filled(centre, 3.0, lit);
+        painter.circle_stroke(centre, 6.0, Stroke::new(1.5, lit));
+    }
 }
 
 /// The map itself: drag, wheel, time labels, the rings and what is pointed at.
@@ -285,7 +397,8 @@ fn map(ui: &mut egui::Ui, shown: &mut Shown) -> Rect {
     }
 
     let level = shown.fold_level(size.width);
-    let Some(camera) = &shown.camera else {
+    shown.path.clear();
+    let Some(camera) = shown.camera else {
         return area;
     };
     let (left, span) = camera.times();
@@ -307,12 +420,19 @@ fn map(ui: &mut egui::Ui, shown: &mut Shown) -> Rect {
     }
 
     let pointed = if let Some(level) = level {
-        let rings = rings(&shown.map, camera, level, area);
+        let rings = rings(&shown.map, &camera, level, area);
         let hovered = response
             .hover_pos()
             .and_then(|mouse| ring_at(&rings, mouse));
         let line = area.min.y + camera.y(0.5, size) as f32;
         let labelled = level.nominal() / span * size.width >= LABELLED;
+        let (faint, lit) = arcs(shown.map.folds(), level, &rings, hovered);
+        // Fainter still while others are lit.
+        let alpha = if lit.is_empty() { 70 } else { 30 };
+        let colour = Color32::from_rgba_unmultiplied(122, 196, 242, alpha);
+        draw_arcs(&painter, &shown.map, &camera, level, area, &faint, colour);
+        let colour = Color32::from_rgba_unmultiplied(235, 247, 255, 190);
+        draw_arcs(&painter, &shown.map, &camera, level, area, &lit, colour);
         draw_rings(&painter, &rings, line, labelled, hovered);
         // A ring takes a click.
         if hovered.is_some() && !response.dragged() {
@@ -333,6 +453,11 @@ fn map(ui: &mut egui::Ui, shown: &mut Shown) -> Rect {
                 reach,
             )
         });
+
+        if let Some(found) = found {
+            shown.path = shown.map.path(found.dot, MOST_LIT);
+            light(&painter, &shown.map, &camera, area, found.dot, &shown.path);
+        }
 
         found.map(|found| {
             format!(
@@ -419,7 +544,7 @@ fn timeline(ui: &mut egui::Ui, shown: &mut Shown) {
 mod tests {
     use super::*;
     use crate::draw::lay_out;
-    use crate::load::Block;
+    use crate::load::{Block, Coin};
 
     fn blocks() -> Vec<Block> {
         vec![Block {
@@ -428,6 +553,7 @@ mod tests {
             gap: 0,
             txs: 2,
             out: 0,
+            coins: Vec::new(),
         }]
     }
 
@@ -440,6 +566,7 @@ mod tests {
                 gap: if height == 0 { 0 } else { 86_400 },
                 txs: if height == 729 { 900 } else { 1 },
                 out: 5_000_000_000,
+                coins: Vec::new(),
             })
             .collect();
         let mut shown = Shown::new(10_000);
@@ -575,6 +702,93 @@ mod tests {
         let period = (ring.fold.start as f64, ring.fold.end as f64);
         let (left, span) = shown.camera.unwrap().times();
         assert_eq!((left, left + span), period);
+    }
+
+    /// Three blocks a month apart. The second spends 10 bitcoins of the
+    /// first, the third 1 of the first and 2 of the second.
+    fn paid() -> Shown {
+        let spends: [&[(u32, u64)]; 3] = [&[], &[(0, 10)], &[(0, 1), (1, 2)]];
+        let blocks: Vec<Block> = (0..)
+            .zip(spends)
+            .map(|(height, spends)| Block {
+                height,
+                time: 1_231_006_505 + height * 31 * 86_400,
+                gap: if height == 0 { 0 } else { 31 * 86_400 },
+                txs: 1,
+                out: 0,
+                coins: spends
+                    .iter()
+                    .map(|&(maker, bitcoins)| Coin {
+                        tx: 0,
+                        maker: (maker, 0),
+                        amount: bitcoins * 100_000_000,
+                    })
+                    .collect(),
+            })
+            .collect();
+        // Coins take room from dots: enough for both.
+        let mut shown = Shown::new(1_000);
+        shown.take(Update::Blocks(blocks));
+
+        shown
+    }
+
+    /// The bitcoins of each link.
+    fn amounts(links: &[Link]) -> Vec<u64> {
+        links.iter().map(|link| link.amount / 100_000_000).collect()
+    }
+
+    #[test]
+    fn a_ring_shows_its_biggest_link_and_all_of_them_when_pointed_at() {
+        let shown = paid();
+        let camera = shown.camera.unwrap();
+        let rings = rings(&shown.map, &camera, Level::Month, AREA);
+        assert_eq!(rings.len(), 3);
+
+        let (faint, lit) = arcs(shown.map.folds(), Level::Month, &rings, None);
+        assert_eq!(amounts(&faint), [10, 2]);
+        assert_eq!(amounts(&lit), []);
+
+        let (_, lit) = arcs(shown.map.folds(), Level::Month, &rings, Some(rings[2]));
+        let mut lit = amounts(&lit);
+        lit.sort_unstable();
+        assert_eq!(lit, [1, 2]);
+    }
+
+    #[test]
+    fn more_money_makes_a_thicker_arc() {
+        assert!((arc_width(0, 0) - 1.0).abs() < 1e-6);
+        assert!(arc_width(1, 100) < arc_width(50, 100));
+        assert!((arc_width(100, 100) - 6.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_dot_pointed_at_lights_its_coins() {
+        let mut shown = paid();
+        let dot = shown.map.dots()[1];
+        let time = f64::from(dot.time) + f64::from(dot.offset);
+        shown
+            .camera
+            .as_mut()
+            .unwrap()
+            .show(time - 1800.0, time + 1800.0);
+        let context = egui::Context::default();
+        frame(&context, &mut shown, Vec::new());
+        let (area, _) = frame(&context, &mut shown, Vec::new());
+        let camera = shown.camera.unwrap();
+        #[allow(clippy::cast_possible_truncation)]
+        let at = area.min
+            + vec2(
+                camera.x(time, size(area)) as f32,
+                camera.y(f64::from(dot.height), size(area)) as f32,
+            );
+
+        frame(&context, &mut shown, vec![egui::Event::PointerMoved(at)]);
+        // What it spends of the first, and what the third spends of it.
+        assert_eq!(shown.path.len(), 2);
+
+        frame(&context, &mut shown, vec![egui::Event::PointerGone]);
+        assert_eq!(shown.path, []);
     }
 
     #[test]

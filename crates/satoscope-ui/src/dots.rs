@@ -111,6 +111,13 @@ impl Dots {
         }
     }
 
+    /// The part of the map on screen as the card has it, for what is drawn
+    /// with the same view.
+    #[must_use]
+    pub fn view(&self) -> &wgpu::Buffer {
+        &self.view
+    }
+
     /// Forgets the dots sent, so that the next [`Dots::take`] sends all.
     pub fn forget(&mut self) {
         self.held = 0;
