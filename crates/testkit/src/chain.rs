@@ -15,8 +15,9 @@ use bitcoin::{
     Amount, Block, BlockHash, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxMerkleNode,
     TxOut, Witness,
 };
-use codec::primitives::AddrId;
-use codec::records::links::{LinksEntry, LinksValue};
+use codec::primitives::{AddrId, Height, TxIndex};
+use codec::records::links::{LinksEntry, LinksKey, LinksValue};
+use codec::records::sources::Source;
 use codec::records::utxo::{UtxoKey, UtxoValue};
 
 /// The deepest reorg.
@@ -641,6 +642,9 @@ pub struct Expected {
     pub balances: BTreeMap<u32, u64>,
     /// (txid, vout) to (`addr_id`, value).
     pub coins: BTreeMap<([u8; 32], u32), (u32, u64)>,
+    /// Each spent coin, as (`addr_id`, height and `tx_index` of the maker,
+    /// vout), to the (height, `tx_index`) of the spender.
+    pub spends: BTreeMap<(u32, u32, u32, u32), (u32, u32)>,
     /// The coins each block makes and spends.
     pub block_coins: Vec<BlockCoins>,
 }
@@ -650,6 +654,9 @@ pub struct Expected {
 pub struct BlockCoins {
     pub created: Vec<(UtxoKey, UtxoValue)>,
     pub spent: Vec<(UtxoKey, UtxoValue)>,
+    /// The coins each transaction spends, in `vin` order: `spent`, by
+    /// transaction. A coinbase spends none.
+    pub sources: Vec<Vec<Source>>,
 }
 
 /// Each address once, in order of first appearance, with its coins summed.
@@ -668,10 +675,15 @@ fn summed(coins: &[(u32, u64)]) -> Vec<LinksEntry> {
     entries
 }
 
-fn utxo((txid, vout): ([u8; 32], u32), (addr_id, amount): (u32, u64)) -> (UtxoKey, UtxoValue) {
+fn utxo(
+    (txid, vout): ([u8; 32], u32),
+    (addr_id, amount): (u32, u64),
+    made: LinksKey,
+) -> (UtxoKey, UtxoValue) {
     let value = UtxoValue {
         addr_id: AddrId(addr_id),
         amount,
+        made,
     };
 
     (UtxoKey { txid, vout }, value)
@@ -693,6 +705,8 @@ impl Expected {
     pub fn of(chain: &[Block]) -> Self {
         let mut expected = Self::default();
         let mut ids: HashMap<[u8; 32], u32> = HashMap::new();
+        // The transaction that made each unspent coin.
+        let mut makers: HashMap<([u8; 32], u32), LinksKey> = HashMap::new();
         let mut day = 0;
 
         for (height, block) in (0..).zip(chain) {
@@ -702,16 +716,27 @@ impl Expected {
 
             for (tx_index, tx) in (0..).zip(&block.txdata) {
                 let txid = tx.compute_txid().to_byte_array();
+                let here = LinksKey {
+                    height: Height(height),
+                    tx_index: TxIndex(tx_index),
+                };
                 let mut spent = Vec::new();
+                let mut sources = Vec::new();
                 if tx_index != 0 {
                     for input in &tx.input {
                         let outpoint = input.previous_output;
                         let key = (outpoint.txid.to_byte_array(), outpoint.vout);
                         let coin = expected.coins.remove(&key).unwrap();
                         spent.push(coin);
-                        block_coins.spent.push(utxo(key, coin));
+                        let maker = makers.remove(&key).unwrap();
+                        let spent_coin = utxo(key, coin, maker);
+                        block_coins.spent.push(spent_coin);
+                        sources.push(Source::from(spent_coin.1));
+                        let coin = (coin.0, maker.height.0, maker.tx_index.0, key.1);
+                        expected.spends.insert(coin, (height, tx_index));
                     }
                 }
+                block_coins.sources.push(sources);
 
                 let mut made = Vec::new();
                 let mut lost = Vec::new();
@@ -735,7 +760,8 @@ impl Expected {
                         assert_eq!(tx_index, 0, "only a coinbase repeats");
                         lost.push(earlier);
                     } else {
-                        block_coins.created.push(utxo((txid, vout), coin));
+                        block_coins.created.push(utxo((txid, vout), coin, here));
+                        makers.insert((txid, vout), here);
                     }
                 }
                 if !lost.is_empty() {

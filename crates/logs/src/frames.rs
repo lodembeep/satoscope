@@ -1,13 +1,15 @@
 //! The bytes of each record and frame.
 //!
-//! All integers are big-endian, except the row lengths in `links`, which
-//! are LEB128. Every checksum is a CRC32C, and covers the height or day as
+//! All integers are big-endian, except the row lengths in `links` and
+//! `sources`, which are LEB128. Every checksum is a CRC32C, and covers the height or day as
 //! well, so that bytes read from the wrong place do not pass.
 
 use codec::checksum::crc32c;
+use codec::error::CodecError;
 use codec::primitives::{AddrId, Height, TxIndex};
 use codec::records::links::LinksValue;
 use codec::records::rollups::{Day, DayRollupValue};
+use codec::records::sources::{Source, decode_row, encode_row};
 use codec::records::utxo::{UtxoKey, UtxoValue};
 use codec::traits::{Decode, Encode};
 
@@ -17,13 +19,13 @@ pub(crate) fn checksum(parts: &[&[u8]]) -> u32 {
 }
 
 /// Bytes of a block record.
-pub(crate) const RECORD_LEN: usize = 68;
+pub(crate) const RECORD_LEN: usize = 76;
 
-/// Rows of `links` under one checksum.
+/// Rows of `links` and `sources` under one checksum.
 pub(crate) const CHUNK_ROWS: usize = 64;
 
 /// Bytes of one coin in a coins frame.
-const COIN_LEN: usize = 48;
+const COIN_LEN: usize = 56;
 
 /// What `blocks.log` holds for one block.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,6 +45,9 @@ pub struct BlockRecord {
     /// Where the block's frame starts in `links`.
     pub(crate) links_offset: u64,
 
+    /// Where the block's frame starts in `sources`.
+    pub(crate) sources_offset: u64,
+
     /// Where the block's frame starts in the coin log.
     pub(crate) coins_offset: u64,
 
@@ -61,8 +66,9 @@ impl BlockRecord {
         bytes[44..52].copy_from_slice(&self.links_offset.to_be_bytes());
         bytes[52..60].copy_from_slice(&self.coins_offset.to_be_bytes());
         bytes[60..64].copy_from_slice(&self.addr_checksum.to_be_bytes());
-        let sum = checksum(&[&height.encode(), &bytes[..64]]);
-        bytes[64..].copy_from_slice(&sum.to_be_bytes());
+        bytes[64..72].copy_from_slice(&self.sources_offset.to_be_bytes());
+        let sum = checksum(&[&height.encode(), &bytes[..72]]);
+        bytes[72..].copy_from_slice(&sum.to_be_bytes());
 
         bytes
     }
@@ -79,27 +85,54 @@ impl BlockRecord {
             links_offset: reader.u64()?,
             coins_offset: reader.u64()?,
             addr_checksum: reader.u32()?,
+            sources_offset: reader.u64()?,
         })
     }
 }
 
-/// Bytes of the header of a `links` frame of `txs` rows.
-pub(crate) fn links_header_len(txs: usize) -> usize {
+/// What one row of a frame of rows holds.
+pub(crate) trait Row: Sized {
+    fn to_row(&self) -> Vec<u8>;
+    fn from_row(bytes: &[u8]) -> Result<Self, CodecError>;
+}
+
+impl Row for LinksValue {
+    fn to_row(&self) -> Vec<u8> {
+        self.encode()
+    }
+
+    fn from_row(bytes: &[u8]) -> Result<Self, CodecError> {
+        Self::decode(bytes)
+    }
+}
+
+impl Row for Vec<Source> {
+    fn to_row(&self) -> Vec<u8> {
+        encode_row(self)
+    }
+
+    fn from_row(bytes: &[u8]) -> Result<Self, CodecError> {
+        decode_row(bytes)
+    }
+}
+
+/// Bytes of the header of a frame of `txs` rows.
+pub(crate) fn rows_header_len(txs: usize) -> usize {
     4 + 4 * txs.div_ceil(CHUNK_ROWS) + 4
 }
 
-/// The `links` frame of a block: the number of rows, where each chunk of
+/// The frame of a block's rows in `links` or `sources`: the number of rows, where each chunk of
 /// [`CHUNK_ROWS`] rows ends, the header's checksum, then the chunks, each
 /// followed by its checksum. `None` if it would not fit in 4 GB.
-pub(crate) fn encode_links(height: Height, rows: &[LinksValue]) -> Option<Vec<u8>> {
-    let header_len = links_header_len(rows.len());
+pub(crate) fn encode_rows<R: Row>(height: Height, rows: &[R]) -> Option<Vec<u8>> {
+    let header_len = rows_header_len(rows.len());
     let mut chunks = Vec::new();
     let mut ends = Vec::with_capacity(rows.len().div_ceil(CHUNK_ROWS));
 
     for (index, chunk) in (0u32..).zip(rows.chunks(CHUNK_ROWS)) {
         let start = chunks.len();
         for row in chunk {
-            let value = row.encode();
+            let value = row.to_row();
             write_varint(value.len(), &mut chunks);
             chunks.extend_from_slice(&value);
         }
@@ -120,8 +153,8 @@ pub(crate) fn encode_links(height: Height, rows: &[LinksValue]) -> Option<Vec<u8
     Some(frame)
 }
 
-/// The header of a `links` frame.
-pub(crate) struct LinksHeader {
+/// The header of a frame of rows.
+pub(crate) struct RowsHeader {
     /// Number of rows.
     pub(crate) txs: usize,
 
@@ -129,8 +162,8 @@ pub(crate) struct LinksHeader {
     ends: Vec<usize>,
 }
 
-impl LinksHeader {
-    /// Reads the header, the first [`links_header_len`] bytes of a frame of
+impl RowsHeader {
+    /// Reads the header, the first [`rows_header_len`] bytes of a frame of
     /// `frame_len` bytes.
     pub(crate) fn decode(
         height: Height,
@@ -139,7 +172,7 @@ impl LinksHeader {
     ) -> Result<Self, &'static str> {
         let mut reader = Reader(checked(&[&height.encode()], header)?);
         let txs = reader.u32()? as usize;
-        if links_header_len(txs) != header.len() {
+        if rows_header_len(txs) != header.len() {
             return Err("wrong row count");
         }
 
@@ -169,18 +202,18 @@ impl LinksHeader {
     pub(crate) fn chunk(&self, index: usize) -> std::ops::Range<usize> {
         let start = index
             .checked_sub(1)
-            .map_or(links_header_len(self.txs), |before| self.ends[before]);
+            .map_or(rows_header_len(self.txs), |before| self.ends[before]);
 
         start..self.ends[index]
     }
 
     /// Reads the rows of chunk `index` from its bytes.
-    pub(crate) fn rows(
+    pub(crate) fn rows<R: Row>(
         &self,
         height: Height,
         index: usize,
         chunk: &[u8],
-    ) -> Result<Vec<LinksValue>, &'static str> {
+    ) -> Result<Vec<R>, &'static str> {
         let count = CHUNK_ROWS.min(self.txs - index * CHUNK_ROWS);
         let seed = u32::try_from(index).map_err(|_| "too many chunks")?;
         let mut body = checked(&[&height.encode(), &seed.to_be_bytes()], chunk)?;
@@ -189,7 +222,7 @@ impl LinksHeader {
         for _ in 0..count {
             let (len, rest) = read_varint(body).ok_or("bad row length")?;
             let (value, rest) = rest.split_at_checked(len).ok_or("row past its chunk")?;
-            rows.push(LinksValue::decode(value).map_err(|_| "bad row")?);
+            rows.push(R::from_row(value).map_err(|_| "bad row")?);
             body = rest;
         }
         if !body.is_empty() {
@@ -531,6 +564,9 @@ pub(crate) struct Marks {
     /// Bytes of `links`.
     pub(crate) links_len: u64,
 
+    /// Bytes of `sources`.
+    pub(crate) sources_len: u64,
+
     /// Bytes of the coin log, deleted ones included.
     pub(crate) coins_len: u64,
 
@@ -560,7 +596,7 @@ pub(crate) struct List {
 }
 
 const LIST_MAGIC: &[u8; 8] = b"SATOLIST";
-const LIST_FORMAT: u32 = 2;
+const LIST_FORMAT: u32 = 3;
 
 /// Bytes of the list up to the end of its cut counter: magic, format, cuts.
 pub(crate) const LIST_HEAD_LEN: usize = 20;
@@ -589,6 +625,7 @@ impl List {
         bytes.extend_from_slice(&self.addrs_start.to_be_bytes());
         bytes.extend_from_slice(&self.marks.addresses.to_be_bytes());
         bytes.extend_from_slice(&self.marks.days_len.to_be_bytes());
+        bytes.extend_from_slice(&self.marks.sources_len.to_be_bytes());
         bytes.extend_from_slice(&u32::try_from(self.sections.len()).ok()?.to_be_bytes());
         for section in &self.sections {
             bytes.push(section.part);
@@ -621,6 +658,7 @@ impl List {
         let addrs_start = reader.u32()?;
         let addresses = reader.u32()?;
         let days_len = reader.u64()?;
+        let sources_len = reader.u64()?;
         let sections = (0..reader.u32()?)
             .map(|_| {
                 let [part] = reader.take()?;
@@ -650,6 +688,7 @@ impl List {
             marks: Marks {
                 blocks,
                 links_len,
+                sources_len,
                 coins_len,
                 addresses,
                 days_len,

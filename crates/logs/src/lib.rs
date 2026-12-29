@@ -7,6 +7,7 @@
 //!   commit point of the whole engine.
 //! - `blocks.log`: one fixed-size record per block, at its height.
 //! - `links.log`: one frame per block, with a row per transaction.
+//! - `sources.log`: the same, with the coins each transaction spends.
 //! - `days.log`: the frames of each finished day: its links between
 //!   addresses and big transactions, then its activity counts and miners.
 //! - `addrs/`: the script hash of each address, at its `addr_id`.
@@ -26,8 +27,7 @@
 //! [`Commit::run`] on any thread, then [`Logs::finish_commit`].
 
 use std::fmt;
-use std::fs::File;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 mod frames;
 mod segments;
@@ -204,9 +204,4 @@ impl From<std::io::Error> for LogError {
     fn from(error: std::io::Error) -> Self {
         Self::Io(error)
     }
-}
-
-/// Makes the files created, renamed and deleted in `dir` durable.
-fn sync_dir(dir: &Path) -> std::io::Result<()> {
-    File::open(dir)?.sync_all()
 }

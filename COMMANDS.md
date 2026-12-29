@@ -1,0 +1,170 @@
+# Satoscope commands
+
+Type them in PowerShell, the `cargo` ones from the project folder. Replace what
+is between `<...>`. What is between `[...]` is optional.
+
+| I want to | Command |
+|---|---|
+| Install the program | `cargo install` (below) |
+| Download blocks | `satoscope sync` (section 1) |
+| Look up an address | `satoscope query` (section 2) |
+| Make the address groups again | `satoscope regroup` (section 3) |
+| Check or compare indexes | `hash_store` (section 4) |
+| Measure the speed | `time_queries`, `cargo bench` (section 5) |
+| Check the code | `cargo test` and others (section 7) |
+
+## Install
+
+From the project folder, and again after updating the code:
+
+```powershell
+cargo install --locked --path crates/satoscope
+```
+
+It needs Rust and a C compiler. `satoscope` alone lists the commands, and
+`satoscope <command> --help` explains one.
+
+## 1. Download blocks
+
+```powershell
+satoscope sync --folder "$HOME\satoscope-index" --memory 4 --last-height 100000
+```
+
+| Option | Meaning | Default |
+|---|---|---|
+| `--folder` | folder of the index | none |
+| `--memory` | most memory to use, in GB | none |
+| `--last-height` | last block, or `tip` to follow the chain without stopping | none |
+| `--network` | chain | `bitcoin` |
+| `--peers` | fewest peers to use at once | `100` |
+| `--batch-txs` | transactions per save | `200000`, or fewer when the memory is small |
+| `--addr` | one peer instead of the public ones, for debugging only | `seeds` |
+| `--window` | blocks asked of that one peer at once | `16` |
+
+- **Stop**: Ctrl+C. The program says it is stopping and saves what is done.
+- **Resume**: run the same command again, with the same folder.
+
+## 2. Look up an address
+
+```powershell
+satoscope query <address or id> --folder "$HOME\satoscope-index" --memory 1
+```
+
+Prints the balance, the transactions, the ancestors and the inheritors. The `1`
+is the memory in GB. The command only reads the index.
+
+| Option | Effect |
+|---|---|
+| `--all` | prints every row, instead of the first and last ones |
+| `--details` | prints the real addresses and the txids. Downloads blocks from public peers, which see which ones are asked for |
+
+Examples:
+
+```powershell
+satoscope query 9 --folder "$HOME\satoscope-index" --memory 1
+```
+
+```powershell
+satoscope query 12higDjoCCNXSA95xZMWUdPvXNmkAduhWv --folder "$HOME\satoscope-index" --memory 1 --all
+```
+
+## 3. Make the address groups again
+
+```powershell
+satoscope regroup --folder "$HOME\satoscope-index" --memory 4
+```
+
+Only useful after changing `coinjoin_min` in the config file. Downloads nothing.
+Run it when no sync is running.
+
+## 4. Check or compare indexes
+
+Print the last block and a fingerprint of each table:
+
+```powershell
+cargo run --profile profiling -p ingest --example hash_store -- engine "$HOME\satoscope-index" 1
+```
+
+Compare two indexes that end at the same block:
+
+```powershell
+cargo run --profile profiling -p ingest --example hash_store -- compare <folder-a> <folder-b> 1
+```
+
+Run them when no sync is writing to these folders.
+
+## 5. Measure the speed
+
+On your index, with one or more addresses:
+
+```powershell
+cargo run --release -p query --example time_queries -- "$HOME\satoscope-index" 1 <address>
+```
+
+On generated chains, without an index:
+
+```powershell
+cargo bench -p query
+```
+
+## 6. Print the version
+
+```powershell
+satoscope --version
+```
+
+## 7. For development
+
+| Command | Effect |
+|---|---|
+| `cargo build --release --workspace` | builds the libraries and `satoscope` |
+| `cargo format` | formats the code (changes the files) |
+| `cargo format-check` | checks the formatting |
+| `cargo run-clippy` | looks for common mistakes |
+| `cargo check-workspace` | checks that everything compiles, without making a program |
+| `cargo test-workspace` | runs all the normal tests |
+
+The commands with a hyphen, such as `cargo run-clippy`, are shortcuts of this
+project, set in `.cargo/config.toml`.
+
+### With a peer
+
+Print the messages of a public peer for 90 seconds:
+
+```powershell
+cargo run -p ingest --example sniff -- <peer-ip>:8333
+```
+
+## 8. Type less: the config file
+
+Satoscope reads `~/.config/satoscope/satoscope.toml`. When there is none,
+`sync`, `regroup` and `query` make it with the defaults and say where. They
+never change a file that is there. To edit it:
+
+```powershell
+notepad "$HOME\.config\satoscope\satoscope.toml"
+```
+
+A line starting with `#` sets nothing, so remove the `#` from a setting you
+want. For instance:
+
+```toml
+folder = "~/satoscope-index"
+memory_gb = 4
+last_height = 100000
+```
+
+The commands then become:
+
+```powershell
+satoscope sync
+```
+
+```powershell
+satoscope query <address or id>
+```
+
+What is typed wins over the file. The other settings are `network`, `addr`,
+`window`, `batch_txs`, `peers` and `coinjoin_min`, and for `query` the limits
+`query_hops`, `query_fan_out`, `query_txs`, `query_nodes`, `query_dust` and
+`query_rows` (`docs/Phase 3.md`, section 3).

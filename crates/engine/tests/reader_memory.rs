@@ -2,13 +2,16 @@
 //! the limit it is given. It measures a process of its own, whose memory
 //! nothing else has used.
 
+// It reads `/proc`, which only Linux has.
+#![cfg(target_os = "linux")]
+
 use std::env;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
 
 use codec::records::links::{LinksEntry, LinksValue};
-use engine::{AddrId, Block, Engine, Error, Height, Reader, UtxoKey, UtxoValue};
+use engine::{AddrId, Block, Engine, Error, Height, LinksKey, Reader, TxIndex, UtxoKey, UtxoValue};
 
 /// The task of a child: `<folder> <limit>`.
 const TASK: &str = "SATOSCOPE_READER_MEMORY";
@@ -34,9 +37,13 @@ fn write(dir: &Path) {
             txid: hash(block, 0),
             vout,
         };
-        let coin = |addr_id| UtxoValue {
+        let coin = |made, addr_id| UtxoValue {
             addr_id: AddrId(addr_id),
             amount: 1,
+            made: LinksKey {
+                height: Height(made),
+                tx_index: TxIndex(0),
+            },
         };
         let entry = |addr_id| LinksEntry {
             addr_id: AddrId(addr_id),
@@ -44,13 +51,13 @@ fn write(dir: &Path) {
         };
         let spent: Vec<_> = match number.checked_sub(1) {
             Some(before) => (0..OUTPUTS / 2)
-                .map(|vout| (key(before, vout), coin(first - OUTPUTS + vout)))
+                .map(|vout| (key(before, vout), coin(before, first - OUTPUTS + vout)))
                 .collect(),
             None => Vec::new(),
         };
         let new: Vec<_> = (0..OUTPUTS).map(|output| hash(number, output)).collect();
         let created: Vec<_> = (0..OUTPUTS)
-            .map(|vout| (key(number, vout), coin(first + vout)))
+            .map(|vout| (key(number, vout), coin(number, first + vout)))
             .collect();
         let links = [LinksValue {
             inputs: spent
@@ -65,6 +72,7 @@ fn write(dir: &Path) {
                 header_time: number,
                 bits: 0,
                 links: &links,
+                sources: &[spent.iter().map(|&(_, coin)| coin.into()).collect()],
                 new_addresses: &new,
                 created: &created,
                 spent: &spent,

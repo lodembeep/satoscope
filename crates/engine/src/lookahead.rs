@@ -24,7 +24,7 @@ use sorted::{AddrDict, Fixed, History, Snapshot};
 pub struct Lookahead {
     history: Snapshot<History>,
     addresses: Snapshot<AddrDict>,
-    coins: Snapshot<Fixed<36, 12>>,
+    coins: Snapshot<Fixed<36, 20>>,
     balances: Snapshot<Fixed<4, 8>>,
 }
 
@@ -32,7 +32,7 @@ impl Lookahead {
     pub(crate) fn new(
         history: Snapshot<History>,
         addresses: Snapshot<AddrDict>,
-        coins: Snapshot<Fixed<36, 12>>,
+        coins: Snapshot<Fixed<36, 20>>,
         balances: Snapshot<Fixed<4, 8>>,
     ) -> Self {
         Self {

@@ -18,6 +18,7 @@ fn append(logs: &mut Logs, blocks: u32) {
                 inputs: Vec::new(),
                 outputs: Vec::new(),
             }],
+            sources: &[Vec::new()],
             new_addresses: &[],
             created: &[],
             spent: &[],

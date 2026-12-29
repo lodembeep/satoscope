@@ -3,12 +3,14 @@ workspace = true
 
 [package]
 name = "logs"
+version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [dependencies]
-codec = { version = "0.0.0", path = "../codec" }
+codec = { path = "../codec" }
+os = { path = "../os" }
 
 [dev-dependencies]
-faults = { version = "0.0.0", path = "../faults" }
+faults = { path = "../faults" }
 tempfile = "3"

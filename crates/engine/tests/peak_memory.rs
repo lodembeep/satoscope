@@ -9,6 +9,9 @@
 //! this test does not have. So each peak of the engine is also held against
 //! its own part: the limit less what those two may take.
 
+// It reads `/proc`, which only Linux has.
+#![cfg(target_os = "linux")]
+
 use std::process::{Child, Command, Stdio};
 use std::time::Instant;
 use std::{env, fs};
@@ -16,7 +19,9 @@ use std::{env, fs};
 use codec::coinjoin::DEFAULT_COINJOIN_MIN;
 use codec::records::links::{LinksEntry, LinksValue};
 use engine::days::{Day, Level};
-use engine::{AddrId, Block, Engine, Preparation, Reader, UtxoKey, UtxoValue, ram};
+use engine::{
+    AddrId, Block, Engine, Height, LinksKey, Preparation, Reader, TxIndex, UtxoKey, UtxoValue, ram,
+};
 
 const GB: u64 = 1_000_000_000;
 
@@ -86,6 +91,10 @@ fn coin(block: u32, output: u32) -> (UtxoKey, UtxoValue) {
     let value = UtxoValue {
         addr_id: AddrId(addr_id),
         amount: u64::from(output) + 1,
+        made: LinksKey {
+            height: Height(block),
+            tx_index: TxIndex(output / 2),
+        },
     };
 
     (key, value)
@@ -136,6 +145,12 @@ fn append(engine: &mut Engine, number: u32) {
             outputs: entries(BIG),
         });
     }
+    let sources: Vec<Vec<_>> = (0..links.len())
+        .map(|tx| {
+            let coin = spent.get(tx).map(|&(_, value)| value.into());
+            coin.into_iter().collect()
+        })
+        .collect();
     engine
         .append(Block {
             hash: hash(3, u64::from(number)),
@@ -143,6 +158,7 @@ fn append(engine: &mut Engine, number: u32) {
             header_time: number * (364 * 86_400 / BLOCKS),
             bits: 0,
             links: &links,
+            sources: &sources,
             new_addresses: &new,
             created: &created,
             spent: &spent,

@@ -95,26 +95,51 @@ fn size(dir: &Path) -> Result<u64> {
     Ok(size)
 }
 
+/// The files of the table. Other programs on Windows may put a
+/// `<name>.SORTED.tmp` beside one for a moment, which is not one of them.
 fn files(dir: &Path) -> Result<usize> {
-    Ok(fs::read_dir(dir)?.count())
+    let mut count = 0;
+    for entry in fs::read_dir(dir)? {
+        let name = entry?.file_name();
+        count += usize::from(!name.to_string_lossy().ends_with(".SORTED.tmp"));
+    }
+
+    Ok(count)
 }
 
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(48))]
 
-    /// Saves, merge steps and reopens in any order read as one sorted map.
+    /// Saves, merge steps and reopens in any order read as one sorted map,
+    /// with files with and without filters mixed, and the filters in memory
+    /// or not.
     #[test]
     fn a_history_reads_as_one_map(
         saves in prop::collection::vec(
-            (prop::collection::btree_set(0_u32..60, 0..50), 0_usize..4, any::<bool>()),
+            (
+                prop::collection::btree_set(0_u32..60, 0..50),
+                0_usize..4,
+                any::<bool>(),
+                any::<bool>(),
+            ),
             1..30,
         ),
     ) {
         let dir = tempfile::tempdir().unwrap();
-        let mut store = Store::<History>::open(dir.path(), &[], small()).unwrap();
+        let mut options = small();
+        let mut store = Store::<History>::open(dir.path(), &[], options).unwrap();
         let mut model = Model::new();
 
-        for (save, (addresses, steps, reopen)) in (0..).zip(saves) {
+        for (save, (addresses, steps, reopen, filter)) in (0..).zip(saves) {
+            // From here on, files are written with a filter, or without one.
+            let reopen = reopen || filter != options.filter;
+            options.filter = filter;
+            if reopen {
+                let section = store.section();
+                drop(store);
+                store = Store::open(dir.path(), &section, options).unwrap();
+                store.sweep().unwrap();
+            }
             let rows = batch(save, addresses);
             model.extend(rows.clone());
             store.flush(rows).unwrap();
@@ -123,13 +148,11 @@ proptest! {
                 store.merge_step().unwrap();
                 commit(&mut store).unwrap();
             }
-            if reopen {
-                let section = store.section();
-                drop(store);
-                store = Store::open(dir.path(), &section, small()).unwrap();
-                store.sweep().unwrap();
-            }
             check(&store, &model, 60).unwrap();
+            // Without the filters.
+            store.set_ram_bytes(store.index_bytes()).unwrap();
+            check(&store, &model, 60).unwrap();
+            store.set_ram_bytes(u64::MAX).unwrap();
         }
     }
 

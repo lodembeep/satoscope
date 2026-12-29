@@ -9,14 +9,11 @@ use std::time::{Duration, Instant};
 use bitcoin::hashes::Hash;
 use bitcoin::p2p::Magic;
 use bitcoin::{Block, BlockHash};
+use codec::primitives::AddrId;
+use common::engine::{assert_answers, hashes as indexed, reader, tables};
 use common::node::{Behavior, FakeNode, linked_chain as chain};
-use common::{
-    assert_coins_equal_balances, assert_rollups_match_links, block, coinbase, coins_and_balances,
-};
-use heed::types::Bytes;
-use heed::{CommitOrAbort, Env};
-use index::blocks::BlocksDb;
-use ingest::follow::{Config, Event, FollowError, follow};
+use common::{block, coinbase};
+use ingest::follow::{Config, Event, FollowError, Grouped, follow_engine};
 use ingest::memory::Memory;
 use ingest::rollback::RollbackError;
 use tokio::sync::{mpsc, oneshot};
@@ -26,10 +23,8 @@ const MAGIC: Magic = Magic::REGTEST;
 struct Running {
     up_to_date: mpsc::UnboundedReceiver<usize>,
     shutdown: oneshot::Sender<()>,
-    task: tokio::task::JoinHandle<Result<(), FollowError>>,
-    main: heed::Env,
-    utxo: heed::Env,
-    dirs: [tempfile::TempDir; 2],
+    task: tokio::task::JoinHandle<Result<Option<Grouped>, FollowError>>,
+    dir: tempfile::TempDir,
 }
 
 impl Running {
@@ -42,30 +37,19 @@ impl Running {
     }
 
     fn start_with(peers: Vec<SocketAddr>, genesis: BlockHash, last_height: Option<usize>) -> Self {
-        let dirs = [(); 2].map(|()| tempfile::tempdir().unwrap());
-        let main = index::open_env(dirs[0].path()).unwrap();
-        let utxo = index::utxo::open_env(dirs[1].path()).unwrap();
-        Self::start_in(dirs, main, utxo, peers, genesis, last_height)
+        let dir = tempfile::tempdir().unwrap();
+        Self::start_in(dir, peers, genesis, last_height)
     }
 
-    /// Stops, then follows `node` on the same databases.
+    /// Stops, then follows `node` in the same folder.
     async fn restart(self, node: &FakeNode, genesis: BlockHash) -> Self {
         self.shutdown.send(()).unwrap();
         self.task.await.unwrap().unwrap();
-        Self::start_in(
-            self.dirs,
-            self.main,
-            self.utxo,
-            vec![node.addr],
-            genesis,
-            None,
-        )
+        Self::start_in(self.dir, vec![node.addr], genesis, None)
     }
 
     fn start_in(
-        dirs: [tempfile::TempDir; 2],
-        main: Env,
-        utxo: Env,
+        dir: tempfile::TempDir,
         peers: Vec<SocketAddr>,
         genesis: BlockHash,
         last_height: Option<usize>,
@@ -83,27 +67,24 @@ impl Running {
             last_height,
             memory: Memory::default(),
         };
-        let task = tokio::spawn(follow(
-            config,
-            main.clone(),
-            utxo.clone(),
-            async move {
+        let path = dir.path().to_path_buf();
+        let task = tokio::spawn(async move {
+            let stopped = async move {
                 let _ = stopped.await;
-            },
-            move |event| {
+            };
+            let on_event = move |event: Event<'_>| {
                 if let Event::UpToDate { height } = event {
                     let _ = events.send(height);
                 }
-            },
-        ));
+            };
+            follow_engine(config, &path, None, stopped, on_event).await
+        });
 
         Self {
             up_to_date,
             shutdown,
             task,
-            main,
-            utxo,
-            dirs,
+            dir,
         }
     }
 
@@ -119,53 +100,8 @@ impl Running {
     }
 
     fn hashes(&self) -> Vec<BlockHash> {
-        let blocks = BlocksDb::open(&self.main).unwrap();
-        let rtxn = self.main.read_txn().unwrap();
-        blocks
-            .entries(&rtxn)
-            .unwrap()
-            .map(|entry| BlockHash::from_byte_array(entry.unwrap().1.hash))
-            .collect()
+        indexed(self.dir.path())
     }
-}
-
-type Rows = Vec<(Vec<u8>, Vec<u8>)>;
-
-/// Every row of every table of both environments.
-fn rows(main: &Env, utxo: &Env) -> Vec<Rows> {
-    let table = |env: &Env, name: &str| -> Rows {
-        let wtxn = env.write_txn().unwrap();
-        let db = env
-            .create_databases_and_commit(wtxn, |opener, wtxn| {
-                opener
-                    .create_database::<Bytes, Bytes>(wtxn, Some(name))
-                    .map(CommitOrAbort::<_, ()>::Commit)
-            })
-            .unwrap()
-            .unwrap_commit();
-        let rtxn = env.read_txn().unwrap();
-        db.iter(&rtxn)
-            .unwrap()
-            .map(|entry| entry.map(|(key, value)| (key.to_vec(), value.to_vec())))
-            .collect::<Result<_, _>>()
-            .unwrap()
-    };
-
-    let mut rows: Vec<Rows> = [
-        "blocks",
-        "addr_dict",
-        "links",
-        "threads",
-        "undo",
-        "day_rollups",
-        "addr_flags",
-        "day_edges",
-        "big_edge_txs",
-    ]
-    .map(|name| table(main, name))
-    .into();
-    rows.extend(["utxo", "state"].map(|name| table(utxo, name)));
-    rows
 }
 
 fn hashes(blocks: &[Block]) -> Vec<BlockHash> {
@@ -240,14 +176,13 @@ async fn a_reorg_rolls_back_and_indexes_the_new_branch() {
     // The same rows as an index that only ever saw the new branch.
     let fresh_node = FakeNode::start(&other);
     let fresh = Running::start_until(&fresh_node, blocks[0].block_hash(), Some(10));
-    let (main, utxo) = (fresh.main.clone(), fresh.utxo.clone());
     tokio::time::timeout(Duration::from_secs(10), fresh.task)
         .await
         .expect("stops")
         .unwrap()
         .unwrap();
-    assert_eq!(rows(&running.main, &running.utxo), rows(&main, &utxo));
-    assert_coins_equal_balances(&running.main, &running.utxo);
+    assert_eq!(tables(running.dir.path()), tables(fresh.dir.path()));
+    assert_answers(running.dir.path(), &other);
 
     running.shutdown.send(()).unwrap();
     running.task.await.unwrap().unwrap();
@@ -283,7 +218,7 @@ async fn a_reorg_while_stopped_is_rolled_back_on_restart() {
     let mut running = running.restart(&moved, blocks[0].block_hash()).await;
     running.wait_for(10).await;
     assert_eq!(running.hashes(), hashes(&other));
-    assert_coins_equal_balances(&running.main, &running.utxo);
+    assert_answers(running.dir.path(), &other);
 
     running.shutdown.send(()).unwrap();
     running.task.await.unwrap().unwrap();
@@ -387,15 +322,12 @@ async fn a_last_height_ends_the_run() {
     let blocks = chain(12);
     let node = FakeNode::start(&blocks);
 
-    for (last_height, indexed) in [(7, 8), (11, 12), (50, 12)] {
+    for (last_height, count) in [(7, 8), (11, 12), (50, 12)] {
         let running = Running::start_until(&node, blocks[0].block_hash(), Some(last_height));
-        let main = running.main.clone();
         let result = tokio::time::timeout(Duration::from_secs(10), running.task).await;
         result.expect("stops").unwrap().unwrap();
 
-        let blocks_db = BlocksDb::open(&main).unwrap();
-        let rtxn = main.read_txn().unwrap();
-        assert_eq!(blocks_db.entries(&rtxn).unwrap().count(), indexed);
+        assert_eq!(indexed(running.dir.path()).len(), count);
     }
 }
 
@@ -414,35 +346,26 @@ async fn the_first_connection_must_succeed() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn an_index_from_another_version_is_refused_before_anything() {
-    let dirs = [(); 2].map(|()| tempfile::tempdir().unwrap());
-    let main = index::open_env(dirs[0].path()).unwrap();
-    let utxo = index::utxo::open_env(dirs[1].path()).unwrap();
-    let rollups = index::rollups::RollupsDb::open(&main).unwrap();
-    let mut wtxn = main.write_txn().unwrap();
-    rollups
-        .set_mark(
-            &mut wtxn,
-            &codec::records::rollups::RollupMark {
-                day: codec::records::rollups::Day(14_247),
-                height: codec::primitives::Height(0),
-            },
-        )
-        .unwrap();
-    wtxn.commit().unwrap();
-    let before = rows(&main, &utxo);
+async fn a_folder_it_did_not_make_is_refused_before_anything() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("data.mdb"), b"not ours").unwrap();
 
     // Nobody listens there: the refusal comes before any connection.
     let unused = TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
         .unwrap();
-    let running = Running::start_in(dirs, main, utxo, vec![unused], BlockHash::all_zeros(), None);
+    let running = Running::start_in(dir, vec![unused], BlockHash::all_zeros(), None);
+    let result = tokio::time::timeout(Duration::from_secs(10), running.task).await;
     assert!(matches!(
-        running.task.await.unwrap(),
-        Err(FollowError::Resume(ingest::sync::ResumeError::Outdated))
+        result.expect("stops").unwrap(),
+        Err(FollowError::Engine(_))
     ));
-    assert_eq!(rows(&running.main, &running.utxo), before);
+    let files: Vec<_> = std::fs::read_dir(running.dir.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(files, ["data.mdb"]);
 }
 
 /// Calls the regtest fixture's RPC and returns the raw JSON `result`.
@@ -503,20 +426,17 @@ async fn a_regtest_reorg_is_rolled_back() {
     running.wait_for(tip + 1).await;
 
     let fresh = Running::start_with(vec![peer], genesis, Some(tip + 1));
-    let (main, utxo) = (fresh.main.clone(), fresh.utxo.clone());
     tokio::time::timeout(Duration::from_secs(30), fresh.task)
         .await
         .expect("stops")
         .unwrap()
         .unwrap();
-    assert_eq!(rows(&running.main, &running.utxo), rows(&main, &utxo));
+    assert_eq!(tables(running.dir.path()), tables(fresh.dir.path()));
 
     // Bitcoin's coin set leaves out the genesis coin, which can never be
     // spent. The fixture has no `OP_RETURN` with an amount and no script
     // over 10,000 bytes, which it would also leave out.
-    assert_rollups_match_links(&running.main);
-    let (coins, balances) = coins_and_balances(&running.main, &running.utxo);
-    assert_eq!(coins, balances);
+    let balances = total_balance(running.dir.path());
     let info = rpc("gettxoutsetinfo", "");
     let total = info
         .split(r#""total_amount":"#)
@@ -527,6 +447,14 @@ async fn a_regtest_reorg_is_rolled_back() {
 
     running.shutdown.send(()).unwrap();
     running.task.await.unwrap().unwrap();
+}
+
+/// The sum of the balances of every address.
+fn total_balance(dir: &std::path::Path) -> u64 {
+    let reader = reader(dir);
+    (0..reader.next_addr_id().unwrap().0)
+        .map(|id| reader.balance(AddrId(id)).unwrap())
+        .sum()
 }
 
 /// Satoshis in a decimal amount of bitcoin, as RPC writes them.

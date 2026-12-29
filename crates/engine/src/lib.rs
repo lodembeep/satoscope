@@ -28,6 +28,7 @@ mod unspent;
 pub mod clusters;
 pub mod days;
 pub mod ram;
+pub use folder::is_engine_folder;
 pub use grouping::Listed;
 pub use lookahead::Lookahead;
 pub use pause::{Pause, Reason};
@@ -40,7 +41,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 pub use codec::primitives::{AddrId, Height, TxIndex};
+pub use codec::records::links::LinksKey;
 use codec::records::links::LinksValue;
+pub use codec::records::sources::Source;
 use codec::records::threads::{ThreadsKey, ThreadsValue};
 use codec::records::undo::UNDO_BLOCKS;
 pub use codec::records::utxo::{UtxoKey, UtxoValue};
@@ -59,10 +62,11 @@ const OPEN_FILES: u64 = 2048;
 /// Free disk space kept beyond what a save and a merge write.
 const DISK_MARGIN: u64 = 256 << 20;
 
-/// Bytes a saved row takes, about: history, coins and balances.
+/// Bytes a saved row takes, about: history, coins, balances and spends.
 const HISTORY_ROW: u64 = 20;
-const COIN_ROW: u64 = 48;
+const COIN_ROW: u64 = 56;
 const BALANCE_ROW: u64 = 12;
+const SPEND_ROW: u64 = 24;
 
 /// Errors of the engine.
 #[derive(Debug, thiserror::Error)]
@@ -100,7 +104,8 @@ pub enum Error {
 
     /// The process may not open enough files.
     #[error(
-        "the open file limit is {limit}, and {needed} are needed: raise it with ulimit -n {needed}"
+        "the open file limit is {limit}, {needed} are needed and it could not be raised: the hard \
+         limit, see ulimit -Hn, has to be {needed} or more"
     )]
     OpenFiles {
         /// The limit of the process.
@@ -129,6 +134,18 @@ pub enum Error {
     /// The logs lack a block they say they have.
     #[error("the logs lack block {0}")]
     Missing(u32),
+
+    /// A block's sources are not the coins it spends, one row per
+    /// transaction.
+    #[error("block {height} names other sources than the coins it spends")]
+    Sources {
+        /// The block.
+        height: u32,
+    },
+
+    /// A row of the spends table does not decode.
+    #[error("spends table: {0}")]
+    Spend(codec::error::CodecError),
 
     /// A block spends more than an address holds.
     #[error("block {height} takes more from address {addr_id} than it holds")]
@@ -187,26 +204,15 @@ fn after(count: u32, new: usize) -> Result<u32, Error> {
         .ok_or(Error::AddrIdsFull)
 }
 
-/// The soft limit of open files in what Linux says of a process, or `None`
-/// if it has none or it is not said.
-fn open_files_allowed(limits: &str) -> Option<u64> {
-    limits
-        .lines()
-        .find_map(|line| line.strip_prefix("Max open files"))?
-        .split_whitespace()
-        .next()?
-        .parse()
-        .ok()
-}
-
 /// The most files the tables may have under the open file limit of the
-/// process: half of it. Each file is held open, a merged one for a moment
+/// process, which is first raised to [`OPEN_FILES`] where it is lower and can
+/// be: half of it. Each file is held open, a merged one for a moment
 /// longer by what still reads it, and the logs, the peers and the files
 /// being written need the rest. A limit so low that they could run out later
 /// is refused at the start.
 fn files_for_tables() -> Result<usize, Error> {
-    let limits = fs::read_to_string("/proc/self/limits").unwrap_or_default();
-    let limit = open_files_allowed(&limits).unwrap_or(OPEN_FILES);
+    os::allow_open_files(OPEN_FILES);
+    let limit = os::open_files_allowed().unwrap_or(OPEN_FILES);
     if limit < OPEN_FILES {
         return Err(Error::OpenFiles {
             limit,
@@ -258,7 +264,8 @@ fn keep_coins(mut shares: ram::Shares, floor: u64, limit: u64) -> Result<ram::Sh
 /// What the parts are sized from, beside their files.
 #[derive(Debug, Clone, Copy, Default)]
 struct Load {
-    /// History rows and new addresses below the line that no save has taken.
+    /// History rows, new addresses and spent coins below the line that no
+    /// save has taken.
     rows: u64,
     /// Coins that changed in the store.
     coins: u64,
@@ -273,11 +280,13 @@ fn sizes(tables: &Path, logs: &Logs, load: Load) -> ram::Sizes {
         coin_changes: load.coins,
         history_rows: rows_in(&tables.join("history"), HISTORY_ROW),
         addresses: u64::from(logs.addresses()),
+        spends: rows_in(&tables.join("spends"), SPEND_ROW),
         rows_per_save: load.rows,
         layers: 0,
         logs: logs.ram_bytes(),
         history_held: 0,
         addresses_held: 0,
+        spends_held: 0,
     }
 }
 
@@ -486,8 +495,11 @@ impl Engine {
         let shares = ram::split(ram_bytes, &first)?;
         // Each of the two buffers takes a quarter of the share.
         let store = unspent::Coins::open(&dir, &section, shares.coins, usize::MAX)?;
-        let (history_from, addresses_from) = tables.replay_from();
-        let from = history_from.min(addresses_from).min(section.replay_from.0);
+        let [history_from, addresses_from, spends_from] = tables.replay_from();
+        let from = history_from
+            .min(addresses_from)
+            .min(spends_from)
+            .min(section.replay_from.0);
 
         let mut engine = Self {
             save: None,
@@ -530,7 +542,7 @@ impl Engine {
     /// Makes what the files lack of the blocks in the logs, as appending
     /// them did.
     fn replay(&mut self) -> Result<(), Error> {
-        let (history_from, addresses_from) = self.tables.replay_from();
+        let [history_from, addresses_from, spends_from] = self.tables.replay_from();
         let coins_from = self.unspent.next();
 
         for height in self.blocks..self.logs.blocks() {
@@ -554,12 +566,24 @@ impl Engine {
                 rows += new.len() as u64;
                 self.tables.add_rows(new);
             }
-            let coins = if height.0 >= coins_from {
+            let coins = if height.0 >= coins_from.min(spends_from) {
                 let coins = self.logs.coins(height)?;
                 Some(coins.ok_or(Error::Missing(height.0))?)
             } else {
                 None
             };
+            if height.0 >= spends_from
+                && let Some(coins) = &coins
+            {
+                let sources = self
+                    .logs
+                    .sources_block(height)?
+                    .ok_or(Error::Missing(height.0))?;
+                let new = tables::spends_of(height, &sources, &coins.spent)?;
+                rows += new.len() as u64;
+                self.tables.add_spends(new);
+            }
+            let coins = coins.filter(|_| height.0 >= coins_from);
             self.take(coins, rows)?;
             self.save_if_full()?;
         }
@@ -825,6 +849,13 @@ impl Engine {
         self.grouping.coinjoin_min()
     }
 
+    /// The `CoinJoin` limit of the groups one can read, or `None` if there
+    /// are none.
+    #[must_use]
+    pub fn grouped_coinjoin_min(&self) -> Option<u32> {
+        self.grouping.grouped_coinjoin_min()
+    }
+
     /// The `CoinJoin` limit of the grouping prepared, under way or waiting
     /// for the save that names it, if there is one. To keep the limit last
     /// chosen, pass it to [`Engine::prepare_grouping`], and
@@ -928,8 +959,13 @@ impl Engine {
         self.wait()?;
 
         let first_removed = last.0.saturating_add(1);
-        let (history_from, addresses_from) = self.tables.replay_from();
-        let floor = self.unspent.next().max(history_from).max(addresses_from);
+        let [history_from, addresses_from, spends_from] = self.tables.replay_from();
+        let floor = self
+            .unspent
+            .next()
+            .max(history_from)
+            .max(addresses_from)
+            .max(spends_from);
         if first_removed < floor {
             return Err(Error::Settled {
                 last: last.0,
@@ -1011,6 +1047,10 @@ impl Engine {
         let rows = self.tables.rows_of(height, block.links)?;
         self.unspent
             .check(block.created, block.spent, count, height.0)?;
+        if block.sources.len() != block.links.len() {
+            return Err(Error::Sources { height: height.0 });
+        }
+        let spends = tables::spends_of(height, block.sources, block.spent)?;
 
         let new_addresses = block.new_addresses;
         let (header_time, links) = (block.header_time, block.links);
@@ -1020,9 +1060,10 @@ impl Engine {
         };
         self.logs.append(block)?;
         self.days.follow(&mut self.logs, header_time, links)?;
-        let made = (rows.len() + new_addresses.len()) as u64;
+        let made = (rows.len() + new_addresses.len() + spends.len()) as u64;
         self.tables.add_addresses(first, new_addresses);
         self.tables.add_rows(rows);
+        self.tables.add_spends(spends);
         self.take(Some(coins), made)?;
         self.save_if_full()?;
 
@@ -1059,15 +1100,16 @@ impl Engine {
         self.share()?;
 
         let line = self.line();
-        let (_, addresses_from) = self.tables.replay_from();
+        let [_, addresses_from, _] = self.tables.replay_from();
         let first_kept = match self.logs.block(Height(line.max(addresses_from)))? {
             Some(record) => record.first_addr_id,
             None => AddrId(self.logs.addresses()),
         };
-        let (history_rows, addresses) = self.tables.below(line, first_kept);
+        let rows = self.tables.below(line, first_kept);
         // Merges that the save starts leave it room for these rows.
-        self.merger.save_rows = self.merger.save_rows.max(history_rows).max(addresses);
-        self.make_room(history_rows, addresses)?;
+        let most = rows.into_iter().max().unwrap_or(0);
+        self.merger.save_rows = self.merger.save_rows.max(most);
+        self.make_room(rows)?;
         let tables = self.tables.freeze(line, first_kept)?;
         let coins = self.unspent.store.freeze()?;
         // A day whose thread is done goes into this save; one that is still
@@ -1124,7 +1166,7 @@ impl Engine {
         sizes.chain_blocks = sizes.chain_blocks.max(self.headers);
         sizes.logs += self.days.ram_bytes();
         sizes.layers = self.tables.unsaved() * ram::ROW_BYTES + self.unspent.ram_bytes();
-        (sizes.history_held, sizes.addresses_held) = self.tables.held();
+        [sizes.history_held, sizes.addresses_held, sizes.spends_held] = self.tables.held();
 
         (load, sizes)
     }
@@ -1176,7 +1218,11 @@ impl Engine {
         // coins do not say how much.
         while !self.merger.is_idle() {
             match keep_coins(shares, self.shares.coins, self.ram_bytes) {
-                Ok(kept) if self.tables.fits(kept.history, kept.addresses) => {
+                Ok(kept)
+                    if self
+                        .tables
+                        .fits([kept.history, kept.addresses, kept.spends]) =>
+                {
                     shares = kept;
                     break;
                 }
@@ -1189,9 +1235,11 @@ impl Engine {
         if let Some(paused) = paused {
             self.waits.memory.add(paused.from);
         }
-        // A third of the readers' part each: history, addresses and coins.
-        let views = shares.readers / 3;
-        self.tables.share(shares.history, shares.addresses, views)?;
+        // A quarter of the readers' part each: history, addresses, spends
+        // and coins.
+        let views = shares.readers / 4;
+        let tables = [shares.history, shares.addresses, shares.spends];
+        self.tables.share(tables, views)?;
         self.unspent.store.set_views_bytes(views);
         self.unspent.store.set_budget(shares.coins)?;
         self.days.set_slice_bytes(shares.day_slice);
@@ -1310,12 +1358,13 @@ impl Engine {
 
     /// Waits for merges until the save of the tables has the memory it
     /// takes beside those that still run.
-    fn make_room(&mut self, history_rows: u64, addresses: u64) -> Result<(), Error> {
+    fn make_room(&mut self, [history_rows, addresses, spends]: [u64; 3]) -> Result<(), Error> {
         let mut paused = None;
         while !self.merger.is_idle() {
             let stores = self.tables.stores().ok_or(Error::Failed)?;
             if stores.history.minimum_bytes(history_rows) <= self.shares.history
                 && stores.addresses.minimum_bytes(addresses) <= self.shares.addresses
+                && stores.spends.minimum_bytes(spends) <= self.shares.spends
             {
                 break;
             }
@@ -1391,6 +1440,27 @@ impl Engine {
         self.tables.history(addr_id)
     }
 
+    /// The coins of `addr_id` that transaction `tx` of the block at `height`
+    /// made and that are spent: the output position and the spender of each,
+    /// by position.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the table is damaged or cannot be read.
+    pub fn spends(
+        &self,
+        addr_id: AddrId,
+        height: Height,
+        tx: TxIndex,
+    ) -> Result<Vec<(u32, LinksKey)>, Error> {
+        self.usable()?;
+        let made = LinksKey {
+            height,
+            tx_index: tx,
+        };
+        self.tables.spends(addr_id, made)
+    }
+
     /// The saved tables as they are now, for other threads to read ahead of
     /// the writer. Cheap: nothing is read or copied.
     #[must_use]
@@ -1407,6 +1477,17 @@ impl Engine {
     #[must_use]
     pub fn shares(&self) -> &ram::Shares {
         &self.shares
+    }
+
+    /// The coins transaction `tx` of the block at `height` spends, or `None`
+    /// if there is no such transaction.
+    ///
+    /// # Errors
+    ///
+    /// As [`Engine::links`].
+    pub fn sources(&self, height: Height, tx: TxIndex) -> Result<Option<Vec<Source>>, Error> {
+        self.usable()?;
+        Ok(self.logs.sources(height, tx)?)
     }
 
     /// The last block, or `None` if there is none.
@@ -1494,12 +1575,17 @@ mod tests {
                 inputs: Vec::new(),
                 outputs: vec![entry],
             }],
+            sources: &[Vec::new()],
             new_addresses: &[hash],
             created: &[(
                 key,
                 UtxoValue {
                     addr_id,
                     amount: 50,
+                    made: LinksKey {
+                        height: Height(number),
+                        tx_index: TxIndex(0),
+                    },
                 },
             )],
             spent: &[],
@@ -1559,6 +1645,7 @@ mod tests {
                             amount: 1,
                         }],
                     }],
+                    sources: &[Vec::new()],
                     new_addresses: new,
                     created: &[],
                     spent: &[],
@@ -1584,6 +1671,7 @@ mod tests {
                 header_time: 1,
                 bits: 0,
                 links: &[],
+                sources: &[],
                 new_addresses: &[],
                 created: &[],
                 spent: &[],
@@ -1650,9 +1738,13 @@ mod tests {
             txid: hash(block, 0),
             vout,
         };
-        let coin = |addr_id| UtxoValue {
+        let coin = |made, addr_id| UtxoValue {
             addr_id: AddrId(addr_id),
             amount: 1,
+            made: LinksKey {
+                height: Height(made),
+                tx_index: TxIndex(0),
+            },
         };
         let entry = |addr_id| codec::records::links::LinksEntry {
             addr_id: AddrId(addr_id),
@@ -1660,11 +1752,11 @@ mod tests {
         };
         let new: Vec<[u8; 32]> = (0..200).map(|output| hash(number, output)).collect();
         let created: Vec<_> = (0..200)
-            .map(|vout| (key(number, vout), coin(first + vout)))
+            .map(|vout| (key(number, vout), coin(number, first + vout)))
             .collect();
         let spent: Vec<_> = match number.checked_sub(1) {
             Some(before) => (0..100)
-                .map(|vout| (key(before, vout), coin(first - 200 + vout)))
+                .map(|vout| (key(before, vout), coin(before, first - 200 + vout)))
                 .collect(),
             None => Vec::new(),
         };
@@ -1682,6 +1774,7 @@ mod tests {
                 header_time: number,
                 bits: 0,
                 links: &links,
+                sources: &[spent.iter().map(|&(_, coin)| coin.into()).collect()],
                 new_addresses: &new,
                 created: &created,
                 spent: &spent,
@@ -1910,7 +2003,9 @@ mod tests {
             .start(stores, &mut engine.unspent.store)
             .unwrap();
         assert!(!engine.merger.is_idle());
-        while !engine.merger.owes_space() {
+        // Every one: a merge that still ran after the saves would keep the
+        // old files, and the disk as full as it was.
+        while !engine.merger.all_done() {
             std::thread::yield_now();
         }
 
@@ -2138,19 +2233,5 @@ mod tests {
             keep_coins(shares, floor, 1 << 30),
             Err(Error::Ram(_))
         ));
-    }
-
-    #[test]
-    fn the_open_file_limit_is_read_from_the_soft_column() {
-        let limits = "Limit                     Soft Limit           Hard Limit           Units\n\
-                      Max processes             1000                 2000                 processes\n\
-                      Max open files            1024                 524288               files\n";
-
-        assert_eq!(open_files_allowed(limits), Some(1024));
-        assert_eq!(
-            open_files_allowed("Max open files unlimited unlimited files"),
-            None
-        );
-        assert_eq!(open_files_allowed(""), None);
     }
 }

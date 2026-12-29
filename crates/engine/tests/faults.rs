@@ -32,6 +32,9 @@
 //! which takes far longer, and fails if a kind of change that a run without
 //! faults makes was never hit. Each series prints what it hit.
 
+// It loads a library in front of the C library, which only Linux can.
+#![cfg(target_os = "linux")]
+
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -45,7 +48,8 @@ use bitcoin::hashes::Hash;
 use bitcoin::{Block, BlockHash};
 use codec::coinjoin::{DEFAULT_COINJOIN_MIN, FILTER_VERSION};
 use codec::primitives::{AddrId, Height, TxIndex};
-use codec::records::links::{LinksEntry, LinksValue};
+use codec::records::links::{LinksEntry, LinksKey, LinksValue};
+use codec::records::sources::Source;
 use codec::records::threads::{ThreadsKey, ThreadsValue};
 use codec::records::utxo::{UtxoKey, UtxoValue};
 use engine::days::{Day, Level};
@@ -188,6 +192,7 @@ fn append(engine: &mut Engine, chain: &Expected, height: usize) -> Result<(), Er
             [block.first_addr_id as usize..addresses_before(chain, height + 1)],
         created: &coins.created,
         spent: &coins.spent,
+        sources: &coins.sources,
     })?;
 
     Ok(())
@@ -213,10 +218,27 @@ trait Reads {
     fn coin_of(&self, key: &UtxoKey) -> Result<Option<UtxoValue>, Error>;
     fn hash_at(&self, height: Height) -> Result<Option<[u8; 32]>, Error>;
     fn links_of(&self, height: Height, tx: TxIndex) -> Result<Option<LinksValue>, Error>;
+    fn sources_of(&self, height: Height, tx: TxIndex) -> Result<Option<Vec<Source>>, Error>;
+    fn spends_of(
+        &self,
+        addr_id: AddrId,
+        height: Height,
+        tx: TxIndex,
+    ) -> Result<Vec<(u32, LinksKey)>, Error>;
+}
+
+/// A reader reads the sources of a batch: here of one.
+fn reader_sources(
+    reader: &Reader,
+    height: Height,
+    tx: TxIndex,
+) -> Result<Option<Vec<Source>>, Error> {
+    let mut rows = reader.sources_each([(height, tx)], |row| row)?;
+    Ok(rows.pop().flatten())
 }
 
 macro_rules! reads {
-    ($of:ty) => {
+    ($of:ty, $sources:path) => {
         impl Reads for $of {
             fn blocks(&self) -> Result<u32, Error> {
                 Ok(self.tip()?.map_or(0, |tip| tip.0 + 1))
@@ -242,17 +264,35 @@ macro_rules! reads {
             fn links_of(&self, height: Height, tx: TxIndex) -> Result<Option<LinksValue>, Error> {
                 self.links(height, tx)
             }
+            fn sources_of(
+                &self,
+                height: Height,
+                tx: TxIndex,
+            ) -> Result<Option<Vec<Source>>, Error> {
+                $sources(self, height, tx)
+            }
+            fn spends_of(
+                &self,
+                addr_id: AddrId,
+                height: Height,
+                tx: TxIndex,
+            ) -> Result<Vec<(u32, LinksKey)>, Error> {
+                self.spends(addr_id, height, tx)
+            }
         }
     };
 }
 
-reads!(Engine);
-reads!(Reader);
+reads!(Engine, Engine::sources);
+reads!(Reader, reader_sources);
 
 /// Every address and coin that any chain of a scenario had.
 struct Ever {
     addresses: HashSet<[u8; 32]>,
     coins: HashSet<UtxoKey>,
+    /// (`addr_id`, height, `tx_index`) of each transaction that made a coin
+    /// for an address.
+    made: BTreeSet<(u32, u32, u32)>,
 }
 
 impl Ever {
@@ -260,12 +300,21 @@ impl Ever {
         let mut ever = Self {
             addresses: HashSet::new(),
             coins: HashSet::new(),
+            made: BTreeSet::new(),
         };
         for chain in chains {
             let chain = Expected::of(chain);
             ever.addresses.extend(chain.addresses.iter().copied());
             let coins = chain.block_coins.iter().flat_map(|block| &block.created);
-            ever.coins.extend(coins.map(|&(key, _)| key));
+            for &(key, coin) in coins {
+                ever.coins.insert(key);
+                let made = coin.made;
+                ever.made
+                    .insert((coin.addr_id.0, made.height.0, made.tx_index.0));
+            }
+            let spent = chain.spends.keys();
+            ever.made
+                .extend(spent.map(|&(addr_id, height, tx, _)| (addr_id, height, tx)));
         }
 
         ever
@@ -349,6 +398,59 @@ fn check(engine: &impl Reads, chain: &[Block], ever: &Ever, may: impl Fn(&Error)
                 "{height:?}"
             );
         }
+    }
+
+    check_walks(engine, &chain_of, ever, may);
+}
+
+/// The coins each transaction of `chain` spends, and the transactions that
+/// spent the coins each one made. A coin that a reorg or a cut gave back, or
+/// took off the chain, has no spender, also where the next chain has another
+/// transaction in the same place.
+fn check_walks(engine: &impl Reads, chain: &Expected, ever: &Ever, may: impl Fn(&Error) -> bool) {
+    macro_rules! read {
+        ($read:expr, $wanted:expr, $($what:tt)*) => {
+            match $read {
+                Ok(got) => assert_eq!(got, $wanted, $($what)*),
+                Err(error) => assert!(may(&error), "{error:?}"),
+            }
+        };
+    }
+
+    let blocks = u32::try_from(chain.block_coins.len()).unwrap();
+    for (height, block) in (0..).zip(&chain.block_coins) {
+        for (tx_index, row) in (0..).zip(&block.sources) {
+            read!(
+                engine.sources_of(Height(height), TxIndex(tx_index)),
+                Some(row.clone()),
+                "block {height}, tx {tx_index} at {blocks}"
+            );
+        }
+    }
+    read!(
+        engine.sources_of(Height(blocks), TxIndex(0)),
+        None,
+        "past the tip at {blocks}"
+    );
+
+    for &(addr_id, height, tx_index) in &ever.made {
+        let all = (addr_id, height, tx_index, 0)..=(addr_id, height, tx_index, u32::MAX);
+        let wanted: Vec<_> = chain
+            .spends
+            .range(all)
+            .map(|(coin, &(height, tx_index))| {
+                let spender = LinksKey {
+                    height: Height(height),
+                    tx_index: TxIndex(tx_index),
+                };
+                (coin.3, spender)
+            })
+            .collect();
+        read!(
+            engine.spends_of(AddrId(addr_id), Height(height), TxIndex(tx_index)),
+            wanted,
+            "coins of {addr_id} made by tx {tx_index} of block {height} at {blocks}"
+        );
     }
 }
 
@@ -955,7 +1057,7 @@ fn part<'a>(bytes: &mut &'a [u8]) -> &'a [u8] {
 /// The sections of a list: the part each is of, and its bytes (section 2.1 of
 /// `docs/engine-file-formats.md`).
 fn sections(list: &[u8]) -> Vec<(u64, &[u8])> {
-    let mut list = &list[64..];
+    let mut list = &list[72..];
     (0..number(&mut list, 4))
         .map(|_| {
             let id = number(&mut list, 1);
@@ -1000,6 +1102,7 @@ fn table_files(list: &[u8]) -> Vec<PathBuf> {
             }
             // The grouping has no table.
             4 => {}
+            5 => table(section, "spends", &mut files),
             _ => panic!("part {id}"),
         }
     }

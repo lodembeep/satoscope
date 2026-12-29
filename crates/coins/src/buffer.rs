@@ -116,7 +116,7 @@ impl Buffer {
     /// them again is safe, since the newest row of a key wins.
     pub(crate) fn write(
         &self,
-        coins: &mut impl FixedTable<36, 12>,
+        coins: &mut impl FixedTable<36, 20>,
         balances: &mut impl FixedTable<4, 8>,
     ) -> Result<(), sorted::Error> {
         let mut rows: Vec<_> = self

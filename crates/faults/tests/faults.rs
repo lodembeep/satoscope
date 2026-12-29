@@ -1,5 +1,8 @@
 //! The library against a small process that makes every kind of change.
 
+// It loads a library in front of the C library, which only Linux can.
+#![cfg(target_os = "linux")]
+
 use std::fs::{self, File};
 use std::io::{ErrorKind, Write};
 use std::os::unix::fs::FileExt;

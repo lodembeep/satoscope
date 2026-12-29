@@ -11,7 +11,7 @@ use crate::Error;
 /// Checks that each saved balance is the sum of the saved coins of its
 /// address, holding the sums of `width` ids at a time.
 pub(crate) fn balances_add_up(
-    coins: &impl FixedTable<36, 12>,
+    coins: &impl FixedTable<36, 20>,
     balances: &impl FixedTable<4, 8>,
     width: usize,
 ) -> Result<(), Error> {

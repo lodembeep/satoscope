@@ -5,8 +5,8 @@ use std::fs;
 use std::io;
 use std::path::Path;
 
-use bitcoin::Block;
 use bitcoin::consensus::encode::{FromHexError, deserialize_hex};
+use bitcoin::{Block, BlockHash};
 
 /// A source of blocks, in chain order.
 ///
@@ -23,6 +23,20 @@ pub trait BlockSource {
     ///
     /// Returns an error if the next block could not be read or decoded.
     fn next_block(&mut self) -> Result<Option<Block>, Self::Error>;
+}
+
+/// Blocks asked for one at a time, in any order: a [`BlockSource`] only goes
+/// forward.
+pub trait BlockAccess {
+    /// Error produced by this source.
+    type Error: std::error::Error + Send + Sync + 'static;
+
+    /// Returns the block with this hash.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the block could not be got.
+    fn block(&mut self, hash: BlockHash) -> Result<Block, Self::Error>;
 }
 
 /// Error produced by [`FixtureBlockSource`].

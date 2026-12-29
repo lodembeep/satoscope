@@ -191,7 +191,7 @@ pub(crate) fn writing<T: Table>(options: &Options, rows: u64) -> u64 {
     let in_a_file = rows.min(options.file_bytes / T::ROW_BYTES);
     let mut writer = (in_a_file * T::ROW_BYTES / block_bytes + 1) * (T::KEY_LEN as u64 + 8);
     if options.filter {
-        writer += in_a_file * size_of::<u64>() as u64 + filter::size(in_a_file);
+        writer += in_a_file * T::FILTER_KEY_BYTES + filter::size(in_a_file);
     }
 
     index.saturating_add(writer)

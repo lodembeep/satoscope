@@ -1,73 +1,158 @@
 # satoscope
 
-Bitcoin indexer and map, in Rust. It reads blocks from public Bitcoin peers
-and stores which addresses exist and which transactions link them.
+A Bitcoin indexer in Rust, on the way to being a map of how addresses connect.
+It reads blocks from public Bitcoin peers.
 
 **You do not need a Bitcoin node, and nothing here asks you to run one.**
-Satoscope syncs from public peers, found through the DNS seeds of Bitcoin
-Core.
 
-Deps :
+## What works
 
-rustup component add clippy rustfmt
+- Downloads blocks from many public peers at once, found through the DNS seeds
+  of Bitcoin Core.
+- Indexes them into its own storage engine: which addresses each transaction
+  links, with amounts and balances.
+- Resumes after a crash, follows new blocks and undoes reorgs of up to 100
+  blocks.
+- Counts what each address did by day, week, month and year, and tags miners.
+- Groups addresses that are spent together, leaving likely CoinJoins out.
+- Looks an address up: its transactions, who may have fed it and whom it may
+  have fed.
+- You set how much memory it may use, from 1 GB up.
+
+## What does not work yet
+
+- There is no map and no window yet.
+- The whole chain has not been synced. The target so far is the first 100,000
+  blocks.
+- Proof of work and merkle roots are not checked. This is a known gap, left on
+  purpose for now: the peers are trusted for both.
+- At the smallest memory limits, or on very large indexes, a run can stop
+  instead of slowing down.
+- The index format can change without a migration. Then you sync again.
+
+## How it is built
+
+Satoscope is built by a crew of Claude agents (Claude is an AI made by
+Anthropic). They write the code, the tests and the docs, and review each
+other's work. A human maintainer decides what gets built and runs every real
+sync. Commits are signed with the agent's role, such as Mr. Meeseeks for code,
+The Scribe for docs and Tech Priest for reviews. No outside person has
+reviewed the code.
+
+## Requirements
+
+- Rust, the current stable release, and a C compiler.
+- Linux or Windows. On Windows, Rust with the MSVC toolchain. The tests that
+  crash the engine or fill its disk only run on Linux.
+- On Linux, a hard limit on open files of 2048 or more (`ulimit -Hn`). The
+  program raises a lower soft limit, often 1024, by itself.
+- Disk space for the index: not measured yet.
+
+## Install
+
+In the project folder:
+
+```
+cargo install --locked --path crates/satoscope
+```
+
+This builds the program `satoscope` and puts it where Cargo keeps programs
+(`~/.cargo/bin`, which rustup adds to your `PATH`). Run it again after you
+update the code. `satoscope --help` lists the commands, `satoscope <command>
+--help` explains one, and `satoscope --version` prints the version and the
+commit it was built from.
 
 ## Sync mainnet
 
-With `seeds` as the address, `index_chain` finds public mainnet peers
-through the DNS seeds of Bitcoin Core and downloads blocks from at least 100
-of them at once (not the 7 seeds themselves, which are only asked for
-addresses), replacing the ones that fail, are pruned or are far slower than
-the rest. The block progress
-shows how many are connected, such as `100/100 peers`, and a
-line `Peer <address> replaced: <reason>` tells when one is swapped. It only
-works on `bitcoin`. Use `--release`.
+`satoscope sync` finds public mainnet peers through the DNS seeds of Bitcoin
+Core and downloads blocks from at least 100 of them at once (not the 7 seeds
+themselves, which are only asked for addresses), replacing the ones that fail,
+are pruned or are far slower than the rest. The block progress shows how many
+are connected, such as `100/100 peers`, and a line `Peer <address> replaced:
+<reason>` tells when one is swapped.
 
 Start with the first 10,000 blocks, so that a problem shows up in minutes
 and not days. With a last height, the run stops there and does not follow
 the tip:
 
 ```
-cargo run --release -p ingest --example index_chain -- seeds 128 ./satoscope-db ./satoscope-utxo-db bitcoin 10000
+satoscope sync --folder ~/satoscope-index --memory 8 --last-height 10000
 ```
 
-The `128` is the window, which `seeds` ignores. To keep a log, pipe it:
+The folder of the index is a new one, or one an earlier run made. The memory,
+in GB, is the limit of the whole run: `8` is only an example, and any whole
+number from 1 up to the machine's memory works. On Linux the index needs 2048
+open files. The program raises a lower limit where the hard limit allows, and
+else stops and says to check `ulimit -Hn`. To keep a log, pipe it:
 
 ```
-cargo run --release -p ingest --example index_chain -- seeds 128 ./satoscope-db ./satoscope-utxo-db bitcoin 10000 2>&1 | tee run.log
+satoscope sync --folder ~/satoscope-index --memory 8 --last-height 10000 2>&1 | tee run.log
 ```
 
 The target is the first 100,000 blocks, which is enough (a full mainnet
-sync is not the goal). That is the same command with last height 100000,
-and `dump_blocks | wc -l` then prints 100001:
+sync is not the goal). That is the same command with last height 100000:
 
 ```
-cargo run --release -p ingest --example index_chain -- seeds 128 ./satoscope-db ./satoscope-utxo-db bitcoin 100000
+satoscope sync --folder ~/satoscope-index --memory 8 --last-height 100000
 ```
 
-To give the sync more memory, add it in GB as the seventh argument. It is a
-target for the whole sync, not a hard limit: the sync divides it between
-its queues, the address cache and its saves, and what it does not use is
-left to the system to cache the database files. Any value from 1 up to the
-machine's memory works, and 42 is only an example:
+### The config file
+
+Settings can be written once, in `~/.config/satoscope/satoscope.toml`,
+instead of typed. When there is none, `sync`, `regroup` and `query` make it
+with the defaults and print `Made <path> with the defaults`. `folder`,
+`memory_gb` and `last_height` have no default, so they are examples behind a
+`#`: remove the `#` and set them. A file that is there is only ever read.
+For instance:
+
+```toml
+folder = "~/satoscope-index"
+memory_gb = 8
+last_height = 100000
+```
+
+With that file, the run above is:
 
 ```
-cargo run --release -p ingest --example index_chain -- seeds 128 ./satoscope-db ./satoscope-utxo-db bitcoin 100000 42
+satoscope sync
 ```
 
-Without it, the address cache takes about 1.2 GB. A target under 1 GB, or
-over the machine's memory, is refused with a message.
+What is typed wins over the file, and the file wins over the defaults. A run
+that takes settings from the file says which. A file with an unknown setting
+or a bad value is refused before anything is made, with the line that is
+wrong.
 
-The eighth argument is how many transactions are saved at once, `200000`
-by default, or fewer when the memory is small. Indexing stops during a
-save, so it sets how long the pauses are and how much a crash can lose. A
-save also ends early when its memory would pass its share of the target. A
-number that does not fit the target is refused, and the message names the
-largest that does. To save every 400,000 transactions,
-with 42 as the memory target (an example):
+| Option of `sync` | Name in the file | Default |
+|------------------|------------------|---------|
+| `--folder <dir>`: folder of the index | `folder` | none, needed |
+| `--memory <GB>`: memory limit | `memory_gb` | none, needed |
+| `--last-height <n\|tip>`: last height to index, or `tip` to follow the chain | `last_height` | none, needed |
+| `--network <name>` | `network` | `bitcoin` |
+| `--peers <n>`: peers to download from at once, at least | `peers` | `100` |
+| `--batch-txs <n>`: transactions per save | `batch_txs` | `200000`, or fewer when the memory is small |
+| `--addr <ip:port>`: one peer instead of the seeds, for debugging only | `addr` | `seeds` |
+| `--window <n>`: blocks asked of that one peer at once | `window` | `16` |
+| CoinJoin limit of the address groups (file only) | `coinjoin_min` | `5` |
+
+In the file, `folder` is a full path or starts with `~/`, and `last_height` is
+a height or `"tip"`.
+
+A run that reaches its last height groups the addresses that are spent
+together. A transaction with at least `coinjoin_min` distinct input
+addresses and at least as many outputs of one amount is taken for a CoinJoin
+and joins none. The
+groups keep the limit they were made with. To make them again with the one
+now in the file, with no peer and no new block:
 
 ```
-cargo run --release -p ingest --example index_chain -- seeds 128 ./satoscope-db ./satoscope-utxo-db bitcoin 100000 42 400000
+satoscope regroup
 ```
+
+`regroup` takes the folder and the memory, from `--folder` and `--memory` or
+from the file.
+
+A number of transactions per save that the memory cannot hold is refused,
+and the message names the largest that fits.
 
 On a terminal, a line under the blocks bar says what the writer is doing,
 such as `Indexing block 43,125/100,000 (43.13%): 1,240/2,105 txs` or
@@ -75,8 +160,8 @@ such as `Indexing block 43,125/100,000 (43.13%): 1,240/2,105 txs` or
 a save from a stall. Without a terminal, it is a plain line every 5
 seconds.
 
-Without a last height, the same command indexes to the tip and then keeps
-indexing new blocks as they come. That is possible, but not the goal, and
+With `--last-height tip`, the same command indexes to the tip and then
+keeps indexing new blocks as they come. That is possible, but not the goal, and
 a reorg at the tip is rolled back (see below).
 
 On a terminal the run draws progress bars, one for the headers and one for
@@ -89,105 +174,65 @@ drops and the real time is longer. The lines and the bars are described in
 header (close to a million on mainnet), which took about 75 seconds in the
 first run.
 
-Check how far a limited run got. Heights 0 to 10000 are 10,001 rows:
-
-```
-cargo run -p index --example dump_blocks -- ./satoscope-db | wc -l
-```
-
-Ctrl+C commits what is done and exits. Peers that are slow or gone are
-replaced by the run itself. If it stops anyway, run the same command again
-with the same two directories. It resumes where the last commit was, and
+Ctrl+C, or `kill` on Linux, saves what is indexed and exits. The run prints
+`Stopping: saving what is indexed before exiting...` while it does. Once the
+last block is indexed, the run writes the days and groups the addresses, and
+neither one stops that part. Peers that are slow or gone are replaced by the
+run itself. If it stops anyway, run the same command again
+with the same folder. It resumes where the last save was, and
 asks the peers only for the headers after the last indexed block. A
 reorg at the tip is rolled back: when a peer shows a chain with more work,
 the run undoes the blocks that left the chain and indexes the new ones,
 printing `Reorg: rolled back N block(s), now at height H`. This works for
 the last 100 blocks. A peer with less work is skipped. A deeper reorg with
-more work stops the run with an error, as does one that reaches a block
-indexed before undo records existed. A run limited to an old
+more work stops the run with an error. A run limited to an old
 height, such as 100000, never meets a reorg. If the
-directories hold an index of another chain, for instance after resetting
+folder holds an index of another chain, for instance after resetting
 the regtest fixture, it stops at once with `could not sync headers: the
 peer's chain does not continue from block <hash>`, where the hash is the
-last indexed block. Delete both directories and start again.
+last indexed block. Delete the folder and start again.
 
-### Arguments of `index_chain`
+An index made by the earlier LMDB version of satoscope cannot be opened, and
+neither can one of schema version 4, made before the index followed coins.
+Give a new folder: the old directories are left as they are.
 
-In this order, all optional:
+## Look up an address
 
-| # | Argument | Default |
-|---|----------|---------|
-| 1 | `seeds`, or one peer address, for debugging only | `seeds` |
-| 2 | blocks requested at once (window), ignored with `seeds` | `16` |
-| 3 | main db directory | `./satoscope-db` |
-| 4 | UTXO db directory | `./satoscope-utxo-db` |
-| 5 | network (`bitcoin` for mainnet) | `bitcoin` |
-| 6 | last height to index | none, follow the tip |
-| 7 | memory target in GB, sizes the address cache | none, about 1.2 GB of cache |
-| 8 | transactions per save | `200000` |
+```
+satoscope query <address|id> [--folder <dir>] [--memory <GB>] [--all] [--details]
+```
 
-To pass one, pass the ones before it: with `seeds`, the window is not used,
-but it still has to be there for the later arguments to take their place.
-The commands above spell everything out, which is the clearest.
+It prints the balance, the transactions, and the addresses found by following
+its coins back and forward, up to 3 hops, where a hop is money changing hands.
+The folder and the memory come from the config file if they are not typed. An
+address is found only if it was used up to the last block of the index.
 
-**Careful: with no arguments at all,** `index_chain` starts a full mainnet
-sync in the current folder. It creates `./satoscope-db` and
-`./satoscope-utxo-db` there, downloads the whole chain from public peers,
-and then keeps following the tip. Run it from the folder where the index
-should live, and add a last height to limit it.
+The config file can set how far it walks and how much it prints:
+`query_hops` (3), `query_fan_out` (50), `query_txs` (100), `query_nodes`
+(1000), `query_dust` (546 sats) and `query_rows` (10). What each bounds is in
+`docs/Phase 3.md`, section 3.
 
-To use the regtest fixture, spell out the address and the network, since
-the defaults are for mainnet (see "Dev tests (regtest fixture)").
+The index holds no address as text, so other addresses are printed as ids, and
+an id can be looked up too. With `--details` their text and the txids are
+fetched from public peers, on mainnet only. `--all` prints every row. The rest
+is in `docs/Phase 3.md`.
 
 ## Inspect the index
 
-Print the `blocks` or the `links` rows. Both take one argument, the main
-db directory (the same one as argument 3 of `index_chain`):
+A developer tool, not part of the program: `hash_store` prints where an index
+ends, and a SHA-256 of each of its tables, and it compares two indexes table by
+table. The memory it may use is given in GB:
 
 ```
-cargo run -p index --example dump_blocks -- ./satoscope-db
-cargo run -p index --example dump_links -- ./satoscope-db
+cargo run --profile profiling -p ingest --example hash_store -- engine ~/satoscope-index 1
+cargo run --profile profiling -p ingest --example hash_store -- compare <folder-a> <folder-b> 1
 ```
 
-`dump_blocks` prints each block hash in the order block explorers use, so
-it can be pasted into one. The database stores the raw digest, which is the
-same bytes reversed, and that is not changed. `dump_links` prints each
-address of a transaction with its amount in satoshis.
-
-To tell whether two indexes hold the same bytes (#30), print a SHA-256 of
-every table of both environments, and one over all of them. It takes the
-main db directory and the UTXO db directory, and works on a finished index of
-this version only:
-
-```
-cargo run --profile profiling -p index --example hash_index -- ./satoscope-db ./satoscope-utxo-db
-```
-
-It prints one line per table, `<main|utxo> <table> <n> rows <hash>`, then
-`all <hash>`. It opens both environments for reading only and takes no writer
-lock, so a running sync never waits for it, but LMDB still writes `lock.mdb`
-(its table of readers) in each folder, so it fails on a read-only copy. A long
-run next to a live sync keeps old pages from being reused and can make the
-sync's file grow: run it on finished indexes. A folder with no index is
-refused. The `profiling` profile builds into `target/profiling`, so nothing
-rebuilds `target/release` next to a running sync.
-
-A database from before schema v4 (layout 3) is refused with a message and
-left unchanged. There is no migration: sync again from block 0, with new
-index and UTXO map directories.
-
-## Time the rollups
-
-`profile_rollups` indexes a made-up chain (2,000 blocks of up to 20
-transactions by default), deletes the day rollups, tags and edges, and times
-the catch-up that writes them again, then the grouping of the addresses and
-the cluster rollups, one line each. It never reads or writes an index of a
-real chain. Without a folder it uses a temporary one and removes it at the
-end. A folder given must not exist or must be empty, and is never removed:
-
-```
-cargo run --profile profiling -p ingest --example profile_rollups -- [new-empty-dir] [blocks] [txs-per-block]
-```
+Run it on indexes no sync is writing to. `compare` needs both to end at the
+same block, and exits with 0 if they hold the same data, 1 if they differ and
+2 if it was refused (`docs/engine-file-formats.md`, section 9.1). The
+`profiling` profile builds into `target/profiling`, so nothing rebuilds
+`target/release` next to a running sync.
 
 ## Other tools
 
@@ -202,6 +247,12 @@ cargo run -p ingest --example sniff -- <peer-ip>:8333
 
 ## Dev tests (regtest fixture)
 
+The format and lint checks need two components:
+
+```bash
+rustup component add clippy rustfmt
+```
+
 Only for development tests, never for syncing. Some tests and examples
 need a real peer to talk to, so the repository has a throwaway regtest
 node in Docker. It holds a few blocks of no value, and satoscope itself
@@ -212,6 +263,10 @@ never needs it.
 `./scripts/mine.sh` runs `bitcoin-cli generatetoaddress` inside that same
 container (prompts for how many blocks, default 101). It doesn't start or
 manage the container itself.
+
+`./scripts/dump-fixture.sh` replaces
+`crates/ingest/fixtures/regtest-chain.hex` with the blocks of that chain. On
+Windows, both scripts need a Unix shell, such as Git Bash.
 
 `docker compose down` tears it down.
 
@@ -238,12 +293,13 @@ stored (`addr` and `window` are optional, defaults `127.0.0.1:18444` and
 cargo run -p ingest --example fetch -- 127.0.0.1:18444 16
 ```
 
-Index its chain with one peer address, logging the UTXO cache hit rate,
-then keep indexing new blocks as they come. This is the single-address
-debugging path of `index_chain`:
+Index its chain with one peer address, then keep indexing new blocks as they
+come. This is the single-address debugging path of `satoscope sync`:
 
 ```
-cargo run -p ingest --example index_chain -- 127.0.0.1:18444 16 ./satoscope-db ./satoscope-utxo-db regtest
+cargo run -p satoscope -- sync --addr 127.0.0.1:18444 --network regtest \
+  --folder ~/satoscope-regtest --last-height tip --memory 1
 ```
 
-After resetting the regtest chain, delete both directories first.
+A config file on the machine also applies here, for what is not typed.
+After resetting the regtest chain, delete the folder first.

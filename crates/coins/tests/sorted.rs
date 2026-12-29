@@ -3,7 +3,8 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use codec::primitives::{AddrId, Height};
+use codec::primitives::{AddrId, Height, TxIndex};
+use codec::records::links::LinksKey;
 use codec::records::utxo::{UtxoKey, UtxoValue};
 use coins::{BalancesOnDisk, CoinStore, CoinsOnDisk, Error, Section};
 
@@ -38,6 +39,10 @@ fn block(height: u32) -> [Vec<(UtxoKey, UtxoValue)>; 2] {
         let value = UtxoValue {
             addr_id: AddrId(n % 17),
             amount: u64::from(n) + 1,
+            made: LinksKey {
+                height: Height(n / 20),
+                tx_index: TxIndex(n % 20),
+            },
         };
         (key(n), value)
     };
@@ -197,6 +202,7 @@ fn merges_run_beside_saves() {
 /// A merge that finishes while a save has the tables goes in when they are
 /// back. An error there, other than a lack of room, is not lost.
 #[test]
+#[cfg_attr(windows, ignore = "Windows renames no folder whose files are open")]
 fn a_held_merge_that_cannot_go_in_is_told_at_the_next_save() {
     let root = tempfile::tempdir().unwrap();
     let dir = root.path().join("store");

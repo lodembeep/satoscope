@@ -7,6 +7,10 @@ use std::process::Command;
 
 fn main() {
     println!("cargo::rerun-if-changed=src/shim.rs");
+    // The library is empty elsewhere, see `src/lib.rs`.
+    if env::var_os("CARGO_CFG_TARGET_OS").is_none_or(|os| os != "linux") {
+        return;
+    }
     let out = PathBuf::from(env::var_os("OUT_DIR").expect("set by cargo"));
     let library = out.join("libshim.so");
 

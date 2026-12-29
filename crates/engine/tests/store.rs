@@ -1,7 +1,7 @@
 //! A folder through saves, reopening and a second writer.
 
 use codec::primitives::{AddrId, Height, TxIndex};
-use codec::records::links::{LinksEntry, LinksValue};
+use codec::records::links::{LinksEntry, LinksKey, LinksValue};
 use codec::records::utxo::{UtxoKey, UtxoValue};
 use engine::{Block, Engine, Error};
 use logs::LogError;
@@ -14,6 +14,10 @@ fn append(engine: &mut Engine) -> Height {
     let coin = UtxoValue {
         addr_id,
         amount: 50,
+        made: LinksKey {
+            height: Height(height),
+            tx_index: TxIndex(0),
+        },
     };
 
     engine
@@ -22,6 +26,7 @@ fn append(engine: &mut Engine) -> Height {
             header_time: height,
             bits: 0,
             links: &[row(addr_id)],
+            sources: &[Vec::new()],
             new_addresses: &[[byte; 32]],
             created: &[(
                 UtxoKey {

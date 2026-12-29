@@ -4,26 +4,27 @@ use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io;
 use std::ops::Deref;
-use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 
 use codec::primitives::{AddrId, Height};
 use codec::records::links::LinksValue;
 use codec::records::rollups::{Day, DayRollupValue};
+use codec::records::sources::Source;
 use codec::records::undo::UNDO_BLOCKS;
 use codec::records::utxo::{UtxoKey, UtxoValue};
+use os::{FileExt, sync_dir};
 
+use crate::LogError;
 use crate::frames::{
     BlockRecord, DayLinks, DayRecord, List, Marks, Section, checksum, encode_coins, encode_day,
-    encode_day_links, encode_links,
+    encode_day_links, encode_rows,
 };
 use crate::segments::Unsynced;
 use crate::snapshot::{
-    ADDRS, BLOCKS, COINS, DAYS, DayAt, HASH_LEN, LINKS, LIST, SEGMENT_BYTES, Snapshot,
+    ADDRS, BLOCKS, COINS, DAYS, DayAt, HASH_LEN, LINKS, LIST, SEGMENT_BYTES, SOURCES, Snapshot,
     check_window, decode_list, holds_nothing, list_bytes, load, record_offset,
 };
-use crate::{LogError, sync_dir};
 
 const NEW_LIST: &str = "list.tmp";
 const LOCK: &str = "lock";
@@ -141,6 +142,10 @@ pub struct Block<'a> {
     /// One row per transaction, in block order.
     pub links: &'a [LinksValue],
 
+    /// The coins each transaction spends, in block order and each in `vin`
+    /// order.
+    pub sources: &'a [Vec<Source>],
+
     /// Script hashes of the addresses first seen here, in `addr_id` order.
     pub new_addresses: &'a [[u8; 32]],
 
@@ -214,7 +219,7 @@ impl Commit {
         let frozen = self.frozen;
         check_sections(sections, &frozen.sections, frozen.marks)
             .map_err(|(part, what)| LogError::Section { part, what })?;
-        for file in [&frozen.links, &frozen.days, &frozen.blocks] {
+        for file in [&frozen.links, &frozen.sources, &frozen.days, &frozen.blocks] {
             file.sync_data()?;
         }
         for unsynced in self.unsynced {
@@ -263,7 +268,7 @@ impl Logs {
             return Err(LogError::AlreadyExists(dir.to_path_buf()));
         }
 
-        for name in [BLOCKS, LINKS, DAYS] {
+        for name in [BLOCKS, LINKS, SOURCES, DAYS] {
             File::create(dir.join(name))?.sync_all()?;
         }
         write_list(dir, &List::default())?;
@@ -356,7 +361,8 @@ impl Logs {
             .ok()
             .and_then(|new| marks.addresses.checked_add(new))
             .ok_or(LogError::Full("addr_ids"))?;
-        let links = encode_links(height, block.links).ok_or(LogError::Full("links frame"))?;
+        let links = encode_rows(height, block.links).ok_or(LogError::Full("links frame"))?;
+        let sources = encode_rows(height, block.sources).ok_or(LogError::Full("sources frame"))?;
         let coins = encode_coins(height, block.created, block.spent)
             .ok_or(LogError::Full("coins frame"))?;
         let hashes = block.new_addresses.as_flattened();
@@ -367,11 +373,13 @@ impl Logs {
             bits: block.bits,
             first_addr_id: AddrId(marks.addresses),
             links_offset: marks.links_len,
+            sources_offset: marks.sources_len,
             coins_offset: marks.coins_len,
             addr_checksum: checksum(&[&height.0.to_be_bytes(), hashes]),
         };
 
         head.links.write_all_at(&links, marks.links_len)?;
+        head.sources.write_all_at(&sources, marks.sources_len)?;
         head.coins.write(marks.coins_len, &coins)?;
         if !hashes.is_empty() {
             let offset = u64::from(marks.addresses) * HASH_LEN;
@@ -383,6 +391,7 @@ impl Logs {
         head.marks = Marks {
             blocks,
             links_len: marks.links_len + links.len() as u64,
+            sources_len: marks.sources_len + sources.len() as u64,
             coins_len: marks.coins_len + coins.len() as u64,
             addresses,
             days_len: marks.days_len,
@@ -605,7 +614,7 @@ impl Logs {
     /// Makes everything appended so far durable.
     fn sync(&mut self) -> Result<(), LogError> {
         let head = &mut self.head;
-        for file in [&head.links, &head.days, &head.blocks] {
+        for file in [&head.links, &head.sources, &head.days, &head.blocks] {
             file.sync_data()?;
         }
         head.addrs.take_unsynced().sync()?;
@@ -641,6 +650,7 @@ impl Logs {
             Some(next) => Marks {
                 blocks: last.0 + 1,
                 links_len: next.links_offset,
+                sources_len: next.sources_offset,
                 coins_len: next.coins_offset,
                 addresses: next.first_addr_id.0,
                 days_len: self.head.marks.days_len,
@@ -770,6 +780,7 @@ fn cut_files(head: &mut Snapshot) -> Result<(), LogError> {
     let marks = head.marks;
     head.blocks.set_len(record_offset(marks.blocks))?;
     head.links.set_len(marks.links_len)?;
+    head.sources.set_len(marks.sources_len)?;
     head.addrs.truncate(u64::from(marks.addresses) * HASH_LEN)?;
     head.coins.truncate(marks.coins_len)
 }

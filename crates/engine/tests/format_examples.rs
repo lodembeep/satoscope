@@ -60,6 +60,7 @@ fn append(engine: &mut Engine, links: &[LinksValue], new: u8) {
             header_time: height,
             bits: 0,
             links,
+            sources: &vec![Vec::new(); links.len()],
             new_addresses: &new,
             created: &[],
             spent: &[],
@@ -83,8 +84,8 @@ fn group_at(engine: &mut Engine, blocks: u32) {
 /// The sections of a list (section 2.1), each whole: part, `replay_from`, the
 /// `keep_id` and whether there is one, length and bytes.
 fn sections(list: &[u8]) -> Vec<&[u8]> {
-    let count = u32::from_be_bytes(list[64..68].try_into().unwrap());
-    let mut rest = &list[68..];
+    let count = u32::from_be_bytes(list[72..76].try_into().unwrap());
+    let mut rest = &list[76..];
 
     (0..count)
         .map(|_| {

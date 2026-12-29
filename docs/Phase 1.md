@@ -123,14 +123,7 @@ header-sync test compares the final height against the peer's
 own `start_height`, reported during its `version` message; the fetch
 test fetches the real chain and logs real throughput.
 
-## 9. Inspecting the `blocks` database
-
-`crates/index/examples/dump_blocks.rs` prints every `blocks` row, decoded
-with the same `codec` types used to write it. The generic
-`mdb_stat`/`mdb_dump` LMDB tools can also inspect any LMDB file, but only
-as raw bytes. Exact commands are in `README.md`.
-
-## 10. Current status
+## 9. Current status
 
 Phase 1 covers:
 
@@ -139,6 +132,5 @@ Phase 1 covers:
 - Header sync up to the peer's tip.
 - Pipelined, windowed block fetch with throughput logging.
 - Offline and live-regtest tests for all of the above.
-- A dump tool for eyeballing the `blocks` database's contents.
 
 Turning blocks into index rows is covered in `docs/Phase 2.md`.

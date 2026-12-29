@@ -1,9 +1,8 @@
-//! The same hash for the same chain from an LMDB index and an engine folder,
-//! and every change to one of them found, in the table it is in.
+//! The same hash for two engine folders built from the same chain in other
+//! ways (#30), and a folder of another chain found to differ.
 
 mod common;
 
-use std::collections::BTreeSet;
 use std::path::Path;
 use std::time::Duration;
 
@@ -14,11 +13,10 @@ use codec::records::rollups::Day;
 use common::node::FakeNode;
 use common::{Random, block, coinbase, op_return, outpoint, script, tx};
 use engine::Reader;
-use ingest::follow::{Config, Event, follow, follow_engine};
+use ingest::follow::{Config, Event, follow_engine, regroup_engine};
 use ingest::memory::Memory;
 use ingest::store_digest::{
-    Comparison, Cut, Grouping, LMDB_TABLES, Lmdb, State, TABLES, compare, engine_state,
-    hash_engine, hash_lmdb,
+    Comparison, Cut, Grouping, State, TABLES, compare, engine_state, hash_engine,
 };
 use tokio::sync::{mpsc, oneshot};
 
@@ -26,7 +24,7 @@ use tokio::sync::{mpsc, oneshot};
 const FORK: u32 = 270;
 
 /// The block that spends 101 coins of 101 addresses into 101 more: more
-/// links than one `day_edges` row may hold.
+/// links than the engine keeps written out for one transaction.
 const BIG: u32 = 120;
 
 /// A block of hourly blocks, so the chain spans days. Transactions spend
@@ -113,20 +111,9 @@ fn config(peer: std::net::SocketAddr, genesis: &Block, last: Option<usize>) -> C
     }
 }
 
-fn open_lmdb(dir: &Path) -> (heed::Env, heed::Env) {
-    let (main, utxo) = (dir.join("main"), dir.join("utxo"));
-    std::fs::create_dir_all(&main).unwrap();
-    std::fs::create_dir_all(&utxo).unwrap();
-    (
-        index::open_env(main).unwrap(),
-        index::utxo::open_env(utxo).unwrap(),
-    )
-}
-
 /// Follows `first`, then `then`, which replaces its last blocks, into the
-/// LMDB index at `lmdb` or the engine folder at `engine`; then runs to the
-/// tip again, which groups the addresses.
-async fn build(lmdb: Option<&Path>, engine: Option<&Path>, first: &[Block], then: &[Block]) {
+/// folder at `dir`; then runs to the tip again, which groups the addresses.
+async fn follow_both(dir: &Path, first: &[Block], then: &[Block]) {
     let node = FakeNode::start(first);
     let (up_to_date, mut heights) = mpsc::unbounded_channel();
     let (shutdown, stopped) = oneshot::channel::<()>();
@@ -140,17 +127,8 @@ async fn build(lmdb: Option<&Path>, engine: Option<&Path>, first: &[Block], then
     };
     let run = {
         let config = config(node.addr, &first[0], None);
-        let engine = engine.map(Path::to_path_buf);
-        let lmdb = lmdb.map(open_lmdb);
-        tokio::spawn(async move {
-            match (lmdb, engine) {
-                (Some((main, utxo)), _) => follow(config, main, utxo, stopped, on_event).await,
-                (None, Some(dir)) => follow_engine(config, &dir, stopped, on_event)
-                    .await
-                    .map(|_| ()),
-                (None, None) => unreachable!(),
-            }
-        })
+        let dir = dir.to_path_buf();
+        tokio::spawn(async move { follow_engine(config, &dir, None, stopped, on_event).await })
     };
     for chain in [first, then] {
         node.set_chain(chain);
@@ -163,100 +141,35 @@ async fn build(lmdb: Option<&Path>, engine: Option<&Path>, first: &[Block], then
     shutdown.send(()).unwrap();
     run.await.unwrap().unwrap();
 
-    let last = Some(then.len() - 1);
-    let config = config(node.addr, &then[0], last);
+    finish(dir, node.addr, then).await;
+}
+
+/// Runs to the last block of `chain`, which groups the addresses.
+async fn finish(dir: &Path, peer: std::net::SocketAddr, chain: &[Block]) {
+    let config = config(peer, &chain[0], Some(chain.len() - 1));
     let never = std::future::pending::<()>();
-    if let Some(dir) = engine {
-        follow_engine(config, dir, never, |_| {}).await.unwrap();
-    } else if let Some(dir) = lmdb {
-        let (main, utxo) = open_lmdb(dir);
-        follow(config, main.clone(), utxo, never, |_| {})
-            .await
-            .unwrap();
-        ingest::clusters::regroup(&main, 1 << 30, 5).unwrap();
-    }
+    follow_engine(config, dir, None, never, |_| {})
+        .await
+        .unwrap();
 }
 
-/// Both stores, built from the same chains, and removed after the test.
-struct Stores {
-    lmdb: tempfile::TempDir,
-    engine: tempfile::TempDir,
-    tip: u32,
+/// A folder built from `chain` in one run.
+async fn straight(chain: &[Block]) -> tempfile::TempDir {
+    let node = FakeNode::start(chain);
+    let dir = tempfile::tempdir().unwrap();
+    finish(dir.path(), node.addr, chain).await;
+    dir
 }
 
-/// A copy of the LMDB index, to change.
-fn lmdb_copy(stores: &Stores) -> (tempfile::TempDir, heed::Env, heed::Env) {
-    let copy = tempfile::tempdir().unwrap();
-    for env in ["main", "utxo"] {
-        let (from, to) = (stores.lmdb.path().join(env), copy.path().join(env));
-        std::fs::create_dir_all(&to).unwrap();
-        for file in std::fs::read_dir(&from).unwrap() {
-            let file = file.unwrap();
-            std::fs::copy(file.path(), to.join(file.file_name())).unwrap();
-        }
-    }
-    let (main, utxo) = open_lmdb(copy.path());
-    (copy, main, utxo)
+fn open(dir: &Path) -> Reader {
+    Reader::open(dir, 1 << 30).unwrap()
 }
 
-fn compared(stores: &Stores, main: &heed::Env, utxo: &heed::Env) -> Comparison {
-    let mut reader = Reader::open(stores.engine.path(), 1 << 30).unwrap();
-    compare(&Lmdb { main, utxo }, &mut reader).unwrap()
+fn compared(first: &Path, second: &Path) -> Comparison {
+    compare(&mut open(first), &mut open(second)).unwrap()
 }
 
-/// A table changed, whether it is in the coin map's environment, how, which
-/// of its rows, and the tables found to differ, the first first.
-type Case<'a> = (
-    &'a str,
-    bool,
-    Change,
-    &'a dyn Fn(&[u8]) -> bool,
-    &'a [&'a str],
-);
-
-/// How a table is changed.
-enum Change {
-    /// A byte of the value of the row at a third of the table.
-    Value,
-    /// The row at a third of the table deleted.
-    Delete,
-    /// A row added after the last.
-    Add,
-}
-
-/// Changes `table` of `env` as `change` says, and says which row.
-fn change(env: &heed::Env, table: &str, change: &Change, keep: impl Fn(&[u8]) -> bool) -> Vec<u8> {
-    let [db] = index::existing(env, [table]).unwrap();
-    let mut wtxn = env.write_txn().unwrap();
-    let rows: Vec<(Vec<u8>, Vec<u8>)> = db
-        .iter(&wtxn)
-        .unwrap()
-        .map(Result::unwrap)
-        .filter(|(key, _)| keep(key))
-        .map(|(key, value)| (key.to_vec(), value.to_vec()))
-        .collect();
-    assert!(!rows.is_empty(), "{table} has rows");
-    let (mut key, mut value) = rows[rows.len() / 3].clone();
-    match change {
-        Change::Value => {
-            value[0] ^= 1;
-            db.put(&mut wtxn, &key, &value).unwrap();
-        }
-        Change::Delete => {
-            assert!(db.delete(&mut wtxn, &key).unwrap());
-        }
-        Change::Add => {
-            key.clone_from(&rows.last().unwrap().0);
-            *key.last_mut().unwrap() ^= 0x80;
-            assert!(db.get(&wtxn, &key).unwrap().is_none());
-            db.put(&mut wtxn, &key, &rows.last().unwrap().1).unwrap();
-        }
-    }
-    wtxn.commit().unwrap();
-    key
-}
-
-fn names(comparison: &Comparison) -> BTreeSet<&str> {
+fn names(comparison: &Comparison) -> Vec<&str> {
     comparison
         .differences
         .iter()
@@ -265,184 +178,78 @@ fn names(comparison: &Comparison) -> BTreeSet<&str> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn both_stores_hash_the_same_and_any_change_is_found() {
+async fn two_folders_of_one_chain_hash_the_same_and_another_chain_differs() {
     let (first, then) = chains();
-    let stores = Stores {
-        lmdb: tempfile::tempdir().unwrap(),
-        engine: tempfile::tempdir().unwrap(),
-        tip: u32::try_from(then.len() - 1).unwrap(),
-    };
-    build(Some(stores.lmdb.path()), None, &first, &then).await;
-    build(None, Some(stores.engine.path()), &first, &then).await;
+    let tip = u32::try_from(then.len() - 1).unwrap();
 
-    tokio::task::spawn_blocking(move || {
-        the_same_chain_hashes_the_same(&stores);
-        every_table_of_the_lmdb_index_is_listed(&stores);
-        a_change_to_any_table_is_found_in_it(&stores);
-        groups_made_another_way_are_a_difference(&stores);
-    })
-    .await
-    .unwrap();
-}
+    // One went through a reorg in several runs, the other took the chain at
+    // once.
+    let followed = tempfile::tempdir().unwrap();
+    follow_both(followed.path(), &first, &then).await;
+    let at_once = straight(&then).await;
 
-fn the_same_chain_hashes_the_same(stores: &Stores) {
-    let (main, utxo) = open_lmdb(stores.lmdb.path());
-    let lmdb = Lmdb {
-        main: &main,
-        utxo: &utxo,
-    };
-    let mut reader = Reader::open(stores.engine.path(), 1 << 30).unwrap();
-    let (lmdb_state, engine_state) = (lmdb.state().unwrap(), engine_state(&reader).unwrap());
-    let tip = Height(stores.tip);
-    assert_eq!(lmdb_state.tip, Some(tip));
-    // Nothing differs, so every day and the miner flags are compared.
-    assert_eq!(lmdb_state, engine_state);
-    let grouping = lmdb_state.grouping.expect("grouped");
-    assert_eq!(grouping.through.0, tip.0 - 101);
-
-    // A folder of the other kind is refused.
-    assert!(Reader::open(stores.lmdb.path().join("main"), 1 << 30).is_err());
-    assert!(index::open_env_read_only(stores.engine.path()).is_err());
-
-    let comparison = compare(&lmdb, &mut reader).unwrap();
+    let comparison = compared(followed.path(), at_once.path());
     assert_eq!(comparison.differences, []);
+    assert_eq!(comparison.tables.len(), TABLES.len());
     assert!(comparison.cut.flags);
     for table in &comparison.tables {
         assert!(table.rows > 0, "{} has rows", table.name);
     }
+    let mut reader = open(at_once.path());
+    let state = engine_state(&reader).unwrap();
+    assert_eq!(state.tip, Some(Height(tip)));
+    assert_eq!(state.grouping.expect("grouped").through.0, tip - 101);
+    // Hashed on its own, a folder gives the same hashes.
+    assert_eq!(
+        hash_engine(&mut reader, &Cut::of(&state)).unwrap(),
+        comparison.tables
+    );
 
-    // Hashed on their own, each store gives the same hashes.
-    let cut = Cut::of(&lmdb_state);
-    assert_eq!(hash_lmdb(&lmdb, &cut).unwrap(), comparison.tables);
-    assert_eq!(hash_engine(&mut reader, &cut).unwrap(), comparison.tables);
+    // The last block a second later: its row differs, and nothing else.
+    let mut later = then.clone();
+    later.last_mut().unwrap().header.time += 1;
+    let later = straight(&later).await;
+    let comparison = compared(followed.path(), later.path());
+    assert_eq!(names(&comparison), ["blocks"]);
+    let difference = &comparison.differences[0];
+    assert_ne!(difference.first.hash, difference.second.hash);
+    let key = ingest::store_digest::hex(&tip.to_be_bytes());
+    assert!(
+        difference.at.starts_with(&format!("{key}: the first has ")),
+        "{}",
+        difference.at
+    );
 
-    // The tables kept as they are hash as `hash_index` hashes them.
-    let raw: Vec<_> = index::digest::tables(&main)
-        .unwrap()
-        .into_iter()
-        .chain(index::digest::tables(&utxo).unwrap())
-        .filter(|table| {
-            ["blocks", "addr_dict", "links", "threads", "utxo"].contains(&table.name.as_str())
-        })
-        .collect();
-    assert_eq!(raw.len(), 5);
-    for table in raw {
-        assert!(comparison.tables.contains(&table), "{}", table.name);
+    // Another branch of the same length.
+    let mut other = first.clone();
+    let (mut random, mut coins) = (Random(3), Vec::new());
+    while other.len() < then.len() {
+        mine(&mut other, &mut random, &mut coins, 3_000);
     }
-}
-
-fn every_table_of_the_lmdb_index_is_listed(stores: &Stores) {
-    let (main, utxo) = open_lmdb(stores.lmdb.path());
-    let mut found: Vec<(String, String)> = Vec::new();
-    for (env, name) in [(&main, "main"), (&utxo, "utxo")] {
-        for table in index::digest::tables(env).unwrap() {
-            found.push((name.to_owned(), table.name));
-        }
+    let other = straight(&other).await;
+    let comparison = compared(followed.path(), other.path());
+    for table in ["blocks", "links", "utxo", "undo"] {
+        assert!(names(&comparison).contains(&table), "{table}");
     }
-    let listed: Vec<(String, String)> = LMDB_TABLES
+
+    // Groups made with another limit.
+    let memory = Memory::new(1, None, None).unwrap();
+    regroup_engine(at_once.path(), &memory, Some(6)).unwrap();
+    let comparison = compared(followed.path(), at_once.path());
+    let groups = comparison
+        .differences
         .iter()
-        .map(|&(env, table, _)| (env.to_owned(), table.to_owned()))
-        .collect();
-    found.sort();
-    let mut sorted = listed.clone();
-    sorted.sort();
-    assert_eq!(found, sorted);
-    assert_eq!(TABLES.len(), 13);
-}
-
-fn a_change_to_any_table_is_found_in_it(stores: &Stores) {
-    let tip = stores.tip;
-    let in_undo = move |key: &[u8]| {
-        let height = u32::from_be_bytes(key[..4].try_into().unwrap());
-        height + 100 > tip
-    };
-    let all = |_: &[u8]| true;
-    let not_big = |key: &[u8]| u32::from_be_bytes(key[..4].try_into().unwrap()) != BIG;
-    let cases: [Case<'_>; 16] = [
-        ("blocks", false, Change::Value, &all, &["blocks"]),
-        ("addr_dict", false, Change::Value, &all, &["addr_dict"]),
-        ("links", false, Change::Value, &not_big, &["links"]),
-        ("links", false, Change::Delete, &not_big, &["links"]),
-        (
-            "threads",
-            false,
-            Change::Value,
-            &all,
-            &["threads", "balances"],
-        ),
-        ("undo", false, Change::Value, &in_undo, &["undo"]),
-        ("utxo", true, Change::Value, &all, &["utxo"]),
-        ("utxo", true, Change::Add, &all, &["utxo"]),
-        (
-            "day_rollups",
-            false,
-            Change::Value,
-            &all,
-            &["day_rollups", "group_days"],
-        ),
-        ("addr_flags", false, Change::Value, &all, &["addr_flags"]),
-        ("addr_flags", false, Change::Add, &all, &["addr_flags"]),
-        ("day_edges", false, Change::Value, &all, &["edges"]),
-        ("big_edge_txs", false, Change::Delete, &all, &["edges"]),
-        ("addr_clusters", false, Change::Value, &all, &["groups"]),
-        (
-            "cluster_members",
-            false,
-            Change::Delete,
-            &all,
-            &["group_members"],
-        ),
-        (
-            "cluster_day_rollups",
-            false,
-            Change::Value,
-            &all,
-            &["group_days"],
-        ),
-    ];
-
-    for (table, in_utxo, how, keep, want) in cases {
-        let (_copy, main, utxo) = lmdb_copy(stores);
-        let key = change(if in_utxo { &utxo } else { &main }, table, &how, keep);
-        let comparison = compared(stores, &main, &utxo);
-        let found = names(&comparison);
-        assert!(found.contains(want[0]), "{table}: found {found:?}");
-        assert!(
-            found.iter().all(|name| want.contains(name)),
-            "{table}: found {found:?}"
-        );
-        let first = &comparison.differences[0];
-        assert_eq!(first.table, want[0]);
-        assert_ne!(first.lmdb.hash, first.engine.hash, "{table}");
-        if ["blocks", "addr_dict", "links", "undo", "utxo", "addr_flags"].contains(&table) {
-            assert!(
-                first.first.starts_with(&ingest::store_digest::hex(&key)),
-                "{table}: {}",
-                first.first
-            );
-        }
-        match how {
-            Change::Delete if table == "links" => {
-                assert!(
-                    first.first.ends_with("missing from LMDB"),
-                    "{}",
-                    first.first
-                );
-            }
-            Change::Add => {
-                assert!(
-                    first.first.ends_with("missing from the engine"),
-                    "{}",
-                    first.first
-                );
-            }
-            _ => {}
-        }
-    }
+        .find(|difference| difference.table == "groups")
+        .expect("the groups differ");
+    assert!(
+        groups.at.starts_with("the groups were made differently"),
+        "{}",
+        groups.at
+    );
 }
 
 #[test]
-fn stores_at_other_blocks_are_refused() {
+fn folders_at_other_blocks_are_refused() {
     let at = |tip: u32| State {
         tip: Some(Height(tip)),
         covered: Some(Day(3)),
@@ -451,7 +258,7 @@ fn stores_at_other_blocks_are_refused() {
     let refused = Cut::of_both(&at(10), &at(11)).unwrap_err();
     assert_eq!(
         refused.to_string(),
-        "the stores end at other blocks: LMDB at 10, the engine at 11"
+        "the folders end at other blocks: the first at 10, the second at 11"
     );
 
     // Other last days: the day tables stop at the earlier one, and the
@@ -482,21 +289,5 @@ fn stores_at_other_blocks_are_refused() {
     assert_eq!(
         Cut::of_both(&grouped(5), &grouped(5)).unwrap().grouping,
         grouped(5).grouping
-    );
-}
-
-fn groups_made_another_way_are_a_difference(stores: &Stores) {
-    let (_copy, main, utxo) = lmdb_copy(stores);
-    ingest::clusters::regroup(&main, 1 << 30, 6).unwrap();
-    let comparison = compared(stores, &main, &utxo);
-    let groups = comparison
-        .differences
-        .iter()
-        .find(|difference| difference.table == "groups")
-        .expect("the groups differ");
-    assert!(
-        groups.first.starts_with("the groups were made differently"),
-        "{}",
-        groups.first
     );
 }

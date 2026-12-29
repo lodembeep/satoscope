@@ -9,7 +9,7 @@ use logs::{Commit, Committed, Section};
 use sorted::{AddrDict, History};
 
 use crate::grouping::Named;
-use crate::tables::{Stores, Write};
+use crate::tables::{Spends, Stores, Write};
 use crate::unspent::{self, COINS};
 use crate::{Error, Height, Saved, Waits};
 
@@ -49,17 +49,20 @@ fn save(
     merger.step(tables.stores(), &mut coins)?;
     tables.flush_addresses()?;
     merger.step(tables.stores(), &mut coins)?;
+    tables.flush_spends()?;
+    merger.step(tables.stores(), &mut coins)?;
     let table_time = lap();
     coins.write()?;
     merger.step(tables.stores(), &mut coins)?;
     let coin_time = lap();
 
     // Taken after the last merge went in, so that they name its files.
-    let [history, addresses] = tables.sections();
+    let [history, addresses, spends] = tables.sections();
     let section = coins.section()?;
     let mut sections = vec![
         history,
         addresses,
+        spends,
         Section {
             part: COINS,
             replay_from: section.replay_from.0,
@@ -162,6 +165,7 @@ impl CoinMerges for unspent::Save {
 enum Merge {
     History(sorted::Merge<History>),
     Addresses(sorted::Merge<AddrDict>),
+    Spends(sorted::Merge<Spends>),
     Coins(CoinMerge),
 }
 
@@ -169,6 +173,7 @@ enum Merge {
 enum Merged {
     History(sorted::Merged<History>),
     Addresses(sorted::Merged<AddrDict>),
+    Spends(sorted::Merged<Spends>),
     Coins(CoinMerged),
 }
 
@@ -177,6 +182,7 @@ impl Merge {
         match self {
             Self::History(merge) => merge.input_bytes(),
             Self::Addresses(merge) => merge.input_bytes(),
+            Self::Spends(merge) => merge.input_bytes(),
             Self::Coins(merge) => merge.bytes(),
         }
     }
@@ -185,6 +191,7 @@ impl Merge {
         Ok(match self {
             Self::History(merge) => Merged::History(merge.run()?),
             Self::Addresses(merge) => Merged::Addresses(merge.run()?),
+            Self::Spends(merge) => Merged::Spends(merge.run()?),
             Self::Coins(merge) => Merged::Coins(merge.run()?),
         })
     }
@@ -214,6 +221,12 @@ fn pick(
             merge => merge?
                 .filter(|merge| accept(merge.input_bytes()))
                 .map(Merge::Addresses),
+        },
+        2 => match tables.spends.prepare_merge_beside(save_rows) {
+            Err(error) if later(&error) => None,
+            merge => merge?
+                .filter(|merge| accept(merge.input_bytes()))
+                .map(Merge::Spends),
         },
         _ => match coins.pick(accept) {
             Err(coins::Error::BudgetTooSmall { .. }) => None,
@@ -298,9 +311,8 @@ impl Merger {
         if let Some(free) = self.free_disk {
             return Ok(free);
         }
-        let disk = rustix::fs::statvfs(&self.dir).map_err(std::io::Error::from)?;
 
-        Ok(disk.f_bavail.saturating_mul(disk.f_frsize))
+        Ok(os::free_bytes(&self.dir)?)
     }
 
     /// The disk space the running merges may still take.
@@ -315,6 +327,12 @@ impl Merger {
     /// Whether a merge is done whose old files the next save would delete.
     pub(crate) fn owes_space(&self) -> bool {
         self.installed || self.running.iter().any(|(job, _)| job.is_done())
+    }
+
+    /// Whether every merge that was started is done, installed or not.
+    #[cfg(test)]
+    pub(crate) fn all_done(&self) -> bool {
+        self.running.iter().all(|(job, _)| job.is_done())
     }
 
     /// Whether the merges that run hold `bytes` of disk between them, which
@@ -376,7 +394,7 @@ impl Merger {
             .free_bytes()?
             .saturating_sub(self.keep_free.saturating_add(self.taken()));
         let mut short = None;
-        let mut more = [true; 3];
+        let mut more = [true; 4];
         while more.contains(&true) && self.running.len() < most_merges() {
             let part = self.turn % more.len();
             self.turn = part + 1;
@@ -436,6 +454,7 @@ fn install(merged: Merged, tables: &mut Stores, coins: &mut impl CoinMerges) -> 
     match merged {
         Merged::History(merged) => tables.history.install(merged)?,
         Merged::Addresses(merged) => tables.addresses.install(merged)?,
+        Merged::Spends(merged) => tables.spends.install(merged)?,
         Merged::Coins(merged) => coins.put(merged)?,
     }
 

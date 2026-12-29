@@ -1,5 +1,9 @@
 # M3 Rollups and clusters (phase 2)
 
+> Written while the index was on LMDB, which was removed in M4 (#68). The
+> storage engine (`docs/engine-file-formats.md`) is the only index, so what
+> this file says about LMDB, `heed` and read transactions no longer applies.
+
 > How-to notes, not decisions. `CLAUDE.md`, `docs/database-schema.md` and the GitHub issues win over this file. `OP_RETURN` is never indexed. Amounts and balances are stored from schema v4 on (approved on 2026-12-22, built on `m3`), see `CLAUDE.md`.
 
 Goal of the milestone: turn billions of rows into something a map can draw. Rollups summarise activity per time bucket, clusters group addresses that belong together.

@@ -26,7 +26,7 @@ pub struct Save<C, B> {
     written: bool,
 }
 
-impl<C: FixedTable<36, 12>, B: FixedTable<4, 8>> Save<C, B> {
+impl<C: FixedTable<36, 20>, B: FixedTable<4, 8>> Save<C, B> {
     pub(crate) fn new(
         (coins, balances): (C, B),
         changes: Arc<Buffer>,

@@ -60,3 +60,38 @@ jobs:
         run: cargo test -p engine --all-targets
         env:
           TMPDIR: /dev/shm
+
+  # The same tests on Windows. Those that crash the engine, fill its disk or
+  # read `/proc` are for Linux only and compile to nothing here. Windows builds
+  # and syncs more slowly, so there are three legs, and no debug info: writing
+  # it is a large part of a Windows build.
+  windows:
+    name: windows (${{ matrix.name }})
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: ingest and query
+            packages: -p ingest -p query -p satoscope
+          - name: engine
+            packages: -p engine
+          - name: the rest
+            packages: --workspace --exclude engine --exclude ingest --exclude query --exclude satoscope
+
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build tests
+        run: cargo test ${{ matrix.packages }} --all-targets --no-run
+
+      - name: Tests
+        run: cargo test ${{ matrix.packages }} --all-targets --no-fail-fast

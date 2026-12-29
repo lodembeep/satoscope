@@ -1,5 +1,9 @@
 # M6 Dual GPU (phase 4)
 
+> Written while the index was on LMDB, which was removed in M4 (#68). The
+> storage engine (`docs/engine-file-formats.md`) is the only index, so what
+> this file says about LMDB, `heed` and read transactions no longer applies.
+
 > How-to notes, not decisions. `CLAUDE.md`, `docs/database-schema.md` and the GitHub issues win over this file. `OP_RETURN` is never indexed. Amounts and balances are stored from schema v4 on (approved on 2026-12-22, built on `m3`), see `CLAUDE.md`.
 
 Goal of the milestone: the whole history, smooth, within 11 GB per card. Then find out if the second card is worth it.
@@ -39,7 +43,7 @@ Order: #43, #45, #44, #46, #47, then #48 only if #47 says yes, #49.
 
 1. Cut time into chunks (one month at the current level).
 2. Each frame, list the chunks needed: visible ones plus one on each side.
-3. A worker thread reads them from LMDB and sends ready bytes over a channel.
+3. A worker thread reads them from the index and sends ready bytes over a channel.
 4. The render thread uploads a limited number of MB per frame.
 5. Over budget? Evict the chunk you haven't seen for longest.
 
