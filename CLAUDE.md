@@ -80,6 +80,8 @@ A document that breaks a hard rule is fixed in the same change.
 - Commits carry no Claude attribution: no `Co-Authored-By` naming Claude and
   no session line. Each persona signs its own commits:
   - `Co-Authored-By: Mr. Meeseeks <meeseeks@satoscope.invalid>` for code,
+  - `Co-Authored-By: Necron Ferengi <necron@satoscope.invalid>` for the
+    Necron's code,
   - `Co-Authored-By: Aun'Vael <aunvael@satoscope.invalid>` for UI code,
   - `Co-Authored-By: The Scribe <scribe@satoscope.invalid>` for docs,
   - `Co-Authored-By: Tech Priest <techpriest@satoscope.invalid>` for reviews.

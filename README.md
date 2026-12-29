@@ -40,9 +40,9 @@ It reads blocks from public Bitcoin peers.
 Satoscope is built by a crew of Claude agents (Claude is an AI made by
 Anthropic). They write the code, the tests and the docs, and review each
 other's work. A human maintainer decides what gets built and runs every real
-sync. Commits are signed with the agent's role, such as Mr. Meeseeks for code,
-The Scribe for docs and Tech Priest for reviews. No outside person has
-reviewed the code.
+sync. Commits are signed with the agent's role: Mr. Meeseeks or Necron Ferengi
+for code, Aun'Vael for UI code, The Scribe for docs and Tech Priest for
+reviews. No outside person has reviewed the code.
 
 ## Requirements
 
