@@ -235,12 +235,13 @@ async fn a_reorg_leaves_what_the_new_branch_alone_would() {
         running.wait_for(branch.len() - 1).await;
     }
     running.stop().await;
-    assert_answers(dir.path(), &third);
 
     let fresh = tempfile::tempdir().unwrap();
     sync(fresh.path(), &third).await;
-    // Only a run to a last height groups the addresses.
+    // Only a run to a last height groups the addresses, and waits for the
+    // counts of the days that have closed: a stop may leave the last one out.
     sync(dir.path(), &third).await;
+    assert_answers(dir.path(), &third);
     assert_eq!(tables(dir.path()), tables(fresh.path()));
 }
 
