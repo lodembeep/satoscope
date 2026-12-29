@@ -206,7 +206,7 @@ where
 struct TooLarge;
 
 /// Over the histories of `members`, each given once.
-fn merged(
+pub(crate) fn merged(
     reader: &Reader,
     members: Vec<AddrId>,
 ) -> Result<impl Iterator<Item = Result<Appearance, QueryError>> + '_, QueryError> {

@@ -123,9 +123,10 @@ fn on_a_generated_chain(bench: &mut Criterion) {
         for direction in [Direction::Ancestors, Direction::Inheritors] {
             let found = walk(&held, start, direction, &limits).unwrap();
             println!(
-                "{name} {direction:?}: {} addresses, {} links, {} cuts",
+                "{name} {direction:?}: {} addresses, {} transactions, {} coins, {} cuts",
                 found.nodes.len(),
-                found.edges.len(),
+                found.txs.len(),
+                found.coins.len(),
                 found.truncation.cuts.len()
             );
             group.bench_function(format!("walk/{name}/{direction:?}/opened"), |bench| {

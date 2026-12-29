@@ -184,10 +184,10 @@ fn walked<S: BlockAccess>(
 /// What the limits left out, in words.
 fn left_out(out: &mut impl Write, truncation: &Truncation) -> std::io::Result<()> {
     let limits = [
-        (Limit::FanOut, "neighbours past the most an address gets"),
+        (Limit::FanOut, "coins past the most a transaction gets"),
         (Limit::Txs, "transactions not read"),
-        (Limit::Nodes, "addresses past the most of a walk"),
-        (Limit::Dust, "neighbours that only had dust"),
+        (Limit::Nodes, "past the most of a walk"),
+        (Limit::Dust, "coins of dust"),
     ];
     for (limit, what) in limits {
         let cuts: Vec<&Cut> = truncation
@@ -206,14 +206,14 @@ fn left_out(out: &mut impl Write, truncation: &Truncation) -> std::io::Result<()
         };
         writeln!(
             out,
-            "  Not whole: {least}{skipped} {what}, at {} address(es)",
+            "  Not whole: {least}{skipped} {what}, in {} place(s)",
             cuts.len()
         )?;
     }
     if truncation.unexplored > 0 {
         writeln!(
             out,
-            "  Not whole: {} address(es) reached and not followed",
+            "  Not whole: {} transaction(s) reached and not followed",
             truncation.unexplored
         )?;
     }

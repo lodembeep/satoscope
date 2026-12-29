@@ -7,16 +7,14 @@
 
 use std::collections::{HashMap, HashSet};
 
+use crate::walk::{At, TxAt, WalkResult};
 use bytemuck::{Pod, Zeroable};
-use codec::primitives::AddrId;
 
-use crate::walk::WalkResult;
-
-/// Set in [`HighlightNode::flags`] when some neighbours of the address are
+/// Set in [`HighlightNode::flags`] when some coins of the transaction are
 /// missing because of a limit.
 pub const CUT: u32 = 1;
 
-/// An address of the walk, 12 bytes.
+/// A transaction of the walk, 12 bytes.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Pod, Zeroable)]
 pub struct HighlightNode {
@@ -30,14 +28,14 @@ pub struct HighlightNode {
     pub flags: u32,
 }
 
-/// A link of the walk, 12 bytes.
+/// A coin of the walk, 12 bytes.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Pod, Zeroable)]
 pub struct HighlightEdge {
-    /// Bytes 0 to 3: the slot of the address that spent.
+    /// Bytes 0 to 3: the slot of the transaction that made it.
     pub source: u32,
 
-    /// Bytes 4 to 7: the slot of the address that was paid.
+    /// Bytes 4 to 7: the slot of the transaction that spent it.
     pub target: u32,
 
     /// Bytes 8 to 11: the hop on which the walk took it, from 1.
@@ -47,46 +45,47 @@ pub struct HighlightEdge {
 /// A walk, ready to upload.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Highlight {
-    /// The addresses, each at its slot.
+    /// The transactions, each at its slot.
     pub nodes: Vec<HighlightNode>,
 
-    /// The links between them.
+    /// The coins between them.
     pub edges: Vec<HighlightEdge>,
 
-    /// The address at each slot. It stays on the CPU.
-    pub addresses: Vec<AddrId>,
+    /// The transaction at each slot. It stays on the CPU.
+    pub txs: Vec<TxAt>,
 }
 
 impl Highlight {
-    /// Gives every address of the walk a slot, in the order of the walk.
+    /// Gives every transaction of the walk a slot, in the order of the walk.
     #[must_use]
     pub fn new(walk: &WalkResult) -> Self {
-        let cut: HashSet<AddrId> = walk.truncation.cuts.iter().map(|cut| cut.addr_id).collect();
-        // An id is a u32, so there are never more slots than that.
-        let slots: HashMap<AddrId, u32> = (0..)
-            .zip(&walk.nodes)
-            .map(|(slot, node)| (node.addr_id, slot))
+        let cuts = walk.truncation.cuts.iter();
+        let cut: HashSet<At> = cuts.map(|cut| cut.at).collect();
+        // A walk is far from having as many transactions as a u32 counts.
+        let slots: HashMap<TxAt, u32> = (0..)
+            .zip(&walk.txs)
+            .map(|(slot, tx)| (tx.at, slot))
             .collect();
 
         Self {
             nodes: (0..)
-                .zip(&walk.nodes)
-                .map(|(slot, node)| HighlightNode {
+                .zip(&walk.txs)
+                .map(|(slot, tx)| HighlightNode {
                     slot,
-                    hop: node.hop,
-                    flags: if cut.contains(&node.addr_id) { CUT } else { 0 },
+                    hop: tx.hop,
+                    flags: if cut.contains(&At::Tx(tx.at)) { CUT } else { 0 },
                 })
                 .collect(),
             edges: walk
-                .edges
+                .coins
                 .iter()
-                .map(|edge| HighlightEdge {
-                    source: slots[&edge.from],
-                    target: slots[&edge.to],
-                    hop: edge.hop,
+                .map(|coin| HighlightEdge {
+                    source: slots[&coin.made],
+                    target: slots[&coin.spent],
+                    hop: coin.hop,
                 })
                 .collect(),
-            addresses: walk.nodes.iter().map(|node| node.addr_id).collect(),
+            txs: walk.txs.iter().map(|tx| tx.at).collect(),
         }
     }
 
@@ -107,10 +106,10 @@ impl Highlight {
 mod tests {
     use std::mem::offset_of;
 
-    use codec::primitives::{Height, TxIndex};
+    use codec::primitives::{AddrId, Height, TxIndex};
 
     use super::*;
-    use crate::walk::{Cut, Edge, Limit, Node, Truncation};
+    use crate::walk::{Coin, Cut, Limit, Truncation, TxNode};
 
     #[test]
     fn the_layout_is_the_documented_one() {
@@ -133,23 +132,21 @@ mod tests {
 
     #[test]
     fn a_walk_is_packed_by_slot() {
-        let node = |id, hop| Node {
-            addr_id: AddrId(id),
-            hop,
-        };
+        let at = |height| (Height(height), TxIndex(2));
         let walk = WalkResult {
-            nodes: vec![node(900, 0), node(7, 1)],
-            edges: vec![Edge {
-                from: AddrId(7),
-                to: AddrId(900),
+            nodes: Vec::new(),
+            txs: vec![TxNode { at: at(9), hop: 0 }, TxNode { at: at(5), hop: 1 }],
+            coins: vec![Coin {
+                made: at(5),
+                spent: at(9),
+                addr_id: AddrId(7),
+                amount: 100,
                 hop: 1,
-                height: Height(5),
-                tx_index: TxIndex(2),
             }],
             truncation: Truncation {
                 cuts: vec![Cut {
                     limit: Limit::Dust,
-                    addr_id: AddrId(7),
+                    at: At::Tx(at(5)),
                     skipped: 1,
                     more: false,
                 }],
@@ -158,7 +155,7 @@ mod tests {
         };
 
         let packed = Highlight::new(&walk);
-        assert_eq!(packed.addresses, [AddrId(900), AddrId(7)]);
+        assert_eq!(packed.txs, [at(9), at(5)]);
         let words = |words: &[u32]| -> Vec<u8> {
             words.iter().flat_map(|word| word.to_ne_bytes()).collect()
         };

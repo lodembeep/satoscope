@@ -37,6 +37,7 @@ pub fn append(engine: &mut Engine, expected: &Expected) {
                 new_addresses: &expected.addresses[first..end],
                 created: &coins.created,
                 spent: &coins.spent,
+                sources: &coins.sources,
             })
             .unwrap();
     }
