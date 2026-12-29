@@ -71,8 +71,9 @@ line or arc is more money. Coins and links take their room from the dots, within
 the window's share of the memory. Marks for coinbases and unspent coins come
 with step 5.
 
-A click on a dot opens its branches as a git view, with long straight chains
-folded and "+N more" where a limit stops a branch. This needs a walk that
+So far a click on a dot only pins it, and keeps its ways lit while the view
+moves. In step 5 a click on a dot opens its branches as a git view, with long
+straight chains folded and "+N more" where a limit stops a branch. This needs a walk that
 starts from a transaction: `query::walk` starts from an address or a group
 only. The index has no txids or address text, so these are fetched from a
 public peer on demand.

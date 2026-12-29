@@ -204,6 +204,10 @@ came from and went, through 500 transactions at most. Zoomed out, each ring show
 its biggest link to a later period as an arc, and all its links when you point at
 it. A thicker line or arc is more money.
 
+Click a dot to pin it: its ways stay lit while you drag and zoom. Pointing at
+another dot then only tells about it, clicking another moves the pin, and Esc or
+a click on empty space lets go.
+
 Drag to move, turn the wheel to zoom in time, point at a dot for its date and
 block, and click or drag the timeline to go elsewhere.
 

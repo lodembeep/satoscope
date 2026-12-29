@@ -25,8 +25,8 @@ It reads blocks from public Bitcoin peers.
 
 ## What does not work yet
 
-- A click on the map only zooms into a ring: it does not open a transaction yet.
-  Coinbases and unspent coins are not marked (`docs/Phase 4.md`).
+- A click on the map zooms into a ring or pins a dot: it does not open a
+  transaction yet. Coinbases and unspent coins are not marked (`docs/Phase 4.md`).
 - The whole chain has not been synced. The target so far is the first 100,000
   blocks.
 - Proof of work and merkle roots are not checked. This is a known gap, left on
@@ -244,6 +244,10 @@ coins to the one that spends them, and pointing at a dot lights where its coins
 came from and went, through 500 transactions at most. Zoomed out, each ring shows
 its biggest link to a later period as an arc, and all its links when you point at
 it. A thicker line or arc is more money.
+
+Click a dot to pin it: its ways stay lit while you drag and zoom. Pointing at
+another dot then only tells about it, clicking another moves the pin, and Esc or
+a click on empty space lets go.
 
 Drag to move, turn the wheel to zoom in time, point at a dot for its date and
 block, and click or drag the timeline to go elsewhere.

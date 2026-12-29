@@ -23,6 +23,9 @@ later number, such as `0.4.1`, fixes a finished one.
   a later period as an arc, and all its links when pointed at. Pointing at a dot
   lights where its coins came from and went, through 500 transactions at most.
   The counts of the rings moved under them.
+- A click on a dot pins it, with a gold ring: its ways stay lit while the view
+  moves. A click on another dot moves the pin, and Esc or a click on empty space
+  lets go.
 
 ## 0.4.1: a fix after M4 (2026-12-29)
 
