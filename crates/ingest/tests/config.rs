@@ -106,6 +106,9 @@ fn a_file_that_cannot_be_made_is_said() {
 
     let created = config::create(Some(home.path())).unwrap();
     assert!(matches!(created, Created::Failed { .. }), "{created:?}");
+    // The run goes on with the defaults.
+    assert_eq!(config::read(home.path()).unwrap(), Settings::default());
+    assert!(engine_args(needed(), Some(home.path())).is_ok());
 
     // No home folder, or no full one: there is no place to make it.
     assert_eq!(config::create(None), None);

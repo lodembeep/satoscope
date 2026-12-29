@@ -292,7 +292,10 @@ pub fn read(home: &Path) -> Result<Settings, ConfigError> {
     let path = path(home);
     let text = match std::fs::read_to_string(&path) {
         Ok(text) => text,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Settings::default()),
+        // Where a plain file stands in the path, there is no file either.
+        Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+            return Ok(Settings::default());
+        }
         Err(error) => {
             return Err(ConfigError::Unreadable {
                 path,
