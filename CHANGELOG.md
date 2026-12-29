@@ -18,6 +18,11 @@ later number, such as `0.4.1`, fixes a finished one.
   its area their count. Pointing at it shows its dates, count, blocks and output
   total, and a click zooms to it. Single dots show when six hours or less, and
   5,000 transactions at most, are in view.
+- Coins are drawn: between single dots as lines, thicker for more money, when
+  an end of the coin is in view. Zoomed out, each ring shows its biggest link to
+  a later period as an arc, and all its links when pointed at. Pointing at a dot
+  lights where its coins came from and went, through 500 transactions at most.
+  The counts of the rings moved under them.
 
 ## 0.4.1: a fix after M4 (2026-12-29)
 

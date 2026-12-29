@@ -4,9 +4,9 @@
 
 Phase 4 draws the index as a 2D map of the whole chain. It is milestone M5, the
 first map, in eight steps (section 8). This records what was approved on
-2026-12-29. What is built is in `CHANGELOG.md`: so far steps 1 to 3, a window that
-syncs and draws the transactions in time, folded when zoomed out, with zoom and
-a timeline.
+2026-12-29. What is built is in `CHANGELOG.md`: so far steps 1 to 4, a window that
+syncs and draws the transactions and their coins in time, folded when zoomed
+out, with zoom and a timeline.
 
 100,000 blocks is the goal. That is 216,577 transactions (measured).
 
@@ -58,8 +58,18 @@ Step 3 built the folding by time: one ring per period on one middle line, its
 area the count. The period (month, week, day or hour, by UTC) follows the zoom,
 pointing at a ring tells its dates, count, blocks and output total (change
 included), and a click zooms to it. Single dots show when six hours or less, and
-5,000 transactions at most, are in view. The lines between rings come with step
-4. Summing each block's outputs added about 1% to loading at most (measured).
+5,000 transactions at most, are in view. Summing each block's outputs added
+about 1% to loading at most (measured).
+
+Step 4 built the coin lines. All that one transaction spends of another's coins
+is one line, drawn between single dots when an end is in view. Between rings the
+lines merge into one arc for each pair of periods, and coins spent within one
+period draw none. At rest each ring shows only its biggest link to a later
+period, and a ring pointed at shows all of its links. Pointing at a dot lights
+the ways its coins came and went, through 500 transactions at most. A thicker
+line or arc is more money. Coins and links take their room from the dots, within
+the window's share of the memory. Marks for coinbases and unspent coins come
+with step 5.
 
 A click on a dot opens its branches as a git view, with long straight chains
 folded and "+N more" where a limit stops a branch. This needs a walk that
@@ -112,7 +122,8 @@ Built as proposed, each easy to change, and not yet confirmed:
 - under the window the sync saves on a full batch, as `satoscope sync` does,
   and also once 5 seconds have passed since the last save,
 - the window takes a quarter of the memory entered,
-- the look of the rings, and the zoom levels at which they change.
+- the look of the rings, and the zoom levels at which they change,
+- one arc per ring at rest, and the 500 transactions a lit way goes through.
 
 The cost of saving every 5 seconds was measured once each way, on made-up
 chains with the fake peer, on a shared machine:

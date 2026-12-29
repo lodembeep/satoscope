@@ -198,6 +198,12 @@ and a bigger ring holds more of them. Point at a ring for its dates, count,
 blocks and output total (change included), and click it to zoom to it. Single
 dots show when six hours or less, and 5,000 transactions at most, are in view.
 
+Lines show the money. Between dots, a line goes from the transaction that made
+coins to the one that spends them, and pointing at a dot lights where its coins
+came from and went, through 500 transactions at most. Zoomed out, each ring shows
+its biggest link to a later period as an arc, and all its links when you point at
+it. A thicker line or arc is more money.
+
 Drag to move, turn the wheel to zoom in time, point at a dot for its date and
 block, and click or drag the timeline to go elsewhere.
 

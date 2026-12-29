@@ -20,13 +20,13 @@ It reads blocks from public Bitcoin peers.
   have fed.
 - You set how much memory it may use, from 1 GB up.
 - `satoscope-ui`, a second program, syncs in a window and shows the
-  transactions placed in time as the blocks arrive, folded into rings when
-  zoomed out. It is the start of the map.
+  transactions placed in time as the blocks arrive, with the coins between
+  them, folded into rings when zoomed out. It is the start of the map.
 
 ## What does not work yet
 
-- The map has no lines yet, and a click only zooms into a ring
-  (`docs/Phase 4.md`).
+- A click on the map only zooms into a ring: it does not open a transaction yet.
+  Coinbases and unspent coins are not marked (`docs/Phase 4.md`).
 - The whole chain has not been synced. The target so far is the first 100,000
   blocks.
 - Proof of work and merkle roots are not checked. This is a known gap, left on
@@ -238,6 +238,12 @@ Zoomed out, the transactions of a month, week, day or hour fold into one ring,
 and a bigger ring holds more of them. Point at a ring for its dates, count,
 blocks and output total (change included), and click it to zoom to it. Single
 dots show when six hours or less, and 5,000 transactions at most, are in view.
+
+Lines show the money. Between dots, a line goes from the transaction that made
+coins to the one that spends them, and pointing at a dot lights where its coins
+came from and went, through 500 transactions at most. Zoomed out, each ring shows
+its biggest link to a later period as an arc, and all its links when you point at
+it. A thicker line or arc is more money.
 
 Drag to move, turn the wheel to zoom in time, point at a dot for its date and
 block, and click or drag the timeline to go elsewhere.
