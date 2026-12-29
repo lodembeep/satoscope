@@ -191,22 +191,19 @@ fake peers. No test contacts a real peer.
 
 The guide or the issues do not settle these. They are built, not approved:
 
-- the `txs` limit, half of `nodes` for the starts, and the default limits,
-  which count coins and transactions. They can be set in the config file, but
-  the values are not approved,
-- taking the coins of one address between two transactions as one, and what
-  `dust` does at the start of a walk,
-- the places of their own that unspent coins have beside `fan_out`,
-- 1,000 addresses as the most for a group's lifeline,
+- half of `nodes` for the starts,
 - counting what was left out up to 10,000,
 - 60 seconds for a peer to send a block,
 - `block(hash)` in `BlockAccess`, where the guide has `block_at(height)`: only
   the index knows which hash is at a height,
 - the dependencies `lru`, `bytemuck`, on Windows `fs4` and `sysinfo`, and,
   for the benchmarks, `criterion`.
-- what the command prints (10 rows unless `query_rows` says otherwise, the
-  default limits), its two options, and a quarter of the memory for fetched
-  blocks. The command itself and its name are approved (2026-12-25).
+- what the command prints (10 rows unless `query_rows` says otherwise), its
+  two options, and a quarter of the memory for fetched blocks. The command
+  itself and its name are approved (2026-12-25).
+
+The default limits and what the walk counts as one coin, as dust and as a
+place are approved (2026-12-29, `docs/Phase 2.md`, section 9).
 
 ## 9. The command
 

@@ -1207,8 +1207,10 @@ From #64 and the queries, decided on 2026-12-29:
 - the limits of `query` and the rows it prints are settings in the config
   file, `query_hops`, `query_fan_out`, `query_txs`, `query_nodes`,
   `query_dust` and `query_rows`, with the built-in values as their defaults
-  (`crates/ingest/src/config.rs`, `crates/query/src/report.rs`). The values
-  themselves still wait (`docs/Phase 3.md`, section 8).
+  (`crates/ingest/src/config.rs`, `crates/query/src/report.rs`),
+- those defaults: `hops` 3, `fan_out` 50, `txs` 100, `nodes` 1,000 and `dust`
+  546 sats, and 1,000 addresses as the most for a group's lifeline, which is
+  no setting since the command asks about no group.
 
 From the walks by coin, decided on 2026-12-29:
 - `sources` and `spends`, and each unspent coin keeping the transaction that
@@ -1217,6 +1219,12 @@ From the walks by coin, decided on 2026-12-29:
 - each coin's amount stored with its source,
 - in a walk, change that goes back to the same address is no step
   (`crates/query`),
+- the limits count coins and transactions: `fan_out` the coins followed from
+  one transaction, `nodes` the transactions of a walk,
+- the coins of one address between the same two transactions count as one,
+- a dust payment begins no walk back,
+- unspent coins have places of their own, as many as `fan_out` (50 by
+  default), so they cannot push out the spent ones,
 - built before the next large sync.
 
 This list is closed. Anything else beyond the issue text needs a decision.
