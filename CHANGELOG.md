@@ -26,6 +26,11 @@ later number, such as `0.4.1`, fixes a finished one.
 - A click on a dot pins it, with a gold ring: its ways stay lit while the view
   moves. A click on another dot moves the pin, and Esc or a click on empty space
   lets go.
+- The map reaches the last block of the index, whatever its height. For the whole
+  chain it keeps only each block's time and size and the totals of the periods.
+  Dots and coins are read for one scope, the blocks in view and some around
+  them, and dropped when the view leaves. If the arcs of hours and days do not
+  fit in memory, the oldest are left out and the top bar says so.
 
 ## 0.4.1: a fix after M4 (2026-12-29)
 

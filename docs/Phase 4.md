@@ -68,9 +68,15 @@ lines merge into one arc for each pair of periods, and coins spent within one
 period draw none. At rest each ring shows only its biggest link to a later
 period, and a ring pointed at shows all of its links. Pointing at a dot lights
 the ways its coins came and went, through 500 transactions at most. A thicker
-line or arc is more money. Coins and links take their room from the dots, within
-the window's share of the memory. Marks for coinbases and unspent coins come
-with step 5.
+line or arc is more money. Marks for coinbases and unspent coins come with step
+5.
+
+So that no height is a limit, the map keeps for the whole chain only each
+block's time and size and the totals of each period. Dots and coins are held for
+one scope at a time: the blocks in view and some around them, read on a thread
+beside the window and dropped when the view leaves. Coins spent after the scope
+arrive after its dots, and a lit way is looked up through the whole chain. The
+totals are not saved yet, so each opening reads the chain again (step 8, #42).
 
 So far a click on a dot only pins it, and keeps its ways lit while the view
 moves. In step 5 a click on a dot opens its branches as a git view, with long
@@ -112,8 +118,8 @@ takes in new saves. Neither one waits for the other.
 It needs no schema change and no new sync. The `Reader` got one addition for
 it: `links_block`, all the links of a block.
 
-Dots and folds are built block by block, only adding, so that a saved map can
-later catch up.
+The totals of the periods are built block by block, only adding, so that a saved
+map can later catch up.
 
 ## 8. The steps
 
@@ -142,7 +148,10 @@ Built as proposed, each easy to change, and not yet confirmed:
   and also once 5 seconds have passed since the last save,
 - the window takes a quarter of the memory entered,
 - the look of the rings, and the zoom levels at which they change,
-- one arc per ring at rest, and the 500 transactions a lit way goes through.
+- one arc per ring at rest, and the 500 transactions a lit way goes through,
+- a scope of about 15,000 transactions at most, with as many blocks again on each
+  side of the view as fit in that,
+- leaving out the oldest arcs of hours and days when they do not fit in memory.
 
 The cost of saving every 5 seconds was measured once each way, on made-up
 chains with the fake peer, on a shared machine:

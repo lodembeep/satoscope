@@ -249,6 +249,11 @@ Click a dot to pin it: its ways stay lit while you drag and zoom. Pointing at
 another dot then only tells about it, clicking another moves the pin, and Esc or
 a click on empty space lets go.
 
+The map reaches the last block of the index. It reads dots and lines only for
+what is in view, so they can take a moment to show. If the arcs of hours and
+days do not fit in the window's memory, the oldest are left out and the top bar
+says so.
+
 Drag to move, turn the wheel to zoom in time, point at a dot for its date and
 block, and click or drag the timeline to go elsewhere.
 
