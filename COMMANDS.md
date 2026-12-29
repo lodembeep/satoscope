@@ -168,3 +168,25 @@ What is typed wins over the file. The other settings are `network`, `addr`,
 `window`, `batch_txs`, `peers` and `coinjoin_min`, and for `query` the limits
 `query_hops`, `query_fan_out`, `query_txs`, `query_nodes`, `query_dust` and
 `query_rows` (`docs/Phase 3.md`, section 3).
+
+## 9. Open the map
+
+`satoscope-ui` is a program of its own. It opens a window with one dot per
+transaction of an index, placed in time. It only reads the index, also while a
+sync writes to it, and new blocks appear as they are saved.
+
+```bash
+cargo install --locked --path crates/satoscope-ui
+```
+
+```bash
+satoscope-ui
+```
+
+The folder and the memory limit come from the config file (section 8), or from
+`--folder` and `--memory`. The window takes a quarter of the limit.
+
+Drag to move, turn the wheel to zoom in time, point at a dot to see its date and
+block, and click or drag the timeline at the bottom to go elsewhere.
+
+On Linux it needs a graphics card with a Vulkan or OpenGL driver.

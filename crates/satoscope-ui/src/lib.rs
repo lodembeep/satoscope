@@ -3,8 +3,10 @@
 mod app;
 pub mod axis;
 pub mod camera;
+pub mod dots;
 pub mod draw;
 pub mod load;
+pub mod map;
 pub mod ui;
 
-pub use app::run;
+pub use app::{Source, run};

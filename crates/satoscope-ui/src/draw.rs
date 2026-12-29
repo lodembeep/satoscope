@@ -2,6 +2,12 @@
 
 use egui_wgpu::{Renderer, RendererOptions, ScreenDescriptor};
 
+use crate::dots::{Dots, View};
+use crate::ui::{self, Shown};
+
+/// Half a dot, in points.
+const RADIUS: f32 = 2.0;
+
 /// Behind the map.
 const BACKGROUND: wgpu::Color = wgpu::Color {
     r: 0.006,
@@ -18,20 +24,31 @@ pub struct Laid {
     pub textures: egui::TexturesDelta,
     /// Pixels per point of the screen.
     pub scale: f32,
+    /// Where the map goes, in points.
+    pub map: egui::Rect,
+    /// How soon egui wants another frame, for what moves by itself.
+    pub again: std::time::Duration,
 }
 
-/// Lays out one frame of `panels`.
+/// Lays out one frame.
 pub fn lay_out(
     context: &egui::Context,
     input: egui::RawInput,
-    panels: impl FnMut(&mut egui::Ui),
+    shown: &mut Shown,
 ) -> (Laid, egui::PlatformOutput) {
-    let out = context.run_ui(input, panels);
+    let mut map = egui::Rect::NOTHING;
+    let out = context.run_ui(input, |ui| map = ui::panels(ui, shown));
     let shapes = context.tessellate(out.shapes, out.pixels_per_point);
+    let again = out
+        .viewport_output
+        .get(&egui::ViewportId::ROOT)
+        .map_or(std::time::Duration::MAX, |viewport| viewport.repaint_delay);
     let laid = Laid {
         shapes,
         textures: out.textures_delta,
         scale: out.pixels_per_point,
+        map,
+        again,
     };
 
     (laid, out.platform_output)
@@ -39,6 +56,7 @@ pub fn lay_out(
 
 /// Draws frames on one device.
 pub struct Painter {
+    dots: Dots,
     egui: Renderer,
 }
 
@@ -47,12 +65,70 @@ impl Painter {
     #[must_use]
     pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
         Self {
+            dots: Dots::new(device, format),
             egui: Renderer::new(device, format, RendererOptions::default()),
         }
     }
 
-    /// Draws `laid` into `view`, which is `size` pixels. Every frame laid out
+    /// Forgets the dots sent to the card.
+    pub fn forget(&mut self) {
+        self.dots.forget();
+    }
+
+    /// Sets the card up to draw the map of `shown` where `laid` has it.
+    /// Returns the map's viewport and the dots to draw, if there are any.
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_precision_loss,
+        clippy::cast_sign_loss
+    )]
+    fn map(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        size: [u32; 2],
+        laid: &Laid,
+        shown: &Shown,
+    ) -> Option<([u32; 4], std::ops::Range<usize>)> {
+        let camera = shown.camera.as_ref()?;
+        let pixel = |points: f32, most: u32| (points * laid.scale).round().clamp(0.0, most as f32);
+        let x = pixel(laid.map.min.x, size[0]) as u32;
+        let y = pixel(laid.map.min.y, size[1]) as u32;
+        let width = pixel(laid.map.max.x, size[0]) as u32 - x;
+        let height = pixel(laid.map.max.y, size[1]) as u32 - y;
+        if width == 0 || height == 0 {
+            return None;
+        }
+        let (left, span) = camera.times();
+        let (top, part) = camera.heights();
+        let left = left.max(0.0);
+        self.dots.take(device, queue, shown.map.dots());
+        self.dots.look(
+            queue,
+            &View {
+                left: left as u32,
+                left_rest: left.fract() as f32,
+                pixels_per_second: (f64::from(width) / span) as f32,
+                top: top as f32,
+                pixels_per_height: (f64::from(height) / part) as f32,
+                radius: RADIUS * laid.scale,
+                size: [width as f32, height as f32],
+            },
+        );
+        // A dot just outside still shows in part.
+        let spare = span / f64::from(width) * f64::from(RADIUS * laid.scale);
+        let range = shown.map.visible(left - spare, left + span + spare);
+
+        Some(([x, y, width, height], range))
+    }
+
+    /// Draws `laid` and the map into `view`, which is `size` pixels. Every frame laid out
     /// must come here: egui panics if its textures are dropped unused.
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_precision_loss,
+        clippy::cast_sign_loss
+    )]
     pub fn draw(
         &mut self,
         device: &wgpu::Device,
@@ -60,11 +136,13 @@ impl Painter {
         view: &wgpu::TextureView,
         size: [u32; 2],
         mut laid: Laid,
+        shown: &Shown,
     ) {
         let screen = ScreenDescriptor {
             size_in_pixels: size,
             pixels_per_point: laid.scale,
         };
+        let map = self.map(device, queue, size, &laid, shown);
         for (id, deltas) in &laid.textures.set {
             for delta in deltas {
                 self.egui.update_texture(device, queue, *id, delta);
@@ -89,6 +167,14 @@ impl Painter {
                     ..Default::default()
                 })
                 .forget_lifetime();
+            if let Some(([x, y, width, height], range)) = map {
+                let [x, y, w, h] = [x, y, width, height].map(|side| side as f32);
+                pass.set_viewport(x, y, w, h, 0.0, 1.0);
+                pass.set_scissor_rect(x as u32, y as u32, width, height);
+                self.dots.draw(&mut pass, range);
+                pass.set_viewport(0.0, 0.0, size[0] as f32, size[1] as f32, 0.0, 1.0);
+                pass.set_scissor_rect(0, 0, size[0], size[1]);
+            }
             self.egui.render(&mut pass, &laid.shapes, &screen);
         }
         queue.submit(before.into_iter().chain([encoder.finish()]));

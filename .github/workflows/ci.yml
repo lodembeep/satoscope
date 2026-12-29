@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, m5]
+    branches: [main]
   pull_request:
 
 # The tests spend their time in the code they test, so it is built optimized,
