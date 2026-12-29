@@ -170,8 +170,10 @@ header (close to a million on mainnet), which took about 75 seconds in the
 first run.
 
 Ctrl+C, or `kill` on Linux, saves what is indexed and exits. The run prints
-`Stopping: saving what is indexed before exiting...` while it does. Peers that
-are slow or gone are replaced by the run itself. If it stops anyway, run the same command again
+`Stopping: saving what is indexed before exiting...` while it does. Once the
+last block is indexed, the run writes the days and groups the addresses, and
+neither one stops that part. Peers that are slow or gone are replaced by the
+run itself. If it stops anyway, run the same command again
 with the same folder. It resumes where the last save was, and
 asks the peers only for the headers after the last indexed block. A
 reorg at the tip is rolled back: when a peer shows a chain with more work,

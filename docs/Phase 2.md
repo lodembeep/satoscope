@@ -553,7 +553,8 @@ With several, `follow` downloads blocks from many at once. The code is in
 - **Stopping:** Ctrl+C, or `SIGTERM` on Linux (what `kill` sends), cuts every
   connection and commits what is indexed. `satoscope sync` first prints
   `Stopping: saving what is indexed before exiting...`. Windows has no
-  `SIGTERM`.
+  `SIGTERM`. Once a run has indexed its last block, neither one stops the
+  writing of the days and the grouping that follow.
 - **`window`** is used only with a single peer. With several, chunks are
   sized by block size (see "Chunks"), and the argument is ignored.
 
