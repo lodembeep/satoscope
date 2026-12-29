@@ -233,7 +233,7 @@ impl Status {
             #[allow(clippy::cast_precision_loss)]
             let done = height.saturating_sub(first) as f64;
 
-            (seconds >= 1.0).then(|| done / seconds)
+            (seconds >= 1.0).then_some(done / seconds)
         });
     }
 
