@@ -74,17 +74,11 @@ document in the same change.
   closed list in `docs/Phase 2.md`, section 9.
 - Built, but still waiting for a yes or no. These are not approved, so do not
   treat them as settled. The detail is in `docs/Phase 2.md`, section 9:
-  - #25: day edges written in slices, and what counts as a self link,
-  - #27 to #29: when the grouping runs and its memory check, the likely
-    CoinJoin rule, the group day counts,
-  - the slow peer fix: how speed is measured, chunk lengths, replacing slow
-    peers, helpers and resting addresses,
-  - the 100 peers: the peers setting and its cap, the blocks held ahead and
-    the wait for room, the fewer-downloads line,
-  - the engine (#59): the speed shown and `hash_store`,
-  - the config file (#64): what wins, how a wrong file is refused, the old
-    word `engine`, and the `toml` and `serde` dependencies,
+  - the config file (#64): the old word `engine`,
   - the queries (#31 to #36): the choices in `docs/Phase 3.md`, section 8.
+- Approved on 2026-12-29, as a set that can be changed later: the mechanics
+  of #25, of #27 to #29, of the slow peer fix, of the 100 peers, of the
+  engine (#59) and the rest of the config file's (#64).
 - `index_chain` indexes into an engine folder, the only index: LMDB was
   removed in M4 (decided on 2026-12-24, #68). Settings are in
   `~/.config/satoscope/satoscope.toml`, which is only ever read.

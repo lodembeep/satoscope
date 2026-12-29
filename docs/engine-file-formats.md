@@ -1379,8 +1379,8 @@ document. It moves with the rest of this section.
   is one run on one machine. Every real sync is started by hand by a maintainer, and
   nothing else syncs from real peers.
 - **`hash_store`** (`crates/ingest/examples/hash_store.rs`,
-  `crates/ingest/src/store_digest.rs`, `63c23b4` and `29f3127`, reviewed and
-  approved, and waiting for maintainer approval) prints a SHA-256 of every
+  `crates/ingest/src/store_digest.rs`, `63c23b4` and `29f3127`, reviewed,
+  and approved on 2026-12-29) prints a SHA-256 of every
   table of an engine folder, or compares two folders and names each table that
   differs, with the first key that does, so that one can tell whether both hold
   the same chain. Both are opened for reading only. It is run with the

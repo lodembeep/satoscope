@@ -390,7 +390,7 @@ time with the daily counts, with the same delay.
   equal to `to`) is not a link: that is a self link, and only that is skipped.
   Change that goes to another address than the inputs is a link like any
   other. The transaction at `tx_index` 0 makes none. This reading of "self
-  link" is how it is built, and it is not confirmed yet.
+  link" is how it is built, and was approved on 2026-12-29.
 - **Big transactions.** A transaction with more than `MAX_EDGE_PAIRS` (10,000)
   links has no `day_edges` rows. It gets a `big_edge_txs` row, and its links
   are worked out from its `links` row when they are read, one at a time, never

@@ -169,7 +169,8 @@ The guide or the issues do not settle these. They are built, not approved:
 - `block(hash)` in `BlockAccess`, where the guide has `block_at(height)`: only
   the index knows which hash is at a height,
 - holding 8 large rows during a walk,
-- the dependencies `lru`, `bytemuck` and, for the benchmarks, `criterion`.
+- the dependencies `lru`, `bytemuck`, on Windows `fs4` and `sysinfo`, and,
+  for the benchmarks, `criterion`.
 - what the command prints (10 rows, the default limits), its two options, and
   a quarter of the memory for fetched blocks. The command itself and its name
   are approved (2026-12-25).

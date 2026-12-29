@@ -360,7 +360,7 @@ With several, `follow` downloads blocks from many at once. The code is in
   one slow peer. A peer with a speed gets what it sends in about 5 seconds
   (`CHUNK_TIME`), from 1 to 16 blocks, so a slow peer holds one block and
   never a minute of them (`3e09660`, built on `engine` and reviewed, and the
-  finer mechanics wait for maintainer approval). Until a block has arrived and
+  finer mechanics were approved on 2026-12-29). Until a block has arrived and
   said how large blocks are (`1795e00`), a chunk is one block. Each worker has
   one peer and one chunk at a time. Blocks are handed out ahead of the next
   block the indexer needs up to a window of 250, or two chunks of 16 for each
@@ -385,7 +385,7 @@ With several, `follow` downloads blocks from many at once. The code is in
   returns the blocks in order, so the indexer does not change. The 100 peers,
   the window, the counting by recent sizes and the wait for room are built on
   `engine` and reviewed. Only the minimum of 100 peers is a decision
-  (2026-12-23). The rest waits for maintainer approval (see section 9).
+  (2026-12-23). The rest was approved on 2026-12-29 (see section 9).
 - **A peer is replaced when:**
   - it fails in any way: it does not connect, the handshake or a read
     fails, or it sends something wrong. Connecting gives up after 5 seconds
@@ -402,7 +402,7 @@ With several, `follow` downloads blocks from many at once. The code is in
   goes to the back of the list and is tried again once all the others were. A worker waits half a second between peers.
 - **Slow chunks.** A chunk can still take a long time even from a good peer,
   so slow has to be measured against what is usual. Since `3e09660` (built on
-  `engine`, reviewed, and waiting for maintainer approval, see "Peer speed"):
+  `engine`, reviewed, and approved on 2026-12-29, see "Peer speed"):
   - The chunk the indexer is waiting for is late once it has taken twice what
     the median peer needs for it, going by the recent block sizes and the
     median speed, and never under 3 seconds (`MIN_SLOW_AFTER`). While no peer
@@ -426,7 +426,7 @@ With several, `follow` downloads blocks from many at once. The code is in
   judged after its first blocks, and very slow ones are replaced much sooner
   than before. That ends the fixed 0.5 MB/s rule (`MIN_SPEED`, gone in
   `3e09660`). The finer mechanics below were not part of that decision, and
-  wait for maintainer approval (see section 9). One part of that decision
+  were approved on 2026-12-29 (see section 9). One part of that decision
   was left out on purpose: the next blocks the indexer needs do not go only to
   fast peers. Any peer may take them, and a late one gets a fast helper,
   because the strict rule could stall the download in the simulation:
@@ -435,7 +435,7 @@ With several, `follow` downloads blocks from many at once. The code is in
     forms), never goes below it, and adds at most as many again, so at most
     200 with the default. It never uses more than the known peers or chunks to
     fetch. At least 100 was requested on 2026-12-23. The cap of twice that
-    number, and the argument, wait for maintainer approval.
+    number, and the argument, were approved on 2026-12-29.
   - **A peer's speed** comes from its chunks of at least 100 kB
     (`RANKED_CHUNK`, smaller ones take mostly the round trip), taken from the
     request to the last byte with the time it waited for room left out. It is
@@ -745,8 +745,8 @@ stage.
   what arrived from all peers in the last 5 seconds (`SPEED_WINDOW`), in
   megabytes per second, and the blocks a second and the time left go by the
   last minute (`PACE_WINDOW`, as the headers a second does), so they follow
-  the run and not its whole average (`1795e00`, built on `engine`, waiting for
-  maintainer approval, see section 9). The peers are shown as
+  the run and not its whole average (`1795e00`, built on `engine`, approved
+  on 2026-12-29, see section 9). The peers are shown as
   `<connected>/<wanted> peers`. Wanted is the number of workers, between the
   number of peers asked for and twice that as the connection allows (see "Peer
   speed"), and fewer if there are fewer known peers or fewer chunks left.
@@ -965,6 +965,9 @@ The rule is to do exactly what was asked (`CLAUDE.md`, "Working here"). This
 is the closed list of what goes beyond the issue texts: what is approved, and
 what is built and still waits for a yes or no. It stands with `CLAUDE.md`.
 
+The entries marked approved on 2026-12-29 were approved together, as a set.
+Any of them can be changed later.
+
 **LMDB is removed completely,** in M4 (decided on 2026-12-24, #68). The
 entries that only concerned the LMDB index went with it: its command and its
 read-ahead setting, `dump_blocks`, the sweep and its catch-up, the derived
@@ -1043,8 +1046,7 @@ From #25 (edges between addresses), approved on 2026-12-23:
   request (`crates/engine/src/days.rs`,
   `crates/codec/src/records/edges.rs`).
 
-From #25, still waiting for maintainer approval. Do not treat these as
-settled until they are approved:
+Also from #25, approved on 2026-12-29:
 - the edges of a day written in slices of input addresses, each slice up
   to about a fiftieth of the entered RAM limit (`crates/engine/src/ram.rs`,
   `days.rs`),
@@ -1057,9 +1059,8 @@ From #27 (clusters), approved on 2026-12-23:
 - a grouping stops 101 blocks below the tip (`UNDO_BLOCKS` + 1), so a
   reorg, which can undo up to 100 blocks, never breaks a group.
 
-From #27 (clusters), #28 (the CoinJoin rule) and #29 (cluster rollups),
-still waiting for maintainer approval. Do not treat these as settled until
-they are approved:
+Also from #27 (clusters), #28 (the CoinJoin rule) and #29 (cluster
+rollups), approved on 2026-12-29:
 - the grouping run once at the end of an `index_chain` run that reached
   its last height, with the line `Clusters: grouped up to block <h>, <n>
   likely CoinJoins left out` (or `Clusters: already grouped up to block
@@ -1112,13 +1113,12 @@ From the peer count rule, approved on 2026-12-22 and changed on
   2026-12-22). That rule is replaced: it was decided on 2026-12-23 to fix
   the slow peers after the merge, so that a peer is judged after its first
   blocks and very slow ones are replaced much sooner (its finer mechanics
-  are listed below as waiting for maintainer approval),
+  are listed below),
 - at least 100 peers download at once, where the limit was at most 50.
   Decided on 2026-12-23 (`crates/ingest/src/multi_fetch.rs`).
 
-From the slow peer fix (`3e09660`), reviewed, and waiting for maintainer
-approval. The fix was decided on 2026-12-23 (see above), and these mechanics
-were not. Do not treat them as settled until they are:
+From the slow peer fix (`3e09660`). The fix was decided on 2026-12-23 (see
+above), and these mechanics were approved on 2026-12-29:
 - a peer's speed taken from its chunks of 100 kB or more, and fast meaning
   at or above the median of the measured peers, so that when all are slow
   the best still count as fast,
@@ -1138,8 +1138,7 @@ were not. Do not treat them as settled until they are:
   connection to each address made at once, the others at most 10 a second
   (`crates/ingest/src/multi_fetch.rs`).
 
-From the 100 peers, reviewed, but these mechanics are not confirmed yet, so
-they are not approved. Do not treat them as settled until they are:
+From the 100 peers, approved on 2026-12-29:
 - the number of peers as the eighth argument of `index_chain`, 100 by
   default, and a download that adds at most as many peers again as that
   number (`crates/ingest/src/follow.rs`, `multi_fetch.rs` and
@@ -1155,8 +1154,7 @@ they are not approved. Do not treat them as settled until they are:
   fewer downloads of large blocks than the peers asked for
   (`crates/ingest/src/follow.rs`, `crates/ingest/examples/progress/mod.rs`).
 
-From the engine (#59), reviewed, but these mechanics are not confirmed yet,
-so they are not approved. Do not treat them as settled until they are:
+From the engine (#59), approved on 2026-12-29:
 - the speed shown in the block progress: the MB/s received from all peers
   in the last 5 seconds, and the blocks and headers a second and the time
   left over the last minute, where they were taken over the whole run, and
@@ -1186,13 +1184,15 @@ From #64 (the config file), decided on 2026-12-24:
   (`crates/ingest/src/follow.rs`, `engine_store.rs`),
 - `folder` in the file is a full path or starts with `~/`.
 
-From #64, built on `m4`, but these mechanics are not confirmed yet, so they
-are not approved. Do not treat them as settled until they are:
+Also from #64, approved on 2026-12-29:
 - what is typed wins over the file, and the file over the defaults,
 - a wrong file, unknown setting or bad value is refused with its line, and
   a run that takes settings from the file prints which,
-- the word `engine` in front is still accepted and means nothing,
 - the `toml` and `serde` dependencies of `ingest`.
+
+From #64, built, and still waiting for a yes or no. Do not treat it as
+settled until it is approved:
+- the word `engine` in front is still accepted and means nothing.
 
 This list is closed. Anything else beyond the issue text needs a decision.
 
