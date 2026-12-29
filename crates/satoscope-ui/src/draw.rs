@@ -4,6 +4,7 @@ use egui_wgpu::{Renderer, RendererOptions, ScreenDescriptor};
 
 use crate::dots::{Dots, View};
 use crate::lines::{self, Lines};
+use crate::map::Dot;
 use crate::ui::{self, Shown};
 
 /// Half a dot, in points.
@@ -133,7 +134,20 @@ impl Painter {
         let coins = if range.is_empty() {
             Vec::new()
         } else {
-            lines::of(&shown.map, range.clone(), &shown.path, laid.scale)
+            // The range takes in whole blocks: not all their dots are on screen.
+            let tall = part / f64::from(height) * f64::from(RADIUS * laid.scale);
+            let on_screen = |dot: &Dot| {
+                let time = f64::from(dot.time) + f64::from(dot.offset);
+                (left - spare..=left + span + spare).contains(&time)
+                    && (top - tall..=top + part + tall).contains(&f64::from(dot.height))
+            };
+            lines::of(
+                &shown.map,
+                range.clone(),
+                on_screen,
+                &shown.path,
+                laid.scale,
+            )
         };
         self.lines.take(device, queue, &coins);
 
