@@ -61,6 +61,21 @@ pub struct UtxoValue {
     pub made: LinksKey,
 }
 
+impl UtxoValue {
+    /// Whether `later` takes the place of this coin under the same name. A
+    /// coinbase can repeat the txid of an earlier one whose coins are
+    /// unspent: as in Bitcoin Core, the coin is then the later
+    /// transaction's, with the same address and amount.
+    #[must_use]
+    pub fn replaced_by(&self, later: &Self) -> bool {
+        self.made.tx_index.0 == 0
+            && later.made.tx_index.0 == 0
+            && self.made.height.0 < later.made.height.0
+            && self.addr_id == later.addr_id
+            && self.amount == later.amount
+    }
+}
+
 impl Encode for UtxoValue {
     type Bytes = [u8; 20];
 

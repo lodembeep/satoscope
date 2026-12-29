@@ -618,8 +618,9 @@ impl Rows {
 
         let mut coins = Vec::with_capacity(tx.outputs.len());
         // A coinbase can repeat the txid of an earlier one whose coins are
-        // unspent. They stay as they are, and can never be spent any more,
-        // so they count as spent by it.
+        // unspent. As in Bitcoin Core, its coins take their place: they are
+        // its own from then on, and the earlier ones, which can never be
+        // spent, count as spent by it.
         let mut lost = Vec::new();
         for output in &tx.outputs {
             let addr_id = self.addr_id(output.script_hash, store)?;
@@ -637,7 +638,6 @@ impl Rows {
                 && let Some(earlier) = self.coin(&key, &store.engine)?
             {
                 lost.push(earlier);
-                continue;
             }
             self.made.insert(key, coin);
             self.created.push((key, coin));

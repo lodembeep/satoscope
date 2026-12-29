@@ -121,7 +121,10 @@ impl Unspent {
                     addr_id: coin.addr_id.0,
                 });
             }
-            if made.insert(key, coin).is_some() || self.get(&key)?.is_some() {
+            // Only a repeated coinbase may create an unspent coin again.
+            let held = self.get(&key)?;
+            if made.insert(key, coin).is_some() || held.is_some_and(|held| !held.replaced_by(&coin))
+            {
                 return Err(coins::Error::CoinExists(key).into());
             }
         }

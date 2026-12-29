@@ -6,6 +6,7 @@ mod common;
 use bitcoin::hashes::{Hash, sha256};
 use bitcoin::{Block, OutPoint, ScriptBuf, Transaction};
 use codec::primitives::{AddrId, Height, TxIndex};
+use codec::records::links::LinksKey;
 use codec::records::utxo::UtxoKey;
 use common::engine::{assert_answers, linked, reader, sync};
 use common::{block, coinbase, op_return, outpoint, script, tx, tx_paying};
@@ -63,6 +64,15 @@ fn coin(reader: &Reader, outpoint: OutPoint) -> Option<AddrId> {
     reader.coin(&key).unwrap().map(|coin| coin.addr_id)
 }
 
+/// The height of the block that made the coin, if it is unspent.
+fn maker(reader: &Reader, outpoint: OutPoint) -> Option<u32> {
+    let key = UtxoKey {
+        txid: outpoint.txid.to_byte_array(),
+        vout: outpoint.vout,
+    };
+    reader.coin(&key).unwrap().map(|coin| coin.made.height.0)
+}
+
 /// A coinbase with the given outputs. `tag` sets its txid.
 fn coinbase_paying(tag: u32, outputs: Vec<(ScriptBuf, u64)>) -> Transaction {
     let mut tx = tx_paying(&[OutPoint::null()], outputs);
@@ -117,19 +127,28 @@ fn paid_chain() -> [Block; 3] {
 /// Block 3 repeats the coinbase of block 1 while its coin is unspent, and
 /// block 4 spends that coin.
 fn repeating_chain() -> [Block; 5] {
-    let repeated = coinbase_paying(77, vec![(script(MINER), REWARD)]);
-    let spend = tx_paying(&[outpoint(&repeated, 0)], vec![(script(ALICE), REWARD)]);
+    repeating_chain_with(0, 0).try_into().unwrap()
+}
 
-    [
-        block(vec![coinbase_paying(0, vec![(script(MINER), REWARD)])]),
+/// [`repeating_chain`] with `before` more blocks before the repeat, and
+/// `after` more between it and the spend.
+fn repeating_chain_with(before: u32, after: u32) -> Vec<Block> {
+    let mined = |tag| coinbase_paying(tag, vec![(script(MINER), REWARD)]);
+    let repeated = mined(77);
+    let spend = tx_paying(&[outpoint(&repeated, 0)], vec![(script(ALICE), REWARD)]);
+    let fill = |from: u32, count| (from..from + count).map(|tag| block(vec![mined(tag)]));
+
+    let mut blocks = vec![
+        block(vec![mined(0)]),
         block(vec![repeated.clone()]),
-        block(vec![coinbase_paying(2, vec![(script(MINER), REWARD)])]),
-        block(vec![repeated]),
-        block(vec![
-            coinbase_paying(4, vec![(script(MINER), REWARD)]),
-            spend,
-        ]),
-    ]
+        block(vec![mined(2)]),
+    ];
+    blocks.extend(fill(1_000, before));
+    blocks.push(block(vec![repeated]));
+    blocks.extend(fill(2_000, after));
+    blocks.push(block(vec![mined(4), spend]));
+
+    blocks
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -230,23 +249,69 @@ async fn a_repeated_coinbase_takes_the_lost_coin_from_the_balance() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn the_coin_of_a_repeated_coinbase_is_the_later_ones() {
+    // With more than 100 blocks after a coin, it is in the saved files: the
+    // earlier coin, or the later one, or both.
+    for (before, after) in [(0, 0), (0, 110), (110, 110)] {
+        let blocks = linked(repeating_chain_with(before, after));
+        let repeat = 3 + before;
+        let spend = repeat + after + 1;
+        let coinbase = outpoint(&blocks[1].txdata[0], 0);
+        let at_repeat = repeat as usize + 1;
+        // In one run, and stopped before the repeat and after it.
+        for stops in [vec![], vec![repeat as usize, at_repeat]] {
+            let dir = tempfile::tempdir().unwrap();
+            for len in stops {
+                sync(dir.path(), &blocks[..len]).await.unwrap();
+                let made = if len < at_repeat { 1 } else { repeat };
+                assert_eq!(maker(&reader(dir.path()), coinbase), Some(made));
+            }
+            sync(dir.path(), &blocks[..blocks.len() - 1]).await.unwrap();
+            assert_eq!(maker(&reader(dir.path()), coinbase), Some(repeat));
+            sync(dir.path(), &blocks).await.unwrap();
+
+            let reader = reader(dir.path());
+            let from = reader
+                .sources_each([(Height(spend), TxIndex(1))], |sources| sources)
+                .unwrap();
+            let from: Vec<_> = from.into_iter().flatten().flatten().collect();
+            let from: Vec<_> = from.iter().map(|source| source.made.height.0).collect();
+            assert_eq!(from, [repeat]);
+            let miner = AddrId(0);
+            let spenders = |made| reader.spends(miner, Height(made), TxIndex(0)).unwrap();
+            let by = LinksKey {
+                height: Height(spend),
+                tx_index: TxIndex(1),
+            };
+            assert_eq!(spenders(repeat), [(0, by)]);
+            assert_eq!(spenders(1), []);
+            assert_answers(dir.path(), &blocks);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_reorg_across_a_repeated_coinbase_keeps_the_earlier_coin() {
-    let blocks = linked(repeating_chain().to_vec());
-    // A longer branch that leaves before the repeat, or right after it.
-    for to in [2, 3] {
-        let mut other = blocks[..=to].to_vec();
-        other.extend((0..4).map(|at| block(vec![coinbase(100 + at)])));
-        let other = linked(other);
+    // A longer branch that leaves before the repeat, or right after it. The
+    // earlier coin is in memory, or in the saved files.
+    for before in [0, 110] {
+        let blocks = linked(repeating_chain_with(before, 0));
+        let repeat = 3 + before;
+        for (to, made) in [(repeat - 1, 1), (repeat, repeat)] {
+            let mut other = blocks[..=to as usize].to_vec();
+            other.extend((0..4).map(|at| block(vec![coinbase(100 + at)])));
+            let other = linked(other);
 
-        let dir = tempfile::tempdir().unwrap();
-        sync(dir.path(), &blocks).await.unwrap();
-        sync(dir.path(), &other).await.unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            sync(dir.path(), &blocks).await.unwrap();
+            sync(dir.path(), &other).await.unwrap();
 
-        assert_eq!(
-            coin(&reader(dir.path()), outpoint(&blocks[1].txdata[0], 0)),
-            Some(AddrId(0))
-        );
-        assert_answers(dir.path(), &other);
+            let reader = reader(dir.path());
+            let coinbase = outpoint(&blocks[1].txdata[0], 0);
+            assert_eq!(coin(&reader, coinbase), Some(AddrId(0)));
+            assert_eq!(maker(&reader, coinbase), Some(made));
+            assert_answers(dir.path(), &other);
+        }
     }
 }
 
