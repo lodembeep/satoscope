@@ -94,4 +94,4 @@ jobs:
         run: cargo test ${{ matrix.packages }} --all-targets --no-run
 
       - name: Tests
-        run: cargo test ${{ matrix.packages }} --all-targets
+        run: cargo test ${{ matrix.packages }} --all-targets --no-fail-fast
