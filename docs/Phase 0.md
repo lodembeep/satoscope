@@ -18,7 +18,7 @@ crates:
 | `codec` | Binary encoding and decoding of database records |
 | `ingest` | Data ingestion |
 | `query` | Query operations |
-| `map` | Visualization and map-related functionality |
+| `satoscope-ui` | The map in a window |
 
 The `codec` foundation was implemented first. The first index used LMDB, in an
 `index` crate. That was removed in M4 (#68): the index is now kept by the

@@ -1,0 +1,19 @@
+[lints]
+workspace = true
+
+[package]
+name = "satoscope-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive"] }
+egui = "0.38.1"
+egui-wgpu = { version = "0.38.1", default-features = false }
+egui-winit = { version = "0.38.1", default-features = false, features = ["wayland", "x11"] }
+ingest = { path = "../ingest" }
+pollster = "0.4"
+wgpu = "30"
+winit = "0.30.13"
