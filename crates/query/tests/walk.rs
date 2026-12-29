@@ -173,6 +173,34 @@ fn dust_takes_no_place_from_a_payment() {
 }
 
 #[test]
+fn unspent_coins_take_no_place_from_one_that_was_spent() {
+    // a pays b, c and d, and only d pays on.
+    let first = coinbase(0, vec![(script("a"), 1_000_000)]);
+    let paid = tx(
+        &[outpoint(&first, 0)],
+        vec![
+            (script("b"), 100_000),
+            (script("c"), 100_000),
+            (script("d"), 800_000),
+        ],
+    );
+    let on = tx(&[outpoint(&paid, 2)], vec![(script("e"), 800_000)]);
+    let (_dir, reader) = indexed(&common::chain(vec![
+        vec![first],
+        vec![coinbase(1, Vec::new()), paid],
+        vec![coinbase(2, Vec::new()), on],
+    ]));
+    let limits = WalkLimits { fan_out: 1, ..WIDE };
+
+    let down = walk(&reader, id(&reader, "a"), Direction::Inheritors, &limits).unwrap();
+    assert_eq!(
+        named(&reader, &["a", "b", "c", "d", "e"], &down),
+        [("a", 0), ("b", 1), ("d", 1), ("e", 2)]
+    );
+    assert_eq!(coins(&down), [(at(1, 1), at(2, 1), 800_000)]);
+}
+
+#[test]
 fn each_limit_says_what_it_left_out_and_where() {
     // a pays b and c, and is paid once more later.
     let first = coinbase(0, vec![(script("a"), 1_000_000)]);

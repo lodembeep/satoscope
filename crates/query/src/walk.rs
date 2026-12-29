@@ -49,7 +49,8 @@ pub struct WalkLimits {
     pub hops: u32,
 
     /// The most coins followed from one transaction. The coins of one address
-    /// between the same two transactions count as one.
+    /// between the same two transactions count as one. Coins that were not
+    /// spent lead nowhere, and have as many places of their own.
     pub fan_out: usize,
 
     /// The most transactions read of the history of what the walk starts
@@ -398,7 +399,7 @@ fn spread(
         let found = expand(at)?;
         result.truncation.cuts.extend(found.cuts);
 
-        let mut no_room = 0;
+        let mut no_room = HashSet::new();
         for Far { addr_id, next } in found.coins {
             if addresses.insert(addr_id) {
                 result.nodes.push(Node {
@@ -418,7 +419,7 @@ fn spread(
                 }
                 Entry::Vacant(free) => {
                     if result.txs.len() == most {
-                        no_room += 1;
+                        no_room.insert(next.at);
                         continue;
                     }
                     let number = *free.insert(result.txs.len());
@@ -445,9 +446,9 @@ fn spread(
                 hop: hop + 1,
             });
         }
-        let left_out = cut(Limit::Nodes, At::Tx(at), no_room);
+        let left_out = cut(Limit::Nodes, At::Tx(at), no_room.len() as u64);
         result.truncation.cuts.extend(left_out);
-        if no_room > 0 {
+        if !no_room.is_empty() {
             let waiting: HashSet<usize> = queue
                 .iter()
                 .copied()
@@ -539,13 +540,16 @@ fn forward(reader: &Reader, at: TxAt, limits: &WalkLimits) -> Result<Found, Quer
     let (mut dust, mut no_room) = (0, 0);
     // Each coin with where it was spent, if it was.
     let mut coins: Vec<(AddrId, Option<TxAt>)> = Vec::new();
+    // Coins that lead on, and coins that do not, have places of their own: a
+    // large payment that was mostly not spent does not end a trail.
+    let (mut followed, mut ends) = (0, 0);
     for output in &row.outputs {
         if output.amount < limits.dust {
             dust += 1;
             continue;
         }
         // Past the most, its coins are not even looked up.
-        if coins.len() >= limits.fan_out {
+        if followed >= limits.fan_out {
             no_room += 1;
             continue;
         }
@@ -554,10 +558,16 @@ fn forward(reader: &Reader, at: TxAt, limits: &WalkLimits) -> Result<Found, Quer
         spenders.sort_unstable();
         spenders.dedup();
         if spenders.is_empty() {
-            coins.push((output.addr_id, None));
+            if ends < limits.fan_out {
+                ends += 1;
+                coins.push((output.addr_id, None));
+            } else {
+                no_room += 1;
+            }
         }
         for by in spenders {
-            if coins.len() < limits.fan_out {
+            if followed < limits.fan_out {
+                followed += 1;
                 coins.push((output.addr_id, Some(by)));
             } else {
                 no_room += 1;
