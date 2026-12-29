@@ -101,8 +101,8 @@ reorg can change them.
 Built as proposed, each easy to change, and not yet confirmed:
 
 - the sync runs in the same process as the window,
-- under the window the sync saves every 5 seconds, by time and not by
-  transaction count (`satoscope sync` saves as before),
+- under the window the sync saves on a full batch, as `satoscope sync` does,
+  and also once 5 seconds have passed since the last save,
 - the window takes a quarter of the memory entered.
 
 The cost of saving every 5 seconds was measured once each way, on made-up
