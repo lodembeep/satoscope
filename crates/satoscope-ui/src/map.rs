@@ -2,6 +2,7 @@
 //! Both are only ever added to, in chain order; a reorg empties them. No
 //! window and no graphics card here.
 
+use crate::fold::Folds;
 use crate::load::Block;
 
 /// One transaction on the map, as the graphics card reads it.
@@ -44,6 +45,7 @@ pub struct Found {
 pub struct Map {
     spans: Vec<Span>,
     dots: Vec<Dot>,
+    folds: Folds,
     most: usize,
     full: bool,
 }
@@ -67,6 +69,7 @@ impl Map {
         Self {
             spans: Vec::new(),
             dots: Vec::new(),
+            folds: Folds::default(),
             most,
             full: false,
         }
@@ -82,6 +85,7 @@ impl Map {
                 self.full = true;
                 return;
             }
+            self.folds.add(&block);
             self.spans.push(Span {
                 block,
                 first: self.dots.len(),
@@ -98,7 +102,14 @@ impl Map {
     pub fn clear(&mut self) {
         self.spans.clear();
         self.dots.clear();
+        self.folds.clear();
         self.full = false;
+    }
+
+    /// The blocks summed by period.
+    #[must_use]
+    pub fn folds(&self) -> &Folds {
+        &self.folds
     }
 
     /// Every dot, in chain order.
@@ -225,6 +236,7 @@ mod tests {
             time,
             gap,
             txs,
+            out: 0,
         }
     }
 

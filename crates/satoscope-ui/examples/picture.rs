@@ -37,6 +37,7 @@ fn made_up() -> Vec<Block> {
                 time,
                 gap,
                 txs,
+                out: u64::from(txs) * 5_000_000_000,
             }
         })
         .collect()

@@ -117,7 +117,12 @@ impl Painter {
         );
         // A dot just outside still shows in part.
         let spare = span / f64::from(width) * f64::from(RADIUS * laid.scale);
-        let range = shown.map.visible(left - spare, left + span + spare);
+        // Folded into rings, no transaction shows by itself.
+        let range = if shown.fold_level(f64::from(laid.map.width())).is_some() {
+            0..0
+        } else {
+            shown.map.visible(left - spare, left + span + spare)
+        };
 
         Some(([x, y, width, height], range))
     }

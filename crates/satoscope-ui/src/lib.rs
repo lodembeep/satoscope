@@ -5,6 +5,7 @@ pub mod axis;
 pub mod camera;
 pub mod dots;
 pub mod draw;
+pub mod fold;
 pub mod load;
 pub mod map;
 pub mod status;

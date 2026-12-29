@@ -176,7 +176,7 @@ pub fn date(time: i64) -> String {
 
 /// The year, month and date of a day counted from 1 January 1970, by Howard
 /// Hinnant's `civil_from_days`.
-fn civil(day: i64) -> (i64, i64, i64) {
+pub(crate) fn civil(day: i64) -> (i64, i64, i64) {
     let day = day + 719_468;
     let era = day.div_euclid(146_097);
     let of_era = day - era * 146_097;
@@ -193,7 +193,7 @@ fn civil(day: i64) -> (i64, i64, i64) {
 }
 
 /// The day of a date, counted from 1 January 1970.
-fn days(year: i64, month: i64, date: i64) -> i64 {
+pub(crate) fn days(year: i64, month: i64, date: i64) -> i64 {
     let year = year - i64::from(month <= 2);
     let era = year.div_euclid(400);
     let of_era = year - era * 400;
@@ -201,7 +201,7 @@ fn days(year: i64, month: i64, date: i64) -> i64 {
     era * 146_097 + of_era * 365 + of_era / 4 - of_era / 100 + of_year - 719_468
 }
 
-fn month_days(year: i64, month: i64) -> i64 {
+pub(crate) fn month_days(year: i64, month: i64) -> i64 {
     let next = if month == 12 {
         days(year + 1, 1, 1)
     } else {

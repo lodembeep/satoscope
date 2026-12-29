@@ -145,6 +145,15 @@ impl Camera {
         self.hold();
     }
 
+    /// Shows the time from `from` to `to`, as far as the ends of the chain
+    /// allow.
+    pub fn show(&mut self, from: f64, to: f64) {
+        self.span = (to - from).clamp(LEAST_SPAN, self.most_span());
+        self.time = f64::midpoint(from, to);
+        self.moved = true;
+        self.hold();
+    }
+
     /// Puts a time in the middle.
     pub fn go_to(&mut self, time: f64) {
         self.time = time;
