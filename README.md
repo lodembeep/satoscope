@@ -99,7 +99,11 @@ satoscope sync --folder ~/satoscope-index --memory 8 --last-height 100000
 ### The config file
 
 Settings can be written once, in `~/.config/satoscope/satoscope.toml`,
-instead of typed. You create the file: satoscope only reads it.
+instead of typed. When there is none, `sync`, `regroup` and `query` make it
+with the defaults and print `Made <path> with the defaults`. `folder`,
+`memory_gb` and `last_height` have no default, so they are examples behind a
+`#`: remove the `#` and set them. A file that is there is only ever read.
+For instance:
 
 ```toml
 folder = "~/satoscope-index"

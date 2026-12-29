@@ -137,18 +137,16 @@ cargo run -p ingest --example sniff -- <peer-ip>:8333
 
 ## 8. Type less: the config file
 
-Satoscope reads `~/.config/satoscope/satoscope.toml` if it exists. It does not
-create it. To create it:
-
-```powershell
-New-Item -ItemType Directory -Force "$HOME\.config\satoscope"
-```
+Satoscope reads `~/.config/satoscope/satoscope.toml`. When there is none,
+`sync`, `regroup` and `query` make it with the defaults and say where. They
+never change a file that is there. To edit it:
 
 ```powershell
 notepad "$HOME\.config\satoscope\satoscope.toml"
 ```
 
-Possible content:
+A line starting with `#` sets nothing, so remove the `#` from a setting you
+want. For instance:
 
 ```toml
 folder = "~/satoscope-index"

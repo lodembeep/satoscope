@@ -672,8 +672,12 @@ satoscope query <address|id> [--folder <dir>] [--memory <GB>] [--all] [--details
 ```
 
 - **The file** is `~/.config/satoscope/satoscope.toml`
-  (`ingest::config`, one function names the path). It is only read. A missing
-  file sets nothing. Its settings are `addr`, `window`, `folder`, `network`,
+  (`ingest::config`, one function names the path). `sync`, `regroup` and
+  `query` make it when there is none, with the defaults, and print
+  `Made <path> with the defaults`. `folder`, `memory_gb`, `last_height`,
+  `network`, `batch_txs` and `coinjoin_min` are written behind a `#`, so they
+  set nothing. If it cannot be made, the run says so and goes on with the
+  defaults. A file that is there is only ever read. Its settings are `addr`, `window`, `folder`, `network`,
   `last_height` (a height or `"tip"`), `memory_gb`, `batch_txs`, `peers` and
   `coinjoin_min`. `folder` is a full path or starts with `~/`, since a
   relative one would name another folder in each place a run starts from.
@@ -1196,8 +1200,8 @@ From #15, approved on 2026-12-22:
 
 From #64 (the config file), decided on 2026-12-24:
 - one TOML file, `~/.config/satoscope/satoscope.toml`, holds every setting
-  and is the one source for them. It is only ever read, never written or
-  made (`crates/ingest/src/config.rs`),
+  and is the one source for them. It was only ever read. Since #66 a missing
+  one is made with the defaults (`crates/ingest/src/config.rs`),
 - the engine is the default, with no word typed (since #68 it is the only
   index, and the `lmdb` word went with it),
 - the address defaults to `seeds` and the window to 16,
@@ -1253,7 +1257,9 @@ From #66 (one program), decided on 2026-12-29:
   (`crates/satoscope/src/sync.rs`),
 - on Linux, an open file limit under 2048 is raised to it where the hard limit
   allows, so that no `ulimit` command is needed (`crates/os`,
-  `crates/engine/src/lib.rs`).
+  `crates/engine/src/lib.rs`),
+- a config file that is not there is made with the defaults, and one that is
+  there is never written (`crates/ingest/src/config.rs`).
 
 This list is closed. Anything else beyond the issue text needs a decision.
 

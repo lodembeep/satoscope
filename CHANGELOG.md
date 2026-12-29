@@ -8,7 +8,8 @@ is a finished milestone, and `-dev` marks a build of one still being made.
 ### Added
 
 - A config file, `~/.config/satoscope/satoscope.toml`, for the settings typed
-  in the command, and `satoscope regroup`.
+  in the command, made with the defaults when there is none, and
+  `satoscope regroup`.
 - A command that looks an address up, `satoscope query`, which prints the transactions of an address, its
   ancestors and its inheritors.
 - One program, `satoscope`, with the commands `sync`, `regroup` and `query`,
