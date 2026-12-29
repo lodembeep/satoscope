@@ -1239,8 +1239,9 @@ reader, the pauses and the days of the join at `d90bb1b`):
   reasons of the table in section 5.1: memory (a buffer full while a save
   runs, merges or a stopped grouping holding what is needed), the disk being
   low, a slice with more than 32 runs, and closed days that take more memory
-  than they were given. The folder
-  is refused at opening if the process may not open 2048 files.
+  than they were given. A lower open
+  file limit is raised to 2048 where the hard limit allows, and the folder is
+  refused at opening where it does not.
 - The RAM limit is split among the parts (`ram.rs`), and the part for views is
   the cap on the old files that views taken inside the writer hold (item 5 of
   section 6), a quarter for each of history, addresses, spends and coins.
@@ -1420,10 +1421,9 @@ document. It moves with the rest of this section.
   time, which the engine has no counterpart of. It also prints what the
   engine's appends are paused for, which comes from `Writing::pausing` and
   `WritingNow::paused`, with the reasons of section 5.1 (`PauseReason`). The
-  engine refuses to open if the process may open fewer than 2048 files
-  (Linux only: Windows has no such limit), and
-  its error says which `ulimit -n` to use. That is advice for a limit that is
-  too low, not a step every run needs. Ctrl+C, or `kill` on Linux, saves what is
+  engine needs the process to be allowed 2048 open files (Linux only: Windows
+  has no such limit). It raises a lower limit where the hard limit allows, and
+  else refuses to open, saying to check `ulimit -Hn`. Ctrl+C, or `kill` on Linux, saves what is
   done and exits.
   One run of it was measured on
   2026-12-23 (a reported figure, not reproduced here), as the example

@@ -16,6 +16,8 @@ is a finished milestone, and `-dev` marks a build of one still being made.
 - A version number, shown by `satoscope --version`.
 - On Linux, `kill` saves a sync and exits, as Ctrl+C does. A sync that is asked
   to stop says that it is saving.
+- On Linux, the program raises its open file limit to the 2048 the engine needs
+  where the hard limit allows.
 - It builds and runs on Windows. The formats are the same as on Linux.
 - A filter over the addresses of each history file of the engine.
 - The `query` library: everything an address or a group did, walks that follow

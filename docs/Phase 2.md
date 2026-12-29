@@ -695,8 +695,9 @@ satoscope query <address|id> [--folder <dir>] [--memory <GB>] [--all] [--details
   grouping when the file asks for another. `regroup` makes the groups of what
   is saved again, with the file's limit or else their own, with no peer and no
   new block. It makes no folder.
-- **The engine** needs an open file limit of 2048 or more on Linux and says
-  which `ulimit -n` to use. Windows has no such limit. With `seeds` it syncs from the peers of the DNS seeds,
+- **The engine** needs an open file limit of 2048 or more on Linux. It raises
+  a lower one to 2048 where the hard limit allows, and else stops and says to
+  check `ulimit -Hn`. Windows has no such limit. With `seeds` it syncs from the peers of the DNS seeds,
   on `bitcoin` only, and the window is ignored. With one address, the window
   is how many blocks to ask it for at once. Ctrl+C, or `kill` on Linux,
   saves what is done and exits.
@@ -1249,7 +1250,10 @@ From #66 (one program), decided on 2026-12-29:
 - on Linux, `kill` or a service stop saves and exits, as Ctrl+C does
   (`crates/os`),
 - a sync that is asked to stop prints that it is saving
-  (`crates/satoscope/src/sync.rs`).
+  (`crates/satoscope/src/sync.rs`),
+- on Linux, an open file limit under 2048 is raised to it where the hard limit
+  allows, so that no `ulimit` command is needed (`crates/os`,
+  `crates/engine/src/lib.rs`).
 
 This list is closed. Anything else beyond the issue text needs a decision.
 

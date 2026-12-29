@@ -44,7 +44,8 @@ reviewed the code.
 - Rust, the current stable release, and a C compiler.
 - Linux or Windows. On Windows, Rust with the MSVC toolchain. The tests that
   crash the engine or fill its disk only run on Linux.
-- On Linux, an open file limit of 2048 or more (`ulimit -n`).
+- On Linux, a hard limit on open files of 2048 or more (`ulimit -Hn`). The
+  program raises a lower soft limit, often 1024, by itself.
 - Disk space for the index: not measured yet.
 
 ## Install
@@ -80,9 +81,9 @@ satoscope sync --folder ~/satoscope-index --memory 8 --last-height 10000
 
 The folder of the index is a new one, or one an earlier run made. The memory,
 in GB, is the limit of the whole run: `8` is only an example, and any whole
-number from 1 up to the machine's memory works. On Linux the index needs an
-open file limit of 2048 or more: a run that has less stops and says which
-`ulimit -n` to use. To keep a log, pipe it:
+number from 1 up to the machine's memory works. On Linux the index needs 2048
+open files. The program raises a lower limit where the hard limit allows, and
+else stops and says to check `ulimit -Hn`. To keep a log, pipe it:
 
 ```
 satoscope sync --folder ~/satoscope-index --memory 8 --last-height 10000 2>&1 | tee run.log
