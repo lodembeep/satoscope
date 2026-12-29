@@ -124,10 +124,11 @@ impl Camera {
         if !drawable(size) || (dx == 0.0 && dy == 0.0) {
             return;
         }
+        let was = self.time;
         self.time -= dx / size.width * self.span;
         self.middle -= dy / size.height * self.height;
         self.moved = true;
-        self.hold();
+        self.hold(was);
     }
 
     /// Zooms in by `across` and `down` (under 1 zooms out). What is under
@@ -137,17 +138,17 @@ impl Camera {
             return;
         }
         let (time, at) = (self.time_at(x, size), self.height_at(y, size));
+        let was = self.time;
         self.span = (self.span / across).clamp(LEAST_SPAN, self.most_span());
         self.height = (self.height / down).clamp(LEAST_HEIGHT, MARGIN);
         self.time = time - (x / size.width - 0.5) * self.span;
         self.middle = at - (y / size.height - 0.5) * self.height;
         self.moved = true;
-        self.hold();
+        self.hold(was);
     }
 
     /// Shows exactly the time from `from` to `to`, even where that reaches past
-    /// an end of the chain, as far as the zoom limits allow. The next move by
-    /// hand brings the middle back inside the chain.
+    /// an end of the chain, as far as the zoom limits allow.
     pub fn show(&mut self, from: f64, to: f64) {
         self.span = (to - from).clamp(LEAST_SPAN, self.most_span());
         self.time = f64::midpoint(from, to);
@@ -158,12 +159,16 @@ impl Camera {
     pub fn go_to(&mut self, time: f64) {
         self.time = time;
         self.moved = true;
-        self.hold();
+        // A place asked for is inside the chain.
+        self.hold(self.chain.0);
     }
 
-    /// The middle never leaves the chain.
-    fn hold(&mut self) {
-        self.time = self.time.clamp(self.chain.0, self.chain.1);
+    /// A move never takes the middle out of the chain. Where [`Camera::show`]
+    /// left it outside, at `was`, it may come back but goes no further, and
+    /// does not jump.
+    fn hold(&mut self, was: f64) {
+        let (first, last) = self.chain;
+        self.time = self.time.clamp(first.min(was), last.max(was));
         self.middle = self.middle.clamp(0.0, 1.0);
     }
 
@@ -217,6 +222,19 @@ mod tests {
         camera.show(LAST - 100.0, LAST + 900.0);
 
         assert_eq!(camera.times(), (LAST - 100.0, 1000.0));
+    }
+
+    #[test]
+    fn a_drag_after_showing_past_an_end_does_not_jump() {
+        let mut camera = Camera::new(FIRST, LAST);
+        camera.show(LAST - 100.0, LAST + 900.0);
+
+        camera.pan(10.0, 0.0, SIZE);
+        near(camera.times().0, LAST - 110.0);
+
+        // Further out is refused.
+        camera.pan(-500.0, 0.0, SIZE);
+        near(camera.times().0, LAST - 110.0);
     }
 
     #[test]
