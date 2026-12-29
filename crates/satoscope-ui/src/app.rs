@@ -53,9 +53,15 @@ impl Open {
         let (device, queue) =
             pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))?;
         let size = window.inner_size();
-        let config = surface
+        let mut config = surface
             .get_default_config(&adapter, size.width.max(1), size.height.max(1))
             .context("the graphics card cannot draw into the window")?;
+        // The colours are given as the screen shows them: a surface that
+        // converts them again would wash them out.
+        let formats = surface.get_capabilities(&adapter).formats;
+        if let Some(plain) = formats.into_iter().find(|format| !format.is_srgb()) {
+            config.format = plain;
+        }
         surface.configure(&device, &config);
 
         let painter = Painter::new(&device, config.format);

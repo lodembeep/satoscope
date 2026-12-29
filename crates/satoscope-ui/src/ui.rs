@@ -10,6 +10,12 @@ use crate::map::Map;
 /// The nearest two time labels stand, in points.
 const LABEL_GAP: f64 = 90.0;
 
+/// The timeline's height, in points.
+const TIMELINE_HEIGHT: f32 = 40.0;
+
+/// The width of one bar of the timeline, in points.
+const BAR: f32 = 2.0;
+
 /// How far from a dot the mouse still points at it, in points.
 const REACH: f64 = 5.0;
 
@@ -159,7 +165,7 @@ fn map(ui: &mut egui::Ui, shown: &mut Shown) -> Rect {
     });
     if let Some(found) = pointed {
         response.on_hover_text_at_pointer(format!(
-            "{} UTC\nblock {}, transaction {}",
+            "{}\nblock {}, transaction {}",
             date(i64::from(found.time)),
             found.block,
             found.tx
@@ -169,12 +175,37 @@ fn map(ui: &mut egui::Ui, shown: &mut Shown) -> Rect {
     area
 }
 
+/// How busy each period is, as bars along the timeline. The square root
+/// keeps the quiet first year visible beside the busy months.
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss
+)]
+fn bars(painter: &egui::Painter, rect: Rect, map: &Map) {
+    let parts = (rect.width() / BAR) as usize;
+    for (part, share) in map.activity(parts).into_iter().enumerate() {
+        if share == 0.0 {
+            continue;
+        }
+        let x = rect.min.x + part as f32 * rect.width() / parts as f32;
+        let tall = (share.sqrt() * rect.height()).max(1.0);
+        painter.rect_filled(
+            Rect::from_min_max(pos2(x, rect.max.y - tall), pos2(x + BAR, rect.max.y)),
+            0.0,
+            Color32::from_rgb(45, 90, 140),
+        );
+    }
+}
+
 /// The whole chain in a strip, with what is on screen marked. A click or a
 /// drag on it moves there.
 #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
 fn timeline(ui: &mut egui::Ui, shown: &mut Shown) {
-    let (rect, response) =
-        ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::click_and_drag());
+    let (rect, response) = ui.allocate_exact_size(
+        vec2(ui.available_width(), TIMELINE_HEIGHT),
+        Sense::click_and_drag(),
+    );
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 2.0, Color32::from_gray(24));
     let (Some(camera), Some((first, last))) = (&mut shown.camera, shown.map.times()) else {
@@ -184,6 +215,7 @@ fn timeline(ui: &mut egui::Ui, shown: &mut Shown) {
     if let Some(mouse) = response.interact_pointer_pos() {
         camera.jump(f64::from(mouse.x - rect.min.x), width);
     }
+    bars(&painter, rect, &shown.map);
     let (first, length) = (f64::from(first), f64::from(last - first).max(1.0));
     for tick in ticks(first, length, width, LABEL_GAP) {
         let x = rect.min.x + ((tick.time as f64 - first) / length * width) as f32;
@@ -192,7 +224,7 @@ fn timeline(ui: &mut egui::Ui, shown: &mut Shown) {
             Align2::LEFT_CENTER,
             tick.label,
             FontId::proportional(11.0),
-            Color32::GRAY,
+            Color32::from_gray(220),
         );
     }
     let (from, to) = camera.mark(width);

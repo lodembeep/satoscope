@@ -128,6 +128,45 @@ impl Map {
         Some((first, last))
     }
 
+    /// How many transactions are in the blocks before a time.
+    #[must_use]
+    pub fn count_before(&self, time: f64) -> usize {
+        let spans = &self.spans;
+        let after = spans.partition_point(|span| f64::from(span.block.time) < time);
+
+        spans.get(after).map_or(self.dots.len(), |span| span.first)
+    }
+
+    /// How busy each of `parts` equal parts of the chain is: its
+    /// transactions, as a share of those of the busiest part.
+    #[must_use]
+    #[allow(clippy::cast_precision_loss)]
+    pub fn activity(&self, parts: usize) -> Vec<f32> {
+        let Some((first, last)) = self.times() else {
+            return Vec::new();
+        };
+        let (first, length) = (f64::from(first), f64::from(last - first).max(1.0));
+        let mut before = 0;
+        let counts: Vec<usize> = (1..=parts)
+            .map(|part| {
+                let end = if part == parts {
+                    self.dots.len()
+                } else {
+                    self.count_before(first + length * part as f64 / parts as f64)
+                };
+                let count = end - before;
+                before = end;
+                count
+            })
+            .collect();
+        let most = counts.iter().copied().max().unwrap_or(0).max(1);
+
+        counts
+            .iter()
+            .map(|&count| count as f32 / most as f32)
+            .collect()
+    }
+
     /// The blocks that may have a dot between two times.
     fn between(&self, from: f64, to: f64) -> &[Span] {
         let start = self
@@ -239,6 +278,20 @@ mod tests {
         assert_eq!(map.visible(1500.0, 1600.0), 1..3);
         assert_eq!(map.visible(0.0, 5000.0), 0..4);
         assert_eq!(map.visible(4000.0, 5000.0), 0..0);
+    }
+
+    #[test]
+    fn activity_is_each_parts_share_of_the_busiest() {
+        let mut map = Map::new(100);
+        map.add(&[
+            block(0, 1000, 0, 1),
+            block(1, 1100, 100, 1),
+            block(2, 1900, 800, 4),
+        ]);
+
+        assert_eq!(map.activity(3), [0.5, 0.0, 1.0]);
+        assert_eq!(map.activity(1), [1.0]);
+        assert_eq!(Map::new(1).activity(3), Vec::<f32>::new());
     }
 
     #[test]
