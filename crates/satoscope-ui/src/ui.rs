@@ -6,8 +6,9 @@ use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, pos2, vec2};
 use crate::axis::{date, ticks};
 use crate::camera::{Camera, Size};
 use crate::fold::{Fold, Folds, Level, Link, btc, grouped, short};
+use crate::lines::{self, Lit};
 use crate::load::Update;
-use crate::map::Map;
+use crate::map::{Dot, Found, Map};
 use crate::syncer::Shared;
 
 /// The nearest two time labels stand, in points.
@@ -39,6 +40,37 @@ const MOST_LIT: usize = 500;
 /// The colour of dots and ring rims.
 const RIM: Color32 = Color32::from_rgb(122, 196, 242);
 
+/// The colour of the ring on a pinned dot.
+const PINNED: Color32 = Color32::from_rgb(255, 196, 92);
+
+/// A transaction that was clicked: its ways stay lit until it is let go.
+#[derive(Debug, Clone)]
+pub struct Pin {
+    /// The block it is in.
+    pub block: u32,
+    /// Its place in the block.
+    pub tx: u32,
+    /// Its place in [`Map::dots`].
+    at: u32,
+    /// Where it stands.
+    dot: Dot,
+    /// The coins on its ways.
+    coins: Vec<Lit>,
+}
+
+impl Pin {
+    /// The pin of the dot at `at`, which holds transaction `tx` of `block`.
+    fn new(map: &Map, block: u32, tx: u32, at: u32) -> Option<Self> {
+        Some(Self {
+            block,
+            tx,
+            at,
+            dot: *map.dots().get(at as usize)?,
+            coins: lines::lit(map, &map.path(at, MOST_LIT)),
+        })
+    }
+}
+
 /// What the window shows.
 #[derive(Debug)]
 pub struct Shown {
@@ -52,9 +84,11 @@ pub struct Shown {
     pub sync: String,
     /// Where the sync writes its status, if one runs.
     pub sync_status: Option<Shared>,
-    /// The coins on the ways into and out of the dot pointed at, as places in
-    /// [`Map::coins`].
-    pub path: Vec<u32>,
+    /// The dot clicked, if one is.
+    pub pin: Option<Pin>,
+    /// The coins to draw bright: those of the pinned dot, or else of the one
+    /// pointed at.
+    pub lit: Vec<Lit>,
 }
 
 impl Shown {
@@ -67,7 +101,8 @@ impl Shown {
             waiting: None,
             sync: String::new(),
             sync_status: None,
-            path: Vec::new(),
+            pin: None,
+            lit: Vec::new(),
         }
     }
 
@@ -77,11 +112,18 @@ impl Shown {
             Update::Waiting(why) => self.waiting = Some(why),
             Update::Reset => {
                 self.map.clear();
+                // The places of the dots change.
+                self.pin = None;
+                self.lit.clear();
                 return true;
             }
             Update::Blocks(blocks) => {
                 self.waiting = None;
                 self.map.add(&blocks);
+                // Its coins may have been spent in these blocks.
+                if let Some(pin) = &self.pin {
+                    self.pin = Pin::new(&self.map, pin.block, pin.tx, pin.at);
+                }
                 if let Some((first, last)) = self.map.times() {
                     let (first, last) = (f64::from(first), f64::from(last));
                     match &mut self.camera {
@@ -337,34 +379,105 @@ fn about(level: Level, fold: &Fold) -> String {
     )
 }
 
-/// Marks the dot pointed at and the dots on its ways.
+/// Where a dot is on screen.
 #[allow(clippy::cast_possible_truncation)]
-fn light(painter: &egui::Painter, map: &Map, camera: &Camera, area: Rect, at: u32, path: &[u32]) {
+fn place(camera: &Camera, area: Rect, dot: Dot) -> Pos2 {
     let size = size(area);
-    let place = |dot: u32| {
-        let dot = map.dots().get(dot as usize)?;
-        let time = f64::from(dot.time) + f64::from(dot.offset);
+    let time = f64::from(dot.time) + f64::from(dot.offset);
 
-        Some(
-            area.min
-                + vec2(
-                    camera.x(time, size) as f32,
-                    camera.y(f64::from(dot.height), size) as f32,
-                ),
+    area.min
+        + vec2(
+            camera.x(time, size) as f32,
+            camera.y(f64::from(dot.height), size) as f32,
         )
+}
+
+/// Marks a dot, with a ring in `colour`.
+fn mark(painter: &egui::Painter, centre: Pos2, colour: Color32) {
+    painter.circle_filled(centre, 3.0, colour);
+    painter.circle_stroke(centre, 6.0, Stroke::new(1.5, colour));
+}
+
+/// The dot under the mouse, when transactions show one by one.
+fn dot_at(map: &Map, camera: &Camera, area: Rect, mouse: Pos2) -> Option<Found> {
+    let size = size(area);
+    let at = mouse - area.min;
+    let reach = (
+        REACH / size.width * camera.times().1,
+        REACH / size.height * camera.heights().1,
+    );
+
+    map.at(
+        camera.time_at(f64::from(at.x), size),
+        camera.height_at(f64::from(at.y), size),
+        reach,
+    )
+}
+
+/// A click: on a ring it zooms to the ring's period, on a dot it pins the dot,
+/// and on empty space it lets the pin go.
+#[allow(clippy::cast_precision_loss)]
+fn click(shown: &mut Shown, area: Rect, mouse: Pos2) {
+    let level = shown.fold_level(f64::from(area.width()));
+    let Some(camera) = &mut shown.camera else {
+        return;
     };
-    let lit = Color32::from_rgb(235, 247, 255);
-    let ends = path
-        .iter()
-        .filter_map(|&coin| map.coins().get(coin as usize))
-        .flat_map(|coin| [coin.from, coin.to]);
-    for centre in ends.filter_map(place) {
-        painter.circle_filled(centre, 2.5, lit);
+    if let Some(level) = level {
+        if let Some(ring) = ring_at(&rings(&shown.map, camera, level, area), mouse) {
+            camera.show(ring.fold.start as f64, ring.fold.end as f64);
+        } else {
+            shown.pin = None;
+        }
+    } else {
+        shown.pin = dot_at(&shown.map, camera, area, mouse)
+            .and_then(|found| Pin::new(&shown.map, found.block, found.tx, found.dot));
     }
-    if let Some(centre) = place(at) {
-        painter.circle_filled(centre, 3.0, lit);
-        painter.circle_stroke(centre, 6.0, Stroke::new(1.5, lit));
+}
+
+/// What is under the mouse when transactions show one by one: lights its ways,
+/// unless a dot is pinned, marks the ends of what is lit and the dot, and
+/// returns what to tell of it.
+fn point(
+    painter: &egui::Painter,
+    response: &egui::Response,
+    shown: &mut Shown,
+    camera: &Camera,
+    area: Rect,
+) -> Option<String> {
+    let found = response
+        .hover_pos()
+        .and_then(|mouse| dot_at(&shown.map, camera, area, mouse));
+    // While one is pinned, the one pointed at is only told of.
+    if let Some(found) = found
+        && shown.pin.is_none()
+    {
+        shown.lit = lines::lit(&shown.map, &shown.map.path(found.dot, MOST_LIT));
     }
+    let white = Color32::from_rgb(235, 247, 255);
+    for coin in &shown.lit {
+        for dot in [coin.from, coin.to] {
+            painter.circle_filled(place(camera, area, dot), 2.5, white);
+        }
+    }
+    let found = found?;
+    if !response.dragged() {
+        response.ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    if let Some(&dot) = shown.map.dots().get(found.dot as usize) {
+        mark(painter, place(camera, area, dot), white);
+    }
+    let click = if shown.pin.as_ref().is_some_and(|pin| pin.at == found.dot) {
+        "pinned: Esc or a click on empty space lets go"
+    } else {
+        "click: keep its threads lit"
+    };
+
+    Some(format!(
+        "{}\nblock {}, transaction {}\n{click}",
+        date(i64::from(found.time)),
+        found.block,
+        found.tx
+    ))
 }
 
 /// The map itself: drag, wheel, time labels, the rings and what is pointed at.
@@ -388,16 +501,18 @@ fn map(ui: &mut egui::Ui, shown: &mut Shown) -> Rect {
     }
     // Before anything is drawn, so that the frame shows where a click leads.
     let clicked = response.clicked().then(|| response.interact_pointer_pos());
-    if let Some(mouse) = clicked.flatten()
-        && let Some(level) = shown.fold_level(size.width)
-        && let Some(camera) = &mut shown.camera
-        && let Some(ring) = ring_at(&rings(&shown.map, camera, level, area), mouse)
-    {
-        camera.show(ring.fold.start as f64, ring.fold.end as f64);
+    if let Some(mouse) = clicked.flatten() {
+        click(shown, area, mouse);
+    }
+    if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+        shown.pin = None;
     }
 
     let level = shown.fold_level(size.width);
-    shown.path.clear();
+    shown.lit.clear();
+    if let Some(pin) = &shown.pin {
+        shown.lit.clone_from(&pin.coins);
+    }
     let Some(camera) = shown.camera else {
         return area;
     };
@@ -441,33 +556,11 @@ fn map(ui: &mut egui::Ui, shown: &mut Shown) -> Rect {
 
         hovered.map(|ring| about(level, &ring.fold))
     } else {
-        let found = response.hover_pos().and_then(|mouse| {
-            let at = mouse - area.min;
-            let reach = (
-                REACH / size.width * span,
-                REACH / size.height * camera.heights().1,
-            );
-            shown.map.at(
-                camera.time_at(f64::from(at.x), size),
-                camera.height_at(f64::from(at.y), size),
-                reach,
-            )
-        });
-
-        if let Some(found) = found {
-            shown.path = shown.map.path(found.dot, MOST_LIT);
-            light(&painter, &shown.map, &camera, area, found.dot, &shown.path);
-        }
-
-        found.map(|found| {
-            format!(
-                "{}\nblock {}, transaction {}",
-                date(i64::from(found.time)),
-                found.block,
-                found.tx
-            )
-        })
+        point(&painter, &response, shown, &camera, area)
     };
+    if let Some(pin) = &shown.pin {
+        mark(&painter, place(&camera, area, pin.dot), PINNED);
+    }
     if let Some(text) = pointed {
         response.on_hover_text_at_pointer(text);
     }
@@ -762,33 +855,143 @@ mod tests {
         assert!((arc_width(100, 100) - 6.0).abs() < 1e-6);
     }
 
-    #[test]
-    fn a_dot_pointed_at_lights_its_coins() {
-        let mut shown = paid();
-        let dot = shown.map.dots()[1];
-        let time = f64::from(dot.time) + f64::from(dot.offset);
-        shown
-            .camera
-            .as_mut()
-            .unwrap()
-            .show(time - 1800.0, time + 1800.0);
+    /// Three blocks ten minutes apart, each but the first spending the one
+    /// before, seen close enough for single dots.
+    fn close() -> (Shown, egui::Context) {
+        let mut shown = Shown::new(1_000);
+        shown.take(Update::Blocks((0..3).map(spender).collect()));
+        shown.camera.as_mut().unwrap().show(400.0, 2_800.0);
         let context = egui::Context::default();
         frame(&context, &mut shown, Vec::new());
-        let (area, _) = frame(&context, &mut shown, Vec::new());
-        let camera = shown.camera.unwrap();
-        #[allow(clippy::cast_possible_truncation)]
-        let at = area.min
-            + vec2(
-                camera.x(time, size(area)) as f32,
-                camera.y(f64::from(dot.height), size(area)) as f32,
-            );
+        frame(&context, &mut shown, Vec::new());
+
+        (shown, context)
+    }
+
+    /// The block at `height` of [`close`].
+    fn spender(height: u32) -> Block {
+        Block {
+            height,
+            time: 1_000 + height * 600,
+            gap: if height == 0 { 0 } else { 600 },
+            txs: 1,
+            out: 0,
+            coins: (height > 0)
+                .then(|| Coin {
+                    tx: 0,
+                    maker: (height - 1, 0),
+                    amount: 100_000_000,
+                })
+                .into_iter()
+                .collect(),
+        }
+    }
+
+    /// Where the dot of the block at `height` is in the window.
+    fn on_screen(shown: &mut Shown, context: &egui::Context, height: usize) -> Pos2 {
+        let (area, _) = frame(context, shown, Vec::new());
+
+        place(&shown.camera.unwrap(), area, shown.map.dots()[height])
+    }
+
+    fn click_at(shown: &mut Shown, context: &egui::Context, pos: Pos2) {
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(context, shown, vec![egui::Event::PointerMoved(pos)]);
+        frame(context, shown, vec![button(true)]);
+        frame(context, shown, vec![button(false)]);
+    }
+
+    /// The block of the pinned dot.
+    fn pinned(shown: &Shown) -> Option<u32> {
+        shown.pin.as_ref().map(|pin| pin.block)
+    }
+
+    #[test]
+    fn a_dot_pointed_at_lights_its_coins() {
+        let (mut shown, context) = close();
+        let at = on_screen(&mut shown, &context, 1);
 
         frame(&context, &mut shown, vec![egui::Event::PointerMoved(at)]);
         // What it spends of the first, and what the third spends of it.
-        assert_eq!(shown.path.len(), 2);
+        assert_eq!(shown.lit.len(), 2);
 
         frame(&context, &mut shown, vec![egui::Event::PointerGone]);
-        assert_eq!(shown.path, []);
+        assert_eq!(shown.lit, []);
+    }
+
+    #[test]
+    fn a_clicked_dot_stays_lit_while_the_view_moves() {
+        let (mut shown, context) = close();
+        let at = on_screen(&mut shown, &context, 1);
+
+        click_at(&mut shown, &context, at);
+        frame(&context, &mut shown, vec![egui::Event::PointerGone]);
+        assert_eq!(pinned(&shown), Some(1));
+        assert_eq!(shown.lit.len(), 2);
+
+        // Folded into rings, and far from its dots.
+        shown.camera.as_mut().unwrap().show(1_000.0, 2_200.0);
+        frame(&context, &mut shown, Vec::new());
+        assert_eq!(shown.lit.len(), 2);
+    }
+
+    #[test]
+    fn a_pinned_dot_keeps_its_way_until_another_is_clicked() {
+        let (mut shown, context) = close();
+        let first = on_screen(&mut shown, &context, 0);
+        let second = on_screen(&mut shown, &context, 1);
+
+        click_at(&mut shown, &context, second);
+        let way = shown.lit.clone();
+        frame(&context, &mut shown, vec![egui::Event::PointerMoved(first)]);
+        assert_eq!(shown.lit, way);
+        assert_eq!(pinned(&shown), Some(1));
+
+        click_at(&mut shown, &context, first);
+        assert_eq!(pinned(&shown), Some(0));
+    }
+
+    #[test]
+    fn escape_and_a_click_on_empty_space_let_go() {
+        let (mut shown, context) = close();
+        let at = on_screen(&mut shown, &context, 1);
+
+        click_at(&mut shown, &context, at);
+        let escape = egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(&context, &mut shown, vec![escape]);
+        assert_eq!(pinned(&shown), None);
+
+        click_at(&mut shown, &context, at);
+        assert_eq!(pinned(&shown), Some(1));
+        click_at(&mut shown, &context, at + vec2(0.0, 40.0));
+        assert_eq!(pinned(&shown), None);
+    }
+
+    #[test]
+    fn a_pinned_way_grows_as_blocks_arrive_and_goes_with_a_reset() {
+        let (mut shown, context) = close();
+        let at = on_screen(&mut shown, &context, 2);
+        click_at(&mut shown, &context, at);
+        assert_eq!(shown.lit.len(), 2);
+
+        shown.take(Update::Blocks(vec![spender(3)]));
+        frame(&context, &mut shown, Vec::new());
+        assert_eq!(shown.lit.len(), 3);
+
+        shown.take(Update::Reset);
+        assert_eq!(pinned(&shown), None);
+        assert_eq!(shown.lit, []);
     }
 
     #[test]

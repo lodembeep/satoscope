@@ -20,17 +20,47 @@ pub fn width(amount: u64) -> f32 {
     (1.0 + 0.75 * (amount as f64 / 1e8).ln_1p() / std::f64::consts::LN_10).min(4.0) as f32
 }
 
+/// A coin on a lit way. It holds its own ends, so that it can be drawn when
+/// its dots are not at hand.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Lit {
+    /// The dot it leaves.
+    pub from: Dot,
+    /// The dot it arrives at.
+    pub to: Dot,
+    /// Its value, in satoshis.
+    pub amount: u64,
+}
+
+/// The coins at the places of `path` in [`Map::coins`], as [`Map::path`] tells
+/// them.
+#[must_use]
+pub fn lit(map: &Map, path: &[u32]) -> Vec<Lit> {
+    let dots = map.dots();
+
+    path.iter()
+        .filter_map(|&at| {
+            let coin = map.coins().get(at as usize)?;
+
+            Some(Lit {
+                from: *dots.get(coin.from as usize)?,
+                to: *dots.get(coin.to as usize)?,
+                amount: coin.amount,
+            })
+        })
+        .collect()
+}
+
 /// The lines of the coins with a dot on screen at either end, for a screen of
 /// `scale` pixels to the point. `shown` holds every dot that may be on screen,
-/// and `on_screen` tells which are. The coins at the places of `path` come last
-/// and bright, wherever their ends are, and all others fade while there are
-/// any.
+/// and `on_screen` tells which are. The `lit` coins come last and bright,
+/// wherever their ends are, and all others fade while there are any.
 #[must_use]
 pub fn of(
     map: &Map,
     shown: Range<usize>,
     on_screen: impl Fn(&Dot) -> bool,
-    path: &[u32],
+    lit: &[Lit],
     scale: f32,
 ) -> Vec<Line> {
     let coins = map.coins();
@@ -44,7 +74,7 @@ pub fn of(
         })
     };
     let seen = |line: &Line| on_screen(&line.from) || on_screen(&line.to);
-    let rest = if path.is_empty() { REST } else { FADED };
+    let rest = if lit.is_empty() { REST } else { FADED };
 
     // Those spent by a dot of `shown`, which `coins` holds side by side.
     let first = coins.partition_point(|coin| (coin.to as usize) < shown.start);
@@ -64,10 +94,12 @@ pub fn of(
                 .filter(seen),
         );
     }
-    lines.extend(
-        path.iter()
-            .filter_map(|&at| line(coins.get(at as usize)?, LIT)),
-    );
+    lines.extend(lit.iter().map(|coin| Line {
+        from: coin.from,
+        to: coin.to,
+        width: width(coin.amount) * scale,
+        colour: LIT,
+    }));
 
     lines
 }
@@ -272,19 +304,19 @@ mod tests {
             [(1_000, 2_800, false)]
         );
         // A lit way is drawn whole all the same.
-        let path = map.path(2, 500);
+        let path = lit(&map, &map.path(2, 500));
         assert_eq!(of(&map, 0..4, |_| false, &path, 1.0).len(), 2);
     }
 
     #[test]
     fn the_coins_on_a_path_are_lit_and_the_others_faded() {
         let map = map();
-        let path = map.path(2, 500);
+        let path = lit(&map, &map.path(2, 500));
 
         let lines = of(&map, 0..4, |_| true, &path, 1.0);
 
-        let lit: Vec<_> = ends(&lines).into_iter().filter(|line| line.2).collect();
-        assert_eq!(lit, [(1_600, 2_200, true), (1_000, 1_600, true)]);
+        let bright: Vec<_> = ends(&lines).into_iter().filter(|line| line.2).collect();
+        assert_eq!(bright, [(1_600, 2_200, true), (1_000, 1_600, true)]);
         assert!(lines[..3].iter().all(|line| line.colour == FADED));
     }
 

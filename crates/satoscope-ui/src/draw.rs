@@ -130,10 +130,9 @@ impl Painter {
         } else {
             shown.map.visible(left - spare, left + span + spare)
         };
-        // The coins of the transactions that show by themselves.
-        let coins = if range.is_empty() {
-            Vec::new()
-        } else {
+        // The coins of the transactions that show by themselves, and the lit
+        // ones, which stay when the view is folded or far from their dots.
+        let coins = {
             // The range takes in whole blocks: not all their dots are on screen.
             let tall = part / f64::from(height) * f64::from(RADIUS * laid.scale);
             let on_screen = |dot: &Dot| {
@@ -141,13 +140,7 @@ impl Painter {
                 (left - spare..=left + span + spare).contains(&time)
                     && (top - tall..=top + part + tall).contains(&f64::from(dot.height))
             };
-            lines::of(
-                &shown.map,
-                range.clone(),
-                on_screen,
-                &shown.path,
-                laid.scale,
-            )
+            lines::of(&shown.map, range.clone(), on_screen, &shown.lit, laid.scale)
         };
         self.lines.take(device, queue, &coins);
 
