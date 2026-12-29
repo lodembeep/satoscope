@@ -16,12 +16,13 @@ pub use std::os::unix::fs::FileExt;
 
 #[cfg(unix)]
 pub use unix::{
-    free_bytes, machine_memory, open, open_files_allowed, open_replaced, sync_dir, terminated,
+    allow_open_files, free_bytes, machine_memory, open, open_files_allowed, open_replaced,
+    sync_dir, terminated,
 };
 #[cfg(windows)]
 pub use windows::{
-    FileExt, free_bytes, machine_memory, open, open_files_allowed, open_replaced, sync_dir,
-    terminated,
+    FileExt, allow_open_files, free_bytes, machine_memory, open, open_files_allowed, open_replaced,
+    sync_dir, terminated,
 };
 
 #[cfg(test)]

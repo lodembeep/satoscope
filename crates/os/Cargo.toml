@@ -8,7 +8,7 @@ edition.workspace = true
 license.workspace = true
 
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1", features = ["fs"] }
+rustix = { version = "1", features = ["fs", "process"] }
 tokio = { version = "1.55.0", features = ["signal"] }
 
 [target.'cfg(windows)'.dependencies]

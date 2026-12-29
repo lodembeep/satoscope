@@ -14,7 +14,8 @@
 //! `tip` as the last height, it follows the chain instead of stopping. The
 //! memory, in GB, is the limit the engine shares out. A batch entered with a
 //! memory that cannot hold it is refused, naming the largest that fits. The
-//! engine needs an open file limit of 2048 or more: see `ulimit -n`. A run
+//! engine needs an open file limit of 2048 or more, and raises a lower one to
+//! it where the hard limit allows: see `ulimit -Hn`. A run
 //! that reaches its last height also writes the days that have closed and
 //! groups the addresses. The groups keep the `CoinJoin` limit they were made
 //! with: `satoscope regroup` makes them again with the file's.

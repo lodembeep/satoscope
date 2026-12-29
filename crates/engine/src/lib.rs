@@ -104,7 +104,8 @@ pub enum Error {
 
     /// The process may not open enough files.
     #[error(
-        "the open file limit is {limit}, and {needed} are needed: raise it with ulimit -n {needed}"
+        "the open file limit is {limit}, {needed} are needed and it could not be raised: the hard \
+         limit, see ulimit -Hn, has to be {needed} or more"
     )]
     OpenFiles {
         /// The limit of the process.
@@ -204,11 +205,13 @@ fn after(count: u32, new: usize) -> Result<u32, Error> {
 }
 
 /// The most files the tables may have under the open file limit of the
-/// process: half of it. Each file is held open, a merged one for a moment
+/// process, which is first raised to [`OPEN_FILES`] where it is lower and can
+/// be: half of it. Each file is held open, a merged one for a moment
 /// longer by what still reads it, and the logs, the peers and the files
 /// being written need the rest. A limit so low that they could run out later
 /// is refused at the start.
 fn files_for_tables() -> Result<usize, Error> {
+    os::allow_open_files(OPEN_FILES);
     let limit = os::open_files_allowed().unwrap_or(OPEN_FILES);
     if limit < OPEN_FILES {
         return Err(Error::OpenFiles {

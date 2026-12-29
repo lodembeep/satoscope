@@ -142,6 +142,10 @@ pub fn machine_memory() -> Option<u64> {
     Some(system.total_memory()).filter(|bytes| *bytes > 0)
 }
 
+/// Lets this process have `needed` files open: Windows sets no limit that a
+/// run could meet, so there is nothing to raise.
+pub fn allow_open_files(_needed: u64) {}
+
 /// How many files this process may have open: Windows sets no limit that a
 /// run could meet.
 #[must_use]

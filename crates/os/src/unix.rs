@@ -4,6 +4,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::Path;
 
+use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
 use tokio::signal::unix::{SignalKind, signal};
 
 /// Opens a file that another process may delete meanwhile: it is there, or it
@@ -66,6 +67,28 @@ pub fn machine_memory() -> Option<u64> {
     kb.checked_mul(1024)
 }
 
+/// Lets this process have `needed` files open: a lower soft limit is raised to
+/// it where the hard limit allows. Where it does not, the limit stays as it
+/// was, which [`open_files_allowed`] then says.
+pub fn allow_open_files(needed: u64) {
+    if let Some(limit) = raised(getrlimit(Resource::Nofile), needed) {
+        // A refusal leaves the limit as it was.
+        let _ = setrlimit(Resource::Nofile, limit);
+    }
+}
+
+/// The limit to set for `needed` open files, if `limit` is to be raised and
+/// can be. `None` in an [`Rlimit`] is no limit.
+fn raised(limit: Rlimit, needed: u64) -> Option<Rlimit> {
+    let low = limit.current.is_some_and(|soft| soft < needed);
+    let allowed = limit.maximum.is_none_or(|hard| hard >= needed);
+
+    (low && allowed).then_some(Rlimit {
+        current: Some(needed),
+        maximum: limit.maximum,
+    })
+}
+
 /// How many files this process may have open, or `None` if it has no limit or
 /// the system does not say.
 #[must_use]
@@ -87,6 +110,24 @@ fn soft_limit(limits: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_soft_limit_is_raised_only_when_low_and_the_hard_one_allows() {
+        let set = |soft, hard| {
+            let limit = Rlimit {
+                current: soft,
+                maximum: hard,
+            };
+            raised(limit, 2048).map(|limit| (limit.current, limit.maximum))
+        };
+
+        assert_eq!(set(Some(1024), Some(4096)), Some((Some(2048), Some(4096))));
+        assert_eq!(set(Some(1024), Some(2048)), Some((Some(2048), Some(2048))));
+        assert_eq!(set(Some(1024), None), Some((Some(2048), None)));
+        assert_eq!(set(Some(1024), Some(2047)), None);
+        assert_eq!(set(Some(2048), Some(4096)), None);
+        assert_eq!(set(None, None), None);
+    }
 
     #[test]
     fn the_open_file_limit_is_read_from_the_soft_column() {
