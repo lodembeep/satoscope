@@ -1311,8 +1311,9 @@ reader, the pauses and the days of the join at `d90bb1b`):
   `finish_grouping` waits for it at the end of a run, and the next save names
   it. Dropping the writer stops a rebuild and removes its folder.
 - The reader (`engine::Reader`, section 6.1) is built.
-- Open design points, from the issue: how a reader in another program gets the
-  newest 101 blocks, and the version policy.
+- Open design points of #62, which moved to Mx: the version policy, and how a
+  reader learns of a commit or a reorg without asking. The newest 101 blocks
+  are read from the logs by `engine::Reader`.
 
 ### 9.1 The sync into the engine (`crates/ingest`)
 

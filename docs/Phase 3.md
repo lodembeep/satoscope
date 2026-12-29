@@ -3,8 +3,9 @@
 ## 1. Purpose
 
 Phase 3 answers questions about an address from the index: what it ever did,
-who fed it and whom it fed. It is milestone M4, issues #31 to #36, and lives in
-the `query` crate, a library and the command `query` (section 9).
+who fed it and whom it fed. It is milestone M4, issues #31 to #35, and lives in
+the `query` crate, a library and the command `query` (section 9). Its speed
+target, #36 (section 6), moved to Mx.
 
 Every question reads through `engine::Reader` (`docs/engine-file-formats.md`,
 section 6.1). It takes no lock, never makes a sync wait, and answers as of the
@@ -176,6 +177,9 @@ cargo run --release -p query --example time_queries -- <folder> <memory-gb> <add
 ```
 
 CI runs each benchmark once, as a test, and judges no time.
+
+Checking the targets on real blocks, the walks that follow coins included, is
+left of #36. It moved to Mx on 2026-12-29 and comes with the full sync.
 
 ## 7. Testing
 
