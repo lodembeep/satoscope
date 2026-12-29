@@ -213,8 +213,8 @@ back first (section 6, "Reorgs and rollback").
 
 A stop flag is checked between blocks. Once set, what was appended is saved
 and the run returns. A source that is waiting for a peer would delay that, so
-Ctrl+C also cuts the connection, and the error this causes is ignored. Without
-Ctrl+C, 30 seconds of silence from the peer is an error.
+asking to stop also cuts the connection, and the error this causes is ignored.
+Otherwise 30 seconds of silence from the peer is an error.
 
 A catch-up has four stages, joined by bounded queues, each with a budget of
 bytes from the split (`budget::channel`, #60): a block enters while it fits,
@@ -550,7 +550,10 @@ With several, `follow` downloads blocks from many at once. The code is in
   from the peer's headers and the logs. A reorg while the follower
   was stopped still shows up as headers that leave the list, and is rolled
   back as usual (see "Reorgs and rollback"). The index needs no change.
-- **Stopping:** Ctrl+C cuts every connection and commits what is indexed.
+- **Stopping:** Ctrl+C, or `SIGTERM` on Linux (what `kill` sends), cuts every
+  connection and commits what is indexed. `satoscope sync` first prints
+  `Stopping: saving what is indexed before exiting...`. Windows has no
+  `SIGTERM`.
 - **`window`** is used only with a single peer. With several, chunks are
   sized by block size (see "Chunks"), and the argument is ignored.
 
@@ -624,10 +627,10 @@ developer tools, run with `cargo run`.
 
 `satoscope sync` indexes a chain from public peers (`seeds`) into an engine
 folder, up to its last height, or follows the tip. A single address is for
-debugging only. Ctrl+C saves and exits, and running it again resumes. When a
-run reaches its last height it also groups the addresses (section 4,
-"Clusters"). The commands, and how to run a test sync on mainnet, are in
-`README.md`.
+debugging only. Ctrl+C, or `kill` on Linux, saves and exits, and running it
+again resumes. When a run reaches its last height it also groups the addresses
+(section 4, "Clusters"). The commands, and how to run a test sync on mainnet,
+are in `README.md`.
 
 **Checking two indexes (#30).** `crates/ingest/examples/hash_store.rs` prints
 a SHA-256 of each table of an engine folder, or compares two folders and names
@@ -694,12 +697,12 @@ satoscope query <address|id> [--folder <dir>] [--memory <GB>] [--all] [--details
 - **The engine** needs an open file limit of 2048 or more on Linux and says
   which `ulimit -n` to use. Windows has no such limit. With `seeds` it syncs from the peers of the DNS seeds,
   on `bitcoin` only, and the window is ignored. With one address, the window
-  is how many blocks to ask it for at once. Ctrl+C saves what is done and
-  exits.
+  is how many blocks to ask it for at once. Ctrl+C, or `kill` on Linux,
+  saves what is done and exits.
 
 **Linux and Windows.** What the two do differently is in `crates/os`: reads and
 writes at an offset, the sync of a folder, the free disk space, the machine's
-memory and the open file limit. The formats are the same. On Windows the home
+memory, the open file limit and `SIGTERM`. The formats are the same. On Windows the home
 folder is `USERPROFILE`, and a typed folder that starts with `~/` is taken as
 in the home folder, since no Windows shell does that for a program. While the
 writer deletes or replaces a file, Windows may deny it or not find it for a
@@ -1241,7 +1244,11 @@ From #66 (one program), decided on 2026-12-29:
 - the network is `bitcoin` unless another is given. The last height stays
   needed, so that no full sync starts by accident,
 - `hash_store` stays a developer tool, not a command,
-- the `clap` library reads the options and writes the help.
+- the `clap` library reads the options and writes the help,
+- on Linux, `kill` or a service stop saves and exits, as Ctrl+C does
+  (`crates/os`),
+- a sync that is asked to stop prints that it is saving
+  (`crates/satoscope/src/sync.rs`).
 
 This list is closed. Anything else beyond the issue text needs a decision.
 

@@ -14,6 +14,8 @@ is a finished milestone, and `-dev` marks a build of one still being made.
 - One program, `satoscope`, with the commands `sync`, `regroup` and `query`,
   named options and `--help` on each, installed with `cargo install`.
 - A version number, shown by `satoscope --version`.
+- On Linux, `kill` saves a sync and exits, as Ctrl+C does. A sync that is asked
+  to stop says that it is saving.
 - It builds and runs on Windows. The formats are the same as on Linux.
 - A filter over the addresses of each history file of the engine.
 - The `query` library: everything an address or a group did, walks that follow

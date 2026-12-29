@@ -1423,7 +1423,8 @@ document. It moves with the rest of this section.
   engine refuses to open if the process may open fewer than 2048 files
   (Linux only: Windows has no such limit), and
   its error says which `ulimit -n` to use. That is advice for a limit that is
-  too low, not a step every run needs. Ctrl+C saves what is done and exits.
+  too low, not a step every run needs. Ctrl+C, or `kill` on Linux, saves what is
+  done and exits.
   One run of it was measured on
   2026-12-23 (a reported figure, not reproduced here), as the example
   `engine_sync` at `489b486`: blocks 0 to 250,000 from public peers, with 8 GB

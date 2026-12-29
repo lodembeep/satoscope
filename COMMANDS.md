@@ -41,7 +41,7 @@ satoscope sync --folder "$HOME\satoscope-index" --memory 4 --last-height 100000
 | `--addr` | one peer instead of the public ones, for debugging only | `seeds` |
 | `--window` | blocks asked of that one peer at once | `16` |
 
-- **Stop**: Ctrl+C. What is done is saved.
+- **Stop**: Ctrl+C. The program says it is stopping and saves what is done.
 - **Resume**: run the same command again, with the same folder.
 
 ## 2. Look up an address

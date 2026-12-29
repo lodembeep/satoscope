@@ -169,8 +169,9 @@ drops and the real time is longer. The lines and the bars are described in
 header (close to a million on mainnet), which took about 75 seconds in the
 first run.
 
-Ctrl+C commits what is done and exits. Peers that are slow or gone are
-replaced by the run itself. If it stops anyway, run the same command again
+Ctrl+C, or `kill` on Linux, saves what is indexed and exits. The run prints
+`Stopping: saving what is indexed before exiting...` while it does. Peers that
+are slow or gone are replaced by the run itself. If it stops anyway, run the same command again
 with the same folder. It resumes where the last save was, and
 asks the peers only for the headers after the last indexed block. A
 reorg at the tip is rolled back: when a peer shows a chain with more work,
