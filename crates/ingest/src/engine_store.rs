@@ -933,12 +933,11 @@ mod tests {
     }
 
     #[test]
-    fn a_save_is_made_by_time_while_the_batch_is_not_full() {
+    fn a_save_is_made_by_time_while_no_block_comes() {
         let dir = tempfile::tempdir().unwrap();
         let mut store = EngineStore::open(dir.path(), 1_000_000_000, None).unwrap();
         let chain = chain(50);
-        let hashes: Vec<BlockHash> = chain.iter().map(bitcoin::Block::block_hash).collect();
-        let writer = store.writer(hashes.len()).unwrap();
+        let writer = store.writer(chain.len()).unwrap();
         let (saved, last_saved) = mpsc::channel();
         let told = AtomicBool::new(false);
         let flag = &told;
@@ -952,7 +951,8 @@ mod tests {
             },
         };
 
-        let every = Some(Duration::from_millis(1));
+        // Long enough that the blocks are all appended before it is due.
+        let every = Some(Duration::from_secs(1));
         let on_save = |save: Saved| {
             if save.height == Height(49) {
                 let _ = saved.send(());
@@ -965,8 +965,56 @@ mod tests {
 
         assert!(
             told.load(Ordering::Relaxed),
-            "the save waited for a full batch"
+            "the save waited for another block"
         );
+    }
+
+    /// Gives a block every 20 ms, and notes at the end whether a save was
+    /// told by then.
+    struct Steady {
+        blocks: VecDeque<bitcoin::Block>,
+        saved: mpsc::Receiver<()>,
+        saved_on_the_way: bool,
+    }
+
+    impl BlockSource for Steady {
+        type Error = io::Error;
+
+        fn next_block(&mut self) -> io::Result<Option<bitcoin::Block>> {
+            thread::sleep(Duration::from_millis(20));
+            let block = self.blocks.pop_front();
+            if block.is_none() {
+                self.saved_on_the_way = self.saved.try_recv().is_ok();
+            }
+            Ok(block)
+        }
+    }
+
+    #[test]
+    fn a_save_is_made_by_time_while_blocks_keep_coming() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = EngineStore::open(dir.path(), 1_000_000_000, None).unwrap();
+        let chain = chain(50);
+        let writer = store.writer(chain.len()).unwrap();
+        let (saved, last_saved) = mpsc::channel();
+        let mut source = Steady {
+            blocks: chain.into(),
+            saved: last_saved,
+            saved_on_the_way: false,
+        };
+
+        // The writer never waits long enough for a block to look at the time
+        // otherwise.
+        let every = Some(Duration::from_millis(100));
+        let on_save = |_: Saved| {
+            let _ = saved.send(());
+        };
+        let stop = AtomicBool::new(false);
+        writer
+            .run(&mut source, usize::MAX, every, &stop, |_| {}, on_save)
+            .unwrap();
+
+        assert!(source.saved_on_the_way, "the save waited for a full batch");
     }
 
     #[test]
