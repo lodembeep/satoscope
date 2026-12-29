@@ -114,7 +114,9 @@ fn loaded(folder: &Path, least: usize) -> usize {
             Update::Waiting(_)
             | Update::Scope { .. }
             | Update::Outgoing { .. }
-            | Update::Path { .. } => {}
+            | Update::Path { .. }
+            | Update::Restored(_)
+            | Update::Mark { .. } => {}
         }
     }
 

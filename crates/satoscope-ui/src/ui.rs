@@ -107,6 +107,8 @@ pub struct Shown {
     pub ask: Option<Range<u32>>,
     /// The transaction whose whole way to ask the loader for.
     pub ask_path: Option<At>,
+    /// The bytes of a copy of the map, for the loader to save.
+    pub save: Option<Vec<u8>>,
     /// The dot clicked, if one is.
     pub pin: Option<Pin>,
     /// The coins to draw bright: those of the pinned dot, or else of the one
@@ -126,6 +128,7 @@ impl Shown {
             sync_status: None,
             ask: None,
             ask_path: None,
+            save: None,
             pin: None,
             lit: Vec::new(),
         }
@@ -144,6 +147,11 @@ impl Shown {
                 self.lit.clear();
                 return true;
             }
+            Update::Restored(saved) => {
+                self.map.restore(*saved);
+                return self.take(Update::Blocks(Vec::new()));
+            }
+            Update::Mark { hash } => self.save = Some(self.map.save(hash)),
             Update::Blocks(blocks) => {
                 self.waiting = None;
                 self.map.add(&blocks);

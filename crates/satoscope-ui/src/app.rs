@@ -194,6 +194,9 @@ impl App {
                 open.painter.forget();
             }
         }
+        if let (Some(bytes), Some(loader)) = (self.shown.save.take(), &self.loader) {
+            loader.save(bytes);
+        }
     }
 }
 

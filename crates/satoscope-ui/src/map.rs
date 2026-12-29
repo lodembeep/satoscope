@@ -9,6 +9,7 @@ use std::ops::Range;
 use crate::coins::{Coin, Coins};
 use crate::fold::Folds;
 use crate::load::{self, Block, Spend};
+use crate::saved::{self, Kept, Saved};
 
 /// One transaction on the map, as the graphics card reads it.
 #[repr(C)]
@@ -158,9 +159,46 @@ impl Map {
                 }
             }
             self.extend_scope(block);
-            let taken = (self.spans.len() * size_of::<Span>()) as u64 + SCOPE_BYTES;
-            self.folds.trim(self.room.saturating_sub(taken));
+            self.trim();
         }
+    }
+
+    /// Lets the oldest arcs go if they no longer fit.
+    fn trim(&mut self) {
+        let taken = (self.spans.len() * size_of::<Span>()) as u64 + SCOPE_BYTES;
+        self.folds.trim(self.room.saturating_sub(taken));
+    }
+
+    /// The bytes of a saved copy of all it holds of the chain, the hash of the
+    /// last block being `hash`: see [`crate::saved`].
+    #[must_use]
+    pub fn save(&self, hash: [u8; 32]) -> Vec<u8> {
+        let blocks = self.spans.iter().map(|span| Kept {
+            time: span.time,
+            gap: span.gap,
+            txs: span.txs,
+        });
+
+        saved::encode(hash, self.room, blocks, &self.folds)
+    }
+
+    /// Holds what a saved copy holds, in place of everything.
+    pub fn restore(&mut self, saved: Saved) {
+        self.clear();
+        let mut before = 0;
+        self.spans
+            .extend(saved.blocks.into_iter().map(|block: Kept| {
+                let span = Span {
+                    time: block.time,
+                    gap: block.gap,
+                    txs: block.txs,
+                    before,
+                };
+                before += u64::from(block.txs);
+                span
+            }));
+        self.folds = saved.folds;
+        self.trim();
     }
 
     /// Takes into the scope the coins it made that a new block spends. Only
@@ -699,6 +737,49 @@ mod tests {
         let mut roomy = Map::new(ROOM);
         roomy.add(&blocks);
         assert_eq!((roomy.folds().links(), roomy.left_out()), (4, None));
+    }
+
+    #[test]
+    fn a_saved_map_takes_the_later_blocks_as_if_it_had_read_them_all() {
+        let day = 86_400;
+        let blocks: Vec<_> = (0..8)
+            .map(|height| Block {
+                coins: if height > 1 {
+                    vec![
+                        spent(0, (height - 1, 0), 1),
+                        spent(0, (height - 2, 0), u64::from(height)),
+                    ]
+                } else {
+                    Vec::new()
+                },
+                // Two blocks to a day, so that one is saved half done.
+                ..block(height, day / 2 * (height + 1), day / 2, 2)
+            })
+            .collect();
+        let mut whole = Map::new(ROOM);
+        whole.add(&blocks);
+        let dir = tempfile::tempdir().unwrap();
+        let mut first = Map::new(ROOM);
+        first.add(&blocks[..5]);
+        saved::write(dir.path(), &first.save([1; 32])).unwrap();
+
+        let mut again = Map::new(ROOM);
+        again.add(&blocks[..1]);
+        again.restore(saved::read(dir.path()).unwrap());
+        assert_eq!((again.blocks(), again.txs()), (5, 10));
+        again.add(&blocks[5..]);
+
+        // Every number of both, as a copy of each would hold them.
+        assert_eq!(again.save([1; 32]), whole.save([1; 32]));
+        assert_eq!(again.dot(7, 1), whole.dot(7, 1));
+        for level in crate::fold::Level::ALL {
+            let (start, _) = level.period(i64::from(day));
+            let links: Vec<_> = again.folds().links_from(level, start).collect();
+            assert_eq!(
+                links,
+                whole.folds().links_from(level, start).collect::<Vec<_>>()
+            );
+        }
     }
 
     #[test]

@@ -6,6 +6,7 @@ use std::collections::HashMap;
 
 use crate::axis::{civil, date, days, month_days};
 use crate::load::Block;
+use crate::saved::{Cursor, Writer};
 
 const HOUR: i64 = 3_600;
 const DAY: i64 = 24 * HOUR;
@@ -171,6 +172,32 @@ struct Links {
 }
 
 impl Links {
+    /// The links `all` between the periods `folds`, with where to find them.
+    fn of(all: Vec<Link>, most: u64, folds: &[Fold]) -> Option<Self> {
+        let mut out: Vec<Vec<u32>> = Vec::new();
+        let mut newest = HashMap::new();
+        let last = folds.last().map(|fold| fold.start);
+        for (at, link) in all.iter().enumerate() {
+            let from = folds
+                .binary_search_by_key(&link.from, |fold| fold.start)
+                .ok()?;
+            if out.len() <= from {
+                out.resize_with(from + 1, Vec::new);
+            }
+            out[from].push(u32::try_from(at).ok()?);
+            if Some(link.to) == last {
+                newest.insert(from, at);
+            }
+        }
+
+        Some(Self {
+            all,
+            out,
+            newest,
+            most,
+        })
+    }
+
     /// Drops the `count` oldest links.
     fn drop_oldest(&mut self, count: usize) {
         // Nothing holds so many links.
@@ -204,6 +231,67 @@ pub struct Folds {
 }
 
 impl Folds {
+    /// Puts them in a saved copy.
+    pub(crate) fn write(&self, out: &mut Writer) {
+        for level in 0..self.levels.len() {
+            out.count(self.levels[level].len());
+            for fold in &self.levels[level] {
+                out.i64(fold.start);
+                out.i64(fold.end);
+                out.u64(fold.txs);
+                out.u64(fold.out);
+                out.u32(fold.first);
+                out.u32(fold.last);
+            }
+            out.u64(self.most[level]);
+            let links = &self.links[level];
+            out.u64(links.most);
+            out.count(links.all.len());
+            for link in &links.all {
+                out.i64(link.from);
+                out.i64(link.to);
+                out.u64(link.amount);
+            }
+        }
+        out.count(usize::from(self.dropped.is_some()));
+        if let Some(before) = self.dropped {
+            out.i64(before);
+        }
+    }
+
+    /// Takes them from a saved copy: `None` if it does not hold together.
+    pub(crate) fn read(cursor: &mut Cursor<'_>) -> Option<Self> {
+        let mut folds = Self::default();
+        for level in 0..folds.levels.len() {
+            folds.levels[level] = cursor.list(|cursor| {
+                Some(Fold {
+                    start: cursor.i64()?,
+                    end: cursor.i64()?,
+                    txs: cursor.u64()?,
+                    out: cursor.u64()?,
+                    first: cursor.u32()?,
+                    last: cursor.u32()?,
+                })
+            })?;
+            folds.most[level] = cursor.u64()?;
+            let most = cursor.u64()?;
+            let all = cursor.list(|cursor| {
+                Some(Link {
+                    from: cursor.i64()?,
+                    to: cursor.i64()?,
+                    amount: cursor.u64()?,
+                })
+            })?;
+            folds.links[level] = Links::of(all, most, &folds.levels[level])?;
+        }
+        folds.dropped = match cursor.u64()? {
+            0 => None,
+            _ => Some(cursor.i64()?),
+        };
+
+        Some(folds)
+    }
+
     /// Adds the block that follows those added before.
     pub fn add(&mut self, block: &Block) {
         let time = i64::from(block.time);

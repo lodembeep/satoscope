@@ -10,6 +10,7 @@ pub mod fold;
 pub mod lines;
 pub mod load;
 pub mod map;
+pub mod saved;
 pub mod status;
 pub mod syncer;
 pub mod ui;

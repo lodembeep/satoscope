@@ -14,6 +14,7 @@ use engine::{Height, Reader, TxIndex};
 use logs::LogError;
 
 use crate::coins::At;
+use crate::saved::{self, Saved};
 
 /// How often it looks for new saves.
 const REFRESH: Duration = Duration::from_secs(2);
@@ -30,11 +31,38 @@ const OUTGOING_TXS: usize = 2_000;
 /// The most transactions a path goes through.
 const PATH_TXS: usize = 500;
 
+/// The newest blocks a saved copy leaves out, as a reorg can change them.
+const UNSAVED: u32 = 100;
+/// A copy is saved again once it can hold this many blocks more, or a tenth
+/// more: so all that is ever written stays in proportion to the chain.
+const SAVE_STEP: u32 = 1_000;
+
+/// When copies of the map are saved.
+#[derive(Debug, Clone, Copy)]
+struct Marks {
+    /// [`UNSAVED`].
+    unsaved: u32,
+    /// [`SAVE_STEP`].
+    step: u32,
+}
+
+impl Marks {
+    /// The block count to save at, of an index of `blocks` of which the copy
+    /// there is holds `saved`, or `None` if it is not yet time.
+    fn next(self, blocks: u32, saved: u32) -> Option<u32> {
+        let mark = blocks.saturating_sub(self.unsaved);
+        let step = self.step.max(saved / 10);
+
+        (mark >= saved.saturating_add(step)).then_some(mark)
+    }
+}
+
 /// What the window asks for.
 #[derive(Debug)]
 enum Ask {
     Scope(Range<u32>),
     Path(At),
+    Save(Vec<u8>),
 }
 
 /// A coin a transaction of a block spends.
@@ -101,6 +129,13 @@ pub enum Update {
     /// The coins on the ways into and out of the transaction asked with
     /// [`Loader::ask_path`], nearest first.
     Path { at: At, coins: Vec<Spend> },
+    /// The blocks of a saved copy of the map, in place of all sent before:
+    /// only those after them follow.
+    Restored(Box<Saved>),
+    /// The blocks sent so far are to be saved, the hash of the last being
+    /// `hash`: give [`Map::save`](crate::map::Map::save) of it to
+    /// [`Loader::save`].
+    Mark { hash: [u8; 32] },
     /// The chain changed below what was sent (a reorg): forget all of it, as
     /// it comes again.
     Reset,
@@ -129,6 +164,21 @@ impl Loader {
         updates: Sender<Update>,
         wake: impl Fn() + Send + 'static,
     ) -> Self {
+        let marks = Marks {
+            unsaved: UNSAVED,
+            step: SAVE_STEP,
+        };
+
+        Self::marking(folder, ram_bytes, updates, wake, marks)
+    }
+
+    fn marking(
+        folder: PathBuf,
+        ram_bytes: u64,
+        updates: Sender<Update>,
+        wake: impl Fn() + Send + 'static,
+        marks: Marks,
+    ) -> Self {
         let (asks, asked) = mpsc::channel();
         let mut follow = Follow {
             folder,
@@ -139,6 +189,8 @@ impl Loader {
             scope: None,
             outgoing: None,
             path: None,
+            marks,
+            saved: 0,
             reader: None,
             sent: None,
             waiting: None,
@@ -165,6 +217,12 @@ impl Loader {
     /// answered.
     pub fn ask_path(&self, at: At) {
         self.send(Ask::Path(at));
+    }
+
+    /// Writes `bytes`, which [`Map::save`](crate::map::Map::save) made for
+    /// an [`Update::Mark`], as the saved copy.
+    pub fn save(&self, bytes: Vec<u8>) {
+        self.send(Ask::Save(bytes));
     }
 
     fn send(&self, ask: Ask) {
@@ -209,6 +267,9 @@ struct Follow<W> {
     outgoing: Option<Range<u32>>,
     /// The newest path asked and not yet sent.
     path: Option<At>,
+    marks: Marks,
+    /// The blocks the saved copy holds.
+    saved: u32,
     reader: Option<Reader>,
     sent: Option<Sent>,
     /// Why nothing can be read, as last sent.
@@ -255,6 +316,12 @@ impl<W: Fn()> Follow<W> {
                 self.outgoing = None;
             }
             Ask::Path(at) => self.path = Some(at),
+            Ask::Save(bytes) => {
+                if let Err(error) = saved::write(&self.folder, &bytes) {
+                    // Nothing is lost: the next launch reads the index.
+                    eprintln!("the map was not saved: {error}");
+                }
+            }
         }
     }
 
@@ -343,20 +410,57 @@ impl<W: Fn()> Follow<W> {
             self.wait("the index has no blocks yet".to_owned())?;
             return Ok(());
         }
+        if self.sent.is_none() {
+            self.restore(reader, blocks)?;
+        }
 
         let mut next = self.sent.map_or(0, |sent| sent.height + 1);
+        let mark = self.marks.next(blocks, self.saved);
         while next < blocks {
             // What is asked does not wait for the whole chain.
             self.answer(reader)?;
-            let (batch, last) = read(reader, next..blocks.min(next + BATCH), self.sent)?;
+            // A batch ends where the copy is to be saved.
+            let end = mark.filter(|&mark| next < mark).unwrap_or(blocks);
+            let (batch, last) = read(reader, next..end.min(next + BATCH), self.sent)?;
             next += u32::try_from(batch.len()).unwrap_or(BATCH);
             self.send(Update::Blocks(batch))?;
             self.sent = last;
             self.waiting = None;
+            if let Some(last) = last.filter(|_| mark == Some(next)) {
+                self.send(Update::Mark { hash: last.hash })?;
+                self.saved = next;
+            }
         }
         if self.waiting.take().is_some() {
             self.send(Update::Blocks(Vec::new()))?;
         }
+
+        Ok(())
+    }
+
+    /// Sends the saved copy of the map, if there is one of the first of the
+    /// `blocks` of the index.
+    fn restore(&mut self, reader: &Reader, blocks: u32) -> Result<(), Failed> {
+        self.saved = 0;
+        let Some(saved) = saved::read(&self.folder) else {
+            return Ok(());
+        };
+        // With more room than it was made with, arcs it lacks may now fit.
+        let lacks = saved.folds.dropped_before().is_some() && self.ram_bytes > saved.room;
+        let count = saved.blocks();
+        let Some(last) = saved.blocks.last().filter(|_| count <= blocks && !lacks) else {
+            return Ok(());
+        };
+        let time = last.time;
+        let height = count - 1;
+        let record = reader.block(Height(height))?;
+        if record.is_none_or(|record| record.hash != saved.hash) {
+            return Ok(());
+        }
+        let hash = saved.hash;
+        self.send(Update::Restored(Box::new(saved)))?;
+        self.sent = Some(Sent { height, hash, time });
+        self.saved = count;
 
         Ok(())
     }
@@ -610,6 +714,9 @@ fn read(
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
+    use crate::map::Map;
     use std::sync::mpsc::Receiver;
 
     use codec::primitives::AddrId;
@@ -1009,6 +1116,77 @@ mod tests {
             loader.ask_path(at);
             assert_eq!(next(&updates), Update::Path { at, coins });
         }
+    }
+
+    #[test]
+    fn a_saved_copy_is_loaded_and_only_the_later_blocks_follow() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut engine = Engine::open(dir.path(), RAM).unwrap();
+        for time in [1_000, 1_600, 2_200, 2_800, 3_400] {
+            append(&mut engine, 0, time, 2);
+        }
+        let marks = Marks {
+            unsaved: 1,
+            step: 2,
+        };
+        let spawn = || {
+            let (send, updates) = mpsc::channel();
+            let loader = Loader::marking(dir.path().into(), RAM, send, || {}, marks);
+
+            (loader, updates)
+        };
+
+        // All but the newest block is marked, between two batches.
+        let (loader, updates) = spawn();
+        let mut map = Map::new(RAM);
+        map.add(&blocks(&updates, 4));
+        let Update::Mark { hash } = next(&updates) else {
+            panic!("no mark");
+        };
+        let bytes = map.save(hash);
+        map.add(&blocks(&updates, 1));
+        loader.save(bytes);
+        loader.ask(0..1);
+        // The copy is written by the time a later ask is answered.
+        let Update::Scope { .. } = next(&updates) else {
+            panic!("no scope");
+        };
+        drop(loader);
+
+        let (_loader, updates) = spawn();
+        let Update::Restored(saved) = next(&updates) else {
+            panic!("not restored");
+        };
+        let mut again = Map::new(RAM);
+        again.restore(*saved);
+        assert_eq!(again.blocks(), 4);
+        again.add(&blocks(&updates, 1));
+        assert_eq!(again.save(hash), map.save(hash));
+
+        // Another chain where the copy ends: everything is read.
+        let other = tempfile::tempdir().unwrap();
+        let mut engine = Engine::open(other.path(), RAM).unwrap();
+        for time in [1_000, 1_600, 2_200, 2_800, 3_400] {
+            append(&mut engine, 1, time, 1);
+        }
+        fs::copy(dir.path().join("map"), other.path().join("map")).unwrap();
+        let (send, updates) = mpsc::channel();
+        let _loader = Loader::marking(other.path().into(), RAM, send, || {}, marks);
+        assert_eq!(blocks(&updates, 4).len(), 4);
+    }
+
+    #[test]
+    fn a_copy_is_saved_again_only_once_it_can_hold_much_more() {
+        let marks = Marks {
+            unsaved: UNSAVED,
+            step: SAVE_STEP,
+        };
+
+        assert_eq!(marks.next(1_099, 0), None);
+        assert_eq!(marks.next(1_100, 0), Some(1_000));
+        assert_eq!(marks.next(2_099, 1_000), None);
+        assert_eq!(marks.next(30_000, 28_000), None);
+        assert_eq!(marks.next(31_000, 28_000), Some(30_900));
     }
 
     #[test]

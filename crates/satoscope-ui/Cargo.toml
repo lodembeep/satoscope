@@ -11,6 +11,7 @@ license.workspace = true
 anyhow = "1.0.105"
 bytemuck = { version = "1", features = ["derive"] }
 clap = { version = "4.6.10", features = ["derive"] }
+codec = { path = "../codec" }
 egui = { version = "0.38.1", features = ["default_fonts"] }
 egui-wgpu = { version = "0.38.1", default-features = false }
 egui-winit = { version = "0.38.1", default-features = false, features = ["wayland", "x11"] }
@@ -25,6 +26,5 @@ winit = "0.30.13"
 [dev-dependencies]
 # The tests write the index they read.
 bitcoin = "0.32.103"
-codec = { path = "../codec" }
 tempfile = "3"
 testkit = { path = "../testkit" }
