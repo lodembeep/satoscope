@@ -14,6 +14,10 @@ later number, such as `0.4.1`, fixes a finished one.
   at a dot shows its date and block.
 - Opening `satoscope-ui` starts the sync from the config file, with a status
   line, and the map grows as blocks arrive. Closing it saves first.
+- Zoomed out, the transactions of a month, week, day or hour fold into one ring,
+  its area their count. Pointing at it shows its dates, count, blocks and output
+  total, and a click zooms to it. Single dots show when six hours or less, and
+  5,000 transactions at most, are in view.
 
 ## 0.4.1: a fix after M4 (2026-12-29)
 

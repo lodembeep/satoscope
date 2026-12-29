@@ -183,8 +183,8 @@ satoscope-ui
 ```
 
 It opens a window, starts the sync with the settings of the config file
-(section 8), as `satoscope sync` does, and shows one dot per transaction, placed
-in time. The map grows as blocks arrive: while they come in, the sync saves at
+(section 8), as `satoscope sync` does, and shows the transactions placed in
+time. The map grows as blocks arrive: while they come in, the sync saves at
 least every 5 seconds. A line above the timeline says what the sync is doing. Closing the
 window or Ctrl+C saves first.
 
@@ -192,6 +192,11 @@ window or Ctrl+C saves first.
   sync needs at least 2 GB.
 - Without `last_height`, the window shows the map and does not sync.
 - If something else is syncing the folder, the window says so and shows the map.
+
+Zoomed out, the transactions of a month, week, day or hour fold into one ring,
+and a bigger ring holds more of them. Point at a ring for its dates, count,
+blocks and output total (change included), and click it to zoom to it. Single
+dots show when six hours or less, and 5,000 transactions at most, are in view.
 
 Drag to move, turn the wheel to zoom in time, point at a dot for its date and
 block, and click or drag the timeline to go elsewhere.

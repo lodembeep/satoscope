@@ -4,8 +4,9 @@
 
 Phase 4 draws the index as a 2D map of the whole chain. It is milestone M5, the
 first map, in eight steps (section 8). This records what was approved on
-2026-12-29. What is built is in `CHANGELOG.md`: so far steps 1 and 2, a window that
-syncs and draws every transaction as a dot, with zoom and a timeline.
+2026-12-29. What is built is in `CHANGELOG.md`: so far steps 1 to 3, a window that
+syncs and draws the transactions in time, folded when zoomed out, with zoom and
+a timeline.
 
 100,000 blocks is the goal. That is 216,577 transactions (measured).
 
@@ -52,6 +53,13 @@ hour. A folded dot shows its count, dates, blocks and amount, and the lines
 between folded dots merge into thicker ones. At most about 5,000 dots are on
 screen. Folds are worked out as the map loads. Folding by straight chains or by
 address group can come later.
+
+Step 3 built the folding by time: one ring per period on one middle line, its
+area the count. The period (month, week, day or hour, by UTC) follows the zoom,
+pointing at a ring tells its dates, count, blocks and output total (change
+included), and a click zooms to it. Single dots show when six hours or less, and
+5,000 transactions at most, are in view. The lines between rings come with step
+4. Summing each block's outputs added about 1% to loading at most (measured).
 
 A click on a dot opens its branches as a git view, with long straight chains
 folded and "+N more" where a limit stops a branch. This needs a walk that
@@ -103,7 +111,8 @@ Built as proposed, each easy to change, and not yet confirmed:
 - the sync runs in the same process as the window,
 - under the window the sync saves on a full batch, as `satoscope sync` does,
   and also once 5 seconds have passed since the last save,
-- the window takes a quarter of the memory entered.
+- the window takes a quarter of the memory entered,
+- the look of the rings, and the zoom levels at which they change.
 
 The cost of saving every 5 seconds was measured once each way, on made-up
 chains with the fake peer, on a shared machine:

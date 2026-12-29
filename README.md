@@ -19,12 +19,14 @@ It reads blocks from public Bitcoin peers.
 - Looks an address up: its transactions, who may have fed it and whom it may
   have fed.
 - You set how much memory it may use, from 1 GB up.
-- `satoscope-ui`, a second program, syncs in a window and shows one dot per
-  transaction, placed in time, as the blocks arrive. It is the start of the map.
+- `satoscope-ui`, a second program, syncs in a window and shows the
+  transactions placed in time as the blocks arrive, folded into rings when
+  zoomed out. It is the start of the map.
 
 ## What does not work yet
 
-- The map has no lines, folding or clicking yet (`docs/Phase 4.md`).
+- The map has no lines yet, and a click only zooms into a ring
+  (`docs/Phase 4.md`).
 - The whole chain has not been synced. The target so far is the first 100,000
   blocks.
 - Proof of work and merkle roots are not checked. This is a known gap, left on
@@ -223,15 +225,19 @@ satoscope-ui [--folder <dir>] [--memory <GB>]
 ```
 
 It opens a window, starts the sync with the settings of the config file, as
-`satoscope sync` does, and shows one dot per transaction, placed in time. The
-map grows as blocks arrive: while they come in, the sync saves at least every 5
-seconds. A line above the timeline says what the sync is doing. Closing the
+`satoscope sync` does, and shows the transactions placed in time. The map grows
+as blocks arrive: while they come in, the sync saves at least every 5 seconds. A line above the timeline says what the sync is doing. Closing the
 window or Ctrl+C saves first.
 
 - The window takes a quarter of the memory entered and the sync the rest, so a
   sync needs at least 2 GB.
 - Without `last_height`, the window shows the map and does not sync.
 - If something else is syncing the folder, the window says so and shows the map.
+
+Zoomed out, the transactions of a month, week, day or hour fold into one ring,
+and a bigger ring holds more of them. Point at a ring for its dates, count,
+blocks and output total (change included), and click it to zoom to it. Single
+dots show when six hours or less, and 5,000 transactions at most, are in view.
 
 Drag to move, turn the wheel to zoom in time, point at a dot for its date and
 block, and click or drag the timeline to go elsewhere.
