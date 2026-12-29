@@ -51,6 +51,8 @@ pub struct Map {
     folds: Folds,
     coins: Coins,
     most: usize,
+    /// The bytes all it holds may take.
+    room: u64,
     full: bool,
 }
 
@@ -78,8 +80,15 @@ impl Map {
             folds: Folds::default(),
             coins: Coins::default(),
             most,
+            room: (most as u64).saturating_mul(DOT_BYTES),
             full: false,
         }
+    }
+
+    /// Lets its dots, coins and links take `bytes` together: more than the
+    /// most dots alone would, as coins and links are not held to their number.
+    pub fn set_room(&mut self, bytes: u64) {
+        self.room = bytes;
     }
 
     /// Adds the blocks that follow those added before. Once a block does not
@@ -120,7 +129,7 @@ impl Map {
             .saturating_add(self.folds.links() as u64 * LINK_BYTES)
             .saturating_add(block.coins.len() as u64 * each_coin);
 
-        dots <= self.most && bytes <= (self.most as u64).saturating_mul(DOT_BYTES)
+        dots <= self.most && bytes <= self.room
     }
 
     /// Adds the coins of the block whose first dot is at `first`, and whose
@@ -366,6 +375,16 @@ mod tests {
 
         map.clear();
         assert_eq!((map.coins().len(), map.folds().links()), (0, 0));
+    }
+
+    #[test]
+    fn coins_may_have_more_room_than_the_most_dots_take() {
+        let mut map = Map::new(2);
+        map.set_room(1_000_000);
+        map.add(&[block(0, 1000, 0, 2), block(1, 1600, 600, 1)]);
+
+        // The number of dots still holds.
+        assert_eq!((map.blocks(), map.full()), (1, true));
     }
 
     #[test]

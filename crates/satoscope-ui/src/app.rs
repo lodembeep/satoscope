@@ -333,6 +333,8 @@ pub fn run(source: Source) -> anyhow::Result<()> {
             // Half for the reader of the index, half for the dots.
             let most = usize::try_from(ram_bytes / 2 / DOT_BYTES).unwrap_or(usize::MAX);
             shown = Shown::new(most.min(crate::dots::MOST));
+            // The card's most dots must not hold the coins and links too.
+            shown.map.set_room(ram_bytes / 2);
             let wake = event_loop.create_proxy();
             loader = Some(Loader::spawn(folder, ram_bytes / 2, send, move || {
                 // It fails once the window is closed.
