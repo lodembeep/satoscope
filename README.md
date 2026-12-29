@@ -186,9 +186,14 @@ cargo run --release -p query -- <address|id> [folder] [memory-gb]
 ```
 
 It prints the balance, the transactions, and the addresses found by following
-its coins back and forward, up to 3 hops, where a hop is money changing hands. The folder and the memory come
-from the config file if they are not typed. An address is found only if it was
-used up to the last block of the index.
+its coins back and forward, up to 3 hops, where a hop is money changing hands.
+The folder and the memory come from the config file if they are not typed. An
+address is found only if it was used up to the last block of the index.
+
+The config file can set how far it walks and how much it prints:
+`query_hops` (3), `query_fan_out` (50), `query_txs` (100), `query_nodes`
+(1000), `query_dust` (546 sats) and `query_rows` (10). What each bounds is in
+`docs/Phase 3.md`, section 3.
 
 The index holds no address as text, so other addresses are printed as ids, and
 an id can be looked up too. With `--details` their text and the txids are

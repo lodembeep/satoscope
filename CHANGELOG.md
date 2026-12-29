@@ -15,10 +15,12 @@ is a finished milestone, and `-dev` marks a build of one still being made.
 - It builds and runs on Windows. The formats are the same as on Linux.
 - A filter over the addresses of each history file of the engine.
 - The `query` library: everything an address or a group did, walks that follow
-  its coins to ancestors and inheritors within limits that say what they cut, details of a
-  transaction fetched from a peer, and walks packed for the GPU. `cargo bench -p query` and the example `time_queries` time it.
+  its coins to ancestors and inheritors within limits that say what they cut,
+  details of a transaction fetched from a peer, and walks packed for the GPU.
+  `cargo bench -p query` and the example `time_queries` time it.
 - The index keeps, for each spent coin, which transaction made it and which
   spent it, so a walk can follow coins.
+- The limits of `query` and the rows it prints can be set in the config file.
 
 ### Changed
 
@@ -27,6 +29,7 @@ is a finished milestone, and `-dev` marks a build of one still being made.
 
 ### Removed
 
+- The word `engine` in front of the arguments of `index_chain`.
 - The LMDB index, with `dump_blocks`, `dump_links`, `hash_index` and
   `profile_rollups`. The storage engine is the only index. An index made with
   LMDB cannot be opened, and there is no migration: sync it again.

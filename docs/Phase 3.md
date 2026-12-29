@@ -87,6 +87,12 @@ answer, and for a busy address it means its oldest transactions. The
 transactions a walk starts from get at most half of `nodes`, and so do the
 addresses of a group, which are 1,000 at most.
 
+The command takes the limits from the config file
+(`~/.config/satoscope/satoscope.toml`): `query_hops`, `query_fan_out`,
+`query_txs`, `query_nodes` and `query_dust`, each with the default above. All
+but `query_hops` and `query_dust` must be at least 1. `query_rows` (10) is how
+many rows of a list it prints. None can be typed.
+
 **Truncation.** `WalkResult::truncation` lists every cut: which limit, where
 (at an address of the start, or among the coins of a transaction), and how
 many it left out. `FanOut` and `Dust` count coins, `Txs` transactions, `Nodes`
@@ -185,8 +191,7 @@ fake peers. No test contacts a real peer.
 
 The guide or the issues do not settle these. They are built, not approved:
 
-- the `txs` limit, half of `nodes` for the starts, and the default limits,
-  which now count coins and transactions,
+- half of `nodes` for the starts,
 - taking the coins of one address between two transactions as one, and what
   `dust` does at the start of a walk,
 - the places of their own that unspent coins have beside `fan_out`,
@@ -197,8 +202,8 @@ The guide or the issues do not settle these. They are built, not approved:
   the index knows which hash is at a height,
 - the dependencies `lru`, `bytemuck`, on Windows `fs4` and `sysinfo`, and,
   for the benchmarks, `criterion`.
-- what the command prints (10 rows, the default limits), its two options, and
-  a quarter of the memory for fetched blocks. The command itself and its name
+- what the command prints, its two options, and a quarter of the memory for
+  fetched blocks. The command itself and its name
   are approved (2026-12-25).
 
 ## 9. The command
@@ -208,8 +213,8 @@ cargo run --release -p query -- <address|id> [folder] [memory-gb] [--all] [--det
 ```
 
 It prints the balance, the transactions, and the addresses of the ancestors
-and inheritors by hop, within the default limits, with what the limits left
-out. It takes one address,
+and inheritors by hop, within the limits of section 3, with what the limits
+left out. It takes one address,
 not a group. The folder and the memory come from the config file if they are
 not typed. If the file names a network, the address must be of that one.
 
@@ -219,7 +224,8 @@ not typed. If the file names a network, the address must be of that one.
   blocks they are in from the peers of the DNS seeds, on `bitcoin` only, and
   ends with how many were fetched and how many were found in memory. The peers
   see which blocks are asked for.
-- A list prints 10 rows, and the lifeline also its last 10. `--all` prints
-  every row, and with `--details` it fetches the blocks of all of them.
+- A list prints 10 rows (`query_rows`), and the lifeline also as many at its
+  end. `--all` prints every row, and with `--details` it fetches the blocks of
+  all of them.
 
 `--details` was tested with blocks from the test itself, not with real peers.

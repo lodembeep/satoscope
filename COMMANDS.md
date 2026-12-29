@@ -162,4 +162,6 @@ cargo run --release -p query -- <address or id>
 ```
 
 What is typed wins over the file. The other settings are `addr`, `window`,
-`batch_txs`, `peers` and `coinjoin_min`.
+`batch_txs`, `peers` and `coinjoin_min`, and for `query` the limits
+`query_hops`, `query_fan_out`, `query_txs`, `query_nodes`, `query_dust` and
+`query_rows` (`docs/Phase 3.md`, section 3).

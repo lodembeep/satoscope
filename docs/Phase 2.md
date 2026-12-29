@@ -667,6 +667,8 @@ index_chain regroup [folder] [memory-gb]
   `last_height` (a height or `"tip"`), `memory_gb`, `batch_txs`, `peers` and
   `coinjoin_min`. `folder` is a full path or starts with `~/`, since a
   relative one would name another folder in each place a run starts from.
+  `query` also reads its limits from it, the `query_*` settings
+  (`docs/Phase 3.md`, section 3), which cannot be typed.
 - **What wins.** What is typed, then the file, then the default: `seeds`,
   window 16, 100 peers, a save size that suits the memory, and a CoinJoin
   limit of 5. `folder`, `network`, the last height and the memory have no
@@ -974,7 +976,8 @@ is the closed list of what goes beyond the issue texts: what is approved, and
 what is built and still waits for a yes or no. It stands with `CLAUDE.md`.
 
 The entries marked approved on 2026-12-29 were approved together, as a set.
-Any of them can be changed later.
+Any of them can be changed later. Nothing in this section waits any more. The
+choices of the queries that still wait are in `docs/Phase 3.md`, section 8.
 
 **LMDB is removed completely,** in M4 (decided on 2026-12-24, #68). The
 entries that only concerned the LMDB index went with it: its command and its
@@ -1198,11 +1201,13 @@ Also from #64, approved on 2026-12-29:
   a run that takes settings from the file prints which,
 - the `toml` and `serde` dependencies of `ingest`.
 
-From #64, built, and still waiting for a yes or no. Do not treat it as
-settled until it is approved:
-- the word `engine` in front is still accepted and means nothing.
-
-This list is closed. Anything else beyond the issue text needs a decision.
+From #64 and the queries, decided on 2026-12-29:
+- the word `engine` in front of `index_chain`'s arguments is no longer
+  accepted (`crates/ingest/src/command.rs`),
+- the limits of `query` and the rows it prints are settings in the config
+  file, `query_hops`, `query_fan_out`, `query_txs`, `query_nodes`,
+  `query_dust` and `query_rows`, with the built-in values as their defaults
+  (`crates/ingest/src/config.rs`, `crates/query/src/report.rs`).
 
 From the walks by coin, decided on 2026-12-29:
 - `sources` and `spends`, and each unspent coin keeping the transaction that
@@ -1212,6 +1217,8 @@ From the walks by coin, decided on 2026-12-29:
 - in a walk, change that goes back to the same address is no step
   (`crates/query`),
 - built before the next large sync.
+
+This list is closed. Anything else beyond the issue text needs a decision.
 
 Part of the approved schema v4 plan (2026-12-22): the reading ahead of the
 writer also touches what the engine holds about each address it finds, which
