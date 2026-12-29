@@ -261,7 +261,9 @@ fn ring_of(map: &Map, camera: &Camera, level: Level, area: Rect, fold: Fold) -> 
         f64::midpoint(fold.start as f64, fold.end as f64).clamp(f64::from(first), f64::from(last));
     let widest = (level.nominal() / camera.times().1 * size.width * 0.9).min(MOST_RING);
     let most = map.folds().most(level).max(1) as f64;
-    let across = (widest * (fold.txs as f64 / most).sqrt()).max(LEAST_RING);
+    // The fourth root, so that the quiet first years are not all specks beside
+    // the busy ones.
+    let across = (widest * (fold.txs as f64 / most).powf(0.25)).max(LEAST_RING);
     let y = area.min.y + camera.y(0.5, size) as f32;
 
     Ring {
@@ -780,6 +782,26 @@ mod tests {
             .find(|ring| ring.fold.start == before[0].fold.start)
             .unwrap();
         assert!((same.radius - before[0].radius).abs() < 1e-6);
+    }
+
+    #[test]
+    fn sixteen_times_the_transactions_make_a_ring_twice_as_wide() {
+        let shown = years();
+        let camera = shown.camera.unwrap();
+        let most = shown.map.folds().most(Level::Month);
+        let radius = |txs| {
+            let fold = Fold {
+                start: 1_250_000_000,
+                end: 1_252_000_000,
+                txs,
+                out: 0,
+                first: 0,
+                last: 0,
+            };
+            ring_of(&shown.map, &camera, Level::Month, AREA, fold).radius
+        };
+
+        assert!((radius(most) / radius(most / 16) - 2.0).abs() < 0.05);
     }
 
     #[test]
