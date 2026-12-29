@@ -352,7 +352,7 @@ fn query_takes_its_options_anywhere_and_the_rest_from_the_file() {
 #[test]
 fn the_query_limits_come_from_the_file() {
     let home = home_with(
-        "folder = \"/data/none\"\nmemory_gb = 2\nquery_hops = 0\nquery_fan_out = 1\n\
+        "folder = \"~/none\"\nmemory_gb = 2\nquery_hops = 0\nquery_fan_out = 1\n\
          query_txs = 2\nquery_nodes = 3\nquery_dust = 0\nquery_rows = 4\n",
     );
     let folder = home.path().join("engine");
