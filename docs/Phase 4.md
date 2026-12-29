@@ -105,4 +105,16 @@ Built as proposed, each easy to change, and not yet confirmed:
   transaction count (`satoscope sync` saves as before),
 - the window takes a quarter of the memory entered.
 
+The cost of saving every 5 seconds was measured once each way, on made-up
+chains with the fake peer, on a shared machine:
+
+| Chain | Sets the pace | Without | With |
+|---|---|---|---|
+| 20,000 blocks, 120,000 transactions | the peer | 132 s, 52 MB folder | 129 s, 57 MB |
+| 3,000 blocks, 302,000 transactions | the peer | 69 s | 70 s |
+| 4,000 blocks, 2 million transactions | the processor | 238 s, 10 saves, 776 MB | 258 s, 51 saves, 790 MB |
+
+So it costs about 8% where the processor sets the pace, and nothing seen where
+the peer does. No pauses were seen.
+
 Open: what the size and colour of a transaction dot show.
