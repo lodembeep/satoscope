@@ -44,6 +44,9 @@ The record modules are:
 - `threads`
 - `utxo` (sync state, not part of the index)
 
+Later milestones added `clusters`, `edges`, `flags`, `rollups`, `sources`,
+`spends` and `undo` (`docs/database-schema.md`).
+
 The implementation uses explicit binary representations rather than relying on implicit serialization formats.
 
 This gives us control over:

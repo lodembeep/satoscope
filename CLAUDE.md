@@ -1,7 +1,8 @@
 # Satoscope
 
-Bitcoin indexer and map, in Rust. It reads blocks from public peers over raw
-P2P and stores which addresses exist and which transactions link them.
+Bitcoin indexer and map, in Rust. The program, `satoscope`, reads blocks from
+public peers over raw P2P, indexes which addresses each transaction links and
+with what amounts, and looks an address up. The map is not built yet.
 
 ## Hard rules
 
@@ -10,17 +11,16 @@ Settled decisions. Do not reopen them, ask about them, or plan around them.
 - **`OP_RETURN` is never indexed.** An output whose script starts with
   `OP_RETURN` is not an address: no `addr_id`, no row in any table, no UTXO
   entry, not listed among a transaction's outputs.
-- **Amounts and balances are stored** (decided on 2026-12-22). Fees and the
-  amounts of `OP_RETURN` outputs are not. There is no migration: a folder the
-  engine cannot read is refused. What is stored is in
-  `docs/database-schema.md`.
+- **Amounts and balances are stored** (2026-12-22). Fees and the amounts of
+  `OP_RETURN` outputs are not. There is no migration: a folder the engine
+  cannot read is refused (`docs/database-schema.md`).
 - **No full node.** Satoscope never requires or suggests running a Bitcoin
   node. It syncs from public peers, and `seeds` is the only sync path. A
   single peer address is only a debugging option. The one node in the
   repository is the throwaway regtest fixture for dev tests
   (`docker-compose.yml`), and docs mention it only under "Dev tests (regtest
   fixture)". Never write "your node", "own node", "run bitcoind" or "pass your
-  node's IP" in code, docs or replies (decided on 2026-12-21).
+  node's IP" in code, docs or replies (2026-12-21).
 
 ## Which document wins
 
@@ -35,24 +35,21 @@ When two disagree, the higher one wins:
 
 A document that breaks a hard rule is fixed in the same change.
 
-## Plans
+## Where things stand
 
-- The names and commands in issues are proposals: plan first, and they need a
-  maintainer decision.
-- M4 (`0.4.0`, pull request #67) made a real command line program (#66),
-  before M5 starts on pixels. What is in is in `CHANGELOG.md`.
-- A fast and solid sync with minimal data comes first. Range and fast scan
-  modes and other toggles come after.
+- M4 is finished and on `main` (`0.4.1`, tag `v0.4.1`). M5, the first pixels,
+  is not started. What is built is in `CHANGELOG.md`.
 - 100,000 blocks are enough (2026-12-22), and there are no full syncs before
   the Mx milestone (2026-12-24).
 
 ## Working here
 
 - Do exactly what was asked. No extra mechanics, knobs or scenarios. Anything
-  beyond the issue text needs a decision.
-- What was approved beyond the issues, and what still waits for a yes or no,
-  is listed in `docs/Phase 2.md`, section 9, and `docs/Phase 3.md`, section 8.
-  What waits is not settled.
+  beyond the issue text needs a decision. Names and commands in issues are
+  proposals: plan first.
+- What was approved beyond the issues is in `docs/Phase 2.md`, section 9. What
+  still waits for a yes or no is in `docs/Phase 3.md`, section 8, and is not
+  settled.
 - Every real sync is started by hand by a maintainer. Never sync from or
   benchmark against real peers, not even briefly. Tests use the fake peers and
   the regtest fixture (2026-12-22).
@@ -69,11 +66,13 @@ A document that breaks a hard rule is fixed in the same change.
   `cargo clippy --workspace --all-targets -- -D warnings`,
   `cargo test --workspace`.
 - Update the docs a change touches in the same change.
-- Keep this file short. It holds what every session needs; history and detail
-  go in the docs.
+- Keep this file short. History and detail go in the docs.
 
-## Writing and commits
+## Git and writing
 
+- A change that is reviewed and passes its tests is pushed to the branch of the
+  milestone being built without asking, docs included (2026-12-29). Never to
+  `main`, never with force, and no new branch or merge without asking.
 - Docs, issues, PR texts and commit messages name nobody. Write what was
   decided, or that a maintainer decision is needed. Commit trailers and signed
   comments are the exception.

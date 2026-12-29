@@ -1,6 +1,6 @@
 # M5 First pixels (phase 4)
 
-> How-to notes, not decisions. `CLAUDE.md`, `docs/database-schema.md` and the GitHub issues win over this file. `OP_RETURN` is never indexed. Amounts and balances are stored from schema v4 on (approved on 2026-12-22, built on `m3`), see `CLAUDE.md`.
+> How-to notes, not decisions. `CLAUDE.md`, `docs/database-schema.md` and the GitHub issues win over this file. `OP_RETURN` is never indexed. Amounts and balances are stored from schema v4 on (approved on 2026-12-22, built in M3), see `CLAUDE.md`.
 
 Goal of the milestone: a native window showing clusters on a time axis, on one card.
 
@@ -16,7 +16,7 @@ The GPU guides (M5 to M7) are written from design, not from tested code. Adjust 
 
 - The 1080 Ti is a Pascal card. Nvidia's current guidance for Pascal is driver branch 580 and CUDA Toolkit 12.9, so CUDA would be a dead end from day one.
 - One language and one API for compute and drawing. No copies between CUDA and Vulkan.
-- Runs on any GPU, so your cousins don't need Nvidia.
+- Runs on any GPU, so Nvidia is not needed.
 
 **Check now:** that the render machine is on the 580 driver branch and stays there. Newer branches don't support the card.
 

@@ -1,7 +1,7 @@
 # Satoscope commands
 
-Type them in PowerShell, the `cargo` ones from the project folder. Replace what
-is between `<...>`. What is between `[...]` is optional.
+These are for Windows: type them in PowerShell, the `cargo` ones from the
+project folder. Replace what is between `<...>`. On Linux, see `README.md`.
 
 | I want to | Command |
 |---|---|
@@ -50,8 +50,8 @@ satoscope sync --folder "$HOME\satoscope-index" --memory 4 --last-height 100000
 satoscope query <address or id> --folder "$HOME\satoscope-index" --memory 1
 ```
 
-Prints the balance, the transactions, the ancestors and the inheritors. The `1`
-is the memory in GB. The command only reads the index.
+Prints the balance, the transactions, the ancestors and the inheritors.
+`--memory 1` is 1 GB. The command only reads the index.
 
 | Option | Effect |
 |---|---|
@@ -129,7 +129,7 @@ project, set in `.cargo/config.toml`.
 
 ### With a peer
 
-Print the messages of a public peer for 90 seconds:
+Print the messages of a public peer, until Ctrl+C or 90 seconds without one:
 
 ```powershell
 cargo run -p ingest --example sniff -- <peer-ip>:8333

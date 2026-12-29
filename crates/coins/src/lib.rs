@@ -327,7 +327,9 @@ impl<C: FixedTable<36, 20>, B: FixedTable<4, 8>> CoinStore<C, B> {
         Ok(self.balance_change(addr_id)?.value)
     }
 
-    /// Adds a new coin, and its amount to its address's balance. Nothing
+    /// Adds a new coin, and its amount to its address's balance. A coin that
+    /// repeats an unspent one of an earlier coinbase takes its place, and
+    /// the balance stays as it is ([`UtxoValue::replaced_by`]). Nothing
     /// changes on an error.
     ///
     /// # Errors
@@ -339,8 +341,16 @@ impl<C: FixedTable<36, 20>, B: FixedTable<4, 8>> CoinStore<C, B> {
             value: there,
             saved,
         } = self.coin_change(&key)?;
-        if there.is_some() {
-            return Err(Error::CoinExists(key));
+        let change = Change {
+            value: Some(coin),
+            saved,
+        };
+        if let Some(there) = there {
+            if !there.replaced_by(&coin) {
+                return Err(Error::CoinExists(key));
+            }
+            self.buffer.coins.insert(key, change);
+            return Ok(());
         }
         let balance = self.balance_change(coin.addr_id)?;
         let value = balance
@@ -348,10 +358,6 @@ impl<C: FixedTable<36, 20>, B: FixedTable<4, 8>> CoinStore<C, B> {
             .checked_add(coin.amount)
             .ok_or(Error::BalanceOverflow(coin.addr_id))?;
 
-        let change = Change {
-            value: Some(coin),
-            saved,
-        };
         self.buffer.coins.insert(key, change);
         self.buffer
             .balances
@@ -390,8 +396,8 @@ impl<C: FixedTable<36, 20>, B: FixedTable<4, 8>> CoinStore<C, B> {
     /// created, those it also spent included, then spends the coins it
     /// spent.
     ///
-    /// A coinbase that repeats an earlier one creates nothing: its coin is
-    /// there already, and its address's balance stays as it is.
+    /// A coinbase that repeats an earlier one creates its coin again: the
+    /// coin becomes its own, and its address's balance stays as it is.
     ///
     /// # Errors
     ///

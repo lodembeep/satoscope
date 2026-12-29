@@ -754,15 +754,14 @@ impl Expected {
                     }
                     let coin = (addr_id, output.value.to_sat());
                     made.push(coin);
-                    // A repeated coinbase makes the earlier coin of the
-                    // same name unspendable: it counts as spent here.
+                    // A repeated coinbase takes the place of the earlier
+                    // coin of the same name, which counts as spent here.
                     if let Some(earlier) = expected.coins.insert((txid, vout), coin) {
                         assert_eq!(tx_index, 0, "only a coinbase repeats");
                         lost.push(earlier);
-                    } else {
-                        block_coins.created.push(utxo((txid, vout), coin, here));
-                        makers.insert((txid, vout), here);
                     }
+                    block_coins.created.push(utxo((txid, vout), coin, here));
+                    makers.insert((txid, vout), here);
                 }
                 if !lost.is_empty() {
                     spent = lost;

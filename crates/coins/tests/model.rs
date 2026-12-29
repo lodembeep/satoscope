@@ -381,6 +381,58 @@ fn a_refused_change_changes_nothing() {
 }
 
 #[test]
+fn a_repeated_coinbase_takes_the_coins_place_and_adds_nothing() {
+    let made = |height, tx_index| UtxoValue {
+        made: LinksKey {
+            height: Height(height),
+            tx_index: TxIndex(tx_index),
+        },
+        ..coin(1, 50)
+    };
+    let mut store = empty(buffer_needs(0).min);
+    store.add(key(1), made(1, 0)).unwrap();
+
+    // Over a coin of the buffer, then over a saved one.
+    for (height, flushed) in [(2, false), (3, true)] {
+        if flushed {
+            store.flush().unwrap();
+        }
+        store.add(key(1), made(height, 0)).unwrap();
+        check(&store, &Unspent::from([(key(1), made(height, 0))]));
+    }
+
+    // Only a later coinbase that pays the same may do it.
+    let other_amount = UtxoValue {
+        amount: 49,
+        ..made(4, 0)
+    };
+    let other_address = UtxoValue {
+        addr_id: AddrId(2),
+        ..made(4, 0)
+    };
+    for refused in [
+        made(4, 1),
+        made(3, 0),
+        made(2, 0),
+        other_amount,
+        other_address,
+    ] {
+        assert!(matches!(
+            store.add(key(1), refused),
+            Err(Error::CoinExists(_))
+        ));
+    }
+
+    store.flush().unwrap();
+    check_saved(&store, &Unspent::from([(key(1), made(3, 0))]));
+    // Spent once, it is gone, and no older one comes back.
+    assert_eq!(store.spend(&key(1)).unwrap(), made(3, 0));
+    store.flush().unwrap();
+    check(&store, &Unspent::new());
+    check_saved(&store, &Unspent::new());
+}
+
+#[test]
 fn a_block_that_disagrees_with_the_coins_is_an_error() {
     let mut store = empty(buffer_needs(0).min);
     store.add(key(1), coin(1, 50)).unwrap();

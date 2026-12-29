@@ -130,8 +130,7 @@ pub fn assert_answers(dir: &Path, chain: &[Block]) {
 
 /// The coins, where each was made, and where the spent ones went.
 fn assert_coins(reader: &Reader, expected: &Expected) {
-    // The maker of each coin. A repeated coinbase leaves an unspent coin as
-    // it is, and makes a spent one anew.
+    // The maker of each coin: the last one, for a coinbase that repeats.
     let mut made = BTreeMap::new();
     for (key, coin) in expected.block_coins.iter().flat_map(|block| &block.created) {
         made.insert((key.txid, key.vout), coin.made);

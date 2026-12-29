@@ -1,19 +1,32 @@
 # Changelog
 
 One section per milestone, newest first. Version `0.<milestone>.0`
-is a finished milestone, and `-dev` marks a build of one still being made.
+is a finished milestone, `-dev` marks a build of one still being made, and a
+later number, such as `0.4.1`, fixes a finished one.
+
+## 0.4.1: a fix after M4 (2026-12-29)
+
+Tag `v0.4.1`.
+
+### Fixed
+
+- A coinbase that repeats an earlier one now takes over its coin, as in Bitcoin
+  Core, so the coin is recorded as made by the later block (91,842 and 91,880).
+  Balances were right already. An index synced before still opens, and keeps
+  the earlier block as the maker of those two coins.
 
 ## 0.4.0: M4, queries and one program (2026-12-29)
 
+Tag `v0.4.0`.
+
 ### Added
 
-- A config file, `~/.config/satoscope/satoscope.toml`, for the settings typed
-  in the command, made with the defaults when there is none, and
-  `satoscope regroup`.
-- A command that looks an address up, `satoscope query`, which prints the transactions of an address, its
-  ancestors and its inheritors.
 - One program, `satoscope`, with the commands `sync`, `regroup` and `query`,
   named options and `--help` on each, installed with `cargo install`.
+- `satoscope query` looks an address up: its transactions, its ancestors and
+  its inheritors.
+- A config file, `~/.config/satoscope/satoscope.toml`, for the settings typed
+  in the command, made with the defaults when there is none.
 - A version number, shown by `satoscope --version`.
 - On Linux, `kill` saves a sync and exits, as Ctrl+C does. A sync that is asked
   to stop says that it is saving.
@@ -37,7 +50,7 @@ is a finished milestone, and `-dev` marks a build of one still being made.
 
 ### Removed
 
-- The examples `index_chain` and the program `query`, with their arguments
+- The example `index_chain` and the program `query`, with their arguments
   given by position and the word `engine` in front. `satoscope` replaces them.
 - The LMDB index, with `dump_blocks`, `dump_links`, `hash_index` and
   `profile_rollups`. The storage engine is the only index. An index made with

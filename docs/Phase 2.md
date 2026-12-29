@@ -12,6 +12,9 @@ rollups of #23, and the dev tools for the mainnet sync (#17).
 The index was first built on LMDB. That was removed in M4 (#68), and the
 engine is the only index.
 
+A fast and solid sync with minimal data comes first. Range and fast scan modes
+and other toggles come after.
+
 Two rules apply everywhere:
 
 - `OP_RETURN` outputs are not addresses. They get no `addr_id` and appear
@@ -90,19 +93,21 @@ writer then does everything that needs the engine.
 The writer takes prepared blocks in chain order, genesis first. For each
 transaction, inputs first:
 
-- **Inputs** (coinbase excluded): take the unspent coin to get its address
-  and value. A coin that is not there is an error, never skipped. The values
+- **Inputs** (coinbase excluded): take the unspent coin to get its address,
+  its value and its maker, the transaction that made it. A coin that is not
+  there is an error, never skipped. The values
   of the coins of one address are summed.
 - **Outputs**: intern the script and add the coin, with its value. The values
   of the outputs of one address are summed.
 - Add the `links` row, listing each address once per side, each with its
-  summed amount.
+  summed amount, and the `sources` row, with the maker of each coin spent.
 
 Going one transaction at a time lets a transaction spend the outputs of an
 earlier one in the same block. `Engine::append` then takes the whole block and
 works out the `threads` rows: one row per address, even if it is on both
 sides, with the address's balance after the transaction: its balance before,
-plus what it received, minus what it sent. The addition comes first, so that
+plus what it received, minus what it sent. It also works out the `spends`
+rows, one for each coin spent. The addition comes first, so that
 spending what the same transaction pays back never looks negative. A balance
 that would go below zero, or past a u64, stops the run with an error that
 names the block and the `addr_id`. There is no separate balance table in the
@@ -110,8 +115,9 @@ schema.
 
 **A repeated coinbase.** A coinbase can repeat the txid of an earlier one
 whose coins are still unspent, which happened twice in Bitcoin's history.
-It is told by its coin already being there, not by its height. The coin has
-the same address and value, so it stays as it is. The earlier coin can never
+It is told by its coin already being there, not by its height. As in Bitcoin
+Core, the new coin takes the earlier one's place: the address and value are
+the same, and its maker is the later coinbase. The earlier coin can never
 be spent now, so it counts as spent by this transaction: it is the
 transaction's input in `links`, with its address and amount, and it is taken
 from the balance. The balance after the block comes out unchanged. These two
@@ -239,7 +245,7 @@ If a stage fails, it drops its end of the queue and the others stop.
 
 ## 6. Following the tip
 
-`ingest::follow::follow` catches up with its peer, then waits for its block
+`ingest::follow::follow_engine` catches up with its peer, then waits for its block
 announcements, on tokio. One connection only listens: it answers pings, and
 an `inv` holding a block is a wake-up. Each wake-up starts another
 catch-up, over its own connection, which asks for the headers after the
@@ -251,7 +257,7 @@ Everything that touches the engine's folder is blocking code, run by
 
 `Config::last_height` limits a run (issue #17). With `Some(n)`, the first
 catch-up stops at height `n`, or at the peer's tip if that is lower, and
-`follow` returns without listening for announcements. With `None` it
+`follow_engine` returns without listening for announcements. With `None` it
 follows the tip. Height 0 is the genesis block, so `Some(n)` leaves `n + 1`
 blocks. A later run with a higher limit, or none, resumes.
 
@@ -272,7 +278,7 @@ from the peer that leave the chain we know, so that is how it is noticed.
   the genesis. A peer answers from the newest of them that is on its chain,
   so after a reorg its reply starts right after the fork. If the first
   header continues a block we know but not the last one, `sync_headers`
-  returns `HeaderSyncError::Fork` and `follow` swaps the peer's branch into
+  returns `HeaderSyncError::Fork` and `follow_engine` swaps the peer's branch into
   its list of hashes. The store then walks back from the tip to the last
   indexed block that is on that chain (`fork` in
   `crates/ingest/src/engine_store.rs`).
@@ -331,7 +337,7 @@ Decisions of 2026-12-21:
 - **What the gap means for rollback.** The work of a peer's branch is read
   from the `bits` of its headers, and those are not checked against their
   hashes. Until proof of work is checked, a peer that lies about the work
-  of its chain could make `follow` replace up to the last 100 indexed
+  of its chain could make `follow_engine` replace up to the last 100 indexed
   blocks with blocks that are not real. This is accepted for now.
 - **Multi-peer download** and **`indicatif` progress bars** (plain lines
   when the output is not a terminal) are approved. Both are on the closed
@@ -342,7 +348,7 @@ Decisions of 2026-12-21:
 
 `Config::peers` holds the addresses to use. With one, the sync is as
 before: one connection, with `Config::window` block requests in flight.
-With several, `follow` downloads blocks from many at once. The code is in
+With several, `follow_engine` downloads blocks from many at once. The code is in
 `crates/ingest/src/peers.rs`, `multi_fetch.rs` and `follow.rs`.
 
 - **Finding peers.** `peers::from_dns_seeds` asks the seven mainnet DNS
@@ -367,13 +373,13 @@ With several, `follow` downloads blocks from many at once. The code is in
   or a single big one, so that a big block does not wait behind 15 others on
   one slow peer. A peer with a speed gets what it sends in about 5 seconds
   (`CHUNK_TIME`), from 1 to 16 blocks, so a slow peer holds one block and
-  never a minute of them (`3e09660`, built on `engine` and reviewed, and the
+  never a minute of them (`3e09660`; the
   finer mechanics were approved on 2026-12-29). Until a block has arrived and
   said how large blocks are (`1795e00`), a chunk is one block. Each worker has
   one peer and one chunk at a time. Blocks are handed out ahead of the next
   block the indexer needs up to a window of 250, or two chunks of 16 for each
   peer if that is more (`BLOCKS_AHEAD`), so that every peer has work, and
-  `follow` also gives the download a share of bytes from the split. A worker
+  `follow_engine` also gives the download a share of bytes from the split. A worker
   at work counts as its chunk at the size expected from the recent blocks (a
   moving average), decoded (`DECODED` times its size), so with more peers, or
   a smaller share, the chunks get shorter. A peer says how large a block is
@@ -390,10 +396,10 @@ With several, `follow` downloads blocks from many at once. The code is in
   indexer needs next always fits, or the download could stop, and the share is
   also checked for an abandoned chunk. So memory stays bounded, though a peer
   can send 4 MB for any header, the merkle root being unchecked. The source
-  returns the blocks in order, so the indexer does not change. The 100 peers,
-  the window, the counting by recent sizes and the wait for room are built on
-  `engine` and reviewed. Only the minimum of 100 peers is a decision
-  (2026-12-23). The rest was approved on 2026-12-29 (see section 9).
+  returns the blocks in order, so the indexer does not change. Of the 100 peers,
+  the window, the counting by recent sizes and the wait for room, the minimum
+  of 100 peers was decided on 2026-12-23, and the rest was approved on
+  2026-12-29 (see section 9).
 - **A peer is replaced when:**
   - it fails in any way: it does not connect, the handshake or a read
     fails, or it sends something wrong. Connecting gives up after 5 seconds
@@ -409,8 +415,8 @@ With several, `follow` downloads blocks from many at once. The code is in
   or is dropped as pruned, is skipped without a report. A replaced peer
   goes to the back of the list and is tried again once all the others were. A worker waits half a second between peers.
 - **Slow chunks.** A chunk can still take a long time even from a good peer,
-  so slow has to be measured against what is usual. Since `3e09660` (built on
-  `engine`, reviewed, and approved on 2026-12-29, see "Peer speed"):
+  so slow has to be measured against what is usual. Since `3e09660`
+  (approved on 2026-12-29, see "Peer speed"):
   - The chunk the indexer is waiting for is late once it has taken twice what
     the median peer needs for it, going by the recent block sizes and the
     median speed, and never under 3 seconds (`MIN_SLOW_AFTER`). While no peer
@@ -524,7 +530,7 @@ With several, `follow` downloads blocks from many at once. The code is in
   Until `ba311a4` the 2 minutes ran from when the reader began to wait for
   its next chunk, and with 100 peers on a slow line a chunk of large blocks
   could take longer than that while blocks kept arriving, so a resumed sync
-  failed and started over. `follow` treats the failure as a lost connection,
+  failed and started over. `follow_engine` treats the failure as a lost connection,
   waits a second and catches up again.
 - **Headers and announcements** come from one peer at a time. If it fails
   to connect, drops, or sends unusable headers, the next peer in the list
@@ -568,14 +574,14 @@ kind is approved.
 
 - **Reconnect retry, every second.**
   - What: when the listening connection or a catch-up fails in a way that
-    connecting again can fix, `follow` reports `Event::Retrying`, drops the
+    connecting again can fix, `follow_engine` reports `Event::Retrying`, drops the
     listener, waits one second and connects again. Only the first
     connection has to succeed, with a single peer. With several peers, the
     next one is used. Errors from the engine's folder, from resuming and
     from indexing a bad block are never retried.
   - Why: a peer restarts, or a socket dies, and the follower must carry on
     without a person.
-  - Where: `RETRY_DELAY` and the `follow` loop, and
+  - Where: `RETRY_DELAY` and the loop of `follow_in`, and
     `FollowError::is_connection`, in `crates/ingest/src/follow.rs`.
 - **Listener silence limit, 5 minutes.**
   - What: the listening connection reads with a 5 minute timeout. When it
@@ -588,7 +594,7 @@ kind is approved.
 - **Read timeout on handshake streams, 30 seconds.**
   - What: every stream made by `handshake::connect` has a 30 second read
     timeout. It covers the handshake, header sync and block fetching over
-    that stream. A timeout is an I/O error. In `follow` it is retried like
+    that stream. A timeout is an I/O error. In `follow_engine` it is retried like
     any lost connection. It is the same 30 seconds of silence that section 5
     mentions. Making the connection gives up after 5 seconds.
   - Why: a peer that accepts the connection and then says nothing would
@@ -661,7 +667,7 @@ what was appended since the last finished save.
 
 **The command and the config file (#64, #59).** `satoscope sync` indexes into
 an engine folder (see `docs/engine-file-formats.md`). The config file was decided
-on 2026-12-24 and is built on `m4`. Which of its mechanics are approved is in
+on 2026-12-24 and was built in M4. Which of its mechanics are approved is in
 section 9.
 
 ```
@@ -701,10 +707,7 @@ satoscope query <address|id> [--folder <dir>] [--memory <GB>] [--all] [--details
   new block. It makes no folder.
 - **The engine** needs an open file limit of 2048 or more on Linux. It raises
   a lower one to 2048 where the hard limit allows, and else stops and says to
-  check `ulimit -Hn`. Windows has no such limit. With `seeds` it syncs from the peers of the DNS seeds,
-  on `bitcoin` only, and the window is ignored. With one address, the window
-  is how many blocks to ask it for at once. Ctrl+C, or `kill` on Linux,
-  saves what is done and exits.
+  check `ulimit -Hn`. Windows has no such limit.
 
 **Linux and Windows.** What the two do differently is in `crates/os`: reads and
 writes at an offset, the sync of a folder, the free disk space, the machine's
@@ -725,7 +728,8 @@ options are read, and the help written, by `clap`
 `[workspace.package]` of the root `Cargo.toml`, and every crate takes it. It
 follows the milestones: `0.<milestone>.0` for a finished one, and `-dev` after
 it while one is being built: M4 builds were `0.4.0-dev`, and the finished M4
-is `0.4.0`. When `1.0.0` comes is not decided. `CHANGELOG.md` has a section for each finished milestone, with
+is `0.4.0`. A fix to a finished milestone raises the last number, as `0.4.1`
+did. When `1.0.0` comes is not decided. `CHANGELOG.md` has a section for each finished milestone, with
 its data format versions.
 
 `satoscope --version` prints one line and
@@ -771,7 +775,7 @@ and always prints the last one of a stage.
   what arrived from all peers in the last 5 seconds (`SPEED_WINDOW`), in
   megabytes per second, and the blocks a second and the time left go by the
   last minute (`PACE_WINDOW`, as the headers a second does), so they follow
-  the run and not its whole average (`1795e00`, built on `engine`, approved
+  the run and not its whole average (`1795e00`, approved
   on 2026-12-29, see section 9). The peers are shown as
   `<connected>/<wanted> peers`. Wanted is the number of workers, between the
   number of peers asked for and twice that as the connection allows (see "Peer
@@ -795,8 +799,9 @@ and always prints the last one of a stage.
     `<h>` as a share of `<target>` with two decimals, `<txs>` is the number
     of transactions in the block and `<done>` how many are indexed. Numbers
     have commas between groups of three digits.
-  - `Saving the blocks up to <h>/<target> (<p>%)...`, while a batch is being
-    saved (the flush and the two commits).
+  - `Saving the blocks up to <h>/<target> (<p>%)...`, during the save that
+    ends a catch-up or the run. The saves made while blocks come run on their
+    own thread and show no such line.
 
   Nothing is shown until the writer has a first block. Without a terminal,
   there is no second line: the same text is printed as a plain line, at most
@@ -806,6 +811,8 @@ and always prints the last one of a stage.
   misses)`, after each save. `<s>` is how long the save took, the sum of its
   three parts. The hits are spent coins found in memory, and the misses those
   read from the engine's files.
+- `Memory: the limit holds <fit> downloads of large blocks at once, fewer than
+  the <n> peers asked for. The others wait when blocks are large.`
 - `Waiting at block <h>: <why>`, once, when the appends start to wait
   (`docs/engine-file-formats.md`, section 5.1).
 - `Reorg: rolled back <n> block(s), now at height <h>`, when the peer's chain
@@ -843,11 +850,11 @@ Indexed up to height 1800, saved in 0.6 s (history and addresses 0.3, coins 0.2,
 Up to date at height 10000
 ```
 
-**The time left is optimistic.** It extends the average speed since the
-start of the stage to the blocks that remain. Early blocks are nearly
-empty and later ones are full, so blocks per second falls as the chain
-grows, and the real time left is longer than shown. Use it as a lower
-bound. The same holds, less strongly, for headers.
+**The time left is optimistic.** It applies the pace of the last minute
+(`PACE_WINDOW`) to the blocks that remain. Early blocks are nearly empty and
+later ones are full, so blocks per second falls as the chain grows, and the
+real time left is longer than shown. Use it as a lower bound. The same
+holds, less strongly, for headers.
 
 The line printed at the end, `Engine folder at <path>, done in <s> s`, goes
 to stdout. That is why a log needs `2>&1 | tee run.log`. The memory line at
@@ -869,7 +876,8 @@ run to height 100000 start.
 Expected answers judge the engine. `testkit::chain::Expected` works out from
 the blocks alone, with none of the code it checks, what an index of a chain
 should answer: blocks and transactions, address ids, histories and balances,
-coins, and the miners, counts and links of the days that have closed.
+coins with where each was made and spent, and the miners, counts and links of
+the days that have closed.
 `crates/ingest/tests/common/engine.rs` reads a folder and compares it with
 these. `testkit` also makes random chains with reorgs, and
 `crates/testkit/tests/generator.rs` checks that they hold the hard cases:
@@ -985,15 +993,15 @@ are replaced when all are slow. One normal test there, that peers that stop
 sending hold nothing up, checks the same rules, the copies and the
 reconnections included.
 
-## 9. Approved mechanics, and the ones waiting
+## 9. Approved mechanics
 
 The rule is to do exactly what was asked (`CLAUDE.md`, "Working here"). This
-is the closed list of what goes beyond the issue texts: what is approved, and
-what is built and still waits for a yes or no. It stands with `CLAUDE.md`.
+is the closed list of what goes beyond the issue texts and is approved. It
+stands with `CLAUDE.md`.
 
 The entries marked approved on 2026-12-29 were approved together, as a set.
-Any of them can be changed later. Nothing in this section waits any more. The
-choices of the queries that still wait are in `docs/Phase 3.md`, section 8.
+Any of them can be changed later. The choices of the queries that still wait
+for a yes or no are in `docs/Phase 3.md`, section 8.
 
 **LMDB is removed completely,** in M4 (decided on 2026-12-24, #68). The
 entries that only concerned the LMDB index went with it: its command and its

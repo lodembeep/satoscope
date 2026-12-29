@@ -149,11 +149,8 @@ the default limits under 100 ms.
 
 `cargo bench -p query` measures both on the fixture and on a generated chain
 of 400 blocks and 20,000 payments, with an address in 1,000 transactions and a
-busy one paid in about 12,700. Measured on 2026-12-25 on a Windows 11 machine, with
-the files in the system's memory:
-
-The walks were timed before they followed coins, and have not been timed
-since.
+busy one paid in about 12,700. Measured on 2026-12-25 on a Windows 11 machine,
+with the files in the system's memory:
 
 | Question | Reader open | With opening the reader |
 |---|---|---|
@@ -161,6 +158,9 @@ since.
 | walks from a normal address | 12 to 14 ms | about 205 ms |
 | walks from the busy address | 34 to 37 ms | about 225 ms |
 | walks from a group of 50,000 | 24 ms | not measured |
+
+The walks were timed before they followed coins, and have not been timed
+since.
 
 Nearly all of the second column is opening the reader, which reads the newest
 101 blocks, so a program should keep its reader open.
@@ -188,7 +188,9 @@ with a plain search of the blocks (`testkit::chain::Expected`): every address
 of random chains, the groups of the CoinJoin chain, walks both ways, a chain
 drawn by hand, the committed regtest chain (which has only coinbases, so no
 links), a group past the limits, a reorg in the middle, eight threads that must
-all be fetching at once, and what the command prints and refuses. `crates/ingest/tests/single_fetch.rs` fetches from
+all be fetching at once, and what the printed report says. The command itself,
+with what it refuses, is tested in `crates/satoscope/tests/` (`query.rs`,
+`cli.rs`). `crates/ingest/tests/single_fetch.rs` fetches from
 fake peers. No test contacts a real peer.
 
 ## 8. Choices waiting for a yes or no
@@ -201,7 +203,7 @@ The guide or the issues do not settle these. They are built, not approved:
 - `block(hash)` in `BlockAccess`, where the guide has `block_at(height)`: only
   the index knows which hash is at a height,
 - the dependencies `lru`, `bytemuck`, on Windows `fs4` and `sysinfo`, and,
-  for the benchmarks, `criterion`.
+  for the benchmarks, `criterion`,
 - what the command prints (10 rows unless `query_rows` says otherwise), its
   two options, and a quarter of the memory for fetched blocks. The command
   itself and its name are approved (2026-12-25). Since #66
