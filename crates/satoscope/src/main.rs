@@ -32,7 +32,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Index the chain from public peers, or resume. Ctrl+C saves and exits.
+    /// Index the chain from public peers, or resume. Ctrl+C (or `kill` on Linux) saves and exits.
     Sync(SyncArgs),
     /// Make the address groups again from what is saved.
     Regroup(IndexArgs),

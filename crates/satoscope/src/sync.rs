@@ -1,7 +1,8 @@
 //! `satoscope sync`: indexes the whole chain from public peers, then follows
 //! it and indexes new blocks as they come.
 //!
-//! Ctrl+C commits what is done and exits. Running it again resumes.
+//! Ctrl+C, or `SIGTERM` on Linux, saves what is indexed and exits. Running it
+//! again resumes.
 //!
 //! With `seeds` as the address, it downloads from many public mainnet peers,
 //! found through the DNS seeds of Bitcoin Core. Any other address is a single
@@ -19,7 +20,7 @@
 //! with: `satoscope regroup` makes them again with the file's.
 
 use std::net::SocketAddr;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Instant;
 
 use anyhow::{Context, ensure};
@@ -29,6 +30,9 @@ use ingest::follow::{Config, Event, Grouped, follow_engine};
 use ingest::memory::{self, Memory};
 
 use crate::progress::{self, Display};
+
+/// Printed when the sync is asked to stop, before what is indexed is saved.
+const STOPPING: &str = "Stopping: saving what is indexed before exiting...";
 
 /// Reads what was typed, and the config file for the rest, and syncs.
 ///
@@ -86,6 +90,14 @@ async fn ctrl_c() {
     }
 }
 
+/// Ends when the sync is asked to stop: Ctrl+C, or `SIGTERM` on Linux.
+async fn asked_to_stop() {
+    tokio::select! {
+        () = ctrl_c() => {}
+        () = os::terminated() => {}
+    }
+}
+
 /// Indexes into an engine folder.
 #[tokio::main]
 async fn index(args: &EngineArgs) -> anyhow::Result<()> {
@@ -117,7 +129,14 @@ async fn index(args: &EngineArgs) -> anyhow::Result<()> {
     };
 
     let start = Instant::now();
-    let mut display = Display::new();
+    // Shared with what says that the sync is stopping.
+    let display = Arc::new(Mutex::new(Display::new()));
+    let shown = Arc::clone(&display);
+    let stop = async move {
+        asked_to_stop().await;
+        let mut display = display.lock().unwrap_or_else(PoisonError::into_inner);
+        display.line(STOPPING);
+    };
     // Said again where the grouping is told.
     let kept = Arc::new(OnceLock::new());
     let told = Arc::clone(&kept);
@@ -126,13 +145,16 @@ async fn index(args: &EngineArgs) -> anyhow::Result<()> {
             let _ = told.set((asked, stored));
         }
         let opened = matches!(event, Event::Opened(_));
-        display.show(&event);
+        shown
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .show(&event);
         if opened {
             eprintln!("Saving every {batch_txs} transactions.");
             eprintln!("Connecting, {known} known peer(s)...");
         }
     };
-    let grouped = follow_engine(config, &args.folder, args.coinjoin_min, ctrl_c(), show)
+    let grouped = follow_engine(config, &args.folder, args.coinjoin_min, stop, show)
         .await
         .context("following the chain")?;
 

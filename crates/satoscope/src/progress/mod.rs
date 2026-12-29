@@ -343,7 +343,7 @@ impl Display {
     }
 
     /// Prints a line, above the bar if there is one.
-    fn line(&mut self, line: &str) {
+    pub fn line(&mut self, line: &str) {
         let print = &mut self.print;
         match &self.bar {
             Some(bar) => bar.suspend(|| print(line)),

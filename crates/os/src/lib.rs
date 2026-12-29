@@ -2,8 +2,8 @@
 
 //! What Linux and Windows do differently: reads and writes at an offset, the
 //! sync of a folder, opening a file that another process deletes or replaces,
-//! the free disk space, the machine's memory and the limit
-//! of open files. Nothing else in the workspace asks which system it is on,
+//! the free disk space, the machine's memory, the limit of open files and the
+//! signal that asks a process to end. Nothing else in the workspace asks which system it is on,
 //! but for the home folder.
 
 #[cfg(unix)]
@@ -15,10 +15,13 @@ mod windows;
 pub use std::os::unix::fs::FileExt;
 
 #[cfg(unix)]
-pub use unix::{free_bytes, machine_memory, open, open_files_allowed, open_replaced, sync_dir};
+pub use unix::{
+    free_bytes, machine_memory, open, open_files_allowed, open_replaced, sync_dir, terminated,
+};
 #[cfg(windows)]
 pub use windows::{
     FileExt, free_bytes, machine_memory, open, open_files_allowed, open_replaced, sync_dir,
+    terminated,
 };
 
 #[cfg(test)]

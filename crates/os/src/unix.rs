@@ -4,6 +4,8 @@ use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::Path;
 
+use tokio::signal::unix::{SignalKind, signal};
+
 /// Opens a file that another process may delete meanwhile: it is there, or it
 /// is [`std::io::ErrorKind::NotFound`].
 ///
@@ -22,6 +24,17 @@ pub fn open(options: &OpenOptions, path: &Path) -> io::Result<File> {
 /// Returns an error if the file cannot be opened.
 pub fn open_replaced(path: &Path) -> io::Result<File> {
     File::open(path)
+}
+
+/// Waits for `SIGTERM`, which `kill` and a system shutting down send. From the
+/// first wait on, the signal no longer ends the process by itself. Where it
+/// cannot be listened for, this never ends and the signal does as before. It is
+/// waited for in a tokio runtime.
+pub async fn terminated() {
+    let Ok(mut signals) = signal(SignalKind::terminate()) else {
+        return std::future::pending().await;
+    };
+    signals.recv().await;
 }
 
 /// Makes the files created, renamed and deleted in `dir` durable.

@@ -148,3 +148,8 @@ pub fn machine_memory() -> Option<u64> {
 pub fn open_files_allowed() -> Option<u64> {
     None
 }
+
+/// Waits for `SIGTERM`, which Windows does not have: this never ends.
+pub async fn terminated() {
+    std::future::pending::<()>().await;
+}

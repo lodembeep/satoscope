@@ -837,6 +837,7 @@ dependencies = [
  "rustix",
  "sysinfo",
  "tempfile",
+ "tokio",
 ]
 
 [[package]]
@@ -1092,6 +1093,7 @@ dependencies = [
  "indicatif",
  "ingest",
  "logs",
+ "os",
  "query",
  "tempfile",
  "testkit",
