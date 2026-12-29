@@ -30,7 +30,7 @@ When two disagree, the higher one wins:
 2. This file, and `docs/Phase 2.md`, section 9 (the approved mechanics).
 3. `docs/database-schema.md`.
 4. The GitHub issue being worked on.
-5. `docs/Phase *.md` (what is built today).
+5. `docs/Phase *.md` (what is built today, and in Phase 4 the map's plan).
 6. `docs/guides/*.md` (how-to notes only, never a source of decisions).
 
 A document that breaks a hard rule is fixed in the same change.
