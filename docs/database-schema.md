@@ -266,11 +266,11 @@ Value size: 20 bytes.
   exists in the map, not by its height. As in Bitcoin Core, the later one
   overwrites. The transaction is the same, so the overwritten coin has the
   same address and amount as the new one, and it can never be spent: its
-  50 BTC is lost. The coins are unchanged by this. The
-  lost amount is subtracted from the balance, and it is listed as an input
-  of the repeating transaction in `links`, with its address and amount. So
-  the balance after that coinbase is unchanged by the block. This is the
-  case at blocks 91,842 and 91,880.
+  50 BTC is lost. The coin keeps its address and amount,
+  and its maker is now the later transaction. The lost amount is subtracted
+  from the balance, and it is listed as an input of the repeating
+  transaction in `links`, with its address and amount. So the block leaves
+  the balance unchanged. This is the case at blocks 91,842 and 91,880.
 - The genesis coin is among these coins, since the genesis block is indexed like
   any other. Bitcoin Core's own coin set does not have it, because it can
   never be spent. It is the one known difference between these coins and
