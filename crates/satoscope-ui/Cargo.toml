@@ -18,10 +18,13 @@ engine = { path = "../engine" }
 ingest = { path = "../ingest" }
 logs = { path = "../logs" }
 pollster = "0.4"
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "sync"] }
 wgpu = "30"
 winit = "0.30.13"
 
 [dev-dependencies]
 # The tests write the index they read.
+bitcoin = "0.32.103"
 codec = { path = "../codec" }
 tempfile = "3"
+testkit = { path = "../testkit" }

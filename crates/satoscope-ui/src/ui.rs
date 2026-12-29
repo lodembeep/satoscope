@@ -6,6 +6,7 @@ use crate::axis::{date, ticks};
 use crate::camera::{Camera, Size};
 use crate::load::Update;
 use crate::map::Map;
+use crate::syncer::Shared;
 
 /// The nearest two time labels stand, in points.
 const LABEL_GAP: f64 = 90.0;
@@ -32,6 +33,10 @@ pub struct Shown {
     pub camera: Option<Camera>,
     /// Why there is nothing to read, if so.
     pub waiting: Option<String>,
+    /// What the sync says, or why there is none.
+    pub sync: String,
+    /// Where the sync writes its status, if one runs.
+    pub sync_status: Option<Shared>,
 }
 
 impl Shown {
@@ -42,6 +47,8 @@ impl Shown {
             map: Map::new(most),
             camera: None,
             waiting: None,
+            sync: String::new(),
+            sync_status: None,
         }
     }
 
@@ -103,7 +110,12 @@ pub fn panels(ui: &mut egui::Ui, shown: &mut Shown) -> Rect {
     egui::Panel::top("top").show(ui, |ui| {
         ui.label(shown.status());
     });
-    egui::Panel::bottom("timeline").show(ui, |ui| timeline(ui, shown));
+    egui::Panel::bottom("timeline").show(ui, |ui| {
+        if !shown.sync.is_empty() {
+            ui.label(&shown.sync);
+        }
+        timeline(ui, shown);
+    });
     let mut area = Rect::NOTHING;
     egui::CentralPanel::default()
         .frame(egui::Frame::NONE)

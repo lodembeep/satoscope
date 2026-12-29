@@ -8,6 +8,7 @@ pub mod draw;
 pub mod load;
 pub mod map;
 pub mod status;
+pub mod syncer;
 pub mod ui;
 
 pub use app::{Source, run};

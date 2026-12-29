@@ -1,20 +1,26 @@
 //! The window: winit's events, and the surface drawn into.
 
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
+use ingest::follow;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::WindowEvent;
-use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, OwnedDisplayHandle};
+use winit::event_loop::{
+    ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy, OwnedDisplayHandle,
+};
 use winit::window::{Window, WindowId};
 
 use crate::draw::{Painter, lay_out};
 use crate::load::{Loader, Update};
 use crate::map::DOT_BYTES;
+use crate::status::Status;
+use crate::syncer::{Plan, Syncer};
 use crate::ui::Shown;
 
 /// The window and what draws into it.
@@ -147,13 +153,32 @@ struct App {
     context: egui::Context,
     shown: Shown,
     updates: Receiver<Update>,
+    proxy: EventLoopProxy<Wake>,
+    /// The sync to start once there is a window.
+    plan: Option<Plan>,
+    sync: Option<Syncer>,
+    /// Whether the window is to close once the sync has saved.
+    closing: bool,
     open: Option<Open>,
     failed: Option<anyhow::Error>,
 }
 
 impl App {
-    /// Takes in what the loader has sent.
+    /// Closes the window, once the sync has saved what it has.
+    fn close(&mut self, event_loop: &ActiveEventLoop) {
+        self.closing = true;
+        match &mut self.sync {
+            Some(sync) if !sync.ended() => sync.stop(),
+            _ => event_loop.exit(),
+        }
+    }
+
+    /// Takes in what the loader and the sync have to say.
     fn take(&mut self) {
+        if let Some(status) = &self.shown.sync_status {
+            let line = status.lock().unwrap_or_else(PoisonError::into_inner).line();
+            self.shown.sync = line;
+        }
         while let Ok(update) = self.updates.try_recv() {
             if self.shown.take(update)
                 && let Some(open) = &mut self.open
@@ -164,11 +189,16 @@ impl App {
     }
 }
 
-/// The loader sent something.
+/// Something to look at from another thread.
 #[derive(Debug)]
-struct Sent;
+enum Wake {
+    /// The loader or the sync has something new.
+    New,
+    /// Ctrl+C was pressed, or the program was asked to end.
+    Stop,
+}
 
-impl ApplicationHandler<Sent> for App {
+impl ApplicationHandler<Wake> for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.open.is_some() {
             return;
@@ -177,6 +207,15 @@ impl ApplicationHandler<Sent> for App {
             Ok(open) => {
                 open.window.request_redraw();
                 self.open = Some(open);
+                // Only now: with no window there is nothing to watch it in.
+                if let (Some(plan), Some(status)) = (self.plan.take(), &self.shown.sync_status) {
+                    let proxy = self.proxy.clone();
+                    let wake = move || {
+                        // It fails once the window is closed.
+                        let _ = proxy.send_event(Wake::New);
+                    };
+                    self.sync = Some(Syncer::spawn(plan, status.clone(), wake));
+                }
             }
             Err(error) => {
                 self.failed = Some(error);
@@ -185,8 +224,16 @@ impl ApplicationHandler<Sent> for App {
         }
     }
 
-    fn user_event(&mut self, _: &ActiveEventLoop, _: Sent) {
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, wake: Wake) {
         self.take();
+        match wake {
+            Wake::Stop => self.close(event_loop),
+            Wake::New => {
+                if self.closing && self.sync.as_ref().is_none_or(Syncer::ended) {
+                    event_loop.exit();
+                }
+            }
+        }
         if let Some(open) = &self.open {
             open.window.request_redraw();
         }
@@ -212,7 +259,7 @@ impl ApplicationHandler<Sent> for App {
             open.window.request_redraw();
         }
         match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::CloseRequested => self.close(event_loop),
             WindowEvent::Resized(size) => {
                 open.resize(size.width, size.height);
                 open.window.request_redraw();
@@ -226,9 +273,36 @@ impl ApplicationHandler<Sent> for App {
 /// What to show: an index, or why none can be.
 pub enum Source {
     /// The index folder, and the memory the window may use.
-    Index { folder: PathBuf, ram_bytes: u64 },
+    Index {
+        folder: PathBuf,
+        ram_bytes: u64,
+        /// The sync to run, or why there is none.
+        sync: Result<Box<Plan>, String>,
+    },
     /// What is wrong with the settings.
     Missing(String),
+}
+
+/// Listens for Ctrl+C, and `SIGTERM` on Linux, for as long as the program
+/// runs: not on the sync's runtime, which ends with the sync.
+fn listen(proxy: EventLoopProxy<Wake>) -> anyhow::Result<()> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    thread::Builder::new()
+        .name("signals".to_owned())
+        .spawn(move || {
+            runtime.block_on(async {
+                loop {
+                    follow::asked_to_stop().await;
+                    if proxy.send_event(Wake::Stop).is_err() {
+                        break;
+                    }
+                }
+            });
+        })?;
+
+    Ok(())
 }
 
 /// Opens the window and runs until it is closed.
@@ -237,22 +311,34 @@ pub enum Source {
 ///
 /// Returns an error if there is no screen or no graphics card to draw on.
 pub fn run(source: Source) -> anyhow::Result<()> {
-    let event_loop = EventLoop::<Sent>::with_user_event()
+    let event_loop = EventLoop::<Wake>::with_user_event()
         .build()
         .context("no screen to open a window on")?;
     let (send, updates) = mpsc::channel();
-    let (mut shown, mut loader) = (Shown::new(0), None);
+    let (mut shown, mut loader, mut plan) = (Shown::new(0), None, None);
     match source {
         Source::Missing(why) => shown.waiting = Some(why),
-        Source::Index { folder, ram_bytes } => {
+        Source::Index {
+            folder,
+            ram_bytes,
+            sync,
+        } => {
             // Half for the reader of the index, half for the dots.
             let most = usize::try_from(ram_bytes / 2 / DOT_BYTES).unwrap_or(usize::MAX);
             shown = Shown::new(most.min(crate::dots::MOST));
             let wake = event_loop.create_proxy();
             loader = Some(Loader::spawn(folder, ram_bytes / 2, send, move || {
                 // It fails once the window is closed.
-                let _ = wake.send_event(Sent);
+                let _ = wake.send_event(Wake::New);
             }));
+            match sync {
+                Ok(sync) => {
+                    let status = Status::new(sync.args.last_height);
+                    shown.sync_status = Some(Arc::new(Mutex::new(status)));
+                    plan = Some(*sync);
+                }
+                Err(why) => shown.sync = why,
+            }
         }
     }
     let mut app = App {
@@ -260,11 +346,18 @@ pub fn run(source: Source) -> anyhow::Result<()> {
         context: egui::Context::default(),
         shown,
         updates,
+        proxy: event_loop.create_proxy(),
+        plan,
+        sync: None,
+        closing: false,
         open: None,
         failed: None,
     };
     app.context.set_visuals(egui::Visuals::dark());
+    listen(event_loop.create_proxy())?;
     event_loop.run_app(&mut app)?;
+    // Waits for the sync to save, if it still runs.
+    drop(app.sync.take());
     drop(loader);
 
     app.failed.map_or(Ok(()), Err)

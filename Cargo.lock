@@ -2723,6 +2723,7 @@ name = "satoscope-ui"
 version = "0.5.0-dev"
 dependencies = [
  "anyhow",
+ "bitcoin",
  "bytemuck",
  "clap",
  "codec",
@@ -2734,6 +2735,8 @@ dependencies = [
  "logs",
  "pollster",
  "tempfile",
+ "testkit",
+ "tokio",
  "wgpu",
  "winit",
 ]
