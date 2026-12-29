@@ -4,7 +4,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use codec::primitives::{AddrId, Height};
+use codec::primitives::{AddrId, Height, TxIndex};
+use codec::records::links::LinksKey;
 use codec::records::utxo::{UtxoKey, UtxoValue};
 use codec::traits::Encode;
 use coins::{CoinStore, Error, FixedReader, FixedTable, Save, Section, buffer_needs};
@@ -114,7 +115,7 @@ impl<const K: usize, const V: usize> FixedTable<K, V> for Memory<K, V> {
     }
 }
 
-type Coins = Memory<36, 12>;
+type Coins = Memory<36, 20>;
 type Balances = Memory<4, 8>;
 type Store = CoinStore<Coins, Balances>;
 
@@ -137,6 +138,10 @@ fn coin(addr_id: u32, amount: u64) -> UtxoValue {
     UtxoValue {
         addr_id: AddrId(addr_id),
         amount,
+        made: LinksKey {
+            height: Height(addr_id),
+            tx_index: TxIndex(1),
+        },
     }
 }
 

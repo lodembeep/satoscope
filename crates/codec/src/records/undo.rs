@@ -33,7 +33,7 @@ impl Encode for UndoValue {
 
     fn encode(&self) -> Self::Bytes {
         let mut bytes = Vec::with_capacity(
-            12 + 36 * self.created.len() + 48 * self.spent.len() + 32 * self.new_addresses.len(),
+            12 + 36 * self.created.len() + 56 * self.spent.len() + 32 * self.new_addresses.len(),
         );
 
         bytes.extend(self.bits.to_be_bytes());
@@ -66,7 +66,7 @@ impl Decode for UndoValue {
             .map(|_| {
                 Ok((
                     UtxoKey::decode(&reader.take::<36>()?)?,
-                    UtxoValue::decode(&reader.take::<12>()?)?,
+                    UtxoValue::decode(&reader.take::<20>()?)?,
                 ))
             })
             .collect::<Result<_, CodecError>>()?;
@@ -113,7 +113,8 @@ impl Reader<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::primitives::AddrId;
+    use crate::primitives::{AddrId, Height, TxIndex};
+    use crate::records::links::LinksKey;
 
     #[test]
     fn round_trip() {
@@ -129,6 +130,10 @@ mod tests {
                 UtxoValue {
                     addr_id: AddrId(7),
                     amount: 5_000_000_000,
+                    made: LinksKey {
+                        height: Height(4),
+                        tx_index: TxIndex(2),
+                    },
                 },
             )],
             new_addresses: vec![[9; 32], [8; 32]],

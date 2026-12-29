@@ -24,6 +24,7 @@ fn append(engine: &mut Engine, branch: u8) {
                 inputs: Vec::new(),
                 outputs: vec![LinksEntry { addr_id, amount: 1 }],
             }],
+            sources: &[Vec::new()],
             new_addresses: &[hash],
             created: &[],
             spent: &[],

@@ -11,18 +11,20 @@ use std::sync::Arc;
 use codec::primitives::{AddrId, Height, TxIndex};
 use codec::records::links::LinksValue;
 use codec::records::rollups::{Day, RollupMark};
+use codec::records::sources::Source;
 use os::FileExt;
 
 use crate::LogError;
 use crate::frames::{
     BlockRecord, CHUNK_ROWS, Coins, DAY_HEADER_LEN, DayHeader, DayKind, DayLinks, DayRecord,
-    LIST_HEAD_LEN, LinksHeader, List, Marks, RECORD_LEN, Section, checksum, decode_coins,
-    links_header_len,
+    LIST_HEAD_LEN, List, Marks, RECORD_LEN, Row, RowsHeader, Section, checksum, decode_coins,
+    rows_header_len,
 };
 use crate::segments::Segments;
 
 pub(crate) const BLOCKS: &str = "blocks.log";
 pub(crate) const LINKS: &str = "links.log";
+pub(crate) const SOURCES: &str = "sources.log";
 pub(crate) const DAYS: &str = "days.log";
 pub(crate) const LIST: &str = "list";
 pub(crate) const ADDRS: &str = "addrs";
@@ -40,6 +42,22 @@ const OPEN_TRIES: u32 = 16;
 
 /// Bytes of an address hash.
 pub(crate) const HASH_LEN: u64 = 32;
+
+/// One of the two logs with a row per transaction.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum RowLog {
+    Links,
+    Sources,
+}
+
+impl RowLog {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Links => LINKS,
+            Self::Sources => SOURCES,
+        }
+    }
+}
 
 /// Where a day's first frame is.
 #[derive(Debug, Clone, Copy)]
@@ -66,6 +84,7 @@ pub(crate) struct DayAt {
 pub struct Snapshot {
     pub(crate) blocks: Arc<File>,
     pub(crate) links: Arc<File>,
+    pub(crate) sources: Arc<File>,
     pub(crate) days: Arc<File>,
     pub(crate) addrs: Segments,
     pub(crate) coins: Segments,
@@ -231,14 +250,29 @@ impl Snapshot {
         )))
     }
 
-    /// Where the `links` frame of the block at `height` is.
-    fn links_frame(&self, height: Height) -> Result<Option<Range<u64>>, LogError> {
+    /// Where the frame of the block at `height` in `log` is.
+    fn row_frame(&self, log: RowLog, height: Height) -> Result<Option<Range<u64>>, LogError> {
         let Some((record, next)) = self.records(height)? else {
             return Ok(None);
         };
-        let end = next.map_or(self.marks.links_len, |next| next.links_offset);
+        let start = |record: BlockRecord| match log {
+            RowLog::Links => record.links_offset,
+            RowLog::Sources => record.sources_offset,
+        };
+        let len = match log {
+            RowLog::Links => self.marks.links_len,
+            RowLog::Sources => self.marks.sources_len,
+        };
+        let end = next.map_or(len, start);
 
-        within(LINKS, record.links_offset..end, self.marks.links_len).map(Some)
+        within(log.name(), start(record)..end, len).map(Some)
+    }
+
+    fn row_file(&self, log: RowLog) -> &File {
+        match log {
+            RowLog::Links => &self.links,
+            RowLog::Sources => &self.sources,
+        }
     }
 
     /// The `links` row of one transaction, or `None` if there is none.
@@ -250,7 +284,7 @@ impl Snapshot {
     /// Returns an error if a read fails or what is read is damaged, or
     /// after a reorg.
     pub fn links(&self, height: Height, tx: TxIndex) -> Result<Option<LinksValue>, LogError> {
-        self.read(|| self.row(height, tx.0 as usize))
+        self.read(|| self.row(RowLog::Links, height, tx.0 as usize))
     }
 
     /// What `keep` makes of the `links` row of each of `txs`, in their order,
@@ -267,36 +301,69 @@ impl Snapshot {
     pub fn links_each<T>(
         &self,
         txs: impl IntoIterator<Item = (Height, TxIndex)>,
-        mut keep: impl FnMut(LinksValue) -> T,
+        keep: impl FnMut(LinksValue) -> T,
+    ) -> Result<Vec<Option<T>>, LogError> {
+        self.row_each(RowLog::Links, txs, keep)
+    }
+
+    /// The coins one transaction spends, in `vin` order, or `None` if there
+    /// is no such transaction. A coinbase spends none.
+    ///
+    /// # Errors
+    ///
+    /// As [`Snapshot::links`].
+    pub fn sources(&self, height: Height, tx: TxIndex) -> Result<Option<Vec<Source>>, LogError> {
+        self.read(|| self.row(RowLog::Sources, height, tx.0 as usize))
+    }
+
+    /// [`Snapshot::links_each`] for the rows of [`Snapshot::sources`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Snapshot::links`].
+    pub fn sources_each<T>(
+        &self,
+        txs: impl IntoIterator<Item = (Height, TxIndex)>,
+        keep: impl FnMut(Vec<Source>) -> T,
+    ) -> Result<Vec<Option<T>>, LogError> {
+        self.row_each(RowLog::Sources, txs, keep)
+    }
+
+    fn row_each<R: Row, T>(
+        &self,
+        log: RowLog,
+        txs: impl IntoIterator<Item = (Height, TxIndex)>,
+        mut keep: impl FnMut(R) -> T,
     ) -> Result<Vec<Option<T>>, LogError> {
         self.read(|| {
             txs.into_iter()
-                .map(|(height, tx)| Ok(self.row(height, tx.0 as usize)?.map(&mut keep)))
+                .map(|(height, tx)| Ok(self.row(log, height, tx.0 as usize)?.map(&mut keep)))
                 .collect()
         })
     }
 
-    fn row(&self, height: Height, tx: usize) -> Result<Option<LinksValue>, LogError> {
-        let Some(frame) = self.links_frame(height)? else {
+    fn row<R: Row>(&self, log: RowLog, height: Height, tx: usize) -> Result<Option<R>, LogError> {
+        let Some(frame) = self.row_frame(log, height)? else {
             return Ok(None);
         };
-        let damaged = |what| LogError::damaged(LINKS, frame.start, what);
+        let damaged = |what| LogError::damaged(log.name(), frame.start, what);
         let frame_len = len_of(&frame).ok_or(damaged("frame too long"))?;
+        let file = self.row_file(log);
 
         // The header, and in a small block the chunk too, in one read.
         let mut start = vec![0; frame_len.min(FRAME_START)];
-        read_at(&self.links, LINKS, frame.start, &mut start)?;
+        read_at(file, log.name(), frame.start, &mut start)?;
         let count = start.first_chunk().ok_or(damaged("frame too short"))?;
-        let header_len = links_header_len(u32::from_be_bytes(*count) as usize);
+        let header_len = rows_header_len(u32::from_be_bytes(*count) as usize);
         if header_len > frame_len {
             return Err(damaged("header past the frame"));
         }
         if header_len > start.len() {
             start.resize(header_len, 0);
-            read_at(&self.links, LINKS, frame.start, &mut start)?;
+            read_at(file, log.name(), frame.start, &mut start)?;
         }
         let header =
-            LinksHeader::decode(height, &start[..header_len], frame_len).map_err(damaged)?;
+            RowsHeader::decode(height, &start[..header_len], frame_len).map_err(damaged)?;
 
         if tx >= header.txs {
             return Ok(None);
@@ -308,7 +375,7 @@ impl Snapshot {
         } else {
             let mut chunk = vec![0; range.len()];
             let offset = frame.start + range.start as u64;
-            read_at(&self.links, LINKS, offset, &mut chunk)?;
+            read_at(file, log.name(), offset, &mut chunk)?;
             Cow::Owned(chunk)
         };
         let mut rows = header.rows(height, index, &chunk).map_err(damaged)?;
@@ -323,23 +390,37 @@ impl Snapshot {
     /// Returns an error if a read fails or what is read is damaged, or
     /// after a reorg.
     pub fn links_block(&self, height: Height) -> Result<Option<Vec<LinksValue>>, LogError> {
-        self.read(|| self.rows(height))
+        self.read(|| self.rows(RowLog::Links, height))
     }
 
-    pub(crate) fn rows(&self, height: Height) -> Result<Option<Vec<LinksValue>>, LogError> {
-        let Some(frame) = self.links_frame(height)? else {
+    /// The rows of [`Snapshot::sources`] of one block, or `None` above the
+    /// last one.
+    ///
+    /// # Errors
+    ///
+    /// As [`Snapshot::links_block`].
+    pub fn sources_block(&self, height: Height) -> Result<Option<Vec<Vec<Source>>>, LogError> {
+        self.read(|| self.rows(RowLog::Sources, height))
+    }
+
+    pub(crate) fn rows<R: Row>(
+        &self,
+        log: RowLog,
+        height: Height,
+    ) -> Result<Option<Vec<R>>, LogError> {
+        let Some(frame) = self.row_frame(log, height)? else {
             return Ok(None);
         };
-        let damaged = |what| LogError::damaged(LINKS, frame.start, what);
+        let damaged = |what| LogError::damaged(log.name(), frame.start, what);
 
         let mut bytes = vec![0; len_of(&frame).ok_or(damaged("frame too long"))?];
-        read_at(&self.links, LINKS, frame.start, &mut bytes)?;
+        read_at(self.row_file(log), log.name(), frame.start, &mut bytes)?;
         let count = bytes.first_chunk().ok_or(damaged("frame too short"))?;
-        let header_len = links_header_len(u32::from_be_bytes(*count) as usize);
+        let header_len = rows_header_len(u32::from_be_bytes(*count) as usize);
         let header = bytes
             .get(..header_len)
             .ok_or(damaged("header past the frame"))?;
-        let header = LinksHeader::decode(height, header, bytes.len()).map_err(damaged)?;
+        let header = RowsHeader::decode(height, header, bytes.len()).map_err(damaged)?;
 
         let mut rows = Vec::with_capacity(header.txs);
         for index in 0..header.chunks() {
@@ -718,7 +799,7 @@ fn cuts_now(path: &Path) -> Result<u64, LogError> {
 }
 
 pub(crate) fn holds_nothing(dir: &Path, segment_bytes: u64) -> Result<bool, LogError> {
-    for name in [BLOCKS, LINKS, DAYS] {
+    for name in [BLOCKS, LINKS, SOURCES, DAYS] {
         match fs::metadata(dir.join(name)) {
             Ok(metadata) if metadata.len() > 0 => return Ok(false),
             Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error.into()),
@@ -755,6 +836,7 @@ pub(crate) fn load(
     let mut logs = Snapshot {
         blocks: open(BLOCKS)?,
         links: open(LINKS)?,
+        sources: open(SOURCES)?,
         days: open(DAYS)?,
         addrs: Segments::open(dir, ADDRS, HASH_LEN, segment_bytes, write)?,
         coins: Segments::open(dir, COINS, 1, segment_bytes, write)?,
@@ -779,7 +861,8 @@ pub(crate) fn load(
     .map_err(|(part, what)| LogError::Section { part, what })?;
     load_days(&mut logs)?;
     if let Some(last) = logs.marks.blocks.checked_sub(1).map(Height) {
-        logs.rows(last)?;
+        logs.rows::<LinksValue>(RowLog::Links, last)?;
+        logs.rows::<Vec<Source>>(RowLog::Sources, last)?;
         // After a reorg of the full depth, what the last block added to
         // these two may have been deleted already.
         kept(logs.coin_frame(last))?;
@@ -832,6 +915,7 @@ fn check_lengths(head: &Snapshot) -> Result<(), LogError> {
     for (name, file, expected) in [
         (BLOCKS, &head.blocks, record_offset(marks.blocks)),
         (LINKS, &head.links, marks.links_len),
+        (SOURCES, &head.sources, marks.sources_len),
         (DAYS, &head.days, marks.days_len),
     ] {
         let actual = file.metadata()?.len();

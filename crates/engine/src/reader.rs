@@ -6,7 +6,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use codec::primitives::{AddrId, Height, TxIndex};
-use codec::records::links::LinksValue;
+use codec::records::links::{LinksKey, LinksValue};
+use codec::records::sources::Source;
 use codec::records::threads::{ThreadsKey, ThreadsValue};
 use codec::records::utxo::{UtxoKey, UtxoValue};
 use codec::traits::{Decode, Encode};
@@ -15,7 +16,7 @@ use sorted::{AddrDict, Fixed, History, Options, Table};
 
 use crate::days::{self, BucketError, Day, EdgeRows, Level, Rows};
 use crate::ram::TooLittle;
-use crate::tables::{ADDRESSES, HISTORY, Tables};
+use crate::tables::{ADDRESSES, HISTORY, SPENDS, Spends, Tables, spends_of};
 use crate::unspent::COINS;
 use crate::{Error, rows_in};
 
@@ -32,14 +33,15 @@ const PASS_MIN: u64 = 1 << 20;
 /// read from its block and its links are worked out. Assumed, not measured.
 const BIG_ROW_BYTES: u64 = 5_000_000;
 
-/// The names of the four tables' folders.
-const TABLES: [&str; 4] = ["history", "addresses", "coins", "balances"];
+/// The names of the five tables' folders.
+const TABLES: [&str; 5] = ["history", "addresses", "coins", "balances", "spends"];
 
-/// The bytes, at most, that a history row, a new address and a change of a
-/// coin of the newest blocks take in a reader. The maps of the first two have
-/// nodes that are half empty at worst.
+/// The bytes, at most, that a history row, a new address, a spent coin and a
+/// change of a coin of the newest blocks take in a reader. The maps of the
+/// first three have nodes that are half empty at worst.
 const ROW_HELD: u64 = 64;
 const ADDRESS_HELD: u64 = 112;
+const SPEND_HELD: u64 = 64;
 const COIN_HELD: u64 = size_of::<Newer>() as u64;
 
 /// What a block of the newest did to a coin.
@@ -73,7 +75,7 @@ pub struct Reader {
     ram_bytes: u64,
     logs: Snapshot,
     tables: Tables,
-    coins: sorted::Snapshot<Fixed<36, 12>>,
+    coins: sorted::Snapshot<Fixed<36, 20>>,
     balances: sorted::Snapshot<Fixed<4, 8>>,
     /// What the blocks past the coin tables did to each coin they name, by
     /// coin.
@@ -164,6 +166,7 @@ impl Reader {
         };
         let (history_from, history) = part(HISTORY).unwrap_or_default();
         let (addresses_from, addresses) = part(ADDRESSES).unwrap_or_default();
+        let (spends_from, spends) = part(SPENDS).unwrap_or_default();
         let coins = match part(COINS) {
             Some((from, bytes)) => coins::Section::from_bytes(Height(from), &bytes)?,
             None => coins::Section::empty(),
@@ -206,6 +209,14 @@ impl Reader {
             &mut room,
         )?;
         count(held + first_room - room);
+        let spends_table = open::<Spends>(
+            &folder.join(TABLES[4]),
+            &spends,
+            Options::ids(),
+            old.map(|old| old.tables.spends_view()).as_ref(),
+            &mut room,
+        )?;
+        count(held + first_room - room);
         let grouping = match Listed::of(logs.sections())? {
             Some(listed) => {
                 let groups = match old.and_then(|old| old.grouping.as_ref()) {
@@ -217,7 +228,12 @@ impl Reader {
             None => None,
         };
 
-        let tables = Tables::reader(history_table, addresses_table, history_from, addresses_from);
+        let tables = Tables::reader(
+            history_table,
+            addresses_table,
+            spends_table,
+            [history_from, addresses_from, spends_from],
+        );
         let mut reader = Self {
             dir: dir.to_path_buf(),
             ram_bytes,
@@ -255,6 +271,7 @@ impl Reader {
     fn loaded_bytes(&self) -> u64 {
         self.tables.history_view().loaded_bytes()
             + self.tables.addresses_view().loaded_bytes()
+            + self.tables.spends_view().loaded_bytes()
             + self.coins.loaded_bytes()
             + self.balances.loaded_bytes()
     }
@@ -265,6 +282,8 @@ impl Reader {
         let addresses = self.tables.addresses_view();
         history.fit(history.index_bytes())?;
         addresses.fit(addresses.index_bytes())?;
+        let spends = self.tables.spends_view();
+        spends.fit(spends.index_bytes())?;
         self.coins.fit(self.coins.index_bytes())?;
         self.balances.fit(self.balances.index_bytes())?;
         count(self.held_bytes());
@@ -277,17 +296,21 @@ impl Reader {
     fn share_out(&self) -> Result<(), Error> {
         let history = self.tables.history_view();
         let addresses = self.tables.addresses_view();
+        let spends = self.tables.spends_view();
         let indexes = [
             history.index_bytes(),
             addresses.index_bytes(),
             self.coins.index_bytes(),
             self.balances.index_bytes(),
+            // It has no filters, so it takes its indexes and nothing more.
+            spends.index_bytes(),
         ];
         let taken = indexes.iter().sum::<u64>() + self.newest_bytes;
         let taken = taken + self.aside(taken);
         let rest = self.ram_bytes.saturating_sub(taken);
         let folder = self.dir.join("tables");
-        let sizes = TABLES.map(|table| rows_in(&folder.join(table), 1) + 1);
+        let filtered: [&str; 4] = std::array::from_fn(|table| TABLES[table]);
+        let sizes = filtered.map(|table| rows_in(&folder.join(table), 1) + 1);
         let total: u128 = sizes.iter().map(|&size| u128::from(size)).sum();
         let share = |table: usize| {
             let part = u128::from(rest) * u128::from(sizes[table]) / total;
@@ -321,8 +344,11 @@ impl Reader {
     /// that `taken` leaves. It reads them twice: once to see that, so that
     /// nothing is kept of blocks that do not.
     fn replay(&mut self, coins_from: u32, taken: u64) -> Result<(), Error> {
-        let (history_from, addresses_from) = self.tables.replay_from();
-        let from = history_from.min(addresses_from).min(coins_from);
+        let [history_from, addresses_from, spends_from] = self.tables.replay_from();
+        let from = history_from
+            .min(addresses_from)
+            .min(spends_from)
+            .min(coins_from);
         let missing = |height: Height| Error::Missing(height.0);
 
         let (mut total, mut largest, mut changes) = (0, 0_u64, 0);
@@ -346,6 +372,11 @@ impl Reader {
                 let named = coins.created.len() + coins.spent.len();
                 changes += named;
                 block += named as u64 * COIN_HELD;
+            }
+            if height.0 >= spends_from {
+                let coins = self.logs.coins(height)?;
+                let coins = coins.ok_or_else(|| missing(height))?;
+                block += coins.spent.len() as u64 * SPEND_HELD;
             }
             total += block;
             largest = largest.max(block);
@@ -377,6 +408,14 @@ impl Reader {
                 let links = links.ok_or_else(|| missing(height))?;
                 let rows = self.tables.rows_of(height, &links)?;
                 self.tables.add_rows(rows);
+            }
+            if height.0 >= spends_from {
+                let sources = self.logs.sources_block(height)?;
+                let sources = sources.ok_or_else(|| missing(height))?;
+                let coins = self.logs.coins(height)?;
+                let coins = coins.ok_or_else(|| missing(height))?;
+                let spends = spends_of(height, &sources, &coins.spent)?;
+                self.tables.add_spends(spends);
             }
             if height.0 >= coins_from {
                 let coins = self.logs.coins(height)?;
@@ -480,6 +519,7 @@ impl Reader {
     fn pass_bytes(&self) -> u64 {
         let indexes = self.tables.history_view().index_bytes()
             + self.tables.addresses_view().index_bytes()
+            + self.tables.spends_view().index_bytes()
             + self.coins.index_bytes()
             + self.balances.index_bytes();
 
@@ -610,6 +650,44 @@ impl Reader {
         Ok(self.logs.links_each(txs, keep)?)
     }
 
+    /// What `keep` makes of the coins each of `txs` spends, each with where
+    /// it was made, in their order, or `None` for a transaction that is not
+    /// there: [`Snapshot::sources_each`], which looks for a reorg once. A
+    /// coinbase spends none.
+    ///
+    /// # Errors
+    ///
+    /// As [`Reader::links`].
+    pub fn sources_each<T>(
+        &self,
+        txs: impl IntoIterator<Item = (Height, TxIndex)>,
+        keep: impl FnMut(Vec<Source>) -> T,
+    ) -> Result<Vec<Option<T>>, Error> {
+        Ok(self.logs.sources_each(txs, keep)?)
+    }
+
+    /// The coins of `addr_id` that transaction `tx` of the block at `height`
+    /// made and that are spent: the output position and the spender of each,
+    /// by position. A coin that is not listed is not spent.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the table cannot be read, or after a reorg.
+    pub fn spends(
+        &self,
+        addr_id: AddrId,
+        height: Height,
+        tx: TxIndex,
+    ) -> Result<Vec<(u32, LinksKey)>, Error> {
+        let made = LinksKey {
+            height,
+            tx_index: tx,
+        };
+        let spends = self.tables.spends(addr_id, made)?;
+
+        self.checked(spends)
+    }
+
     /// The counts of the bucket of `level` that holds `day`, of the days
     /// written, in `addr_id` order. They are read as the iterator is, in as
     /// many passes as the part of the RAM limit set aside for it takes
@@ -715,6 +793,10 @@ mod tests {
                 let coin = UtxoValue {
                     addr_id: addr_id(vout),
                     amount: 1,
+                    made: LinksKey {
+                        height: Height(number),
+                        tx_index: TxIndex(0),
+                    },
                 };
                 (key, coin)
             })
@@ -735,6 +817,7 @@ mod tests {
                     inputs: Vec::new(),
                     outputs,
                 }],
+                sources: &[Vec::new()],
                 new_addresses: &new_addresses,
                 created: &created,
                 spent: &[],
@@ -745,6 +828,7 @@ mod tests {
     fn indexes(reader: &Reader) -> u64 {
         reader.tables.history_view().index_bytes()
             + reader.tables.addresses_view().index_bytes()
+            + reader.tables.spends_view().index_bytes()
             + reader.coins.index_bytes()
             + reader.balances.index_bytes()
     }
@@ -859,6 +943,7 @@ mod tests {
                         inputs: Vec::new(),
                         outputs,
                     }],
+                    sources: &[Vec::new()],
                     new_addresses: if height == 0 { &[[1; 32]] } else { &[] },
                     created: &[],
                     spent: &[],

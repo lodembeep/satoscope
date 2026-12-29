@@ -43,7 +43,7 @@
 //!   prepared for the writer [`PREPARED`] times. Ordinary blocks, not ones
 //!   built to be as large in memory as they can.
 //! - A save of a table runs beside a merge of all of it.
-//! - The history and address rows that wait for a save take [`ROW_BYTES`]
+//! - The history, address and spends rows that wait for a save take [`ROW_BYTES`]
 //!   each, and each buffer has room for one block of the largest size, twice.
 //! - The process with nothing queued and nothing cached takes [`PROCESS`].
 //!   The sockets' buffers and the few blocks of a file in use are not
@@ -54,6 +54,8 @@
 use codec::records::edges::MAX_EDGE_PAIRS;
 use coins::{BalancesOnDisk, CoinStore, CoinsOnDisk};
 use sorted::{AddrDict, History, Options, Store};
+
+use crate::tables::Spends;
 
 /// Bytes of memory per serialized byte of a decoded block, at most.
 /// Measured on 2026-12-23 (`ingest`, `tests/memory_use.rs`, each shape in a
@@ -185,7 +187,9 @@ pub struct Sizes {
     pub history_rows: u64,
     /// Addresses saved.
     pub addresses: u64,
-    /// Rows of history, and new addresses, between two saves.
+    /// Spent coins saved.
+    pub spends: u64,
+    /// Rows of history, new addresses and spent coins between two saves.
     pub rows_per_save: u64,
     /// Bytes the layers of the newest blocks take.
     pub layers: u64,
@@ -198,6 +202,8 @@ pub struct Sizes {
     pub history_held: u64,
     /// The same for the address table.
     pub addresses_held: u64,
+    /// The same for the spends table.
+    pub spends_held: u64,
 }
 
 /// A share of the limit for each part. Together they are at most the limit.
@@ -215,8 +221,8 @@ pub struct Shares {
     /// One slice of a day's links while the day is written
     /// (`Days::set_slice_bytes`).
     pub day_slice: u64,
-    /// Old files that readers' views hold: the views cap, a third each for
-    /// coins, history and addresses (`set_views_bytes`).
+    /// Old files that readers' views hold: the views cap, a quarter each for
+    /// coins, history, addresses and spends (`set_views_bytes`).
     pub readers: u64,
     /// The budget of the coins and balances, buffers included.
     pub coins: u64,
@@ -224,7 +230,10 @@ pub struct Shares {
     pub history: u64,
     /// The share of the address table.
     pub addresses: u64,
-    /// The write buffers of history and addresses.
+    /// The share of the spends table: what it cannot work without, since it
+    /// has no filters.
+    pub spends: u64,
+    /// The write buffers of history, addresses and spent coins.
     pub buffers: u64,
     /// The sync's cache of known addresses.
     pub address_cache: u64,
@@ -265,6 +274,7 @@ pub fn split(limit: u64, sizes: &Sizes) -> Result<Shares, TooLittle> {
         sizes.addresses_held,
         sizes,
     );
+    let spends = table_minimum::<Spends>(&Options::ids(), sizes.spends, sizes.spends_held, sizes);
     let buffers = 2 * sizes.rows_per_save.clamp(1, BLOCK_CHANGES) * ROW_BYTES;
 
     let headers = sizes.chain_blocks.saturating_mul(HEADER_BYTES);
@@ -278,6 +288,7 @@ pub fn split(limit: u64, sizes: &Sizes) -> Result<Shares, TooLittle> {
         coins,
         history,
         addresses,
+        spends,
         buffers,
     ]
     .iter()
@@ -318,6 +329,7 @@ pub fn split(limit: u64, sizes: &Sizes) -> Result<Shares, TooLittle> {
         coins: coins + coin_tables + coin_buffers,
         history: history + history_tables,
         addresses: addresses + address_tables,
+        spends,
         buffers: buffers + other_buffers,
         address_cache,
         system,
@@ -371,11 +383,13 @@ mod tests {
             coin_changes: 500_000,
             history_rows: 1_500_000,
             addresses: 200_000,
+            spends: 500_000,
             rows_per_save: 600_000,
             layers: 50 << 20,
             logs: 1 << 20,
             history_held: 0,
             addresses_held: 0,
+            spends_held: 0,
         }
     }
 
@@ -388,11 +402,13 @@ mod tests {
             coin_changes: 2_000_000,
             history_rows: 3_000_000_000,
             addresses: 1_500_000_000,
+            spends: 3_700_000_000,
             rows_per_save: 600_000,
             layers: 200 << 20,
             logs: 100 << 20,
             history_held: 0,
             addresses_held: 0,
+            spends_held: 0,
         }
     }
 
@@ -406,6 +422,7 @@ mod tests {
             shares.coins,
             shares.history,
             shares.addresses,
+            shares.spends,
             shares.buffers,
             shares.address_cache,
             shares.system,

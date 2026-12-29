@@ -8,12 +8,14 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use codec::primitives::{AddrId, Height, TxIndex};
-use codec::records::links::{LinksEntry, LinksValue};
+use codec::records::links::{LinksEntry, LinksKey, LinksValue};
 use codec::records::rollups::{Day, DayRollupValue, RollupMark};
+use codec::records::sources::Source;
 use codec::records::utxo::{UtxoKey, UtxoValue};
 use tempfile::TempDir;
 
-use crate::frames::{List, Marks, encode_coins, encode_day, encode_day_links, encode_links};
+use crate::frames::{List, Marks, encode_coins, encode_day, encode_day_links, encode_rows};
+use crate::snapshot::RowLog;
 use crate::{Block, BlockRecord, DayLinks, DayRecord, LogError, Logs, Section, Snapshot};
 
 #[cfg(target_os = "linux")]
@@ -28,6 +30,23 @@ struct Model {
     new_addresses: Vec<[u8; 32]>,
     created: Vec<(UtxoKey, UtxoValue)>,
     spent: Vec<(UtxoKey, UtxoValue)>,
+    sources: Vec<Vec<Source>>,
+}
+
+fn made(height: u32) -> LinksKey {
+    LinksKey {
+        height: Height(height),
+        tx_index: TxIndex(height / 2),
+    }
+}
+
+/// The `n`th coin a transaction of the block of `seed` spends.
+fn source(seed: u8, n: usize) -> Source {
+    Source {
+        made: made(u32::from(seed)),
+        addr_id: AddrId(u32::try_from(n).unwrap()),
+        amount: u64::from(seed) * 100 + n as u64,
+    }
 }
 
 impl Model {
@@ -46,6 +65,7 @@ impl Model {
                 UtxoValue {
                     addr_id: AddrId(u32::from(n)),
                     amount: u64::from(seed) + u64::from(n),
+                    made: made(u32::from(seed)),
                 },
             )
         };
@@ -57,6 +77,9 @@ impl Model {
                     inputs: (0..tx % 3).map(entry).collect(),
                     outputs: (0..=tx % 2).map(entry).collect(),
                 })
+                .collect(),
+            sources: (0..txs)
+                .map(|tx| (0..tx % 3).map(|n| source(seed, n)).collect())
                 .collect(),
             new_addresses: (0..seed % 4).map(|n| [seed ^ n; 32]).collect(),
             created: (0..=seed % 5).map(coin).collect(),
@@ -70,6 +93,7 @@ impl Model {
             header_time: u32::from(self.hash[0]),
             bits: 0x1d00_ffff,
             links: &self.links,
+            sources: &self.sources,
             new_addresses: &self.new_addresses,
             created: &self.created,
             spent: &self.spent,
@@ -160,6 +184,11 @@ fn read_blocks(logs: &Snapshot, models: &[Model]) -> Result<(), LogError> {
         }
         let past = TxIndex(u32::try_from(model.links.len()).unwrap());
         assert_eq!(logs.links(height, past)?, None);
+        assert_eq!(logs.sources_block(height)?.unwrap(), model.sources);
+        for (tx, row) in (0..).map(TxIndex).zip(&model.sources) {
+            assert_eq!(logs.sources(height, tx)?.as_ref(), Some(row));
+        }
+        assert_eq!(logs.sources(height, past)?, None);
 
         assert_eq!(logs.new_addresses(height)?.unwrap(), model.new_addresses);
         let coins = logs.coins(height)?.unwrap();
@@ -180,6 +209,8 @@ fn read_all(logs: &Snapshot, models: &[Model]) -> Result<(), LogError> {
     assert_eq!(logs.block(above)?, None);
     assert_eq!(logs.links_block(above)?, None);
     assert_eq!(logs.links(above, TxIndex(0))?, None);
+    assert_eq!(logs.sources_block(above)?, None);
+    assert_eq!(logs.sources(above, TxIndex(0))?, None);
     assert_eq!(logs.coins(above)?, None);
     assert_eq!(logs.new_addresses(above)?, None);
 
@@ -592,8 +623,9 @@ fn every_changed_byte_is_noticed() {
     // bytes to change are those of these three.
     let fourth = logs.block(Height(3)).unwrap().unwrap();
     let ends = [
-        ("blocks.log", 3 * 68),
+        ("blocks.log", 3 * 76),
         ("links.log", fourth.links_offset),
+        ("sources.log", fourth.sources_offset),
         ("coins/00000000000000000000.log", fourth.coins_offset),
         (
             "addrs/00000000000000000000.log",
@@ -661,7 +693,7 @@ fn a_cut_in_the_middle_of_a_read_throws_the_read_away() {
     let (_dir, mut logs) = logs_of(&chain);
     let snapshot = logs.snapshot();
     let result = snapshot.read(|| {
-        let rows = snapshot.rows(Height(6));
+        let rows = snapshot.rows::<LinksValue>(RowLog::Links, Height(6));
         assert!(rows.is_ok());
         logs.cut_to(Height(3), &[]).unwrap();
         rows
@@ -674,7 +706,7 @@ fn a_cut_in_the_middle_of_a_read_throws_the_read_away() {
     let snapshot = logs.snapshot();
     let result = snapshot.read(|| {
         logs.cut_to(Height(3), &[]).unwrap();
-        let rows = snapshot.rows(Height(6));
+        let rows = snapshot.rows::<LinksValue>(RowLog::Links, Height(6));
         assert!(matches!(rows, Err(LogError::Damaged { .. })), "{rows:?}");
         rows
     });
@@ -1261,6 +1293,7 @@ fn the_list_of_the_format_document() {
         marks: Marks {
             blocks: 8,
             links_len: 62,
+            sources_len: 61,
             coins_len: 60,
             addresses: 1,
             days_len: 60,
@@ -1275,26 +1308,27 @@ fn the_list_of_the_format_document() {
             bytes: table.clone(),
         }],
     };
-    let mut wanted = hex("5341544f4c495354 00000002 0000000000000001
+    let mut wanted = hex("5341544f4c495354 00000003 0000000000000001
                           00000008
                           000000000000003e
                           0000000000000000
                           000000000000003c
                           00000000 00000001
                           000000000000003c
+                          000000000000003d
                           00000001
                           01 00000003 00 00000000 00000035");
     wanted.extend(table);
-    wanted.extend(hex("0229f61a"));
+    wanted.extend(hex("d9a31573"));
 
     assert_eq!(list.encode().unwrap(), wanted);
 }
 
 #[test]
 fn the_list_of_empty_logs_of_the_format_document() {
-    let mut wanted = hex("5341544f4c495354 00000002");
-    wanted.resize(68, 0);
-    wanted.extend(hex("79f3a925"));
+    let mut wanted = hex("5341544f4c495354 00000003");
+    wanted.resize(76, 0);
+    wanted.extend(hex("dbb8d1d0"));
 
     let dir = tempfile::tempdir().unwrap();
     drop(Logs::create(dir.path()).unwrap());
@@ -1304,10 +1338,10 @@ fn the_list_of_empty_logs_of_the_format_document() {
 
 #[test]
 fn a_list_of_the_format_before_is_refused_by_name() {
-    // The empty list of format 1, whole and with its checksum right.
-    let mut old = hex("5341544f4c495354 00000001");
+    // The empty list of format 2, whole and with its checksum right.
+    let mut old = hex("5341544f4c495354 00000002");
     old.resize(68, 0);
-    old.extend(hex("f2882e8c"));
+    old.extend(hex("79f3a925"));
 
     let dir = tempfile::tempdir().unwrap();
     drop(Logs::create(dir.path()).unwrap());
@@ -1330,10 +1364,11 @@ fn the_block_record_of_the_format_document() {
         links_offset: 1200,
         coins_offset: 3000,
         addr_checksum: 0xaabb_ccdd,
+        sources_offset: 900,
     };
     let mut wanted = vec![0x11; 32];
     wanted.extend(hex("6553f100 1d00ffff 00000005 00000000000004b0
-                       0000000000000bb8 aabbccdd d01bd075"));
+                       0000000000000bb8 aabbccdd 0000000000000384 571120d3"));
 
     assert_eq!(record.encode(Height(7)).to_vec(), wanted);
 }
@@ -1362,7 +1397,7 @@ fn the_links_frame_of_the_format_document() {
                          00000002 000000000000000f
                       f8376fed");
 
-    assert_eq!(encode_links(Height(7), &rows).unwrap(), wanted);
+    assert_eq!(encode_rows(Height(7), &rows).unwrap(), wanted);
 }
 
 #[test]
@@ -1375,11 +1410,17 @@ fn the_coin_frame_of_the_format_document() {
         UtxoValue {
             addr_id: AddrId(1),
             amount: 50,
+            made: LinksKey {
+                height: Height(3),
+                tx_index: TxIndex(2),
+            },
         },
     );
     let mut wanted = hex("00000001 00000000");
     wanted.extend([0xaa; 32]);
-    wanted.extend(hex("00000000 00000001 0000000000000032 e4a6a690"));
+    wanted.extend(hex(
+        "00000000 00000001 0000000000000032 00000003 00000002 7a1f7eab",
+    ));
 
     assert_eq!(encode_coins(Height(7), &[coin], &[]).unwrap(), wanted);
 }

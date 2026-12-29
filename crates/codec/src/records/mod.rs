@@ -10,6 +10,12 @@ pub mod addr_dict;
 /// with their amounts.
 pub mod links;
 
+/// Source records: the coins each transaction spends, by where each was made.
+pub mod sources;
+
+/// Spend records: where a coin was spent.
+pub mod spends;
+
 /// Thread database records: the transactions an address appears in, and
 /// its balance after each.
 pub mod threads;

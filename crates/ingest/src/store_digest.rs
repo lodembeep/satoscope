@@ -20,19 +20,22 @@ use codec::primitives::{AddrId, Height, TxIndex};
 use codec::records::blocks::{BlockKey, BlockValue};
 use codec::records::links::LinksKey;
 use codec::records::rollups::{Day, DayRollupKey, Level};
+use codec::records::sources::encode_row;
 use codec::records::undo::{UNDO_BLOCKS, UndoValue};
 use codec::traits::Encode;
 use crossbeam_channel::bounded;
 use engine::Reader;
 
 /// The tables, in the order they are read.
-pub const TABLES: [&str; 13] = [
+pub const TABLES: [&str; 15] = [
     "blocks",
     "addr_dict",
     "links",
+    "sources",
     "threads",
     "undo",
     "utxo",
+    "spends",
     "balances",
     "day_rollups",
     "addr_flags",
@@ -321,23 +324,7 @@ pub fn engine_rows(
                 }
             }
         }
-        "links" => {
-            for height in (0..heights).map(Height) {
-                let links = reader
-                    .logs()
-                    .links_block(height)
-                    .map_err(engine::Error::from)?;
-                for (index, value) in links.ok_or(missing(height.0))?.iter().enumerate() {
-                    let key = LinksKey {
-                        height,
-                        tx_index: TxIndex(u32::try_from(index).unwrap_or(u32::MAX)),
-                    };
-                    if !emit(&key.encode(), &value.encode()) {
-                        return Ok(());
-                    }
-                }
-            }
-        }
+        "links" | "sources" => engine_by_tx(reader, table, heights, emit)?,
         "addr_dict" => {
             for row in reader.address_rows()? {
                 let (hash, addr_id) = row?;
@@ -358,6 +345,15 @@ pub fn engine_rows(
             for row in reader.coin_rows()? {
                 let (key, value) = row?;
                 if !emit(&key, &value) {
+                    break;
+                }
+            }
+        }
+        "spends" => {
+            for row in reader.spend_rows()? {
+                let (key, spender) = row?;
+                // A spent coin of a block above the cut is not read.
+                if spender.height.0 < heights && !emit(&key.encode(), &spender.encode()) {
                     break;
                 }
             }
@@ -383,6 +379,41 @@ pub fn engine_rows(
         "edges" => engine_edges(reader, cut, emit)?,
         "groups" | "group_members" | "group_days" => engine_groups(reader, table, cut, emit)?,
         _ => {}
+    }
+
+    Ok(())
+}
+
+/// The rows of a table that has one row per transaction: `links` or
+/// `sources`.
+fn engine_by_tx(
+    reader: &Reader,
+    table: &str,
+    heights: u32,
+    emit: &mut Emit<'_>,
+) -> Result<(), DigestError> {
+    for height in (0..heights).map(Height) {
+        let logs = reader.logs();
+        let rows: Option<Vec<Vec<u8>>> = if table == "links" {
+            let links = logs.links_block(height).map_err(engine::Error::from)?;
+            links.map(|rows| rows.iter().map(Encode::encode).collect())
+        } else {
+            let sources = logs.sources_block(height).map_err(engine::Error::from)?;
+            sources.map(|rows| rows.iter().map(|row| encode_row(row)).collect())
+        };
+        for (index, value) in rows
+            .ok_or(DigestError::Missing(height.0))?
+            .iter()
+            .enumerate()
+        {
+            let key = LinksKey {
+                height,
+                tx_index: TxIndex(u32::try_from(index).unwrap_or(u32::MAX)),
+            };
+            if !emit(&key.encode(), value) {
+                return Ok(());
+            }
+        }
     }
 
     Ok(())

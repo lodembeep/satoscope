@@ -107,12 +107,21 @@ fn utxo_value_roundtrip() {
     let value = UtxoValue {
         addr_id: AddrId(0x0102_0304),
         amount: 0x0506_0708_090a_0b0c,
+        made: LinksKey {
+            height: Height(7),
+            tx_index: TxIndex(3),
+        },
     };
 
     assert_eq!(UtxoValue::decode(&value.encode()).unwrap(), value);
-    assert_eq!(value.encode(), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
-    assert!(UtxoValue::decode(&[0; 11]).is_err());
-    assert!(UtxoValue::decode(&[0; 13]).is_err());
+    assert_eq!(
+        value.encode(),
+        [
+            1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 0, 0, 0, 7, 0, 0, 0, 3
+        ]
+    );
+    assert!(UtxoValue::decode(&[0; 19]).is_err());
+    assert!(UtxoValue::decode(&[0; 21]).is_err());
 }
 
 #[test]

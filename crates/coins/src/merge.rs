@@ -7,7 +7,7 @@ use crate::{Error, share_memory};
 
 /// A merge of one of the two tables, picked and not yet run. Dropping it
 /// gives it up.
-pub enum Merge<C: FixedTable<36, 12>, B: FixedTable<4, 8>> {
+pub enum Merge<C: FixedTable<36, 20>, B: FixedTable<4, 8>> {
     /// Of the coins.
     Coins(C::Merge),
     /// Of the balances.
@@ -16,14 +16,14 @@ pub enum Merge<C: FixedTable<36, 12>, B: FixedTable<4, 8>> {
 
 /// A merge that has run, to be installed where the tables are: in the
 /// [`crate::CoinStore`], or in the [`crate::Save`] that has them.
-pub enum Merged<C: FixedTable<36, 12>, B: FixedTable<4, 8>> {
+pub enum Merged<C: FixedTable<36, 20>, B: FixedTable<4, 8>> {
     /// Of the coins.
     Coins(C::Merged),
     /// Of the balances.
     Balances(B::Merged),
 }
 
-impl<C: FixedTable<36, 12>, B: FixedTable<4, 8>> Merge<C, B> {
+impl<C: FixedTable<36, 20>, B: FixedTable<4, 8>> Merge<C, B> {
     /// The most free disk space it takes.
     #[must_use]
     pub fn bytes(&self) -> u64 {
@@ -49,7 +49,7 @@ impl<C: FixedTable<36, 12>, B: FixedTable<4, 8>> Merge<C, B> {
 /// Picks a merge that a save of a full buffer still fits beside, of those
 /// whose size on the disk `accept` takes. The table with more runs is looked
 /// at first.
-pub(crate) fn prepare<C: FixedTable<36, 12>, B: FixedTable<4, 8>>(
+pub(crate) fn prepare<C: FixedTable<36, 20>, B: FixedTable<4, 8>>(
     coins: &mut C,
     balances: &mut B,
     table_bytes: Option<u64>,
@@ -83,7 +83,7 @@ pub(crate) fn prepare<C: FixedTable<36, 12>, B: FixedTable<4, 8>>(
     short.map_or(Ok(None), Err)
 }
 
-pub(crate) fn install<C: FixedTable<36, 12>, B: FixedTable<4, 8>>(
+pub(crate) fn install<C: FixedTable<36, 20>, B: FixedTable<4, 8>>(
     coins: &mut C,
     balances: &mut B,
     table_bytes: Option<u64>,

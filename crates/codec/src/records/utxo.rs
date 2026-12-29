@@ -1,11 +1,12 @@
-//! UTXO map key and value definitions. The value is the coin's `AddrId`
-//! and its amount.
+//! UTXO map key and value definitions. The value is the coin's `AddrId`,
+//! its amount and the transaction that made it.
 //!
 //! This is working state the ingest path uses to resolve an input to the
 //! address of the coin it spends. It is not part of the index.
 
 use crate::error::CodecError;
 use crate::primitives::AddrId;
+use crate::records::links::LinksKey;
 use crate::traits::{Decode, Encode};
 
 /// Identifies an output by the outpoint that creates it.
@@ -47,7 +48,7 @@ impl Decode for UtxoKey {
     }
 }
 
-/// A coin: its address and its value.
+/// A coin: its address, its value and where it was made.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UtxoValue {
     /// The coin's address.
@@ -55,16 +56,20 @@ pub struct UtxoValue {
 
     /// The coin's value, in satoshis.
     pub amount: u64,
+
+    /// The transaction that made the coin.
+    pub made: LinksKey,
 }
 
 impl Encode for UtxoValue {
-    type Bytes = [u8; 12];
+    type Bytes = [u8; 20];
 
     fn encode(&self) -> Self::Bytes {
-        let mut bytes = [0; 12];
+        let mut bytes = [0; 20];
 
         bytes[..4].copy_from_slice(&self.addr_id.encode());
-        bytes[4..].copy_from_slice(&self.amount.to_be_bytes());
+        bytes[4..12].copy_from_slice(&self.amount.to_be_bytes());
+        bytes[12..].copy_from_slice(&self.made.encode());
 
         bytes
     }
@@ -72,16 +77,17 @@ impl Encode for UtxoValue {
 
 impl Decode for UtxoValue {
     fn decode(bytes: &[u8]) -> Result<Self, CodecError> {
-        if bytes.len() != 12 {
+        if bytes.len() != 20 {
             return Err(CodecError::InvalidLength {
-                expected: 12,
+                expected: 20,
                 actual: bytes.len(),
             });
         }
 
         Ok(Self {
             addr_id: AddrId::decode(&bytes[..4])?,
-            amount: u64::from_be_bytes(bytes[4..].try_into().unwrap()),
+            amount: u64::from_be_bytes(bytes[4..12].try_into().unwrap()),
+            made: LinksKey::decode(&bytes[12..])?,
         })
     }
 }

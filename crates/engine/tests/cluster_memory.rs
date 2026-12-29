@@ -112,11 +112,15 @@ fn save(dir: &Path, name: &str) {
     let mut logs = Logs::create(dir).unwrap();
     let length = u8::try_from(blocks.len()).unwrap() + 101;
     for height in 0..length {
+        let links = blocks
+            .get(usize::from(height))
+            .map_or(&[][..], Vec::as_slice);
         logs.append(Block {
             hash: [height; 32],
             header_time: u32::from(height),
             bits: 0,
-            links: blocks.get(usize::from(height)).map_or(&[], Vec::as_slice),
+            links,
+            sources: &vec![Vec::new(); links.len()],
             new_addresses: if height == 0 { &hashes } else { &[] },
             created: &[],
             spent: &[],

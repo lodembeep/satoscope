@@ -12,7 +12,7 @@ const ADDR_ID_SIZE: usize = 4;
 const ENTRY_SIZE: usize = ADDR_ID_SIZE + 8;
 
 /// Identifies a transaction by its position in the chain.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct LinksKey {
     /// Height of the containing block.
     pub height: Height,

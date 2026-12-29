@@ -9,15 +9,17 @@ use std::cmp::Ordering;
 use std::iter::Peekable;
 
 use codec::primitives::AddrId;
+use codec::records::links::LinksKey;
+use codec::records::spends::SpendsKey;
 use codec::records::threads::{ThreadsKey, ThreadsValue};
-use codec::traits::Encode;
+use codec::traits::{Decode, Encode};
 use logs::Snapshot;
 
 use super::Reader;
 use crate::Error;
 
 /// A coin as the index's table keeps it: its encoded key and value.
-type CoinRow = ([u8; 36], [u8; 12]);
+type CoinRow = ([u8; 36], [u8; 20]);
 
 /// The last balance of an address of the newest blocks, by encoded
 /// `addr_id`.
@@ -99,6 +101,32 @@ impl Reader {
             .map(|(&key, &value)| (key, Some(value)));
 
         Ok(Overlay::new(table, newer).map(|row| row.map_err(Error::from)))
+    }
+
+    /// Every spent coin with its spender, the newest blocks' included, in
+    /// key order.
+    ///
+    /// # Errors
+    ///
+    /// As [`Reader::history_rows`].
+    pub fn spend_rows(
+        &self,
+    ) -> Result<impl Iterator<Item = Result<(SpendsKey, LinksKey), Error>> + '_, Error> {
+        let table = self.tables.spends_view_ref().rows()?;
+        let newer = self
+            .tables
+            .unsaved_spends()
+            .map(|(key, spender)| (key.encode(), Some(Some(spender.encode()))));
+
+        Ok(Overlay::new(table, newer).filter_map(|row| match row {
+            Ok((key, Some(value))) => Some(
+                SpendsKey::decode(&key)
+                    .and_then(|key| Ok((key, LinksKey::decode(&value)?)))
+                    .map_err(Error::Spend),
+            ),
+            Ok((_, None)) => None,
+            Err(error) => Some(Err(Error::from(error))),
+        }))
     }
 
     /// Every address with its id, the newest blocks' included, by script

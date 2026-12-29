@@ -22,8 +22,9 @@ use std::time::Duration;
 use bitcoin::BlockHash;
 use bitcoin::hashes::Hash;
 use bitcoin::pow::Work;
-use codec::primitives::{AddrId, Height};
-use codec::records::links::LinksValue;
+use codec::primitives::{AddrId, Height, TxIndex};
+use codec::records::links::{LinksKey, LinksValue};
+use codec::records::sources::Source;
 use codec::records::undo::UNDO_BLOCKS;
 use codec::records::utxo::{UtxoKey, UtxoValue};
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, bounded};
@@ -456,6 +457,7 @@ impl<A: FnMut(u64), F: FnMut(Saved)> Appending<'_, A, F> {
             header_time: block.header_time,
             bits: block.bits,
             links: &rows.links,
+            sources: &rows.sources,
             new_addresses: &rows.new_addresses,
             created: &rows.created,
             spent: &rows.spent,
@@ -508,6 +510,8 @@ impl<A: FnMut(u64), F: FnMut(Saved)> Appending<'_, A, F> {
 /// What one block adds to the engine, built a transaction at a time.
 struct Rows {
     links: Vec<LinksValue>,
+    /// The coins each transaction spends, in block order.
+    sources: Vec<Vec<Source>>,
     new_addresses: Vec<[u8; 32]>,
     created: Vec<(UtxoKey, UtxoValue)>,
     spent: Vec<(UtxoKey, UtxoValue)>,
@@ -525,6 +529,7 @@ impl Rows {
     fn new(next_id: AddrId) -> Self {
         Self {
             links: Vec::new(),
+            sources: Vec::new(),
             new_addresses: Vec::new(),
             created: Vec::new(),
             spent: Vec::new(),
@@ -602,7 +607,14 @@ impl Rows {
             self.spent.push((key, coin));
             coins.push(coin);
         }
+        self.sources
+            .push(coins.iter().copied().map(Source::from).collect());
         let mut inputs = summed(coins, height)?;
+        // The transaction whose coins are made here.
+        let made = LinksKey {
+            height,
+            tx_index: TxIndex(u32::try_from(self.links.len()).expect("a block's txs fit in u32")),
+        };
 
         let mut coins = Vec::with_capacity(tx.outputs.len());
         // A coinbase can repeat the txid of an earlier one whose coins are
@@ -618,6 +630,7 @@ impl Rows {
             let coin = UtxoValue {
                 addr_id,
                 amount: output.amount,
+                made,
             };
             coins.push(coin);
             if tx.inputs.is_empty()

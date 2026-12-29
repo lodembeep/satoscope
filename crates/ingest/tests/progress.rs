@@ -148,6 +148,7 @@ fn the_engine_says_how_it_shares_the_limit() {
         coins: 2_000_000_000,
         history: 500_000_000,
         addresses: 300_000_000,
+        spends: 0,
         buffers: 200_000_000,
         address_cache: 1_500_000_000,
         system: 0,

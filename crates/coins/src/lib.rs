@@ -161,7 +161,7 @@ impl Section {
     }
 
     fn of(
-        coins: &impl FixedTable<36, 12>,
+        coins: &impl FixedTable<36, 20>,
         balances: &impl FixedTable<4, 8>,
         replay_from: Height,
     ) -> Self {
@@ -211,7 +211,7 @@ impl Section {
 /// in the buffer. Starting again from the saved tables and replaying the
 /// coin log is then safe.
 #[derive(Debug)]
-pub struct CoinStore<C: FixedTable<36, 12>, B: FixedTable<4, 8>> {
+pub struct CoinStore<C: FixedTable<36, 20>, B: FixedTable<4, 8>> {
     /// The saved tables, or `None` while a [`Save`] has them.
     tables: Option<(C, B)>,
     /// What reads of saved rows go through.
@@ -237,15 +237,15 @@ pub struct CoinStore<C: FixedTable<36, 12>, B: FixedTable<4, 8>> {
 }
 
 /// Merges to put in when the tables are back.
-struct Waiting<C: FixedTable<36, 12>, B: FixedTable<4, 8>>(Vec<Merged<C, B>>);
+struct Waiting<C: FixedTable<36, 20>, B: FixedTable<4, 8>>(Vec<Merged<C, B>>);
 
-impl<C: FixedTable<36, 12>, B: FixedTable<4, 8>> std::fmt::Debug for Waiting<C, B> {
+impl<C: FixedTable<36, 20>, B: FixedTable<4, 8>> std::fmt::Debug for Waiting<C, B> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{} merges", self.0.len())
     }
 }
 
-impl<C: FixedTable<36, 12>, B: FixedTable<4, 8>> CoinStore<C, B> {
+impl<C: FixedTable<36, 20>, B: FixedTable<4, 8>> CoinStore<C, B> {
     /// Puts two buffers of at most `budget` bytes together over the saved
     /// coins and balances, which hold the blocks below `replay_from`. The
     /// buffers are reserved at once, and each holds at least one block of
@@ -762,7 +762,7 @@ impl<C: FixedTable<36, 12>, B: FixedTable<4, 8>> CoinStore<C, B> {
 /// Gives the balances what they need for the rows and their next merge, and
 /// the coins the rest, whose filters make room. `rows` counts coins and
 /// balances.
-fn share_memory<C: FixedTable<36, 12>, B: FixedTable<4, 8>>(
+fn share_memory<C: FixedTable<36, 20>, B: FixedTable<4, 8>>(
     coins: &mut C,
     balances: &mut B,
     table_bytes: Option<u64>,

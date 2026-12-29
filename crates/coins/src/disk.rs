@@ -8,8 +8,8 @@ use sorted::{FAN_IN, Fixed, Options, Store, Table};
 use crate::buffer::{self, Buffer};
 use crate::{CoinStore, Error, Needs, Section};
 
-/// The saved coins: outpoint to `addr_id` and amount.
-pub type CoinsOnDisk = Store<Fixed<36, 12>>;
+/// The saved coins: outpoint to `addr_id`, amount and maker.
+pub type CoinsOnDisk = Store<Fixed<36, 20>>;
 
 /// The saved balances: `addr_id` to balance.
 pub type BalancesOnDisk = Store<Fixed<4, 8>>;
@@ -24,7 +24,7 @@ impl CoinStore<CoinsOnDisk, BalancesOnDisk> {
         let buffer = crate::buffer_needs(changes);
         // A save writes a full buffer, however few rows are saved.
         let save = buffer::changes_in(buffer::block_bytes());
-        let coins = beside_a_save::<Fixed<36, 12>>(&Options::hashes(), coins, save);
+        let coins = beside_a_save::<Fixed<36, 20>>(&Options::hashes(), coins, save);
         let balances = beside_a_save::<Fixed<4, 8>>(&Options::ids(), balances, save);
 
         Needs {

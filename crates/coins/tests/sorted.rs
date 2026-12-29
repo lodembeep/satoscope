@@ -3,7 +3,8 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use codec::primitives::{AddrId, Height};
+use codec::primitives::{AddrId, Height, TxIndex};
+use codec::records::links::LinksKey;
 use codec::records::utxo::{UtxoKey, UtxoValue};
 use coins::{BalancesOnDisk, CoinStore, CoinsOnDisk, Error, Section};
 
@@ -38,6 +39,10 @@ fn block(height: u32) -> [Vec<(UtxoKey, UtxoValue)>; 2] {
         let value = UtxoValue {
             addr_id: AddrId(n % 17),
             amount: u64::from(n) + 1,
+            made: LinksKey {
+                height: Height(n / 20),
+                tx_index: TxIndex(n % 20),
+            },
         };
         (key(n), value)
     };

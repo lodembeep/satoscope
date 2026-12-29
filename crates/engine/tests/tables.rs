@@ -6,10 +6,10 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use bitcoin::Block;
-use bitcoin::hashes::{Hash, sha256};
-use codec::primitives::AddrId;
-use codec::records::links::{LinksEntry, LinksValue};
-use engine::{Engine, Error, Reader, UtxoKey, UtxoValue};
+use bitcoin::hashes::Hash;
+use codec::primitives::{AddrId, Height, TxIndex};
+use codec::records::links::{LinksEntry, LinksKey, LinksValue};
+use engine::{Engine, Error, Reader, Source, UtxoKey, UtxoValue};
 use testkit::chain::{Expected, Step, generate};
 
 /// A limit large enough that no buffer fills.
@@ -28,42 +28,10 @@ struct Chain {
 impl Chain {
     fn of(blocks: &[Block]) -> Self {
         let expected = Expected::of(blocks);
-        let ids: HashMap<[u8; 32], u32> = expected.addresses.iter().copied().zip(0..).collect();
-        let mut unspent = HashMap::new();
-        let coins = blocks
+        let coins = expected
+            .block_coins
             .iter()
-            .map(|block| {
-                let (mut created, mut spent) = Coins::default();
-                for (number, tx) in block.txdata.iter().enumerate() {
-                    let inputs = if number == 0 { &[][..] } else { &tx.input };
-                    for input in inputs {
-                        let key = UtxoKey {
-                            txid: input.previous_output.txid.to_byte_array(),
-                            vout: input.previous_output.vout,
-                        };
-                        spent.push((key, unspent.remove(&key).unwrap()));
-                    }
-                    let txid = tx.compute_txid().to_byte_array();
-                    for (vout, output) in (0..).zip(&tx.output) {
-                        let script = &output.script_pubkey;
-                        if script.is_op_return() {
-                            continue;
-                        }
-                        let script_hash = sha256::Hash::hash(script.as_bytes()).to_byte_array();
-                        let key = UtxoKey { txid, vout };
-                        let coin = UtxoValue {
-                            addr_id: AddrId(ids[&script_hash]),
-                            amount: output.value.to_sat(),
-                        };
-                        // A repeated coinbase creates nothing.
-                        if unspent.insert(key, coin).is_none() {
-                            created.push((key, coin));
-                        }
-                    }
-                }
-
-                (created, spent)
-            })
+            .map(|block| (block.created.clone(), block.spent.clone()))
             .collect();
 
         Self { expected, coins }
@@ -85,6 +53,7 @@ fn append(engine: &mut Engine, chain: &Chain, height: usize) -> Result<(), Error
         header_time: block.header_time,
         bits: 0x207f_ffff,
         links: &block.links,
+        sources: &expected.block_coins[height].sources,
         new_addresses: &expected.addresses[first..next],
         created,
         spent,
@@ -141,6 +110,62 @@ fn check(engine: &Engine, chain: &Chain) {
     for (key, _) in chain.coins.iter().flat_map(|(created, _)| created) {
         assert_eq!(engine.coin(key).unwrap(), unspent.get(key).copied());
     }
+    check_walks(
+        chain,
+        blocks,
+        |height, tx| engine.sources(height, tx),
+        |addr_id, height, tx| engine.spends(addr_id, height, tx),
+    )
+    .unwrap();
+}
+
+/// Panics unless the coins each transaction of the first `blocks` blocks
+/// spends, and the transactions that spent the coins each one made, are the
+/// chain's.
+fn check_walks(
+    chain: &Chain,
+    blocks: u32,
+    sources: impl Fn(Height, TxIndex) -> Result<Option<Vec<Source>>, Error>,
+    spends: impl Fn(AddrId, Height, TxIndex) -> Result<Vec<(u32, LinksKey)>, Error>,
+) -> Result<(), Error> {
+    let expected = &chain.expected;
+    for (height, block) in (0..blocks).zip(&expected.block_coins) {
+        for (tx, row) in (0..).zip(&block.sources) {
+            let found = sources(Height(height), TxIndex(tx))?;
+            assert_eq!(found.as_ref(), Some(row), "block {height}, tx {tx}");
+        }
+    }
+    assert_eq!(sources(Height(blocks), TxIndex(0))?, None);
+
+    // Every address a transaction made a coin for, made yet or not.
+    let made: BTreeSet<(u32, u32, u32)> = expected
+        .block_coins
+        .iter()
+        .flat_map(|block| &block.created)
+        .map(|(_, coin)| (coin.addr_id.0, coin.made.height.0, coin.made.tx_index.0))
+        .collect();
+    for (addr_id, height, tx) in made {
+        let all = (addr_id, height, tx, 0)..=(addr_id, height, tx, u32::MAX);
+        let wanted: Vec<_> = expected
+            .spends
+            .range(all)
+            .filter(|(_, spender)| spender.0 < blocks)
+            .map(|(coin, &(height, tx_index))| {
+                let spender = LinksKey {
+                    height: Height(height),
+                    tx_index: TxIndex(tx_index),
+                };
+                (coin.3, spender)
+            })
+            .collect();
+        let found = spends(AddrId(addr_id), Height(height), TxIndex(tx))?;
+        assert_eq!(
+            found, wanted,
+            "coins of {addr_id} made by tx {tx} of block {height} at {blocks} blocks"
+        );
+    }
+
+    Ok(())
 }
 
 /// Saves until the days written are those the chain has closed, then panics
@@ -402,6 +427,7 @@ fn a_block_that_does_not_fit_is_refused_and_nothing_follows_it() {
             header_time: 0,
             bits: 0,
             links,
+            sources: &vec![Vec::new(); links.len()],
             new_addresses: &[[1; 32]],
             created: &[],
             spent: &[],
@@ -440,6 +466,10 @@ fn a_block_whose_coins_do_not_fit_is_refused_before_it_is_taken() {
     let coin = |addr_id, amount| UtxoValue {
         addr_id: AddrId(addr_id),
         amount,
+        made: LinksKey {
+            height: Height(0),
+            tx_index: TxIndex(0),
+        },
     };
     let block = |created: &[(UtxoKey, UtxoValue)], spent: &[(UtxoKey, UtxoValue)], new: u8| {
         let new: Vec<[u8; 32]> = (0..new).map(|number| [number + 1; 32]).collect();
@@ -450,6 +480,7 @@ fn a_block_whose_coins_do_not_fit_is_refused_before_it_is_taken() {
             header_time: 0,
             bits: 0,
             links: &[],
+            sources: &[],
             new_addresses: &[[0; 32]],
             created: &[(key(1), coin(0, 5))],
             spent: &[],
@@ -459,7 +490,12 @@ fn a_block_whose_coins_do_not_fit_is_refused_before_it_is_taken() {
             hash: [2; 32],
             header_time: 0,
             bits: 0,
-            links: &[],
+            // One transaction that spends them all, and moves no balance.
+            links: &[LinksValue {
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+            }],
+            sources: &[spent.iter().map(|&(_, coin)| coin.into()).collect()],
             new_addresses: &new,
             created,
             spent,
@@ -577,6 +613,15 @@ fn check_reader(reader: &Reader, chain: &Chain) -> Result<(), Error> {
     for (key, _) in chain.coins.iter().flat_map(|(created, _)| created) {
         assert_eq!(reader.coin(key)?, unspent.get(key).copied());
     }
+    check_walks(
+        chain,
+        blocks,
+        |height, tx| {
+            let mut rows = reader.sources_each([(height, tx)], |row| row)?;
+            Ok(rows.pop().flatten())
+        },
+        |addr_id, height, tx| reader.spends(addr_id, height, tx),
+    )?;
 
     Ok(())
 }
