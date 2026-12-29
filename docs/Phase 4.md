@@ -92,7 +92,9 @@ Approved on 2026-12-29, after trying steps 3 and 4, and not yet built:
 - Ring sizes come closer together, so that a quiet period is not a speck next to
   a busy one.
 - Every coin line stays drawn, also for a transaction with very many coins.
-- Lines that only pass through the view are fainter.
+- Coins that only pass through the view, with neither end on screen, are drawn
+  again, very faint, from the loaded blocks. Those with an end on screen are
+  brighter, and a lit or pinned way is white.
 - The top left says where the view is, such as "2012 > July > 5 July", and Esc
   goes back out.
 - Addresses, in this order: a pinned dot lists its addresses and amounts in the
