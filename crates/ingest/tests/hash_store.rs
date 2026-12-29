@@ -106,6 +106,7 @@ fn config(peer: std::net::SocketAddr, genesis: &Block, last: Option<usize>) -> C
         window: 4,
         min_peers: 1,
         batch_txs: 40,
+        save_every: None,
         last_height: last,
         memory: Memory::default(),
     }

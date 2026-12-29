@@ -41,6 +41,7 @@ pub async fn sync(dir: &Path, blocks: &[Block]) -> Result<(), FollowError> {
         window: 4,
         min_peers: ingest::multi_fetch::DEFAULT_PEERS,
         batch_txs: 3,
+        save_every: None,
         last_height: Some(blocks.len() - 1),
         memory: Memory::default(),
     };

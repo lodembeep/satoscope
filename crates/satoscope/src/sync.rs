@@ -20,16 +20,13 @@
 //! groups the addresses. The groups keep the `CoinJoin` limit they were made
 //! with: `satoscope regroup` makes them again with the file's.
 
-use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Instant;
 
-use anyhow::{Context, ensure};
-use bitcoin::Network;
+use anyhow::Context;
 use ingest::command::{self, EngineArgs, Typed};
 use ingest::config;
-use ingest::follow::{Config, Event, Grouped, follow_engine};
-use ingest::memory::{self, Memory};
+use ingest::follow::{Config, Event, Grouped, asked_to_stop, follow_engine};
 
 use crate::progress::{self, Display};
 
@@ -70,69 +67,11 @@ pub fn tell_grouped(grouped: Grouped) {
     }
 }
 
-/// The peers `addr` names.
-fn peer_list(addr: &str, network: Network) -> anyhow::Result<Vec<SocketAddr>> {
-    let peers = if addr == "seeds" {
-        ensure!(
-            network == Network::Bitcoin,
-            "`seeds` only works on the `bitcoin` network"
-        );
-        ingest::peers::from_dns_seeds()
-    } else {
-        vec![addr.parse().with_context(|| {
-            format!("invalid peer address: {addr} (see --addr, or `addr` in the file)")
-        })?]
-    };
-    ensure!(!peers.is_empty(), "no DNS seed answered");
-
-    Ok(peers)
-}
-
-/// Ends when Ctrl+C is pressed.
-async fn ctrl_c() {
-    if tokio::signal::ctrl_c().await.is_err() {
-        // Without a handler, Ctrl+C simply ends the process.
-        std::future::pending::<()>().await;
-    }
-}
-
-/// Ends when the sync is asked to stop: Ctrl+C, or `SIGTERM` on Linux.
-async fn asked_to_stop() {
-    tokio::select! {
-        () = ctrl_c() => {}
-        () = os::terminated() => {}
-    }
-}
-
 /// Indexes into an engine folder.
 #[tokio::main]
 async fn index(args: &EngineArgs) -> anyhow::Result<()> {
-    ensure!(
-        args.batch_txs != Some(0),
-        "the batch must hold at least one transaction: see --batch-txs, or `batch_txs` in the file"
-    );
-    ensure!(
-        args.peers > 0,
-        "there must be at least one peer: see --peers, or `peers` in the file"
-    );
-    // A batch that the memory cannot hold is refused here.
-    let memory = Memory::new(args.memory_gb, memory::machine(), args.batch_txs)?;
-    let batch_txs = usize::try_from(args.batch_txs.unwrap_or(memory.save_txs()))
-        .context("the batch does not fit in this machine's addresses")?;
-
-    let peers = peer_list(&args.addr, args.network)?;
-    let known = peers.len();
-
-    let config = Config {
-        peers,
-        magic: args.network.magic(),
-        genesis: bitcoin::constants::genesis_block(args.network).block_hash(),
-        window: args.window,
-        min_peers: args.peers,
-        batch_txs,
-        last_height: args.last_height,
-        memory,
-    };
+    let config = Config::from_args(args, args.memory_gb, None)?;
+    let (batch_txs, known) = (config.batch_txs, config.peers.len());
 
     let start = Instant::now();
     // Shared with what says that the sync is stopping.

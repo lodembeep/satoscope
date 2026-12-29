@@ -192,6 +192,7 @@ impl Running {
             window: 4,
             min_peers: ingest::multi_fetch::DEFAULT_PEERS,
             batch_txs: 5,
+            save_every: None,
             last_height,
             memory,
         };
@@ -410,6 +411,7 @@ async fn a_run_says_once_how_it_shares_the_limit() {
         window: 4,
         min_peers: 1,
         batch_txs: 500,
+        save_every: None,
         last_height: Some(shared.len() - 1),
         memory: Memory::default(),
     };
@@ -438,6 +440,7 @@ async fn run_command(args: &EngineArgs, chain: &[Block]) -> (Option<Grouped>, Ve
         window: args.window,
         min_peers: args.peers,
         batch_txs: usize::try_from(args.batch_txs.unwrap()).unwrap(),
+        save_every: None,
         last_height: args.last_height,
         memory: Memory::new(args.memory_gb, None, args.batch_txs).unwrap(),
     };

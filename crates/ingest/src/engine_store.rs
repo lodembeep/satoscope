@@ -17,7 +17,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bitcoin::BlockHash;
 use bitcoin::hashes::Hash;
@@ -326,6 +326,7 @@ impl Writer for EngineWriter<'_> {
         self,
         source: &mut S,
         batch_txs: usize,
+        save_every: Option<Duration>,
         stop: &AtomicBool,
         on_ahead: impl FnMut(u64),
         on_save: impl FnMut(Saved),
@@ -361,7 +362,7 @@ impl Writer for EngineWriter<'_> {
                 reads_before,
             };
             // Returning drops the receiver, which ends the other stages.
-            appending.write(&looked_up_rx, batch_txs, stop)
+            appending.write(&looked_up_rx, batch_txs, save_every, stop)
         })
     }
 }
@@ -386,15 +387,23 @@ impl<A: FnMut(u64), F: FnMut(Saved)> Appending<'_, A, F> {
         &mut self,
         blocks: &BudgetReceiver<Result<PreparedBlock, E>>,
         batch_txs: usize,
+        save_every: Option<Duration>,
         stop: &AtomicBool,
     ) -> Result<(), SyncError<E>> {
         let (mut txs, mut since_tables) = (0, 0);
+        // When the last save was asked for.
+        let mut asked = Instant::now();
+        let due = |asked: Instant| save_every.is_some_and(|every| asked.elapsed() >= every);
 
         while !stop.load(Ordering::Relaxed) {
             // Its bytes are given back once it is appended.
             let (block, ticket) = match blocks.recv_timeout(IDLE) {
                 Ok(received) => received,
                 Err(RecvTimeoutError::Timeout) => {
+                    if txs > 0 && due(asked) {
+                        self.store.engine.start_save()?;
+                        (txs, asked) = (0, Instant::now());
+                    }
                     if self.tell_saved()? {
                         self.resize();
                     }
@@ -412,10 +421,10 @@ impl<A: FnMut(u64), F: FnMut(Saved)> Appending<'_, A, F> {
             drop(ticket);
 
             txs += block.txs.len();
-            if txs >= batch_txs {
+            if txs >= batch_txs || due(asked) {
                 // It does not wait for a save that runs.
                 self.store.engine.start_save()?;
-                txs = 0;
+                (txs, asked) = (0, Instant::now());
             }
             since_tables += 1;
             if self.tell_saved()? || since_tables >= LOOKAHEAD_BLOCKS {
@@ -814,7 +823,7 @@ mod tests {
             then,
         };
 
-        writer.run(&mut source, batch_txs, stop, |_| {}, on_save)
+        writer.run(&mut source, batch_txs, None, stop, |_| {}, on_save)
     }
 
     #[test]
@@ -830,7 +839,7 @@ mod tests {
         };
         let stop = AtomicBool::new(false);
         writer
-            .run(&mut source, 1_000, &stop, |_| {}, |_| {})
+            .run(&mut source, 1_000, None, &stop, |_| {}, |_| {})
             .unwrap();
 
         let now = writing.now();
@@ -920,6 +929,43 @@ mod tests {
         assert!(
             told.load(Ordering::Relaxed),
             "the last save waited for another block"
+        );
+    }
+
+    #[test]
+    fn a_save_is_made_by_time_while_the_batch_is_not_full() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = EngineStore::open(dir.path(), 1_000_000_000, None).unwrap();
+        let chain = chain(50);
+        let hashes: Vec<BlockHash> = chain.iter().map(bitcoin::Block::block_hash).collect();
+        let writer = store.writer(hashes.len()).unwrap();
+        let (saved, last_saved) = mpsc::channel();
+        let told = AtomicBool::new(false);
+        let flag = &told;
+        let mut source = Source {
+            blocks: chain.into(),
+            // The source ends only once the last block is told as saved.
+            then: move || {
+                let save = last_saved.recv_timeout(Duration::from_secs(20));
+                flag.store(save.is_ok(), Ordering::Relaxed);
+                Ok(())
+            },
+        };
+
+        let every = Some(Duration::from_millis(1));
+        let on_save = |save: Saved| {
+            if save.height == Height(49) {
+                let _ = saved.send(());
+            }
+        };
+        let stop = AtomicBool::new(false);
+        writer
+            .run(&mut source, usize::MAX, every, &stop, |_| {}, on_save)
+            .unwrap();
+
+        assert!(
+            told.load(Ordering::Relaxed),
+            "the save waited for a full batch"
         );
     }
 

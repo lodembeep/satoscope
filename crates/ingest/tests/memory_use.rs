@@ -215,6 +215,7 @@ fn sync_peak(blocks: &[Block], memory: Memory) -> u64 {
         window: 16,
         min_peers: 1,
         batch_txs: usize::try_from(memory.save_txs()).unwrap(),
+        save_every: None,
         last_height: Some(blocks.len() - 1),
         memory,
     };
