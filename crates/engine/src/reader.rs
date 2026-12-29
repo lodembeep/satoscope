@@ -635,6 +635,16 @@ impl Reader {
         Ok(self.logs.links(height, tx)?)
     }
 
+    /// The addresses and amounts of every transaction of the block at
+    /// `height`, in block order, or `None` above the last one.
+    ///
+    /// # Errors
+    ///
+    /// As [`Reader::links`].
+    pub fn links_block(&self, height: Height) -> Result<Option<Vec<LinksValue>>, Error> {
+        Ok(self.logs.links_block(height)?)
+    }
+
     /// What `keep` makes of the addresses and amounts of each of `txs`, in
     /// their order, or `None` for one that is not there:
     /// [`Snapshot::links_each`], which looks for a reorg once.

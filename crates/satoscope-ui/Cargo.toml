@@ -13,7 +13,14 @@ clap = { version = "4.6.10", features = ["derive"] }
 egui = "0.38.1"
 egui-wgpu = { version = "0.38.1", default-features = false }
 egui-winit = { version = "0.38.1", default-features = false, features = ["wayland", "x11"] }
+engine = { path = "../engine" }
 ingest = { path = "../ingest" }
+logs = { path = "../logs" }
 pollster = "0.4"
 wgpu = "30"
 winit = "0.30.13"
+
+[dev-dependencies]
+# The tests write the index they read.
+codec = { path = "../codec" }
+tempfile = "3"

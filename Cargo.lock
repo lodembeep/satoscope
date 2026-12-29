@@ -2717,11 +2717,15 @@ version = "0.5.0-dev"
 dependencies = [
  "anyhow",
  "clap",
+ "codec",
  "egui",
  "egui-wgpu",
  "egui-winit",
+ "engine",
  "ingest",
+ "logs",
  "pollster",
+ "tempfile",
  "wgpu",
  "winit",
 ]

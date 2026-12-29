@@ -99,7 +99,11 @@ pub fn assert_answers(dir: &Path, chain: &[Block]) {
         }
         let past = TxIndex(u32::try_from(block.links.len()).unwrap());
         assert_eq!(reader.links(Height(height), past).unwrap(), None);
+        let all = reader.links_block(Height(height)).unwrap();
+        assert_eq!(all.as_ref(), Some(&block.links), "links of block {height}");
     }
+
+    assert_eq!(reader.links_block(Height(tip + 1)).unwrap(), None);
 
     let ids = u32::try_from(expected.addresses.len()).unwrap();
     assert_eq!(reader.next_addr_id().unwrap(), AddrId(ids));
