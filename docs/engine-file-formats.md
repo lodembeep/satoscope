@@ -861,49 +861,48 @@ appended before it is saved, which also deletes the files that the save
 replaced, and the free space is read again. If it is enough now, the block is
 taken and the sync goes on. If it is still too little, `append` gives
 `DiskLow` with the free and the needed bytes, and it works again once there is
-room, unless the merges that run would give the room back (`1ab7acc`, in
-review): a merge takes disk for the files it writes and frees what it read
-only with the save after it, so while what the merges running hold between
-them (what each may still take, `Merger::holds`) covers what is missing,
-`append` waits for a merge to finish, saves, reads the free space again, and
-repeats, and gives `DiskLow` only when the disk is short by more than they
-hold, or when no merge runs and none owes its files to the next save.
-`disk_needed` is twice what the buffers and the rows in memory will write in
-the next save, plus a margin of 256 MiB (`DISK_MARGIN`). It is recomputed
-whenever the RAM is shared (when a save begins, and when the headers are
-counted), and the figure a block is checked against (`Engine::needed_now`,
-`c306ff8`, reviewed and approved) depends on whether a save runs. While one
-does, it is the figure that save began with, since the save is still writing
-it. With no save running, it is worked out from what waits to be written then,
-so that room is not asked for again for what a save has already put on the
-disk: before `c306ff8` it stayed the figure from when the last save began, and
-an append could find the disk short, save, and then go on at the next block
-with the smaller figure (a commit measured 10 such stops in 12 runs on a
-simulated small disk before, and none in 12 after, not reproduced here). The
-merges keep that room free too (`Merger::keep_free`), and since `d66b5b2` they
-take the new figure after an append has saved to make room, where they kept
-the one from before that save, so that a merge that was needed could not fit.
-A merge starts only if what it reads fits in the free space beyond
-`disk_needed` and beyond what the merges already running may still take (each
-may take as much as the size of its input files). One that does not fit is
-left for later, and fewer merges run at once. At most one merge runs per core
-(`std::thread::available_parallelism`, 4 if it cannot be read), and the parts
-(history, addresses, spends, coins and balances) take turns to pick first. A
-history, address or spends merge is also kept only if a flush of the rows of the next save
-still fits in that part's share of the RAM beside it (`prepare_merge_beside`);
-if it does not, it is left for later. The coins and the balances pick the
-table with more runs first, and when a merge of one does not fit the disk, the
-other is looked at. The blocks stop only when a slice of a table has more than
-32 runs (`MOST_RUNS`) and no merge fits: then what is appended is saved and
-`DiskLow` says the needed bytes, `disk_needed` plus the merge. If a merge
-finished after the save took its lists, its old files go only with the next
-one, so when the disk is short and that is owed, one more save is made before
-the disk is read again (the loop above). A merge that waited for the tables
-and found no memory for its files is dropped and made again; any other error
-of it is given by the next freeze or merge, not lost. These are rules of the
-engine layer: the logs and the sorted files only fail, with the error of the
-disk, if a write does, and a failed write leaves the folder as last saved
-(section 7).
+room, unless the merges that run would give the room back (`1ab7acc`): a merge
+takes disk for the files it writes and frees what it read only with the save
+after it, so while what the merges running hold between them (what each may
+still take, `Merger::holds`) covers what is missing, `append` waits for a merge
+to finish, saves, reads the free space again, and repeats, and gives `DiskLow`
+only when the disk is short by more than they hold, or when no merge runs and
+none owes its files to the next save. `disk_needed` is twice what the buffers
+and the rows in memory will write in the next save, plus a margin of 256 MiB
+(`DISK_MARGIN`). It is recomputed whenever the RAM is shared (when a save
+begins, and when the headers are counted), and the figure a block is checked
+against (`Engine::needed_now`, `c306ff8`, reviewed and approved) depends on
+whether a save runs. While one does, it is the figure that save began with,
+since the save is still writing it. With no save running, it is worked out from
+what waits to be written then, so that room is not asked for again for what a
+save has already put on the disk: before `c306ff8` it stayed the figure from
+when the last save began, and an append could find the disk short, save, and
+then go on at the next block with the smaller figure (a commit measured 10 such
+stops in 12 runs on a simulated small disk before, and none in 12 after, not
+reproduced here). The merges keep that room free too (`Merger::keep_free`), and
+since `d66b5b2` they take the new figure after an append has saved to make
+room, where they kept the one from before that save, so that a merge that was
+needed could not fit. A merge starts only if what it reads fits in the free
+space beyond `disk_needed` and beyond what the merges already running may still
+take (each may take as much as the size of its input files). One that does not
+fit is left for later, and fewer merges run at once. At most one merge runs per
+core (`std::thread::available_parallelism`, 4 if it cannot be read), and the
+parts (history, addresses, spends, coins and balances) take turns to pick
+first. A history, address or spends merge is also kept only if a flush of the
+rows of the next save still fits in that part's share of the RAM beside it
+(`prepare_merge_beside`); if it does not, it is left for later. The coins and
+the balances pick the table with more runs first, and when a merge of one does
+not fit the disk, the other is looked at. The blocks stop only when a slice of
+a table has more than 32 runs (`MOST_RUNS`) and no merge fits: then what is
+appended is saved and `DiskLow` says the needed bytes, `disk_needed` plus the
+merge. If a merge finished after the save took its lists, its old files go only
+with the next one, so when the disk is short and that is owed, one more save is
+made before the disk is read again (the loop above). A merge that waited for
+the tables and found no memory for its files is dropped and made again; any
+other error of it is given by the next freeze or merge, not lost. These are
+rules of the engine layer: the logs and the sorted files only fail, with the
+error of the disk, if a write does, and a failed write leaves the folder as
+last saved (section 7).
 
 ### 5.2 A reorg (`Logs::cut_to`)
 
@@ -943,7 +942,8 @@ blocks from the tip, so no row in them can belong to a removed block.
 It waits for a save that runs, then refuses with `Settled` if the first
 block it would remove is below the first block that the files of a part
 have or the next save will have (the largest of the first block the coins' store does not hold and the
-`replay_from` of the history and the addresses). With the tip as `last`
+`replay_from` of the history, the addresses and the spends). With the tip as
+`last`
 it removes nothing and writes nothing (`fb5c49a`). Otherwise it calls
 `Logs::cut_to` with the sections as they are, and then drops the removed
 blocks' rows from the memory layers of the tables and the coins and
@@ -1015,8 +1015,8 @@ the writer wait. It sees what was last committed.
 
 What a reader sees of the newest blocks: the logs hold every committed
 block, and the tables hold the blocks up to `replay_from`, which is 101
-below the tip of the last save. The newer blocks' history, addresses and
-coins are in the writer's memory only. A reader who needs them has to make
+below the tip of the last save. The newer blocks' history, addresses, coins
+and spends are in the writer's memory only. A reader who needs them has to make
 them again from the logs, as the writer does when it opens. How a reader in
 another program is served is not designed yet (section 9), except by the
 engine's own reader of section 6.1.
@@ -1229,9 +1229,10 @@ reader, the pauses and the days of the join at `d90bb1b`):
   for a reorg and answers `addr_id`, `balance`, `coin`, `history`, `block` and
   `links`, over the logs and the history, address, coin, balance and spends
   tables, and `sources` and `spends`. It has parts 1 (history), 2 (addresses),
-  3 (coins and balances) and 5 (spends). The rows of the newest blocks are in
+  3 (coins and balances), 4 (the groupings) and 5 (spends). The rows of the
+  newest blocks are in
   memory, and are made again from the logs when it opens, from the smallest
-  `replay_from` of the four parts.
+  `replay_from` of history, addresses, coins and spends.
 - A save runs on a thread of its own, and so does each merge, while blocks go
   on being appended. The merges that are due and fit start, one a core at
   most, and a save looks after them between its parts. `start_save` never
@@ -1392,8 +1393,8 @@ document. It moves with the rest of this section.
   `finish_grouping`, saves, and asks again until the answer is `UpToDate`.
 - **The test** (`crates/ingest/tests/engine.rs`, `17b18f3`) serves one chain
   from fake peers into the engine and compares its answers with the expected
-  ones (`testkit::chain`): blocks, links, ids, balances, histories, coins,
-  miners, and the
+  ones (`testkit::chain`): blocks, links, ids, balances, histories, coins with
+  their makers, spends, sources, miners, and the
   counts and links of every day, week, month and year, for everything either
   branch names, and again after the engine is reopened. The chain has spends
   in the same block, a repeated coinbase, `OP_RETURN` outputs and a reorg that
@@ -1471,14 +1472,3 @@ document. It moves with the rest of this section.
   exit code is 0 if they are the same, 1 if they differ and 2 if it was refused
   or a folder could not be read. Nobody has reported a run of it on a real
   chain, and none was run for this document.
-
-## 10. Where the code and its comments disagree
-
-- The comment at the top of `crates/logs/src/lib.rs` says `days.log` holds
-  "one frame per finished day". The code writes at least two frames for a
-  day (counts and miners, and frames of links before them) and the frame
-  comment says a day is "one or more frames". This document follows the
-  code.
-- No other difference was found in the committed code. The reviews of these
-  parts were available only as summaries, not in full, so this list only
-  covers what the code and its own comments say.

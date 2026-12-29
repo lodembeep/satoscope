@@ -2,7 +2,7 @@
 
 Version: 5
 Status: v4 was approved on 2026-12-22, and is on `main` since pull request
-#61. v5 was decided on 2026-12-29 and is built on `m4`.
+#61. v5 was decided on 2026-12-29, and is on `main` since pull request #67.
 
 v4 added amounts and balances to v3. v5 adds what a walk needs to follow
 coins from transaction to transaction: `sources`, `spends`, and with each
@@ -40,8 +40,8 @@ counts.
 - All integers use big-endian encoding.
 - Fixed-size fields have no additional framing.
 - Rust memory layout is never used as a serialization format.
-- A row of these four tables is written once and never updated. Only a
-  rollback removes rows.
+- A row of `blocks`, `addr_dict`, `links`, `sources`, `spends` and `threads`
+  is written once and never updated. Only a rollback removes rows.
 
 ## Hash conventions
 
@@ -329,7 +329,7 @@ the map reads the blocks directly.
 - **The rollups stay activity counts.** They hold no amounts, even though the
   index stores them from v4. This is the rule of #23 and #25.
 
-This changes nothing in the tables above, so the version stays 4. It needs
+This changed nothing in the tables above, so the version stayed 4. It needed
 no new sync.
 
 ## day_rollups (issue #23)

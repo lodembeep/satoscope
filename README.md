@@ -15,6 +15,7 @@ It reads blocks from public Bitcoin peers.
   blocks.
 - Counts what each address did by day, week, month and year, and tags miners.
 - Groups addresses that are spent together, leaving likely CoinJoins out.
+  No command shows the counts, the tags or the groups yet.
 - Looks an address up: its transactions, who may have fed it and whom it may
   have fed.
 - You set how much memory it may use, from 1 GB up.
@@ -139,9 +140,8 @@ a height or `"tip"`.
 
 A run that reaches its last height groups the addresses that are spent
 together. A transaction with at least `coinjoin_min` distinct input
-addresses and at least as many outputs of one amount is taken for a CoinJoin
-and joins none. The
-groups keep the limit they were made with. To make them again with the one
+addresses and at least `coinjoin_min` outputs of one amount is taken for a
+CoinJoin and joins none. The groups keep the limit they were made with. To make them again with the one
 now in the file, with no peer and no new block:
 
 ```
@@ -154,31 +154,24 @@ from the file.
 A number of transactions per save that the memory cannot hold is refused,
 and the message names the largest that fits.
 
-On a terminal, a line under the blocks bar says what the writer is doing,
-such as `Indexing block 43,125/100,000 (43.13%): 1,240/2,105 txs` or
-`Saving the blocks up to 43,125/100,000 (43.13%)...`, so that you can tell
-a save from a stall. Without a terminal, it is a plain line every 5
-seconds.
-
 With `--last-height tip`, the same command indexes to the tip and then
 keeps indexing new blocks as they come. That is possible, but not the goal, and
 a reorg at the tip is rolled back (see below).
 
-On a terminal the run draws progress bars, one for the headers and one for
-the blocks, with the speed and the time left. When the output is piped it
-prints plain lines instead, about one every 5 seconds, so `run.log` stays
-readable. The progress goes to stderr, hence `2>&1`. The time left is
-optimistic: early blocks are tiny and later ones are not, so the speed
-drops and the real time is longer. The lines and the bars are described in
-`docs/Phase 2.md`, section 7. Before blocks appear, the run downloads every
-header (close to a million on mainnet), which took about 75 seconds in the
-first run.
+Before blocks appear, the run downloads every header (close to a million on
+mainnet). On a terminal it then draws progress bars, with the speed and the
+time left, and a line under the blocks bar that says which block the writer
+is indexing. When the output is piped it prints plain lines instead, about
+one every 5 seconds, so `run.log` stays readable. The progress goes to
+stderr, hence `2>&1`. The time left is optimistic: early blocks are tiny and
+later ones are not, so the speed drops. The lines and the bars are described
+in `docs/Phase 2.md`, section 7.
 
 Ctrl+C, or `kill` on Linux, saves what is indexed and exits. The run prints
 `Stopping: saving what is indexed before exiting...` while it does. Once the
-last block is indexed, the run writes the days and groups the addresses, and
-neither one stops that part. Peers that are slow or gone are replaced by the
-run itself. If it stops anyway, run the same command again
+last block is indexed, the run writes the days and groups the addresses.
+Ctrl+C and `kill` do not stop that part. Peers that are slow or gone are
+replaced by the run itself. If it stops anyway, run the same command again
 with the same folder. It resumes where the last save was, and
 asks the peers only for the headers after the last indexed block. A
 reorg at the tip is rolled back: when a peer shows a chain with more work,
@@ -237,21 +230,23 @@ same block, and exits with 0 if they hold the same data, 1 if they differ and
 ## Other tools
 
 Connect to a public mainnet peer, then print the command name and payload
-size of every message it sends, for 90 seconds. It is a quick experiment,
-not tied to an issue, and nothing is stored. The address is required, any
+size of every message it sends, until Ctrl+C or 90 seconds without one. It
+is a quick experiment, not tied to an issue, and nothing is stored. The address is required, any
 public peer will do:
 
 ```
 cargo run -p ingest --example sniff -- <peer-ip>:8333
 ```
 
-## Dev tests (regtest fixture)
+## Format and lint checks
 
-The format and lint checks need two components:
+They need two components:
 
 ```bash
 rustup component add clippy rustfmt
 ```
+
+## Dev tests (regtest fixture)
 
 Only for development tests, never for syncing. Some tests and examples
 need a real peer to talk to, so the repository has a throwaway regtest
@@ -274,7 +269,8 @@ Some `ingest` tests need it (e.g. the real P2P handshake) and are marked
 `#[ignore]`. With the container up, run them too with:
 
 ```
-cargo test -p ingest -- --include-ignored
+cargo test -p ingest --test fetch --test follow --test handshake \
+  --test header_sync -- --include-ignored
 ```
 
 With the container up, these examples talk to it (the address is optional,
@@ -303,3 +299,9 @@ cargo run -p satoscope -- sync --addr 127.0.0.1:18444 --network regtest \
 
 A config file on the machine also applies here, for what is not typed.
 After resetting the regtest chain, delete the folder first.
+
+## More
+
+- [COMMANDS.md](COMMANDS.md): the commands for Windows, one by one.
+- [CHANGELOG.md](CHANGELOG.md): what each version added.
+- [LICENSE](LICENSE): MIT.

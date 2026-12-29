@@ -19,13 +19,16 @@ Downstream code is written generically over `B: BlockSource`, never
 `Box<dyn BlockSource>`, so it compiles against the trait alone and runs
 against either implementation without change.
 
-Two implementations exist:
+This phase built two implementations:
 
 - `FixtureBlockSource`, reading a checked-in chain of real regtest blocks
   (`crates/ingest/fixtures/regtest-chain.hex`, one hex-encoded block per
   line, dumped with `scripts/dump-fixture.sh`). Used for tests that need
   real block data without a live peer.
-- `P2pBlockSource` (section 5), the real network implementation.
+- `P2pBlockSource` (section 6), the real network implementation.
+
+A later one, `MultiPeerSource`, downloads from many peers at once
+(`docs/Phase 2.md`, section 6).
 
 ## 3. The P2P handshake
 
@@ -108,8 +111,8 @@ failure and exit does not need to distinguish error variants.
 
 ## 8. Testing
 
-Every `ingest` module has an offline test that plays a fake peer over
-`std::os::unix::net::UnixStream::pair()`, letting tests exercise real
+Every `ingest` module has an offline test that plays a fake peer over a
+pair of loopback TCP streams, letting tests exercise real
 protocol logic (the handshake, header sync's pagination and
 "skip-unrelated-messages" behavior, the fetch pipeline's windowing)
 deterministically and without any live peer or Docker involved.
