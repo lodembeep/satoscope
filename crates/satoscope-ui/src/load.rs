@@ -34,7 +34,8 @@ const PATH_TXS: usize = 500;
 /// The newest blocks a saved copy leaves out, as a reorg can change them.
 const UNSAVED: u32 = 100;
 /// A copy is saved again once it can hold this many blocks more, or a tenth
-/// more: so all that is ever written stays in proportion to the chain.
+/// more: so all that is ever written stays in proportion to the chain. It is
+/// written once [`UNSAVED`] blocks have come after those it holds.
 const SAVE_STEP: u32 = 1_000;
 
 /// When copies of the map are saved.
@@ -47,13 +48,15 @@ struct Marks {
 }
 
 impl Marks {
-    /// The block count to save at, of an index of `blocks` of which the copy
-    /// there is holds `saved`, or `None` if it is not yet time.
-    fn next(self, blocks: u32, saved: u32) -> Option<u32> {
-        let mark = blocks.saturating_sub(self.unsaved);
+    /// The block count to mark next, of an index of `blocks` of which the
+    /// last copy holds `saved`. It may be more than there are yet: a sync
+    /// that is followed gets there.
+    fn next(self, blocks: u32, saved: u32) -> u32 {
         let step = self.step.max(saved / 10);
 
-        (mark >= saved.saturating_add(step)).then_some(mark)
+        saved
+            .saturating_add(step)
+            .max(blocks.saturating_sub(self.unsaved))
     }
 }
 
@@ -191,6 +194,8 @@ impl Loader {
             path: None,
             marks,
             saved: 0,
+            copy: None,
+            tip: 0,
             reader: None,
             sent: None,
             waiting: None,
@@ -268,8 +273,12 @@ struct Follow<W> {
     /// The newest path asked and not yet sent.
     path: Option<At>,
     marks: Marks,
-    /// The blocks the saved copy holds.
+    /// The blocks the last copy marked or read back holds.
     saved: u32,
+    /// The bytes of the copy marked last, until enough blocks came after it.
+    copy: Option<Vec<u8>>,
+    /// The blocks the index had at the last look.
+    tip: u32,
     reader: Option<Reader>,
     sent: Option<Sent>,
     /// Why nothing can be read, as last sent.
@@ -316,12 +325,7 @@ impl<W: Fn()> Follow<W> {
                 self.outgoing = None;
             }
             Ask::Path(at) => self.path = Some(at),
-            Ask::Save(bytes) => {
-                if let Err(error) = saved::write(&self.folder, &bytes) {
-                    // Nothing is lost: the next launch reads the index.
-                    eprintln!("the map was not saved: {error}");
-                }
-            }
+            Ask::Save(bytes) => self.copy = Some(bytes),
         }
     }
 
@@ -338,6 +342,7 @@ impl<W: Fn()> Follow<W> {
                 Err(TryRecvError::Empty) => {}
                 Err(TryRecvError::Disconnected) => return Err(Failed::Stopped),
             }
+            self.write_copy();
             // Only what was sent: the rest went with a reorg, or is to come.
             let Some(sent) = self.sent.map(|sent| sent.height + 1) else {
                 return Ok(());
@@ -392,10 +397,23 @@ impl<W: Fn()> Follow<W> {
         Ok(())
     }
 
+    /// Writes the marked copy, once the newest blocks it leaves out are in
+    /// the index: a reorg that goes below them is seen first.
+    fn write_copy(&mut self) {
+        if self.tip >= self.saved.saturating_add(self.marks.unsaved)
+            && let Some(bytes) = self.copy.take()
+            && let Err(error) = saved::write(&self.folder, &bytes)
+        {
+            // Nothing is lost: the next launch reads the index.
+            eprintln!("the map was not saved: {error}");
+        }
+    }
+
     /// Sends the blocks of `reader` that were not sent, after a
     /// [`Update::Reset`] if the last one sent is not in it any more.
     fn follow(&mut self, reader: &Reader) -> Result<(), Failed> {
         let blocks = reader.tip()?.map_or(0, |tip| tip.0 + 1);
+        self.tip = blocks;
         if let Some(sent) = self.sent {
             let now = reader.block(Height(sent.height))?;
             if now.is_none_or(|now| now.hash != sent.hash) {
@@ -404,6 +422,8 @@ impl<W: Fn()> Follow<W> {
                 self.scope = None;
                 self.outgoing = None;
                 self.path = None;
+                self.saved = 0;
+                self.copy = None;
             }
         }
         if blocks == 0 {
@@ -420,13 +440,17 @@ impl<W: Fn()> Follow<W> {
             // What is asked does not wait for the whole chain.
             self.answer(reader)?;
             // A batch ends where the copy is to be saved.
-            let end = mark.filter(|&mark| next < mark).unwrap_or(blocks);
+            let end = if next < mark {
+                blocks.min(mark)
+            } else {
+                blocks
+            };
             let (batch, last) = read(reader, next..end.min(next + BATCH), self.sent)?;
             next += u32::try_from(batch.len()).unwrap_or(BATCH);
             self.send(Update::Blocks(batch))?;
             self.sent = last;
             self.waiting = None;
-            if let Some(last) = last.filter(|_| mark == Some(next)) {
+            if let Some(last) = last.filter(|_| next == mark) {
                 self.send(Update::Mark { hash: last.hash })?;
                 self.saved = next;
             }
@@ -998,6 +1022,9 @@ mod tests {
             panic!("no blocks");
         };
         assert_eq!(first.len(), BATCH as usize);
+        let Update::Mark { .. } = next(&updates) else {
+            panic!("no mark");
+        };
         assert_eq!(
             next(&updates),
             Update::Blocks(vec![block(BATCH, BATCH, 1, 0)])
@@ -1182,11 +1209,48 @@ mod tests {
             step: SAVE_STEP,
         };
 
-        assert_eq!(marks.next(1_099, 0), None);
-        assert_eq!(marks.next(1_100, 0), Some(1_000));
-        assert_eq!(marks.next(2_099, 1_000), None);
-        assert_eq!(marks.next(30_000, 28_000), None);
-        assert_eq!(marks.next(31_000, 28_000), Some(30_900));
+        // Reading an index: all but the newest blocks, at once.
+        assert_eq!(marks.next(30_000, 0), 29_900);
+        // Following a sync: the next step, or a tenth more.
+        assert_eq!(marks.next(1_000, 0), 1_000);
+        assert_eq!(marks.next(1_001, 1_000), 2_000);
+        assert_eq!(marks.next(28_001, 28_000), 30_800);
+    }
+
+    #[test]
+    fn a_followed_sync_is_saved_once_enough_blocks_came_after_the_mark() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut engine = Engine::open(dir.path(), RAM).unwrap();
+        append(&mut engine, 0, 1_000, 1);
+        let marks = Marks {
+            unsaved: 1,
+            step: 2,
+        };
+        let (send, updates) = mpsc::channel();
+        let loader = Loader::marking(dir.path().into(), RAM, send, || {}, marks);
+        let mut map = Map::new(RAM);
+        map.add(&blocks(&updates, 1));
+
+        append(&mut engine, 0, 1_600, 1);
+        map.add(&blocks(&updates, 1));
+        let Update::Mark { hash } = next(&updates) else {
+            panic!("no mark");
+        };
+        loader.save(map.save(hash));
+        // Answered after what was asked before it, a save included.
+        let answered = || {
+            loader.ask(0..1);
+            while !matches!(next(&updates), Update::Outgoing { .. }) {}
+        };
+        // Nothing has come after the mark yet.
+        answered();
+        assert_eq!(saved::read(dir.path()), None);
+
+        append(&mut engine, 0, 2_200, 1);
+        map.add(&blocks(&updates, 1));
+        // The mark after it is two blocks further on.
+        answered();
+        assert_eq!(saved::read(dir.path()).map(|saved| saved.blocks()), Some(2));
     }
 
     #[test]

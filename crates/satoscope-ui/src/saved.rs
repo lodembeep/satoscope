@@ -5,6 +5,7 @@
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::Path;
+use std::process;
 
 use codec::checksum::crc32c;
 
@@ -12,6 +13,7 @@ use crate::fold::Folds;
 
 /// The file in the index folder, and the one it is written to before that.
 const NAME: &str = "map";
+/// With the process after it, so that two windows do not write into one.
 const NEW: &str = "map.new";
 /// What a file starts with. The last byte is the version of what follows.
 const MAGIC: [u8; 8] = *b"SATOMAP\x01";
@@ -182,12 +184,19 @@ pub fn read(folder: &Path) -> Option<Saved> {
 ///
 /// Returns an error if the file cannot be written.
 pub fn write(folder: &Path, bytes: &[u8]) -> io::Result<()> {
-    let new = folder.join(NEW);
-    let mut file = File::create(&new)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
+    let new = folder.join(format!("{NEW}.{}", process::id()));
+    let written = File::create(&new)
+        .and_then(|mut file| {
+            file.write_all(bytes)?;
+            file.sync_all()
+        })
+        .and_then(|()| fs::rename(&new, folder.join(NAME)));
+    if written.is_err() {
+        // Nothing to do if it cannot be: the next write replaces it.
+        let _ = fs::remove_file(&new);
+    }
 
-    fs::rename(new, folder.join(NAME))
+    written
 }
 
 #[cfg(test)]
