@@ -5,7 +5,7 @@ use std::ops::Range;
 use egui::epaint::CubicBezierShape;
 use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, pos2, vec2};
 
-use crate::axis::{date, ticks};
+use crate::axis::{civil, date, days, ticks};
 use crate::camera::{Camera, Size};
 use crate::coins::{At, Coin};
 use crate::fold::{Fold, Folds, Level, Link, btc, grouped, short};
@@ -224,10 +224,107 @@ fn size(rect: Rect) -> Size {
     }
 }
 
+/// A period the view is inside: its name, and when it starts and ends.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Crumb {
+    name: String,
+    start: i64,
+    end: i64,
+}
+
+/// The periods that hold the view from `left` that is `span` across, widest
+/// first: the year, month, day and hour of its middle, as far as the view is
+/// no longer than each.
+#[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+fn crumbs(left: f64, span: f64) -> Vec<Crumb> {
+    const DAY: i64 = 86_400;
+    let middle = (left + span / 2.0) as i64;
+    let (year, ..) = civil(middle.div_euclid(DAY));
+    let (day_start, day_end) = Level::Day.period(middle);
+    let title = Level::Day.title(day_start);
+    // "5 Jul 2012": the day and the month, then the month alone.
+    let mut words = title.split(' ');
+    let day = words.next().unwrap_or_default();
+    let short = words.next().unwrap_or_default();
+    let (month_start, month_end) = Level::Month.period(middle);
+    let hour = Level::Hour.period(middle);
+    let periods = [
+        Crumb {
+            name: year.to_string(),
+            start: days(year, 1, 1) * DAY,
+            end: days(year + 1, 1, 1) * DAY,
+        },
+        Crumb {
+            name: short.to_string(),
+            start: month_start,
+            end: month_end,
+        },
+        Crumb {
+            name: format!("{day} {short}"),
+            start: day_start,
+            end: day_end,
+        },
+        Crumb {
+            name: format!("{:02}:00", hour.0.rem_euclid(DAY) / 3_600),
+            start: hour.0,
+            end: hour.1,
+        },
+    ];
+
+    periods
+        .into_iter()
+        .take_while(|crumb| span <= (crumb.end - crumb.start) as f64 * 1.01)
+        .collect()
+}
+
+/// One step out: to the narrowest period around that is wider than the view,
+/// or else to the whole chain.
+#[allow(clippy::cast_precision_loss)]
+fn step_out(camera: &mut Camera) {
+    let (left, span) = camera.times();
+    let wider = crumbs(left, span)
+        .into_iter()
+        .rev()
+        .find(|crumb| (crumb.end - crumb.start) as f64 > span * 1.01);
+    let mut next = *camera;
+    if let Some(crumb) = wider {
+        next.show(crumb.start as f64, crumb.end as f64);
+    }
+    // A period longer than the chain changes nothing.
+    if next == *camera {
+        camera.fit();
+    } else {
+        *camera = next;
+    }
+}
+
+/// Where the view is, as periods from the widest down. A click on one goes
+/// there.
+#[allow(clippy::cast_precision_loss)]
+fn trail(ui: &mut egui::Ui, shown: &mut Shown) {
+    let Some(camera) = &mut shown.camera else {
+        return;
+    };
+    let (left, span) = camera.times();
+    if ui.add(egui::Button::new("All").frame(false)).clicked() {
+        camera.fit();
+    }
+    for crumb in crumbs(left, span) {
+        ui.label("\u{203a}");
+        if ui.add(egui::Button::new(crumb.name).frame(false)).clicked() {
+            camera.show(crumb.start as f64, crumb.end as f64);
+        }
+    }
+}
+
 /// The panels of one frame. Returns where the map goes, in points.
 pub fn panels(ui: &mut egui::Ui, shown: &mut Shown) -> Rect {
     egui::Panel::top("top").show(ui, |ui| {
-        ui.label(shown.status());
+        ui.horizontal(|ui| {
+            trail(ui, shown);
+            let right = egui::Layout::right_to_left(egui::Align::Center);
+            ui.with_layout(right, |ui| ui.label(shown.status()));
+        });
     });
     egui::Panel::bottom("timeline").show(ui, |ui| {
         if !shown.sync.is_empty() {
@@ -562,8 +659,12 @@ fn map(ui: &mut egui::Ui, shown: &mut Shown) -> Rect {
     if let Some(mouse) = clicked.flatten() {
         click(shown, area, mouse);
     }
-    if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
-        shown.pin = None;
+    // Lets the pin go first, and with none goes a step out.
+    if ui.input(|input| input.key_pressed(egui::Key::Escape))
+        && shown.pin.take().is_none()
+        && let Some(camera) = &mut shown.camera
+    {
+        step_out(camera);
     }
 
     let level = shown.fold_level(size.width);
@@ -802,6 +903,57 @@ mod tests {
         };
 
         assert!((radius(most) / radius(most / 16) - 2.0).abs() < 0.05);
+    }
+
+    /// The names of the periods around a view of the period of `level` that
+    /// holds `time`.
+    #[allow(clippy::cast_precision_loss)]
+    fn trail_of(level: Level, time: i64) -> Vec<String> {
+        let (start, end) = level.period(time);
+
+        crumbs(start as f64, (end - start) as f64)
+            .into_iter()
+            .map(|crumb| crumb.name)
+            .collect()
+    }
+
+    #[test]
+    fn the_trail_names_the_periods_that_hold_the_view() {
+        // 5 July 2012, 16:20.
+        let time = 1_341_505_200;
+
+        assert_eq!(trail_of(Level::Month, time), ["2012", "Jul"]);
+        assert_eq!(trail_of(Level::Week, time), ["2012", "Jul"]);
+        assert_eq!(trail_of(Level::Day, time), ["2012", "Jul", "5 Jul"]);
+        assert_eq!(
+            trail_of(Level::Hour, time),
+            ["2012", "Jul", "5 Jul", "16:00"]
+        );
+        // More than a year across, no period holds it.
+        assert_eq!(crumbs(0.0, 4e8), []);
+    }
+
+    #[test]
+    #[allow(clippy::cast_precision_loss)]
+    fn escape_goes_out_a_period_at_a_time() {
+        let mut shown = years();
+        let camera = shown.camera.as_mut().unwrap();
+        let whole = camera.times();
+        // Noon on 1 July 2009.
+        let noon = 1_246_449_600;
+        let on_period = |camera: &Camera, level: Level| {
+            let (start, end) = level.period(noon);
+            camera.times() == (start as f64, (end - start) as f64)
+        };
+        let (start, end) = Level::Day.period(noon);
+        camera.show(start as f64, end as f64);
+
+        step_out(camera);
+        assert!(on_period(camera, Level::Month));
+        step_out(camera);
+        assert_eq!(camera.times().1, 365.0 * 86_400.0);
+        step_out(camera);
+        assert_eq!(camera.times(), whole);
     }
 
     #[test]
