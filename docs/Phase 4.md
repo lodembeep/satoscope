@@ -67,16 +67,17 @@ is one line, drawn between single dots when an end is in view. Between rings the
 lines merge into one arc for each pair of periods, and coins spent within one
 period draw none. At rest each ring shows only its biggest link to a later
 period, and a ring pointed at shows all of its links. Pointing at a dot lights
-the ways its coins came and went, through 500 transactions at most. A thicker
-line or arc is more money. Marks for coinbases and unspent coins come with step
+the ways its coins came and went, as far as the scope and one step beyond it,
+and a clicked dot lights them through the whole chain. Both stop at 500
+transactions. A thicker line or arc is more money. Marks for coinbases and unspent coins come with step
 5.
 
 So that no height is a limit, the map keeps for the whole chain only each
 block's time and size and the totals of each period. Dots and coins are held for
 one scope at a time: the blocks in view and some around them, read on a thread
 beside the window and dropped when the view leaves. Coins spent after the scope
-arrive after its dots, and a lit way is looked up through the whole chain. The
-totals are not saved yet, so each opening reads the chain again (step 8, #42).
+arrive after its dots, and the way of a clicked dot is looked up through the whole chain.
+The totals are not saved yet, so each opening reads the chain again (step 8, #42).
 
 So far a click on a dot only pins it, and keeps its ways lit while the view
 moves. In step 5 a click on a dot opens its branches as a git view, with long

@@ -21,8 +21,9 @@ later number, such as `0.4.1`, fixes a finished one.
 - Coins are drawn: between single dots as lines, thicker for more money, when
   an end of the coin is in view. Zoomed out, each ring shows its biggest link to
   a later period as an arc, and all its links when pointed at. Pointing at a dot
-  lights where its coins came from and went, through 500 transactions at most.
-  The counts of the rings moved under them.
+  lights where its coins came from and went, as far as what is in view goes, and
+  a pinned dot lights all of it, through 500 transactions at most. The counts of
+  the rings moved under them.
 - A click on a dot pins it, with a gold ring: its ways stay lit while the view
   moves. A click on another dot moves the pin, and Esc or a click on empty space
   lets go.
