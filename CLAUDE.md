@@ -10,14 +10,15 @@ Settled decisions. Do not reopen them, ask about them, or plan around them.
 - **`OP_RETURN` is never indexed.** An output whose script starts with
   `OP_RETURN` is not an address: no `addr_id`, no row in any table, no UTXO
   entry, not listed among a transaction's outputs.
-- **Amounts and balances are stored (schema v4).** Decided on 2026-12-22: the
+- **Amounts and balances are stored (schema v5).** Decided on 2026-12-22: the
   old rule that none were stored is lifted. `links` keeps the amount of each
   address per transaction, `threads` the balance after it, the unspent coins
   the value of each one, and the coin log the value of each spent coin. There
   is no separate balance table. Fees and the amounts of `OP_RETURN` outputs
   are not stored. The detail is in `docs/database-schema.md`. Schema v4 is
-  approved, built and reviewed. There is no migration: a folder the engine
-  cannot read is refused.
+  approved, built and reviewed. Schema v5, decided on 2026-12-29, also keeps
+  which transaction made and which spent each coin. There is no migration: a
+  folder the engine cannot read is refused.
 - **No full node.** Satoscope never requires or suggests running a Bitcoin
   node. It syncs from public peers via the chainparams DNS seeds, and
   `seeds` is the only sync path. A single peer address exists only as a
@@ -34,8 +35,8 @@ Read these before planning. When two disagree, the higher one wins:
 
 1. What the user says now.
 2. This file, and `docs/Phase 2.md`, section 9 (the approved mechanics).
-3. `docs/database-schema.md` (schema v4, approved, reviewed and on `main`
-   since pull request #61).
+3. `docs/database-schema.md` (schema v5; v4 is on `main` since pull request
+   #61, and v5 is built on `m4`).
 4. The GitHub issue being worked on.
 5. `docs/Phase *.md` (what is built today).
 6. `docs/guides/*.md` (how-to notes only, never a source of decisions).
@@ -55,7 +56,8 @@ document in the same change.
 - M4 is being built on `m4` (pull request #67). In so far: the version (#65),
   the config file (#64), the first step of #63, the removal of LMDB (#68) and
   the queries (#31 to #36) with the command `query`, in `docs/Phase 3.md`.
-  They were not timed on mainnet data yet.
+  Since 2026-12-29 the walks follow coins, from transaction to transaction.
+  The queries were not timed on mainnet data yet.
 - Build order: a fast and solid sync with minimal data first. Range and fast
   scan modes and other toggles come after.
 - Decided on 2026-12-22: 100,000 blocks are enough, so a full mainnet sync is

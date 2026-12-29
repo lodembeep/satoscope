@@ -35,50 +35,71 @@ the group spent and was paid, by day, week, month or year.
 
 ## 3. Walks (#32, #33)
 
-`walk(reader, addr_id, direction, limits)` goes from address to address,
-breadth first:
+A walk follows coins, from transaction to transaction (decided on
+2026-12-29). `walk(reader, addr_id, direction, limits)` goes breadth first:
 
-- `Ancestors`: to the inputs of each transaction that paid the address,
-- `Inheritors`: to the outputs of each transaction it spent in.
+- `Ancestors` starts from the transactions that paid the address. From a
+  transaction it takes the coins it spent, and goes to the transaction that
+  made each.
+- `Inheritors` starts from the transactions the address spent in. From a
+  transaction it takes the coins it made, and goes to the transaction that
+  spent each. A coin that is not spent leads nowhere: its address is listed.
 
-`walk_group` starts from all addresses of a group. The result has the
-addresses, each once at its nearest hop, and the links, each once with the
-first transaction that made it. An address's own change is no link.
+It reads `sources` to go back and `spends` to go forward
+(`docs/database-schema.md`), so the order in time is right by itself. A
+transaction with several inputs does not say which of them paid which output.
+Coins go into it and coins come out, and no input is linked to an output. A
+coinbase spends no coin, so a walk back ends there.
 
-Two things a walk does not know:
+**A hop is money changing hands.** A coin that goes back to an address its own
+transaction spent from is change, and following it is no hop. Change sent to a
+new address is a hop, since the chain does not say whose it is.
 
-- It does not compare the order of transactions. An ancestor of an ancestor may
-  have paid it only after it had paid on.
-- A transaction does not say which input paid which output. Each input is
-  linked to each output.
+`walk_group` starts from the transactions of all addresses of a group. The
+result (`WalkResult`) has:
+
+- `nodes`: the addresses whose coins it met, each once at its nearest hop,
+  the starts at hop 0,
+- `txs`: the transactions, each with its hop,
+- `coins`: what it followed between them, with the transaction that made the
+  coin, the one that spent it, the address and the amount.
 
 **Limits** (`WalkLimits`):
 
 | Limit | Default | What it bounds |
 |---|---|---|
 | `hops` | 3 | the distance from the start |
-| `fan_out` | 50 | neighbours taken of one address |
-| `txs` | 100 | transactions read of one address, from its first |
-| `nodes` | 1,000 | addresses of the whole walk |
-| `dust` | 546 sats | the least a neighbour had in a transaction |
+| `fan_out` | 50 | coins followed from one transaction, and as many unspent ones |
+| `txs` | 100 | transactions read of the history it starts from, from the first |
+| `nodes` | 1,000 | transactions of the whole walk |
+| `dust` | 546 sats | the least a coin must be worth to be followed |
 
-What comes first in the chain is kept, so the same walk of the same index
-gives the same answer. For a busy address this means its oldest transactions.
-The starts take at most half of `nodes`, or a large group would leave no room
-for anyone else. The dust limit is asked last, of what the others kept.
+The coins of one address between the same two transactions count as one. A
+coin under `dust` takes no place of `fan_out`, so dust cannot push the other
+coins out. Nor does a coin that is not spent take the place of one that is:
+walking forward, those have `fan_out` places of their own. There, `dust` is
+judged on what the transaction paid the address. A dust payment to a start
+begins no walk back, and what a start spent counts however small.
 
-**Truncation.** `WalkResult::truncation` lists every cut: which limit, at which
-address, and how many it left out. `FanOut` counts neighbours, and one that is
-in several transactions can count more than once. `Txs` counts transactions,
-`Nodes` and `Dust` addresses. Counting stops at 10,000 where it would mean
-more reading, and `more` then says that there are others. `unexplored` is how
-many addresses were reached but not looked at when `nodes` was full. Ending at
-`hops` is no cut.
+What comes first is kept: the first transactions of a history, and the first
+coins of a transaction. So the same walk of the same index gives the same
+answer, and for a busy address it means its oldest transactions. The
+transactions a walk starts from get at most half of `nodes`, and so do the
+addresses of a group, which are 1,000 at most.
+
+**Truncation.** `WalkResult::truncation` lists every cut: which limit, where
+(at an address of the start, or among the coins of a transaction), and how
+many it left out. `FanOut` and `Dust` count coins, `Txs` transactions, `Nodes`
+transactions or addresses of a group. Counting of what was not read stops at
+10,000, and `more` then says that there are others. `unexplored` is how many
+transactions are in the walk and were not followed once `nodes` was full.
+Ending at `hops` is no cut: the coins of a transaction at the last hop are not
+followed, change included.
 
 ## 4. Details on demand (#34)
 
-The index has no txids in its histories, no scripts and no values of single
-outputs. `BlockCache::tx_details` gives those of one transaction from its
+The index has no txids and no scripts, and `links` only has sums for each
+address. `BlockCache::tx_details` gives those of one transaction from its
 block, which is fetched. Nothing goes to disk.
 
 - `BlockCache` keeps the blocks used last, up to a number of bytes that counts
@@ -101,15 +122,16 @@ has the hash. It reads it in the block that paid the address first.
 
 ## 5. Buffers for the GPU (#35)
 
-`Highlight::new(&walk)` packs a walk as flat arrays. Each address gets a slot,
-its place in the array. The table from slot to `addr_id` stays on the CPU. All
-fields are `u32`, in the machine's byte order, with no padding.
+`Highlight::new(&walk)` packs a walk as flat arrays. Each transaction gets a
+slot, its place in the array, and each coin followed is an edge. The table from
+slot to transaction stays on the CPU. All fields are `u32`, in the machine's
+byte order, with no padding.
 
 | Bytes | `HighlightNode` | `HighlightEdge` |
 |---|---|---|
-| 0 to 3 | `slot` | `source`, the slot that spent |
-| 4 to 7 | `hop` | `target`, the slot that was paid |
-| 8 to 11 | `flags`: 1 (`CUT`) if a limit cut something here | `hop`, from 1 |
+| 0 to 3 | `slot` | `source`, the slot of the transaction that made the coin |
+| 4 to 7 | `hop` | `target`, the slot of the transaction that spent it |
+| 8 to 11 | `flags`: 1 (`CUT`) if a limit cut a coin here | `hop`, from 1 |
 
 Nothing uploads them yet: that is M5 and later.
 
@@ -123,6 +145,9 @@ of 400 blocks and 20,000 payments, with an address in 1,000 transactions and a
 busy one paid in about 12,700. Measured on 2026-12-25 on a Windows 11 machine, with
 the files in the system's memory:
 
+The walks were timed before they followed coins, and have not been timed
+since.
+
 | Question | Reader open | With opening the reader |
 |---|---|---|
 | lifeline of 1,000 transactions | 9.0 ms | about 200 ms |
@@ -135,9 +160,7 @@ Nearly all of the second column is opening the reader, which reads the newest
 
 To reach the target, `Snapshot::links_each` looks for a reorg once for many
 transactions, and a row of `links` now takes two or three reads instead of
-five. A walk also holds the last 8 rows of 1,000 addresses or more: the
-addresses of a large group are often in the same huge transaction, and reading
-it again for each took 430 ms.
+five.
 
 Not measured: the mainnet index, and a first read from the disk. The example
 below does both, on an index a maintainer has synced:
@@ -163,12 +186,15 @@ fake peers. No test contacts a real peer.
 The guide or the issues do not settle these. They are built, not approved:
 
 - the `txs` limit, half of `nodes` for the starts, and the default limits,
+  which now count coins and transactions,
+- taking the coins of one address between two transactions as one, and what
+  `dust` does at the start of a walk,
+- the places of their own that unspent coins have beside `fan_out`,
 - 1,000 addresses as the most for a group's lifeline,
 - counting what was left out up to 10,000,
 - 60 seconds for a peer to send a block,
 - `block(hash)` in `BlockAccess`, where the guide has `block_at(height)`: only
   the index knows which hash is at a height,
-- holding 8 large rows during a walk,
 - the dependencies `lru`, `bytemuck`, on Windows `fs4` and `sysinfo`, and,
   for the benchmarks, `criterion`.
 - what the command prints (10 rows, the default limits), its two options, and
@@ -181,8 +207,9 @@ The guide or the issues do not settle these. They are built, not approved:
 cargo run --release -p query -- <address|id> [folder] [memory-gb] [--all] [--details]
 ```
 
-It prints the balance, the transactions, and the ancestors and inheritors
-within the default limits, with what the limits left out. It takes one address,
+It prints the balance, the transactions, and the addresses of the ancestors
+and inheritors by hop, within the default limits, with what the limits left
+out. It takes one address,
 not a group. The folder and the memory come from the config file if they are
 not typed. If the file names a network, the address must be of that one.
 

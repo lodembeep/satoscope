@@ -175,7 +175,8 @@ the regtest fixture, it stops at once with `could not sync headers: the
 peer's chain does not continue from block <hash>`, where the hash is the
 last indexed block. Delete the folder and start again.
 
-An index made by the earlier LMDB version of satoscope cannot be opened.
+An index made by the earlier LMDB version of satoscope cannot be opened, and
+neither can one of schema version 4, made before the index followed coins.
 Give a new folder: the old directories are left as they are.
 
 ## Look up an address
@@ -184,8 +185,8 @@ Give a new folder: the old directories are left as they are.
 cargo run --release -p query -- <address|id> [folder] [memory-gb]
 ```
 
-It prints the balance, the transactions, and the addresses that may have fed
-this one or been fed by it, up to 3 hops away. The folder and the memory come
+It prints the balance, the transactions, and the addresses found by following
+its coins back and forward, up to 3 hops, where a hop is money changing hands. The folder and the memory come
 from the config file if they are not typed. An address is found only if it was
 used up to the last block of the index.
 

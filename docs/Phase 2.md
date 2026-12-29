@@ -3,8 +3,8 @@
 ## 1. Purpose
 
 Phase 2 turns fetched blocks into the index described in
-`docs/database-schema.md` (schema v4): `blocks`, `addr_dict`, `links` and
-`threads`, and the day counts (`day_rollups`, section 4). The storage engine
+`docs/database-schema.md` (schema v5): `blocks`, `addr_dict`, `links`,
+`sources`, `threads` and `spends`, and the day counts (`day_rollups`, section 4). The storage engine
 (#59) keeps them in its folder, described in `docs/engine-file-formats.md`.
 This document covers issues #11, #12, #13, #14, #15, #16 and #58, the day
 rollups of #23, and the dev tools for the mainnet sync (#17).
@@ -25,13 +25,21 @@ Two rules apply everywhere:
 ## 2. The unspent coins
 
 An input names the coin it spends (txid, vout), not its address. The engine
-keeps the unspent coins to bridge that gap: `outpoint -> addr_id and value`
-(12 bytes), added when an output is created and removed when it is spent. The
+keeps the unspent coins to bridge that gap: `outpoint -> addr_id, value and
+maker`, the transaction that made the coin (20 bytes), added when an output is created and removed when it is spent. The
 value is what the input then brings to its address. The coins of blocks out of
 reach of a reorg are in sorted files (`docs/engine-file-formats.md`, section
 4), the newer ones are in memory, and the coin log holds what each block
 created and spent, so that a reorg can undo it and opening the folder can
 replay it. An input whose coin is not there is an error, never skipped.
+
+**Following coins (decided on 2026-12-29).** For each transaction the writer
+also keeps the coins it spends, with where each was made (`sources`, in
+`sources.log`), and for each spent coin where it was spent (`spends`, a
+sorted table). So a walk can go back and forward from transaction to
+transaction. The rows are in `docs/database-schema.md`, and the files in
+`docs/engine-file-formats.md`. A folder made before this is refused: sync
+from block 0 into a new one.
 
 ## 3. Interning scripts
 
@@ -619,8 +627,8 @@ run reaches its last height it also groups the addresses (section 4,
 
 **Checking two indexes (#30).** `crates/ingest/examples/hash_store.rs` prints
 a SHA-256 of each table of an engine folder, or compares two folders and names
-each table that differs, with the first key that does. It waits for maintainer
-approval (see section 9). The folders are opened for reading only. Run it with
+each table that differs, with the first key that does. It was approved on
+2026-12-29 (see section 9). The folders are opened for reading only. Run it with
 the `profiling` profile, on folders that no sync is writing to:
 
 ```
@@ -1195,6 +1203,15 @@ settled until it is approved:
 - the word `engine` in front is still accepted and means nothing.
 
 This list is closed. Anything else beyond the issue text needs a decision.
+
+From the walks by coin, decided on 2026-12-29:
+- `sources` and `spends`, and each unspent coin keeping the transaction that
+  made it, which makes the schema version 5 (`crates/codec`, `crates/logs`,
+  `crates/engine`, `crates/ingest`),
+- each coin's amount stored with its source,
+- in a walk, change that goes back to the same address is no step
+  (`crates/query`),
+- built before the next large sync.
 
 Part of the approved schema v4 plan (2026-12-22): the reading ahead of the
 writer also touches what the engine holds about each address it finds, which

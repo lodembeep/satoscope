@@ -19,7 +19,10 @@ section 9) and `d8cbbb0` (the links of a bucket read in passes, and the frames
 of a day's links, sections 2.6 and 6.1). `ac8cbc4` and its fix `e80e18f` are
 reviewed and approved. `ae6e589`, `5a5609a`, `d8cbbb0` and the later commits
 up to `d66b5b2` (the disk and RAM fixes of section 5.1 and 9) are reviewed and
-approved too. Commits that this document does not name were not read for it.
+approved too. Last, the commit "the index keeps where each spent coin was made and who
+spent it" (2026-12-29: `sources.log`, the spends table, list format 3 and
+the wider coin) was read for what it changes here. Commits that this document
+does not name were not read for it.
 Where this document and the code differ, the code wins, and the document is
 wrong. The joining layer (`crates/engine`) is described in section 9.
 
@@ -49,8 +52,9 @@ The folder holds the logs, which say what is valid, and the tables:
   list                  what is valid. Replaced by a rename: the one commit point
   list.tmp              the next list, only while it is being written
   lock                  held by the one writer
-  blocks.log            68 bytes per block, at height * 68
+  blocks.log            76 bytes per block, at height * 76
   links.log             one frame per block, back to back
+  sources.log           the same, with the coins each transaction spends
   days.log              frames of the finished days, back to back (a day has several)
   addrs/<n>.log         script hashes, 32 bytes per address, in segments
   coins/<n>.log         one frame per block of coins created and spent, in segments
@@ -59,8 +63,9 @@ The folder holds the logs, which say what is valid, and the tables:
   clusters/<n>/days     what each group of two or more did each day
   tables/history/       sorted files of `threads` (kind History)
   tables/addresses/     sorted files of `addr_dict` (kind Fixed<32,4>)
-  tables/coins/         sorted files of the unspent coins (Fixed<36,12>)
+  tables/coins/         sorted files of the unspent coins (Fixed<36,20>)
   tables/balances/      sorted files of the balances (Fixed<4,8>)
+  tables/spends/        sorted files of the spent coins (Fixed<16,8>)
 ```
 
 **The mark.** A new folder gets the file `satoscope-engine` before anything
@@ -74,7 +79,7 @@ data. A run that stopped while it wrote the mark, with nothing else in the
 folder, writes it again.
 
 `tables/coins/` and `tables/balances/` belong to the `coins` crate. The
-four table folders are under `tables/`, and the engine passes that folder to
+five table folders are under `tables/`, and the engine passes that folder to
 each part.
 
 Names of segment files: `addrs/` and `coins/` hold files named
@@ -103,7 +108,7 @@ the folder is synced.
 ```text
 offset  bytes  what
 0       8      magic "SATOLIST"
-8       4      format, 2
+8       4      format, 3
 12      8      cuts: how many times the logs were cut by a reorg
 20      4      blocks: the number of blocks
 24      8      links_len: bytes of links.log
@@ -112,17 +117,19 @@ offset  bytes  what
 48      4      addrs_start: the first addr_id the address log still holds
 52      4      addresses: the number of addresses, which is the next addr_id
 56      8      days_len: bytes of days.log
-64      4      number of sections
-68      ...    the sections
+64      8      sources_len: bytes of sources.log
+72      4      number of sections
+76      ...    the sections
 end-4   4      CRC32C of everything before it
 ```
 
 A section, one per part of the engine (1 is the history, 2 the addresses,
 3 the coins and balances, 4 the grouping of the addresses, only once one was
-made):
+made, 5 the spends):
 
 ```text
-1   part number (1 history, 2 addresses, 3 coins and balances, 4 grouping)
+1   part number (1 history, 2 addresses, 3 coins and balances, 4 grouping,
+    5 spends)
 4   replay_from: the first block the part has not stored in its files
 1   0 if keep_id is none, 1 if it has one
 4   keep_id (0 when none): the first addr_id the part has not stored itself
@@ -137,30 +144,34 @@ Example: logs of 8 blocks, cut once, with one section for the history table
 (its bytes are the example of 3.2):
 
 ```text
-0000  53 41 54 4f 4c 49 53 54  00 00 00 02  00 00 00 00 00 00 00 01
+0000  53 41 54 4f 4c 49 53 54  00 00 00 03  00 00 00 00 00 00 00 01
 0014  00 00 00 08                                   8 blocks
 0018  00 00 00 00 00 00 00 3e                       links_len 62
 0020  00 00 00 00 00 00 00 00                       coins_start 0
 0028  00 00 00 00 00 00 00 3c                       coins_len 60
 0030  00 00 00 00  00 00 00 01                      addrs_start 0, 1 address
 0038  00 00 00 00 00 00 00 3c                       days_len 60
-0040  00 00 00 01                                   1 section
-0044  01  00 00 00 03  00  00 00 00 00  00 00 00 35   part 1, replay_from 3, no keep_id, 53 bytes
-0052  (the 53 bytes)
-0087  02 29 f6 1a                                   checksum
+0040  00 00 00 00 00 00 00 3d                       sources_len 61
+0048  00 00 00 01                                   1 section
+004c  01  00 00 00 03  00  00 00 00 00  00 00 00 35   part 1, replay_from 3, no keep_id, 53 bytes
+005a  (the 53 bytes)
+008f  d9 a3 15 73                                   checksum
 ```
 
-The list of empty logs, made by `Logs::create`, is 72 bytes: the magic, format
-2, and zeros up to the section count, then the checksum `79 f3 a9 25`.
+The list of empty logs, made by `Logs::create`, is 80 bytes: the magic, format
+3, and zeros up to the section count, then the checksum `db b8 d1 d0`.
 
 The format was 1 until 2026-12-23 (`ac8cbc4`): the section of part 4 grew by
 the CoinJoin limit (section 4.1), so a list of format 1 is refused by its
 format, as "a list of another format", and nothing is changed. There is no
 migration (section 7, rule 10).
 
+The format was 2 until 2026-12-29: `sources_len` came with `sources.log`,
+and a list of format 2 is refused the same way.
+
 ### 2.2 blocks.log
 
-One record of 68 bytes per block, at offset `height * 68`.
+One record of 76 bytes per block, at offset `height * 76`.
 
 ```text
 0   32  block hash, raw
@@ -171,19 +182,23 @@ One record of 68 bytes per block, at offset `height * 68`.
 52  8   coins_offset: where the block's frame starts in the coin log
 60  4   addr_checksum: CRC32C of height (4 bytes) then the hashes of the
         addresses first seen in the block
-64  4   CRC32C of height (4 bytes) then bytes 0 to 63
+64  8   sources_offset: where the block's frame starts in sources.log
+72  4   CRC32C of height (4 bytes) then bytes 0 to 71
 ```
 
-The end of a block's frame is the start of the next block's, or the end of
-the log from the list for the last block. The checksum is seeded with the
+The end of a block's frame, in each of the three logs that have one per
+block, is the start of the next block's, or the end of the log from the list
+for the last block. The checksum is seeded with the
 height, so a record read from the wrong place does not pass.
 
 Example, block 7 (hash all `11`, time 1,700,000,000, bits `1d00ffff`, first
-address 5, links at 1200, coins at 3000, address checksum `aabbccdd`):
+address 5, links at 1200, coins at 3000, address checksum `aabbccdd`,
+sources at 900):
 
 ```text
 11 x32  | 65 53 f1 00 | 1d 00 ff ff | 00 00 00 05 | 00 00 00 00 00 00 04 b0
-        | 00 00 00 00 00 00 0b b8 | aa bb cc dd | d0 1b d0 75
+        | 00 00 00 00 00 00 0b b8 | aa bb cc dd | 00 00 00 00 00 00 03 84
+        | 57 11 20 d3
 ```
 
 ### 2.3 links.log
@@ -219,6 +234,22 @@ Example, block 7 with two transactions, a coinbase that pays address 1 with
 f8 37 6f ed                     chunk checksum
 ```
 
+**sources.log** holds, framed in the same way, one row for each transaction
+with the coins it spends, in `vin` order. The header, the chunks of 64 rows,
+the row lengths and the checksums are those of `links.log`. A row is one
+entry of 20 bytes for each coin, with no count, since the length of the row
+gives it:
+
+```text
+0   4   maker height: the block of the transaction that made the coin
+4   4   maker tx_index
+8   4   addr_id
+12  8   amount, in satoshis
+```
+
+A coinbase has an empty row, also a repeated one, whose `links` row lists the
+coin it replaces.
+
 ### 2.4 The coin log (coins/)
 
 One frame per block: the coins the block created and the coins it spent, so
@@ -227,12 +258,15 @@ that a reorg can undo it and a part can replay the coins it has not saved.
 ```text
 created u32, spent u32, then each created coin, then each spent coin, then
 CRC32C of height and all of that
-coin = key 36 bytes (txid 32, vout u32) and value 12 bytes (addr_id u32, amount u64)
+coin = key 36 bytes (txid 32, vout u32) and value 20 bytes (addr_id u32,
+       amount u64, maker height u32, maker tx_index u32)
 ```
 
 Example, block 7 creates one coin (txid all `aa`, vout 0) of 50 for address 1
-and spends none: 60 bytes, `00 00 00 01 | 00 00 00 00 | aa x32 | 00 00 00 00 |
-00 00 00 01 | 00 00 00 00 00 00 00 32 | e4 a6 a6 90`.
+and spends none: 68 bytes, `00 00 00 01 | 00 00 00 00 | aa x32 | 00 00 00 00 |
+00 00 00 01 | 00 00 00 00 00 00 00 32 | 00 00 00 03 | 00 00 00 02 |
+7a 1f 7e ab`. The maker written here, block 3, transaction 2, is the value of
+the test: the sync would name block 7 and the transaction that made it.
 
 The start of the log moves up as the parts no longer need old frames (see
 section 7). A frame before `coins_start` is gone, and reading it gives
@@ -354,8 +388,8 @@ the logs (section 9). A reorg does not cut `days.log` (section 5.2).
 
 A table is rows of a key and a value, written in sorted files that never
 change. There are two kinds of table: `History` (`threads`) and
-`Fixed<K, V>` (`addr_dict` is `Fixed<32, 4>`, the coins `Fixed<36, 12>`,
-the balances `Fixed<4, 8>`).
+`Fixed<K, V>` (`addr_dict` is `Fixed<32, 4>`, the coins `Fixed<36, 20>`,
+the balances `Fixed<4, 8>`, the spends `Fixed<16, 8>`).
 
 ### 3.1 A file
 
@@ -372,8 +406,8 @@ three numbers before it, so every byte of a file is under a checksum or is a
 magic number. A file with no filter has the filter offset equal to the index
 offset. `History` files written before their filter (3.5) are such files.
 The table kind is 1 for `History`, and `K << 16 | V` for `Fixed`
-(`0x00200004` for `addr_dict`, `0x0024000C` for coins, `0x00040008` for
-balances). A block ends once it holds 16 KiB (`block_bytes`), and a file
+(`0x00200004` for `addr_dict`, `0x00240014` for coins, `0x00040008` for
+balances, `0x00100008` for spends). A block ends once it holds 16 KiB (`block_bytes`), and a file
 once it would pass 256 MiB (`file_bytes`, with 512 bytes kept for what
 follows the last block). A key is `KEY_LEN` bytes in the index: 12 for
 `History`, `K` for `Fixed`.
@@ -469,7 +503,14 @@ The value of a `Fixed` table that is all `0xFF` bytes is the delete marker:
 a deleted key is a row of that value, and it hides older rows of the key. So
 a value of all `0xFF` cannot be stored (the error is `Marker`). A merge keeps
 deletes if an older run is below the runs it merges, and drops them if
-not. `History` rows are never deleted.
+not. `History` rows are never deleted, and neither are spends: the files get
+only spent coins that no reorg can take back.
+
+**The spends table.** Its key is the coin as the index knows it: `addr_id`,
+the maker's height and tx_index, and the output position `vout` (16 bytes).
+Its value is the height and tx_index of the transaction that spent the coin
+(8 bytes). A coin with no row is not spent. The coins one transaction made
+for one address follow each other, so they are read as one range.
 
 ### 3.4 The blocks of the two kinds
 
@@ -500,6 +541,7 @@ never in the file.
 
 - In tables made with `hashes()` (`addr_dict` and the coins) an entry is a
   key.
+- The spends table has no filter: its keys are asked for by range.
 - In the history (`Options::history()`, #63, approved on 2026-12-24) an entry
   is an address: the 4 bytes of its `addr_id`, big-endian, once for each
   distinct address in the file, however many rows it has there. Only
@@ -524,8 +566,8 @@ file that has one and never asks it.
 ## 4. The coins and the balances
 
 The `coins` crate holds two sorted tables over the blocks that no reorg can
-remove: the coins (`Fixed<36, 12>`: txid and output number to address and
-amount) and the balances (`Fixed<4, 8>`: `addr_id` to balance). A spent coin
+remove: the coins (`Fixed<36, 20>`: txid and output number to address,
+amount and maker) and the balances (`Fixed<4, 8>`: `addr_id` to balance). A spent coin
 is a delete of its key. A balance of zero is a delete too, so that an older
 balance cannot come back. The balance of an address is always the sum of its
 unspent coins, and `CoinStore` can check that. Only blocks out of reach of a
@@ -741,7 +783,8 @@ again).
 2. **The parts write what is out of reach, on the save's own thread.** All
    blocks except the newest 101 (`UNDO_BLOCKS + 1`) go to the files: the
    rows of `History` below height `blocks - 101`, the addresses whose id is
-   below that of the first address of that block, and the coin and balance
+   below that of the first address of that block, the spends whose spender
+   is below that height, and the coin and balance
    changes of the same blocks. Each new file is written, synced and renamed,
    then the folder is synced. The replaced files stay until step 5. *A crash
    here:* the list is the old one, it names none of the new files, and the
@@ -749,7 +792,8 @@ again).
    opened again. Merges that are due run on another thread and are put in
    between saves, and leave the same kind of files.
 3. **`Commit::run`: the logs are made durable.** The sections are checked
-   (section 7). `links.log`, `days.log` and `blocks.log` are synced (the days
+   (section 7). `links.log`, `sources.log`, `days.log` and `blocks.log` are
+   synced (the days
 that the list will name are finished, and their bytes are synced here, before
 the rename; a day that is still being written is not named), then the
    segments of `addrs/` and `coins/` that were written, and their folder if a
@@ -844,8 +888,8 @@ A merge starts only if what it reads fits in the free space beyond
 may take as much as the size of its input files). One that does not fit is
 left for later, and fewer merges run at once. At most one merge runs per core
 (`std::thread::available_parallelism`, 4 if it cannot be read), and the parts
-(history, addresses, coins and balances) take turns to pick first. A history
-or address merge is also kept only if a flush of the rows of the next save
+(history, addresses, spends, coins and balances) take turns to pick first. A
+history, address or spends merge is also kept only if a flush of the rows of the next save
 still fits in that part's share of the RAM beside it (`prepare_merge_beside`);
 if it does not, it is left for later. The coins and the balances pick the
 table with more runs first, and when a merge of one does not fit the disk, the
@@ -876,7 +920,8 @@ disk, if a write does, and a failed write leaves the folder as last saved
 4. **The list is renamed**, with the cut counter one higher and the marks of
    the cut. **This is the commit point.** Readers see the new count before a
    byte of a log changes.
-5. The logs are cut: `blocks.log` and `links.log` are shortened (not
+5. The logs are cut: `blocks.log`, `links.log` and `sources.log` are
+   shortened (not
    `days.log`: a day is never rolled back, and one may be being written past
    its end), and the segments of `addrs/` and `coins/` that start at or after the new
    end are deleted and the last one is shortened. These changes are not
@@ -914,7 +959,7 @@ writes until the folder is opened again.
    than the list says is `TooShort`, and nothing is changed. A log with no
    list is `NoList`. The last block's `links` row, its coin frame and its
    addresses, the last day, and that no section asks for deleted data, are
-   read and checked.
+   read and checked, as is its `sources` row.
 3. The logs are cut back to the list. `days.log` is cut here and only here,
    at the `days_len` of the list. The segment files that end before the
    starts are deleted. `list.tmp` is deleted.
@@ -982,8 +1027,8 @@ engine's own reader of section 6.1.
 opens the folder to read, beside a writer in this process or another. It takes
 no lock and writes, creates, changes and deletes nothing. It answers as of one
 save (the logs' list when it opened) with `addr_id`, `balance`, `history`,
-`coin`, `block`, `links`, `bucket`, `edges`, `tip`, `next_addr_id` and the
-grouping, until `refresh` is called.
+`coin`, `block`, `links`, `sources_each`, `spends`, `bucket`, `edges`, `tip`,
+`next_addr_id` and the grouping, until `refresh` is called.
 
 - **Opening.** It opens the logs with `logs::Snapshot::open`, each table
   from its section with `sorted::Snapshot::open`, and the grouping of the list
@@ -994,8 +1039,8 @@ grouping, until `refresh` is called.
   only adds up what they would take, so that nothing is kept of blocks that
   do not fit, and the second keeps them. The sum counts at most 64 bytes for
   each row of history (one for each address of each transaction, inputs and
-  outputs), 112 for each new address, and the size of one record for each
-  coin that a block created or spent. A coin's changes are kept in one list
+  outputs), 112 for each new address, 64 for each spent coin, and the size of
+  one record for each coin that a block created or spent. A coin's changes are kept in one list
   sorted by coin, with only the last change of each coin, and answered by a
   binary search. The sum also counts the largest block once more, as it is
   read, and half of what the logs keep in memory (`Logs::ram_bytes`, which
@@ -1009,6 +1054,11 @@ grouping, until `refresh` is called.
   held at a time, and looks for a reorg once, after the last. What was worked
   out from them counts only if it returns no error. Both are for the queries
   (`docs/Phase 3.md`).
+- **Following coins.** `sources_each` does what `links_each` does for the
+  `sources` rows: the coins each transaction spends, with where each was made.
+  `spends(addr_id, height, tx_index)` gives the coins of one address that one
+  transaction made and that are spent, as (`vout`, spender), by `vout`, the
+  newest blocks included.
 - **It notices a reorg.** Every answer that comes from the tables, the coins
   or the grouping looks at the cut counter of the list after it is read, and
   is `Error::Logs(Reorged)` if a reorg has cut the logs since the save the
@@ -1130,7 +1180,7 @@ grouping, until `refresh` is called.
    another thread. After a write that failed, the writer takes no more writes
    and answers no reads: open the folder again, and it is as last saved.
 10. **Versions.** The sorted file is version 1, the section version 1, the
-    list format 2. A program that finds another refuses it. There is no
+    list format 3. A program that finds another refuses it. There is no
     migration, and no policy for one yet.
 11. **Free disk space.** The engine takes no block when the free disk space
     is under what the next save and its margin need, and starts no merge that
@@ -1146,8 +1196,8 @@ grouping, until `refresh` is called.
 
 | What | Number |
 |---|---|
-| Block record | 68 bytes |
-| Rows of `links` under one checksum | 64 |
+| Block record | 76 bytes |
+| Rows of `links` and `sources` under one checksum | 64 |
 | Log segment | 256 MiB, then a new file |
 | Sorted block | 16 KiB |
 | Sorted file | at most 256 MiB |
@@ -1177,10 +1227,11 @@ reader, the pauses and the days of the join at `d90bb1b`):
 
 - The committed engine opens the folder, appends blocks, saves, cuts back
   for a reorg and answers `addr_id`, `balance`, `coin`, `history`, `block` and
-  `links`, over the logs and the history, address, coin and balance tables.
-  It has parts 1 (history), 2 (addresses) and 3 (coins and balances). The
-  rows of the newest blocks are in memory, and are made again from the logs
-  when it opens, from the smallest `replay_from` of the three parts.
+  `links`, over the logs and the history, address, coin, balance and spends
+  tables, and `sources` and `spends`. It has parts 1 (history), 2 (addresses),
+  3 (coins and balances) and 5 (spends). The rows of the newest blocks are in
+  memory, and are made again from the logs when it opens, from the smallest
+  `replay_from` of the four parts.
 - A save runs on a thread of its own, and so does each merge, while blocks go
   on being appended. The merges that are due and fit start, one a core at
   most, and a save looks after them between its parts. `start_save` never
@@ -1192,7 +1243,9 @@ reader, the pauses and the days of the join at `d90bb1b`):
   is refused at opening if the process may not open 2048 files.
 - The RAM limit is split among the parts (`ram.rs`), and the part for views is
   the cap on the old files that views taken inside the writer hold (item 5 of
-  section 6), a third for each of history, addresses and coins. The split
+  section 6), a quarter for each of history, addresses, spends and coins.
+  The spends table has a share of its own, only what it cannot work without,
+  since it has no filters. The split
   counts 176 bytes for every header of the chain (`HEADER_BYTES`, since
   `5f15bcb`): its 80 bytes and its hash three times, as the sync keeps them
   with several peers. It also counts a slice of a day's links (`day_slice`).
@@ -1397,8 +1450,9 @@ document. It moves with the rest of this section.
   `docs/database-schema.md` gives it. Where the engine keeps a table in another
   form, its rows are made again in that layout. Addresses have the ids of the
   order they are first seen in, and a group is named by its smallest id, so two
-  folders of one chain give the same rows. Thirteen tables are compared:
-  `blocks`, `addr_dict`, `links`, `threads`, `undo`, `utxo`, `balances`,
+  folders of one chain give the same rows. Fifteen tables are compared:
+  `blocks`, `addr_dict`, `links`, `sources`, `threads`, `undo`, `utxo`,
+  `spends`, `balances`,
   `day_rollups`, `addr_flags`, `edges`, `groups`, `group_members` and
   `group_days`. `undo` is compared over the last 100 blocks, `day_rollups` up
   to the last day both have, `addr_flags` only when both have the same last

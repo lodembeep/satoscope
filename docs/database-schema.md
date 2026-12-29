@@ -1,10 +1,12 @@
 # Satoscope Database Schema
 
-Version: 4
-Status: Approved on 2026-12-22. Reviewed, and on `main` since pull request #61,
-where the code writes it. It is merged, so it is frozen.
+Version: 5
+Status: v4 was approved on 2026-12-22, and is on `main` since pull request
+#61. v5 was decided on 2026-12-29 and is built on `m4`.
 
-v4 adds amounts and balances to v3.
+v4 added amounts and balances to v3. v5 adds what a walk needs to follow
+coins from transaction to transaction: `sources`, `spends`, and with each
+unspent coin the transaction that made it.
 
 This document says what the index holds: the tables, their rows and the rules
 they follow. The storage engine (#59) keeps them in its own files, described
@@ -17,8 +19,8 @@ removed in M4 (#68).
 
 The index holds the map: which addresses exist, when each first appeared,
 which addresses each transaction links, how much each address sent and
-received in it, and each address's balance after it. It stores no txids,
-scripts or coin-level data. Other transaction details are fetched from a
+received in it, each address's balance after it, and for each coin which
+transaction made it and which spent it. It stores no txids or scripts. Other transaction details are fetched from a
 peer on demand, by the block at the transaction's height and the
 transaction at its index.
 
@@ -145,6 +147,48 @@ are the numbers of entries.
   length of each row in `links.log` and in the blocks of its history files,
   and say so in their own document.
 
+### sources
+
+One row per transaction, keyed like `links`: the coins it spends, in `vin`
+order. It is what a walk back reads.
+
+| Field | Size |
+|---|---:|
+| Key: height | 4 B |
+| Key: tx_index | 4 B |
+| Value, per coin: maker height | 4 B |
+| Value, per coin: maker tx_index | 4 B |
+| Value, per coin: addr_id | 4 B |
+| Value, per coin: amount, in satoshis | 8 B |
+
+Key size: 8 bytes.
+Value size: 20 bytes for each coin spent.
+
+- The maker is the transaction that made the coin.
+- Coins are not summed by address, unlike in `links`.
+- A coinbase spends none, so its row is empty. That holds for the two that
+  repeat an earlier one as well: their `links` row lists the lost coin as an
+  input, but no walk goes through it.
+
+### spends
+
+One row per spent coin. It is what a walk forward reads.
+
+| Field | Size |
+|---|---:|
+| Key: addr_id | 4 B |
+| Key: maker height | 4 B |
+| Key: maker tx_index | 4 B |
+| Key: vout | 4 B |
+| Value: spender height | 4 B |
+| Value: spender tx_index | 4 B |
+
+Key size: 16 bytes.
+Value size: 8 bytes.
+
+- A coin with no row is not spent. `OP_RETURN` outputs are never coins, and
+  the two coins a repeated coinbase made unspendable get no row.
+
 ### threads
 
 One row per address per transaction it appears in, on either side. The
@@ -186,7 +230,8 @@ Mainnet at the end of 2026: about 1.45B transactions, 1.56B addresses,
 952k blocks. The figures below are the size of the logical rows, assuming
 about 4 distinct addresses per transaction. They are scaled estimates, not
 measurements, and not what the engine takes on disk, which stores several of
-these tables in another form.
+these tables in another form. `sources` and `spends` assume about 3.7 billion
+spent coins.
 
 | Table | Raw |
 |---|---:|
@@ -194,12 +239,14 @@ these tables in another form.
 | addr_dict | 56 GB |
 | links | about 108 GB |
 | threads | about 117 GB |
-| Total | about 281 GB |
+| sources | about 74 GB |
+| spends | about 89 GB |
+| Total | about 444 GB |
 
 ## Sync state (not part of the index)
 
 Inputs name the coin they spend (txid, vout), not its address. The engine
-keeps the unspent coins, each with its address:
+keeps the unspent coins, each with its address, amount and maker:
 
 | Field | Size |
 |---|---:|
@@ -207,8 +254,10 @@ keeps the unspent coins, each with its address:
 | Key: vout (u32 BE) | 4 B |
 | Value: addr_id | 4 B |
 | Value: amount of the coin, in satoshis (u64 BE) | 8 B |
+| Value: maker height (u32 BE) | 4 B |
+| Value: maker tx_index (u32 BE) | 4 B |
 
-Value size: 12 bytes.
+Value size: 20 bytes.
 
 - An entry is deleted when its coin is spent.
 - `OP_RETURN` outputs are never inserted.
@@ -233,7 +282,7 @@ About 164M unspent coins at the end of 2026 (peak 188M in late 2024).
 
 ## Format versions
 
-This schema is version 4. The engine versions its files itself
+This schema is version 5. The engine versions its files itself
 (`docs/engine-file-formats.md`, section 2.1). A folder it cannot read is
 refused and left unchanged, and there is no migration: a sync from block 0 is
 needed, in a new folder.
@@ -241,7 +290,8 @@ needed, in a new folder.
 ## Undo records
 
 No undo records are kept in the index. The engine's logs hold each block's
-coins, those it created and those it spent with their address and value, and a
+coins, those it created and those it spent with their address, value and
+maker, and a
 reorg of up to 100 blocks cuts the logs back (`docs/engine-file-formats.md`,
 section 5.2).
 
@@ -522,6 +572,9 @@ The entries below up to M3 describe the LMDB index of that time.
 - 2026-12-24: the LMDB index is removed, in M4 (#68). The tables and their
   rules are unchanged. What was said here about LMDB, its environments, its
   layout version, the sweep's mark and the derived version went with it.
+- 2026-12-29: schema v5, for walks that follow coins. New tables `sources`
+  and `spends`, and the unspent coins and the coin log gain each coin's
+  maker. A v4 index is refused, not migrated. Built on `m4`.
 
 ## Scope
 
