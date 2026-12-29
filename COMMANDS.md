@@ -172,9 +172,7 @@ What is typed wins over the file. The other settings are `network`, `addr`,
 
 ## 9. Open the map
 
-`satoscope-ui` is a program of its own. It opens a window with one dot per
-transaction of an index, placed in time. It only reads the index, also while a
-sync writes to it, and new blocks appear as they are saved.
+`satoscope-ui` is a program of its own.
 
 ```powershell
 cargo install --locked --path crates/satoscope-ui
@@ -184,8 +182,18 @@ cargo install --locked --path crates/satoscope-ui
 satoscope-ui
 ```
 
-The folder and the memory limit come from the config file (section 8), or from
-`--folder` and `--memory`. The window takes a quarter of the limit.
+It opens a window, starts the sync with the settings of the config file
+(section 8), as `satoscope sync` does, and shows one dot per transaction, placed
+in time. The map grows as blocks arrive: while they come in, the sync saves at
+least every 5 seconds. A line above the timeline says what the sync is doing. Closing the
+window or Ctrl+C saves first.
 
-Drag to move, turn the wheel to zoom in time, point at a dot to see its date and
-block, and click or drag the timeline at the bottom to go elsewhere.
+- The window takes a quarter of the memory entered and the sync the rest, so a
+  sync needs at least 2 GB.
+- Without `last_height`, the window shows the map and does not sync.
+- If something else is syncing the folder, the window says so and shows the map.
+
+Drag to move, turn the wheel to zoom in time, point at a dot for its date and
+block, and click or drag the timeline to go elsewhere.
+
+The folder and the memory can also be typed, with `--folder` and `--memory`.

@@ -4,8 +4,8 @@
 
 Phase 4 draws the index as a 2D map of the whole chain. It is milestone M5, the
 first map, in eight steps (section 8). This records what was approved on
-2026-12-29. What is built is in `CHANGELOG.md`: so far the window draws every
-transaction of an index as a dot, with zoom and a timeline.
+2026-12-29. What is built is in `CHANGELOG.md`: so far steps 1 and 2, a window that
+syncs and draws every transaction as a dot, with zoom and a timeline.
 
 100,000 blocks is the goal. That is 216,577 transactions (measured).
 
@@ -17,8 +17,9 @@ on Linux and Windows. It draws with wgpu and egui, in WGSL only, without CUDA
 that `satoscope` gets no window or graphics libraries. It uses the same config file, engine and sync code as
 `satoscope`.
 
-Opening it starts the sync, and the map grows as blocks arrive (step 2). The
-first step only opens an index that is already there.
+Opening it starts the sync with the settings of the config file, and the map
+grows as blocks arrive. A line above the timeline shows what the sync is doing.
+Closing the window or Ctrl+C saves first.
 
 ## 3. Two modes
 
@@ -97,10 +98,11 @@ reorg can change them.
 
 ## 9. Not yet decided
 
-Proposed, and each kept easy to change:
+Built as proposed, each easy to change, and not yet confirmed:
 
 - the sync runs in the same process as the window,
-- under the window the sync saves every few seconds, by time and not by
-  transaction count, with the cost measured with the fake peers,
-- the window takes a share of the memory entered, for example a quarter,
-- what the size and colour of a transaction dot show.
+- under the window the sync saves every 5 seconds, by time and not by
+  transaction count (`satoscope sync` saves as before),
+- the window takes a quarter of the memory entered.
+
+Open: what the size and colour of a transaction dot show.

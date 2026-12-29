@@ -11,7 +11,9 @@ later number, such as `0.4.1`, fixes a finished one.
 - `satoscope-ui`, a program of its own for the 2D map (`docs/Phase 4.md`), in
   a window on Linux and Windows. It draws one dot for each transaction of an
   index, placed in time, with drag, zoom, time labels and a timeline. Pointing
-  at a dot shows its date and block. It can read beside a running sync.
+  at a dot shows its date and block.
+- Opening `satoscope-ui` starts the sync from the config file, with a status
+  line, and the map grows as blocks arrive. Closing it saves first.
 
 ## 0.4.1: a fix after M4 (2026-12-29)
 

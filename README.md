@@ -19,13 +19,12 @@ It reads blocks from public Bitcoin peers.
 - Looks an address up: its transactions, who may have fed it and whom it may
   have fed.
 - You set how much memory it may use, from 1 GB up.
-- `satoscope-ui`, a second program, shows an index as a window with one dot per
-  transaction, placed in time. It is the start of the map.
+- `satoscope-ui`, a second program, syncs in a window and shows one dot per
+  transaction, placed in time, as the blocks arrive. It is the start of the map.
 
 ## What does not work yet
 
-- The map has no lines, folding or clicking yet, and its window does not sync
-  by itself (`docs/Phase 4.md`).
+- The map has no lines, folding or clicking yet (`docs/Phase 4.md`).
 - The whole chain has not been synced. The target so far is the first 100,000
   blocks.
 - Proof of work and merkle roots are not checked. This is a known gap, left on
@@ -223,13 +222,21 @@ cargo install --locked --path crates/satoscope-ui
 satoscope-ui [--folder <dir>] [--memory <GB>]
 ```
 
-It opens a window with one dot per transaction of an index, placed in time. It
-only reads the index, also while a sync writes to it, and new blocks appear as
-they are saved. The folder and the memory come from the config file if they are
-not typed, and the window takes a quarter of the limit. Drag to move, turn the
-wheel to zoom in time, point at a dot for its date and block, and click or drag
-the timeline to go elsewhere. On Linux it needs a graphics card with a Vulkan
-or OpenGL driver.
+It opens a window, starts the sync with the settings of the config file, as
+`satoscope sync` does, and shows one dot per transaction, placed in time. The
+map grows as blocks arrive: while they come in, the sync saves at least every 5
+seconds. A line above the timeline says what the sync is doing. Closing the
+window or Ctrl+C saves first.
+
+- The window takes a quarter of the memory entered and the sync the rest, so a
+  sync needs at least 2 GB.
+- Without `last_height`, the window shows the map and does not sync.
+- If something else is syncing the folder, the window says so and shows the map.
+
+Drag to move, turn the wheel to zoom in time, point at a dot for its date and
+block, and click or drag the timeline to go elsewhere.
+
+On Linux it needs a graphics card with a Vulkan or OpenGL driver.
 
 ## Inspect the index
 
