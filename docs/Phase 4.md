@@ -55,15 +55,17 @@ between folded dots merge into thicker ones. At most about 5,000 dots are on
 screen. Folds are worked out as the map loads. Folding by straight chains or by
 address group can come later.
 
-Step 3 built the folding by time: one ring per period on one middle line, its
-area the count. The period (month, week, day or hour, by UTC) follows the zoom,
+Step 3 built the folding by time: one ring per period on one middle line,
+bigger the more transactions it has (by the fourth root of the count, so that
+quiet periods are not specks). The period (month, week, day or hour, by UTC) follows the zoom,
 pointing at a ring tells its dates, count, blocks and output total (change
 included), and a click zooms to it. Single dots show when six hours or less, and
 5,000 transactions at most, are in view. Summing each block's outputs added
 about 1% to loading at most (measured).
 
 Step 4 built the coin lines. All that one transaction spends of another's coins
-is one line, drawn between single dots when an end is in view. Between rings the
+is one line, drawn between single dots, very faint when neither end is on
+screen. Between rings the
 lines merge into one arc for each pair of periods, and coins spent within one
 period draw none. At rest each ring shows only its biggest link to a later
 period, and a ring pointed at shows all of its links. Pointing at a dot lights
@@ -93,22 +95,23 @@ details of the selected dot are on the right, only when something is selected,
 and the whole chain is a small timeline at the bottom. The sync status is in
 the bottom bar. The map opens on the whole chain, zoomed out.
 
-Approved on 2026-12-29, after trying steps 3 and 4, and not yet built:
+Approved on 2026-12-29, after trying steps 3 and 4, and built:
 
 - The zoom levels stay month, week, day and hour.
-- Ring sizes come closer together, so that a quiet period is not a speck next to
+- Ring sizes are closer together, so that a quiet period is not a speck next to
   a busy one.
-- Every coin line stays drawn, also for a transaction with very many coins.
+- Every coin line is drawn, also for a transaction with very many coins.
 - Coins that only pass through the view, with neither end on screen, are drawn
-  again, very faint, from the loaded blocks. Those with an end on screen are
-  brighter, and a lit or pinned way is white.
-- The top left says where the view is, such as "2012 > July > 5 July", and Esc
-  goes back out.
-- Addresses, in this order: a pinned dot lists its addresses and amounts in the
-  details; a search for an address lights its transactions on the map and the
-  timeline; then the addresses mode, one stream for each address, thicker when
-  it holds more. The written addresses come from a peer, so the index does not
-  change.
+  very faint, from the loaded blocks. Those with an end on screen are brighter,
+  and a lit or pinned way is white.
+- The top left says where the view is, such as "All > 2012 > Jul > 5 Jul", a
+  click on a part goes there, and Esc goes one step out once any pin is let go.
+
+Approved the same day and not yet built, addresses, in this order: a pinned dot
+lists its addresses and amounts in the details; a search for an address lights
+its transactions on the map and the timeline; then the addresses mode, one
+stream for each address, thicker when it holds more. The written addresses come
+from a peer, so the index does not change.
 
 ## 7. Reading the index
 

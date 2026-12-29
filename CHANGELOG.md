@@ -15,11 +15,11 @@ later number, such as `0.4.1`, fixes a finished one.
 - Opening `satoscope-ui` starts the sync from the config file, with a status
   line, and the map grows as blocks arrive. Closing it saves first.
 - Zoomed out, the transactions of a month, week, day or hour fold into one ring,
-  its area their count. Pointing at it shows its dates, count, blocks and output
+  bigger the more there are. Pointing at it shows its dates, count, blocks and output
   total, and a click zooms to it. Single dots show when six hours or less, and
   5,000 transactions at most, are in view.
 - Coins are drawn: between single dots as lines, thicker for more money, when
-  an end of the coin is in view. Zoomed out, each ring shows its biggest link to
+  an end of the coin is on screen, and very faint when neither is. Zoomed out, each ring shows its biggest link to
   a later period as an arc, and all its links when pointed at. Pointing at a dot
   lights where its coins came from and went, as far as what is in view goes, and
   a pinned dot lights all of it, through 500 transactions at most. The counts of
@@ -32,6 +32,8 @@ later number, such as `0.4.1`, fixes a finished one.
   Dots and coins are read for one scope, the blocks in view and some around
   them, and dropped when the view leaves. If the arcs of hours and days do not
   fit in memory, the oldest are left out and the top bar says so.
+- The top left says where the view is, by year, month, day and hour, and a click
+  on one goes there. Esc lets a pin go, and with none goes one step out.
 
 ## 0.4.1: a fix after M4 (2026-12-29)
 

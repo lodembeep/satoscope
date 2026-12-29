@@ -203,7 +203,7 @@ coins to the one that spends them. Pointing at a dot lights where its coins came
 from and went as far as what is in view goes, and a click shows all of it (500
 transactions at most). Zoomed out, each ring shows its biggest link to a later
 period as an arc, and all its links when you point at it. A thicker line or arc
-is more money.
+is more money. A line whose two dots are both off screen is very faint.
 
 Click a dot to pin it: its ways stay lit while you drag and zoom. Pointing at
 another dot then only tells about it, clicking another moves the pin, and Esc or
@@ -213,6 +213,9 @@ The map reaches the last block of the index. It reads dots and lines only for
 what is in view, so they can take a moment to show. If the arcs of hours and
 days do not fit in the window's memory, the oldest are left out and the top bar
 says so.
+
+The top left says where the view is: click a part of it to go there. Esc lets go
+of a pin, and with none goes one step out.
 
 Drag to move, turn the wheel to zoom in time, point at a dot for its date and
 block, and click or drag the timeline to go elsewhere.
