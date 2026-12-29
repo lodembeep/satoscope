@@ -153,8 +153,37 @@ fn the_version_names_the_commit() {
     assert_eq!(text.trim_end(), ingest::version::LINE);
 }
 
+/// The names in `home`.
+fn made(home: &Path) -> Vec<String> {
+    let entries = std::fs::read_dir(home).unwrap();
+    entries
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect()
+}
+
 #[test]
-fn what_cannot_be_read_is_refused_and_nothing_is_made() {
+fn an_unknown_command_or_option_is_refused_and_nothing_is_made() {
+    let home = tempfile::tempdir().unwrap();
+    let cases = [
+        (&["index"][..], "index"),
+        (&["sync", "seeds", "16"], "seeds"),
+        (
+            &["sync", "--addr", NOWHERE, "--lastheight", "5"],
+            "--lastheight",
+        ),
+    ];
+    for (args, why) in cases {
+        let run = run(home.path(), args);
+        assert!(!run.status.success(), "{args:?}: {}", run.out);
+        assert!(run.err.contains(why), "{args:?}: {}", run.err);
+        assert_eq!(made(home.path()), [""; 0], "{args:?}");
+    }
+}
+
+/// The config file is made as a command starts, so it is there even after a
+/// refusal. The index is not.
+#[test]
+fn a_wrong_or_missing_setting_is_refused_and_no_index_is_made() {
     let home = tempfile::tempdir().unwrap();
     let folder = home.path().join("index");
     let folder = folder.to_str().unwrap();
@@ -163,10 +192,6 @@ fn what_cannot_be_read_is_refused_and_nothing_is_made() {
     let whole = ["--folder", folder, "--memory", "1"];
     let named = |rest: &[&'static str]| [&["--folder", folder][..], rest].concat();
     let cases = [
-        // The names of the commands and options.
-        (vec!["index"], "index"),
-        (vec!["sync", "seeds", "16", folder], "seeds"),
-        (sync(&["--lastheight", "5"]), "--lastheight"),
         // What has no default.
         ([&sync(&[])[..], &whole].concat(), "--last-height"),
         (sync(&["--memory", "1", "--last-height", "5"]), "--folder"),
@@ -199,8 +224,7 @@ fn what_cannot_be_read_is_refused_and_nothing_is_made() {
         let run = run(home.path(), &args);
         assert!(!run.status.success(), "{args:?}: {}", run.out);
         assert!(run.err.contains(why), "{args:?}: {}", run.err);
-        let made = std::fs::read_dir(home.path()).unwrap().count();
-        assert_eq!(made, 0, "{args:?}");
+        assert_eq!(made(home.path()), [".config"], "{args:?}");
     }
 }
 
@@ -228,14 +252,19 @@ fn a_sync_is_resumed_queried_and_regrouped() {
         done(home.path(), &[&line[..], &at[..]].concat())
     };
 
-    sync("5");
+    // The first run finds no config file and makes one, only that once.
+    let file = ingest::config::path(home.path());
+    let line = format!("Made {} with the defaults", file.display());
+    let first = sync("5");
+    assert!(first.err.contains(&line), "{}", first.err);
     let text = balance(home.path(), &at);
     assert!(
         text.contains("Balance 250.00000000 BTC at block 5"),
         "{text}"
     );
 
-    sync("10");
+    let second = sync("10");
+    assert!(!second.err.contains("Made "), "{}", second.err);
     let text = balance(home.path(), &at);
     assert!(
         text.contains("Balance 500.00000000 BTC at block 10"),

@@ -1,9 +1,10 @@
 //! The `satoscope` program: indexes the chain from public peers and answers
 //! questions about it.
 //!
-//! Every option can also be set in `~/.config/satoscope/satoscope.toml`, which
-//! is only ever read. What is typed wins over the file, and the file over the
-//! default.
+//! Every option can also be set in `~/.config/satoscope/satoscope.toml`. A
+//! command that finds no file makes one with the defaults; a file that is
+//! there is only ever read. What is typed wins over the file, and the file
+//! over the default.
 
 mod progress;
 mod query;

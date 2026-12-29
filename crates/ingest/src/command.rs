@@ -7,11 +7,8 @@ use std::path::{Path, PathBuf};
 
 use bitcoin::Network;
 
-use crate::config::{self, ConfigError, LastHeight};
+use crate::config::{self, ConfigError, DEFAULT_ADDR, DEFAULT_NETWORK, DEFAULT_WINDOW, LastHeight};
 use crate::multi_fetch::DEFAULT_PEERS;
-
-/// Blocks asked of a single peer at once, when none is set.
-const WINDOW: usize = 16;
 
 /// The options as typed, still as text. A command leaves those it does not
 /// have at `None`.
@@ -286,7 +283,7 @@ pub fn engine_args(
     let written = file.settings.addr.clone();
     let addr = file
         .or(typed.addr, Ok, written, "addr")?
-        .unwrap_or_else(|| "seeds".to_string());
+        .unwrap_or_else(|| DEFAULT_ADDR.to_string());
     let written = file.settings.window;
     let window = file
         .or(
@@ -295,7 +292,7 @@ pub fn engine_args(
             written,
             "window",
         )?
-        .unwrap_or(WINDOW);
+        .unwrap_or(DEFAULT_WINDOW);
     let folder = file.folder(typed.folder)?;
     let written = file.settings.network;
     let network = file
@@ -305,7 +302,7 @@ pub fn engine_args(
             written,
             "network",
         )?
-        .unwrap_or(Network::Bitcoin);
+        .unwrap_or(DEFAULT_NETWORK);
     let written = file.settings.last_height;
     let height = |arg: String| {
         if arg == "tip" {

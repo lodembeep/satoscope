@@ -17,6 +17,10 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use codec::primitives::{AddrId, Height, TxIndex};
 use codec::records::links::{LinksKey, LinksValue};
 use engine::Reader;
+use ingest::config::{
+    DEFAULT_QUERY_DUST, DEFAULT_QUERY_FAN_OUT, DEFAULT_QUERY_HOPS, DEFAULT_QUERY_NODES,
+    DEFAULT_QUERY_TXS,
+};
 
 use crate::lifeline::{MOST_MEMBERS, merged};
 use crate::{QueryError, groups, members};
@@ -74,11 +78,11 @@ impl Default for WalkLimits {
     /// kind of output.
     fn default() -> Self {
         Self {
-            hops: 3,
-            fan_out: 50,
-            txs: 100,
-            nodes: 1_000,
-            dust: 546,
+            hops: DEFAULT_QUERY_HOPS,
+            fan_out: DEFAULT_QUERY_FAN_OUT,
+            txs: DEFAULT_QUERY_TXS,
+            nodes: DEFAULT_QUERY_NODES,
+            dust: DEFAULT_QUERY_DUST,
         }
     }
 }

@@ -27,6 +27,7 @@ use std::time::Instant;
 use anyhow::{Context, ensure};
 use bitcoin::Network;
 use ingest::command::{self, EngineArgs, Typed};
+use ingest::config;
 use ingest::follow::{Config, Event, Grouped, follow_engine};
 use ingest::memory::{self, Memory};
 
@@ -41,7 +42,11 @@ const STOPPING: &str = "Stopping: saving what is indexed before exiting...";
 ///
 /// Returns an error if a setting is wrong or missing, or the sync fails.
 pub fn run(typed: Typed) -> anyhow::Result<()> {
-    let (args, from_file) = command::engine_args(typed, crate::home().as_deref())?;
+    let home = crate::home();
+    if let Some(created) = config::create(home.as_deref()) {
+        eprintln!("{created}");
+    }
+    let (args, from_file) = command::engine_args(typed, home.as_deref())?;
     if let Some(from_file) = from_file {
         eprintln!("{from_file}");
     }

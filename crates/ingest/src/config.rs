@@ -1,20 +1,41 @@
 //! The config file, `~/.config/satoscope/satoscope.toml`: the one place for
-//! every setting. It is only ever read, never written or made.
+//! every setting. A command that finds none makes one with the defaults. A
+//! file that is there is only ever read.
 
 use std::fmt;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Write as _};
 use std::net::SocketAddr;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use bitcoin::Network;
-use codec::coinjoin::LEAST_COINJOIN_MIN;
+use codec::coinjoin::{DEFAULT_COINJOIN_MIN, LEAST_COINJOIN_MIN};
 use serde::Deserialize;
 use serde::de::{self, Deserializer, Unexpected, Visitor};
 use toml::Spanned;
 
 use crate::command::QueryLimits;
 use crate::memory::MIN_GB;
+use crate::multi_fetch::DEFAULT_PEERS;
+
+/// Where blocks come from, unless set: public peers.
+pub const DEFAULT_ADDR: &str = "seeds";
+/// Blocks asked of a single peer at once, unless set.
+pub const DEFAULT_WINDOW: usize = 16;
+/// The chain a sync follows, unless set.
+pub const DEFAULT_NETWORK: Network = Network::Bitcoin;
+/// The most hops `query` walks from an address, unless set.
+pub const DEFAULT_QUERY_HOPS: u32 = 3;
+/// The most coins `query` follows from one transaction, unless set.
+pub const DEFAULT_QUERY_FAN_OUT: usize = 50;
+/// The most transactions `query` reads of an address's history, unless set.
+pub const DEFAULT_QUERY_TXS: usize = 100;
+/// The most transactions of a whole walk of `query`, unless set.
+pub const DEFAULT_QUERY_NODES: usize = 1_000;
+/// `query` follows no coin of less than this, in satoshis, unless set.
+pub const DEFAULT_QUERY_DUST: u64 = 546;
+/// The rows of a list `query` prints without `--all`, unless set.
+pub const DEFAULT_QUERY_ROWS: usize = 10;
 
 /// The file's path as a message says it when there is no home folder.
 pub const SHOWN_PATH: &str = "~/.config/satoscope/satoscope.toml";
@@ -24,6 +45,122 @@ pub const SHOWN_PATH: &str = "~/.config/satoscope/satoscope.toml";
 #[must_use]
 pub fn path(home: &Path) -> PathBuf {
     home.join(".config/satoscope/satoscope.toml")
+}
+
+/// What [`create`] did when there was no file. It displays as the line that
+/// says so.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Created {
+    /// The file was made.
+    Made(PathBuf),
+    /// It could not be made, so the run goes on with the defaults.
+    Failed {
+        /// The file.
+        path: PathBuf,
+        /// What the system said.
+        error: String,
+    },
+}
+
+impl fmt::Display for Created {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Made(path) => write!(out, "Made {} with the defaults", path.display()),
+            Self::Failed { path, error } => write!(
+                out,
+                "Could not make {}: {error}. Going on with the defaults",
+                path.display()
+            ),
+        }
+    }
+}
+
+/// The text of a new file: every setting, with its default. A setting with no
+/// default is left unset, with an example. So are those where writing the
+/// default down would not be the same as leaving it out.
+fn defaults() -> String {
+    format!(
+        r#"# Satoscope's settings. A typed option wins over this file.
+# A line starting with # sets nothing.
+
+# The index folder: a full path, or one starting with ~/. No default.
+# folder = "~/satoscope-index"
+
+# The memory limit, in GB. No default.
+# memory_gb = 8
+
+# The height a sync stops at, or "tip" to follow the chain. No default.
+# last_height = 100000
+
+# The chain: bitcoin, testnet, testnet4, signet or regtest. Left out, a sync
+# takes {DEFAULT_NETWORK} and query takes an address of any chain.
+# network = "{DEFAULT_NETWORK}"
+
+# "{DEFAULT_ADDR}" for public peers, or a single peer's address, for debugging.
+addr = "{DEFAULT_ADDR}"
+
+# Blocks asked of a single peer at once.
+window = {DEFAULT_WINDOW}
+
+# How many peers to download from at once, at least.
+peers = {DEFAULT_PEERS}
+
+# The transactions per save. Left out, it comes from the memory limit.
+# batch_txs = 500000
+
+# Equal outputs that make a transaction a CoinJoin, for the address groups.
+# Left out, an index keeps the number it has, or takes {DEFAULT_COINJOIN_MIN}.
+# coinjoin_min = {DEFAULT_COINJOIN_MIN}
+
+# The most hops query walks from an address.
+query_hops = {DEFAULT_QUERY_HOPS}
+
+# The most coins followed from one transaction.
+query_fan_out = {DEFAULT_QUERY_FAN_OUT}
+
+# The most transactions read of an address's history.
+query_txs = {DEFAULT_QUERY_TXS}
+
+# The most transactions of a whole walk.
+query_nodes = {DEFAULT_QUERY_NODES}
+
+# Coins of less than this, in satoshis, are not followed.
+query_dust = {DEFAULT_QUERY_DUST}
+
+# The rows of a list printed without --all.
+query_rows = {DEFAULT_QUERY_ROWS}
+"#
+    )
+}
+
+/// Makes the file under the home folder `home` with the defaults, if there is
+/// none. A file that is there is left as it is. Without a full home folder
+/// there is no place for one.
+///
+/// Returns what to say: `None` when nothing was to be done.
+#[must_use]
+pub fn create(home: Option<&Path>) -> Option<Created> {
+    let path = path(home.filter(|home| home.is_absolute())?);
+    match write_new(&path, &defaults()) {
+        Ok(()) => Some(Created::Made(path)),
+        Err(_) if path.exists() => None,
+        Err(error) => Some(Created::Failed {
+            path,
+            error: error.to_string(),
+        }),
+    }
+}
+
+/// Writes `text` to a file that is not there yet, and its folder. A file half
+/// written is taken away again.
+fn write_new(path: &Path, text: &str) -> std::io::Result<()> {
+    if let Some(folder) = path.parent() {
+        std::fs::create_dir_all(folder)?;
+    }
+    let mut file = std::fs::File::create_new(path)?;
+    file.write_all(text.as_bytes()).inspect_err(|_| {
+        let _ = std::fs::remove_file(path);
+    })
 }
 
 /// Why the file was refused.

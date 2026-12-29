@@ -9,6 +9,7 @@ use codec::primitives::AddrId;
 use engine::Reader;
 use ingest::block_source::BlockAccess;
 use ingest::command::QueryLimits;
+use ingest::config::DEFAULT_QUERY_ROWS;
 
 use crate::QueryError;
 use crate::details::BlockCache;
@@ -32,7 +33,7 @@ impl Default for Shown {
     fn default() -> Self {
         Self {
             limits: WalkLimits::default(),
-            rows: 10,
+            rows: DEFAULT_QUERY_ROWS,
             all: false,
         }
     }

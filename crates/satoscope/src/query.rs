@@ -18,6 +18,7 @@ use bitcoin::{Address, Network};
 use codec::primitives::AddrId;
 use engine::Reader;
 use ingest::command::{Typed, query_args};
+use ingest::config;
 use ingest::memory::{self, Memory};
 use ingest::single_fetch::PeerBlocks;
 
@@ -29,6 +30,9 @@ use ingest::single_fetch::PeerBlocks;
 /// cannot be read, or it does not have the address.
 pub fn run(address: String, typed: Typed, all: bool, details: bool) -> anyhow::Result<()> {
     let home = crate::home();
+    if let Some(created) = config::create(home.as_deref()) {
+        eprintln!("{created}");
+    }
     let (args, from_file) = query_args(address, typed, all, details, home.as_deref())?;
     if let Some(from_file) = from_file {
         eprintln!("{from_file}");

@@ -3,6 +3,7 @@
 
 use anyhow::Context;
 use ingest::command::{Typed, regroup_args};
+use ingest::config;
 use ingest::follow::regroup_engine;
 use ingest::memory::{self, Memory};
 
@@ -13,7 +14,11 @@ use ingest::memory::{self, Memory};
 /// Returns an error if the options or the config file are wrong, or the
 /// folder cannot be grouped.
 pub fn run(typed: Typed) -> anyhow::Result<()> {
-    let (args, from_file) = regroup_args(typed, crate::home().as_deref())?;
+    let home = crate::home();
+    if let Some(created) = config::create(home.as_deref()) {
+        eprintln!("{created}");
+    }
+    let (args, from_file) = regroup_args(typed, home.as_deref())?;
     if let Some(from_file) = from_file {
         eprintln!("{from_file}");
     }
