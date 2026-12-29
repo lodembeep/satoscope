@@ -121,19 +121,55 @@ pub fn assert_answers(dir: &Path, chain: &[Block]) {
         assert_eq!(reader.balance(AddrId(id)).unwrap(), balance, "balance {id}");
     }
 
-    // Every coin any block made: still there, or spent.
-    for (key, _) in expected.block_coins.iter().flat_map(|block| &block.created) {
-        let want = expected.coins.get(&(key.txid, key.vout)).copied();
-        let got = reader.coin(&UtxoKey { ..*key }).unwrap();
-        assert_eq!(
-            got.map(|coin| (coin.addr_id.0, coin.amount)),
-            want,
-            "coin {key:?}"
-        );
-    }
+    assert_coins(&reader, &expected);
 
     if let Some(closed) = expected.closed() {
         assert_days(&mut reader, &expected, closed);
+    }
+}
+
+/// The coins, where each was made, and where the spent ones went.
+fn assert_coins(reader: &Reader, expected: &Expected) {
+    // The maker of each coin. A repeated coinbase leaves an unspent coin as
+    // it is, and makes a spent one anew.
+    let mut made = BTreeMap::new();
+    for (key, coin) in expected.block_coins.iter().flat_map(|block| &block.created) {
+        made.insert((key.txid, key.vout), coin.made);
+        let (height, tx) = (coin.made.height, coin.made.tx_index);
+        let spends: Vec<(u32, u32, u32)> = reader
+            .spends(coin.addr_id, height, tx)
+            .unwrap()
+            .into_iter()
+            .map(|(vout, by)| (vout, by.height.0, by.tx_index.0))
+            .collect();
+        let of = (coin.addr_id.0, height.0, tx.0);
+        let want: Vec<(u32, u32, u32)> = expected
+            .spends
+            .range((of.0, of.1, of.2, 0)..=(of.0, of.1, of.2, u32::MAX))
+            .map(|(&(.., vout), &(height, tx))| (vout, height, tx))
+            .collect();
+        assert_eq!(spends, want, "spends of {of:?}");
+    }
+    for (&(txid, vout), &maker) in &made {
+        let want = expected.coins.get(&(txid, vout));
+        let got = reader.coin(&UtxoKey { txid, vout }).unwrap();
+        assert_eq!(
+            got.map(|coin| (coin.addr_id.0, coin.amount)),
+            want.copied(),
+            "coin {vout} of {txid:?}"
+        );
+        if let Some(coin) = got {
+            assert_eq!(coin.made, maker, "maker of coin {vout} of {txid:?}");
+        }
+    }
+
+    for (height, block) in (0..).zip(&expected.block_coins) {
+        let txs = (0..).map(|tx| (Height(height), TxIndex(tx)));
+        let got = reader
+            .sources_each(txs.take(block.sources.len()), |sources| sources)
+            .unwrap();
+        let want: Vec<_> = block.sources.iter().cloned().map(Some).collect();
+        assert_eq!(got, want, "sources of block {height}");
     }
 }
 
