@@ -37,8 +37,9 @@ A document that breaks a hard rule is fixed in the same change.
 
 ## Where things stand
 
-- M4 is finished and on `main` (`0.4.1`, tag `v0.4.1`). M5, the first pixels,
-  is not started. What is built is in `CHANGELOG.md`.
+- M4 is finished and on `main` (`0.4.1`, tag `v0.4.1`).
+- M5, the first map, is being built on `m5` (`0.5.0-dev`), as decided in
+  `docs/Phase 4.md`. What is built is in `CHANGELOG.md`.
 - 100,000 blocks are enough (2026-12-22), and there are no full syncs before
   the Mx milestone (2026-12-24).
 

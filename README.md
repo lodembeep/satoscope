@@ -22,7 +22,8 @@ It reads blocks from public Bitcoin peers.
 
 ## What does not work yet
 
-- There is no map and no window yet.
+- There is no map yet. Its window, `satoscope-ui`, is being built
+  (`docs/Phase 4.md`) and shows no chain data so far.
 - The whole chain has not been synced. The target so far is the first 100,000
   blocks.
 - Proof of work and merkle roots are not checked. This is a known gap, left on

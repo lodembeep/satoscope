@@ -1,0 +1,106 @@
+# The map
+
+## 1. Purpose
+
+Phase 4 draws the index as a 2D map of the whole chain. It is milestone M5, the
+first map, in eight steps (section 8). This records what was approved on
+2026-12-29. What is built is in `CHANGELOG.md`: so far the window opens and
+shows no chain data.
+
+100,000 blocks is the goal. That is 216,577 transactions (measured).
+
+## 2. The program
+
+`satoscope-ui` is a program of its own next to `satoscope`: a native window,
+on Linux and Windows. It draws with wgpu and egui, in WGSL only, without CUDA
+(#37). Its crate, `crates/satoscope-ui`, replaced the empty `crates/map`, so
+that `satoscope` gets no window or graphics libraries. It uses the same config file, engine and sync code as
+`satoscope`.
+
+Opening it starts the sync, and the map grows as blocks arrive (step 2). The
+first step only opens an index that is already there.
+
+## 3. Two modes
+
+One switch moves between them, and keeps the time window, the zoom and the
+selection.
+
+- **Transactions.** A dot is a transaction. A line is a coin, from the
+  transaction that made it to the one that spent it.
+- **Addresses.** An address is a row through time. A transaction is one bar
+  that joins the rows of its inputs and outputs, not a line for each pair.
+  Money can come back to the same address, and such loops are drawn as they
+  are.
+
+Transactions mode is built first.
+
+## 4. Where things are
+
+- **x is time**, from the block headers (`blocks`), never earlier than the
+  block before. So no line runs left. The transactions of one block sit side by
+  side in block order.
+- Labels go from years to months, days and hours as the view zooms in. Quiet
+  stretches stay true to time. Pointing shows the date and the block number.
+- **y**, zoomed out, spreads the dots evenly, and the same data gives the same
+  picture. Git lanes are used only once a dot is opened.
+
+## 5. Folding and clicking
+
+Zoomed out, dots that are close in time fold into one, by month, week, day or
+hour. A folded dot shows its count, dates, blocks and amount, and the lines
+between folded dots merge into thicker ones. At most about 5,000 dots are on
+screen. Folds are worked out as the map loads. Folding by straight chains or by
+address group can come later.
+
+A click on a dot opens its branches as a git view, with long straight chains
+folded and "+N more" where a limit stops a branch. This needs a walk that
+starts from a transaction: `query::walk` starts from an address or a group
+only. The index has no txids or address text, so these are fetched from a
+public peer on demand.
+
+## 6. The screen
+
+Plain 2D. Search and the mode switch are on top, the map is in the middle, the
+details of the selected dot are on the right, only when something is selected,
+and the whole chain is a small timeline at the bottom. The sync status is in
+the bottom bar. The map opens on the whole chain, zoomed out.
+
+## 7. Reading the index
+
+The map reads through the same read-only `engine::Reader` as `satoscope query`
+(`docs/engine-file-formats.md`, section 6.1). It works while a sync writes, and
+takes in new saves. Neither one waits for the other.
+
+It needs no schema change and no new sync. The `Reader` needs one addition: a
+way to read all the links and sources of a block.
+
+Dots and folds are built block by block, only adding, so that a saved map can
+later catch up.
+
+## 8. The steps
+
+| Step | What can be opened at the end | Issues |
+|---|---|---|
+| 1 | The window with every transaction as a dot, a time axis, zoom and a timeline | #38, #39, #40 |
+| 2 | The sync inside the window, with its status | #76 |
+| 3 | Dots folded by time | #73 |
+| 4 | Coin lines | #74 |
+| 5 | A click opens a dot's branches, with search and details | #50 |
+| 6 | Addresses mode and the switch | #75 |
+| 7 | Size and colour of dots | #41 |
+| 8 | A saved copy of the prepared map, for a quick reopen | #42 |
+
+The saved copy of step 8 names the last block it holds, and that block's hash.
+It can always be rebuilt from the index, and is thrown away when it does not
+match the index or its own format. The newest 100 blocks are not in it, since a
+reorg can change them.
+
+## 9. Not yet decided
+
+Proposed, and each kept easy to change:
+
+- the sync runs in the same process as the window,
+- under the window the sync saves every few seconds, by time and not by
+  transaction count, with the cost measured with the fake peers,
+- the window takes a share of the memory entered, for example a quarter,
+- what the size and colour of a transaction dot show.

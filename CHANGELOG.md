@@ -4,6 +4,13 @@ One section per milestone, newest first. Version `0.<milestone>.0`
 is a finished milestone, `-dev` marks a build of one still being made, and a
 later number, such as `0.4.1`, fixes a finished one.
 
+## 0.5.0-dev: M5, first pixels (being built)
+
+### Added
+
+- `satoscope-ui`, a program of its own for the 2D map (`docs/Phase 4.md`). So
+  far it opens a window and shows no chain data.
+
 ## 0.4.1: a fix after M4 (2026-12-29)
 
 Tag `v0.4.1`.
