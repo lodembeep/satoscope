@@ -234,12 +234,22 @@ fn draw_rings(
 
 /// What is told of a ring that is pointed at.
 fn about(level: Level, fold: &Fold) -> String {
+    let transactions = if fold.txs == 1 {
+        "transaction"
+    } else {
+        "transactions"
+    };
+    let first = grouped(u64::from(fold.first));
+    let blocks = if fold.first == fold.last {
+        format!("block {first}")
+    } else {
+        format!("blocks {first} to {}", grouped(u64::from(fold.last)))
+    };
+
     format!(
-        "{}\n{} transactions\nblocks {} to {}\n{} in outputs, change included\nclick: open its {}",
+        "{}\n{} {transactions}\n{blocks}\n{} in outputs, change included\nclick: open its {}",
         level.title(fold.start),
         grouped(fold.txs),
-        grouped(u64::from(fold.first)),
-        grouped(u64::from(fold.last)),
         btc(fold.out),
         level.opens()
     )
@@ -304,6 +314,10 @@ fn map(ui: &mut egui::Ui, shown: &mut Shown) -> Rect {
         let line = area.min.y + camera.y(0.5, size) as f32;
         let labelled = level.nominal() / span * size.width >= LABELLED;
         draw_rings(&painter, &rings, line, labelled, hovered);
+        // A ring takes a click.
+        if hovered.is_some() && !response.dragged() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
 
         hovered.map(|ring| about(level, &ring.fold))
     } else {
@@ -404,6 +418,7 @@ fn timeline(ui: &mut egui::Ui, shown: &mut Shown) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::draw::lay_out;
     use crate::load::Block;
 
     fn blocks() -> Vec<Block> {
@@ -484,6 +499,82 @@ mod tests {
         assert_eq!(shown.fold_level(1280.0), Some(Level::Day));
         shown.camera.as_mut().unwrap().show(from, from + 3_600.0);
         assert_eq!(shown.fold_level(1280.0), None);
+    }
+
+    #[test]
+    fn one_transaction_and_one_block_are_told_as_one() {
+        let one = Fold {
+            start: 1_231_006_505,
+            end: 1_231_010_105,
+            txs: 1,
+            out: 5_000_000_000,
+            first: 5,
+            last: 5,
+        };
+        let told = about(Level::Hour, &one);
+        assert!(told.contains("\n1 transaction\nblock 5\n"), "{told}");
+
+        let two = Fold {
+            txs: 2,
+            last: 6,
+            ..one
+        };
+        let told = about(Level::Hour, &two);
+        assert!(told.contains("\n2 transactions\nblocks 5 to 6\n"), "{told}");
+    }
+
+    /// Lays out one frame of a window 1280 points by 720 after `events`.
+    /// Returns where the map goes and the cursor asked for.
+    fn frame(
+        context: &egui::Context,
+        shown: &mut Shown,
+        events: Vec<egui::Event>,
+    ) -> (Rect, egui::CursorIcon) {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0))),
+            events,
+            ..Default::default()
+        };
+        let (mut laid, output) = lay_out(context, input, shown);
+        laid.textures.clear();
+
+        (laid.map, output.cursor_icon)
+    }
+
+    #[test]
+    fn a_ring_takes_the_hand_and_a_click_opens_it() {
+        let mut shown = years();
+        let context = egui::Context::default();
+        frame(&context, &mut shown, Vec::new());
+        let (area, _) = frame(&context, &mut shown, Vec::new());
+        let camera = shown.camera.unwrap();
+        let ring = rings(&shown.map, &camera, Level::Month, area)[5];
+        let button = |pressed| egui::Event::PointerButton {
+            pos: ring.centre,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+
+        let beside = ring.centre + vec2(0.0, 100.0);
+        let moved = vec![egui::Event::PointerMoved(beside)];
+        assert_eq!(
+            frame(&context, &mut shown, moved).1,
+            egui::CursorIcon::Default
+        );
+        let moved = vec![egui::Event::PointerMoved(ring.centre)];
+        assert_eq!(
+            frame(&context, &mut shown, moved).1,
+            egui::CursorIcon::PointingHand
+        );
+
+        frame(&context, &mut shown, vec![button(true)]);
+        frame(&context, &mut shown, vec![button(false)]);
+
+        #[allow(clippy::cast_precision_loss)]
+        let period = (ring.fold.start as f64, ring.fold.end as f64);
+        let (left, span) = shown.camera.unwrap().times();
+        assert_eq!((left, left + span), period);
     }
 
     #[test]
