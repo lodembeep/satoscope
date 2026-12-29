@@ -77,7 +77,7 @@ impl Shown {
             self.map.blocks()
         );
         if self.map.full() {
-            status.push_str(". The memory limit holds no more: the rest is not shown");
+            status.push_str(". No more dots fit: the rest is not shown");
         }
 
         status
@@ -249,6 +249,6 @@ mod tests {
         let mut shown = Shown::new(1);
         shown.take(Update::Blocks(blocks()));
 
-        assert!(shown.status().contains("memory limit"));
+        assert!(shown.status().contains("not shown"));
     }
 }

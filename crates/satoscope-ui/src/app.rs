@@ -241,7 +241,7 @@ pub fn run(source: Source) -> anyhow::Result<()> {
         Source::Index { folder, ram_bytes } => {
             // Half for the reader of the index, half for the dots.
             let most = usize::try_from(ram_bytes / 2 / DOT_BYTES).unwrap_or(usize::MAX);
-            shown = Shown::new(most);
+            shown = Shown::new(most.min(crate::dots::MOST));
             let wake = event_loop.create_proxy();
             loader = Some(Loader::spawn(folder, ram_bytes / 2, send, move || {
                 // It fails once the window is closed.

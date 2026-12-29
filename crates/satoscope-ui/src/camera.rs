@@ -120,7 +120,8 @@ impl Camera {
 
     /// Drags the map by so many pixels.
     pub fn pan(&mut self, dx: f64, dy: f64, size: Size) {
-        if !drawable(size) {
+        // A frame with no drag must not stop the view from following.
+        if !drawable(size) || (dx == 0.0 && dy == 0.0) {
             return;
         }
         self.time -= dx / size.width * self.span;
@@ -229,6 +230,18 @@ mod tests {
         camera.zoom(8.0, 2.0, 700.0, 100.0, SIZE);
         near(camera.x(time, SIZE), 700.0);
         near(camera.y(at, SIZE), 100.0);
+    }
+
+    #[test]
+    fn a_frame_with_no_drag_keeps_the_view_following() {
+        let mut camera = Camera::new(FIRST, FIRST);
+        camera.pan(0.0, 0.0, SIZE);
+        camera.set_chain(FIRST, LAST);
+
+        near(
+            camera.times().0 + camera.times().1 / 2.0,
+            f64::midpoint(FIRST, LAST),
+        );
     }
 
     #[test]

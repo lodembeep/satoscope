@@ -22,6 +22,10 @@ pub struct View {
     pub size: [f32; 2],
 }
 
+/// The most dots: what fits in the largest buffer every card must take,
+/// 256 MiB.
+pub const MOST: usize = (1 << 28) / size_of::<Dot>();
+
 /// Dots the buffer has room for when it is made.
 const FIRST_ROOM: usize = 4096;
 
@@ -116,7 +120,7 @@ impl Dots {
     /// [`Dots::forget`].
     pub fn take(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, dots: &[Dot]) {
         if dots.len() > self.room {
-            self.room = dots.len().next_power_of_two();
+            self.room = dots.len().next_power_of_two().min(MOST).max(dots.len());
             self.buffer = buffer(device, self.room);
             self.held = 0;
         }
