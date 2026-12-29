@@ -4,7 +4,7 @@
 
 Phase 4 draws the index as a 2D map of the whole chain. It is milestone M5, the
 first map, in eight steps (section 8). This records what was approved on
-2026-12-29. What is built is in `CHANGELOG.md`: so far steps 1 to 4, a window that
+2026-12-29. What is built is in `CHANGELOG.md`: so far steps 1 to 4 and 8, a window that
 syncs and draws the transactions and their coins in time, folded when zoomed
 out, with zoom and a timeline.
 
@@ -79,7 +79,7 @@ block's time and size and the totals of each period. Dots and coins are held for
 one scope at a time: the blocks in view and some around them, read on a thread
 beside the window and dropped when the view leaves. Coins spent after the scope
 arrive after its dots, and the way of a clicked dot is looked up through the whole chain.
-The totals are not saved yet, so each opening reads the chain again (step 8, #42).
+The totals are saved between launches (section 8).
 
 So far a click on a dot only pins it, and keeps its ways lit while the view
 moves. In step 5 a click on a dot opens its branches as a git view, with long
@@ -123,7 +123,8 @@ It needs no schema change and no new sync. The `Reader` got one addition for
 it: `links_block`, all the links of a block.
 
 The totals of the periods are built block by block, only adding, so that a saved
-map can later catch up.
+map only has to add the newer blocks. The one thing the window writes in the
+folder is its own file `map` (section 8).
 
 ## 8. The steps
 
@@ -138,10 +139,13 @@ map can later catch up.
 | 7 | Size and colour of dots | #41 |
 | 8 | A saved copy of the prepared map, for a quick reopen | #42 |
 
-The saved copy of step 8 names the last block it holds, and that block's hash.
-It can always be rebuilt from the index, and is thrown away when it does not
-match the index or its own format. The newest 100 blocks are not in it, since a
-reorg can change them.
+Step 8 was built right after step 4, because a map of any height needs it. The
+file `map` in the index folder holds what the map keeps of the whole chain: each
+block's time and size, and the totals and arcs of the periods, but no dots or
+coins. It leaves out the newest 100 blocks, since a reorg can change them, and
+names the last block it holds and that block's hash. It can always be rebuilt
+from the index, and is not used when its version, checksum or block hash does
+not match.
 
 ## 9. Not yet decided
 
@@ -155,7 +159,9 @@ Built as proposed, each easy to change, and not yet confirmed:
 - one arc per ring at rest, and the 500 transactions a lit way goes through,
 - a scope of about 15,000 transactions at most, with as many blocks again on each
   side of the view as fit in that,
-- leaving out the oldest arcs of hours and days when they do not fit in memory.
+- leaving out the oldest arcs of hours and days when they do not fit in memory,
+- writing the saved copy again once it can hold 1,000 blocks more, or a tenth
+  more.
 
 The cost of saving every 5 seconds was measured once each way, on made-up
 chains with the fake peer, on a shared machine:

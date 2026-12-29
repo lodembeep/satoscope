@@ -217,6 +217,10 @@ says so.
 The top left says where the view is: click a part of it to go there. Esc lets go
 of a pin, and with none goes one step out.
 
+The window keeps a copy of its view of the whole chain in a file `map` in the
+index folder, so the next launch reads only the newer blocks. You can delete it:
+the map is then read from the index again.
+
 Drag to move, turn the wheel to zoom in time, point at a dot for its date and
 block, and click or drag the timeline to go elsewhere.
 

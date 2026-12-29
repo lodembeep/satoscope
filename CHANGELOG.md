@@ -34,6 +34,9 @@ later number, such as `0.4.1`, fixes a finished one.
   fit in memory, the oldest are left out and the top bar says so.
 - The top left says where the view is, by year, month, day and hour, and a click
   on one goes there. Esc lets a pin go, and with none goes one step out.
+- The map is saved in a file `map` in the index folder, all but the newest 100
+  blocks, so a relaunch reads only the newer ones. It is only a copy: if it does
+  not match the index, the map is read from the index as before.
 
 ## 0.4.1: a fix after M4 (2026-12-29)
 
