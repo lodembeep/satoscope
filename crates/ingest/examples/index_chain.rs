@@ -14,10 +14,10 @@
 //! is only ever read, and what neither gives takes its default. The file's
 //! settings are `addr`, `window`, `folder` (a full path, or one starting with
 //! `~/`), `network`, `last_height` (a height or `"tip"`), `memory_gb`,
-//! `batch_txs`, `peers` and `coinjoin_min`. `addr` defaults to `seeds`,
+//! `batch_txs`, `peers` and `coinjoin_min`, and the `query_*` limits of `query`. `addr` defaults to `seeds`,
 //! `window` to 16, `peers` to 100, `batch_txs` to what the memory suits and
 //! `coinjoin_min` to 5. The folder, the network, the last height and the
-//! memory have no default. The word `engine` in front means nothing.
+//! memory have no default.
 //!
 //! With `seeds` as the address, it downloads from many public mainnet peers,
 //! found through the DNS seeds of Bitcoin Core. Any other address is a single

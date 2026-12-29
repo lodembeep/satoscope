@@ -8,15 +8,55 @@ use bitcoin::{Address, Network, Script};
 use codec::primitives::AddrId;
 use engine::Reader;
 use ingest::block_source::BlockAccess;
+use ingest::command::QueryLimits;
 
 use crate::QueryError;
 use crate::details::BlockCache;
 use crate::lifeline::{Appearance, lifeline};
 use crate::walk::{Cut, Direction, Limit, Truncation, WalkLimits, walk};
 
-/// The rows of a list printed at its start, and of a lifeline also at its
-/// end, unless all are asked for.
-const SHOWN: usize = 10;
+/// How far the walks go and how much of each list is printed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Shown {
+    /// The limits of both walks.
+    pub limits: WalkLimits,
+    /// The rows of a list printed at its start, and of a lifeline also at its
+    /// end.
+    pub rows: usize,
+    /// Every row is printed, whatever `rows` says.
+    pub all: bool,
+}
+
+impl Default for Shown {
+    /// The default limits and 10 rows.
+    fn default() -> Self {
+        Self {
+            limits: WalkLimits::default(),
+            rows: 10,
+            all: false,
+        }
+    }
+}
+
+impl Shown {
+    /// The defaults, with what the config file sets in their place.
+    #[must_use]
+    pub fn new(set: &QueryLimits, all: bool) -> Self {
+        let default = Self::default();
+        let limits = default.limits;
+        Self {
+            limits: WalkLimits {
+                hops: set.hops.unwrap_or(limits.hops),
+                fan_out: set.fan_out.unwrap_or(limits.fan_out),
+                txs: set.txs.unwrap_or(limits.txs),
+                nodes: set.nodes.unwrap_or(limits.nodes),
+                dust: set.dust.unwrap_or(limits.dust),
+            },
+            rows: set.rows.unwrap_or(default.rows),
+            all,
+        }
+    }
+}
 
 /// Why a report ended early.
 #[derive(Debug, thiserror::Error)]
@@ -41,11 +81,11 @@ pub struct Fetch<'a, S> {
 }
 
 /// Prints the life of an address, then its ancestors and its inheritors
-/// within the default limits, and what the limits left out.
+/// within the limits of `shown`, and what the limits left out.
 ///
 /// The index has numbers for addresses and transactions. With `fetch`, their
 /// text and txids are read in blocks that are fetched, only for the rows
-/// printed. `all` prints every row, not only the first and last ones.
+/// printed.
 ///
 /// # Errors
 ///
@@ -55,7 +95,7 @@ pub fn print<S: BlockAccess>(
     out: &mut impl Write,
     reader: &Reader,
     addr_id: AddrId,
-    all: bool,
+    shown: &Shown,
     mut fetch: Option<Fetch<'_, S>>,
 ) -> Result<(), ReportError> {
     let tip = reader.tip().map_err(QueryError::from)?;
@@ -76,17 +116,17 @@ pub fn print<S: BlockAccess>(
     for appearance in lifeline(reader, addr_id)? {
         let appearance = appearance?;
         count += 1;
-        if all || count <= SHOWN as u64 {
+        if shown.all || count <= shown.rows as u64 {
             row(out, reader, &appearance, &mut fetch)?;
         } else {
             last.push_back(appearance);
-            if last.len() > SHOWN {
+            if last.len() > shown.rows {
                 last.pop_front();
             }
         }
     }
-    let hidden = count.saturating_sub((SHOWN + last.len()) as u64);
-    if !all && hidden > 0 {
+    let hidden = count.saturating_sub(shown.rows as u64 + last.len() as u64);
+    if !shown.all && hidden > 0 {
         writeln!(out, "{:>12} {hidden} more (--all prints them)", "...")?;
     }
     for appearance in &last {
@@ -95,7 +135,7 @@ pub fn print<S: BlockAccess>(
     writeln!(out, "{count} in all")?;
 
     for direction in [Direction::Ancestors, Direction::Inheritors] {
-        walked(out, reader, addr_id, direction, all, &mut fetch)?;
+        walked(out, reader, addr_id, direction, shown, &mut fetch)?;
     }
 
     if let Some(fetch) = fetch {
@@ -146,11 +186,11 @@ fn walked<S: BlockAccess>(
     reader: &Reader,
     addr_id: AddrId,
     direction: Direction,
-    all: bool,
+    shown: &Shown,
     fetch: &mut Option<Fetch<'_, S>>,
 ) -> Result<(), ReportError> {
-    let limits = WalkLimits::default();
-    let found = walk(reader, addr_id, direction, &limits)?;
+    let limits = &shown.limits;
+    let found = walk(reader, addr_id, direction, limits)?;
     let what = match direction {
         Direction::Ancestors => "Ancestors, who may have fed it",
         Direction::Inheritors => "Inheritors, whom it may have fed",
@@ -163,8 +203,8 @@ fn walked<S: BlockAccess>(
         others.len(),
         limits.hops
     )?;
-    let shown = if all { others.len() } else { SHOWN };
-    for node in others.iter().take(shown) {
+    let rows = if shown.all { others.len() } else { shown.rows };
+    for node in others.iter().take(rows) {
         writeln!(
             out,
             "{:>12} {}",
@@ -172,8 +212,8 @@ fn walked<S: BlockAccess>(
             name(reader, node.addr_id, fetch)?
         )?;
     }
-    if others.len() > shown {
-        let hidden = others.len() - shown;
+    if others.len() > rows {
+        let hidden = others.len() - rows;
         writeln!(out, "{:>12} {hidden} more (--all prints them)", "...")?;
     }
     left_out(out, &found.truncation)?;

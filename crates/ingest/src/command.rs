@@ -14,9 +14,6 @@ use bitcoin::Network;
 use crate::config::{self, ConfigError, LastHeight};
 use crate::multi_fetch::DEFAULT_PEERS;
 
-/// The word once needed to pick the engine, still accepted in front.
-pub const ENGINE: &str = "engine";
-
 /// The word that makes the groups again.
 pub const REGROUP: &str = "regroup";
 
@@ -72,10 +69,6 @@ pub enum CommandError {
     /// More arguments than the form takes.
     #[error("too many arguments: {0}\n{USAGE}")]
     TooMany(String),
-
-    /// The first argument is close to `engine`, but not it.
-    #[error("{0} is not a peer address: did you mean `engine`?\n{USAGE}")]
-    LooksLikeEngine(String),
 }
 
 /// The engine form's arguments.
@@ -127,6 +120,26 @@ pub struct QueryArgs {
     pub all: bool,
     /// Whether to fetch what the index does not hold.
     pub details: bool,
+    /// The limits the file sets.
+    pub limits: QueryLimits,
+}
+
+/// How far `query` walks and how much it prints, as the file sets it. What is
+/// `None` takes its default.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct QueryLimits {
+    /// The most hops from the address.
+    pub hops: Option<u32>,
+    /// The most coins followed from one transaction.
+    pub fan_out: Option<usize>,
+    /// The most transactions read of the address's history.
+    pub txs: Option<usize>,
+    /// The most transactions of a whole walk.
+    pub nodes: Option<usize>,
+    /// A coin of less than this, in satoshis, is not followed.
+    pub dust: Option<u64>,
+    /// The rows of a list printed without `--all`.
+    pub rows: Option<usize>,
 }
 
 /// What was taken from the config file. It displays as the line that says so.
@@ -156,28 +169,6 @@ pub enum Command {
     Engine(EngineArgs, Option<FromFile>),
     /// Makes the groups of an engine folder again.
     Regroup(Regroup, Option<FromFile>),
-}
-
-/// Whether `first`, the first argument, picks the engine.
-///
-/// # Errors
-///
-/// Returns [`CommandError::LooksLikeEngine`] for a word close to `engine`,
-/// such as `Engine` or `engines`, which would otherwise be read as a peer
-/// address.
-pub fn is_engine(first: Option<&str>) -> Result<bool, CommandError> {
-    let Some(first) = first else {
-        return Ok(false);
-    };
-    if first == ENGINE {
-        return Ok(true);
-    }
-    let lower = first.to_ascii_lowercase();
-    if lower.trim_end_matches('s') == ENGINE {
-        return Err(CommandError::LooksLikeEngine(first.to_owned()));
-    }
-
-    Ok(false)
 }
 
 fn number<T: std::str::FromStr>(arg: String, what: &'static str) -> Result<T, CommandError> {
@@ -269,6 +260,22 @@ impl File {
         limit
     }
 
+    fn query_limits(&mut self) -> QueryLimits {
+        let limits = self.settings.query;
+        let set = [
+            ("query_hops", limits.hops.is_some()),
+            ("query_fan_out", limits.fan_out.is_some()),
+            ("query_txs", limits.txs.is_some()),
+            ("query_nodes", limits.nodes.is_some()),
+            ("query_dust", limits.dust.is_some()),
+            ("query_rows", limits.rows.is_some()),
+        ];
+        self.taken
+            .extend(set.iter().filter(|(_, set)| *set).map(|(name, _)| name));
+
+        limits
+    }
+
     fn told(self) -> Option<FromFile> {
         let names = self.taken;
         self.path
@@ -288,23 +295,17 @@ pub fn read(
     home: Option<&Path>,
 ) -> Result<Command, CommandError> {
     let mut args = args.into_iter().peekable();
-    match args.peek().map(String::as_str) {
-        Some(REGROUP) => {
-            let (regroup, from_file) = regroup_args(args.skip(1), home)?;
-            Ok(Command::Regroup(regroup, from_file))
-        }
-        first => {
-            if is_engine(first)? {
-                args.next();
-            }
-            let (engine, from_file) = engine_args(args, home)?;
-            Ok(Command::Engine(engine, from_file))
-        }
+    if args.peek().is_some_and(|first| first == REGROUP) {
+        let (regroup, from_file) = regroup_args(args.skip(1), home)?;
+        return Ok(Command::Regroup(regroup, from_file));
     }
+    let (engine, from_file) = engine_args(args, home)?;
+
+    Ok(Command::Engine(engine, from_file))
 }
 
-/// Reads the engine form's arguments, those after the word `engine` if it was
-/// typed, and takes what is not typed from the file under `home`.
+/// Reads the engine form's arguments, and takes what is not typed from the
+/// file under `home`.
 ///
 /// # Errors
 ///
@@ -455,6 +456,7 @@ pub fn query_args(
     if network.is_some() {
         file.taken.push("network");
     }
+    let limits = file.query_limits();
 
     let query = QueryArgs {
         address,
@@ -463,6 +465,7 @@ pub fn query_args(
         network,
         all,
         details,
+        limits,
     };
 
     Ok((query, file.told()))

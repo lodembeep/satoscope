@@ -5,7 +5,9 @@
 //! Usage: `cargo run --release -p query -- <address|id> [folder] [memory-gb] [--all] [--details]`
 //!
 //! The folder and the memory are read from
-//! `~/.config/satoscope/satoscope.toml` if they are not typed. The index holds
+//! `~/.config/satoscope/satoscope.toml` if they are not typed. The same file
+//! can set `query_hops`, `query_fan_out`, `query_txs`, `query_nodes`,
+//! `query_dust` and `query_rows`. The index holds
 //! no address as text and no txid: addresses are printed as the ids the index
 //! gave them, and an id can be asked about too. `--details` fetches the blocks
 //! that have the text and the txids of the rows printed from public peers,
@@ -25,7 +27,7 @@ use ingest::memory::{self, Memory};
 use ingest::single_fetch::PeerBlocks;
 use query::details::BlockCache;
 use query::find;
-use query::report::{Fetch, print};
+use query::report::{Fetch, Shown, print};
 
 fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -48,6 +50,7 @@ fn main() -> anyhow::Result<()> {
         .with_context(|| format!("could not open the index {}", args.folder.display()))?;
     let addr_id = asked(&reader, &args.address, args.network)?;
 
+    let shown = Shown::new(&args.limits, args.all);
     let mut out = stdout().lock();
     if args.details {
         let network = args.network.unwrap_or(Network::Bitcoin);
@@ -63,9 +66,9 @@ fn main() -> anyhow::Result<()> {
             source: &mut PeerBlocks::new(peers, network.magic()),
             network,
         };
-        print(&mut out, &reader, addr_id, args.all, Some(fetch))?;
+        print(&mut out, &reader, addr_id, &shown, Some(fetch))?;
     } else {
-        print::<PeerBlocks>(&mut out, &reader, addr_id, args.all, None)?;
+        print::<PeerBlocks>(&mut out, &reader, addr_id, &shown, None)?;
     }
 
     Ok(())

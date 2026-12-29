@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use bitcoin::Network;
 use ingest::command::{
-    Command, CommandError, EngineArgs, FromFile, QueryArgs, engine_args, is_engine, query_args,
+    Command, CommandError, EngineArgs, FromFile, QueryArgs, QueryLimits, engine_args, query_args,
     read,
 };
 use ingest::config::{self, ConfigError};
@@ -35,21 +35,6 @@ fn contents(dir: &Path) -> Option<BTreeMap<PathBuf, Vec<u8>>> {
         }
     }
     Some(found)
-}
-
-#[test]
-fn only_the_word_engine_picks_the_engine() {
-    assert_eq!(is_engine(Some("engine")), Ok(true));
-    // Today's command: no argument, `seeds` or an address.
-    for first in [None, Some("seeds"), Some("127.0.0.1:18444")] {
-        assert_eq!(is_engine(first), Ok(false), "{first:?}");
-    }
-    for typo in ["Engine", "ENGINE", "engines", "Engines"] {
-        let refused = is_engine(Some(typo)).unwrap_err();
-        assert_eq!(refused, CommandError::LooksLikeEngine(typo.to_owned()));
-        assert!(refused.to_string().contains("did you mean `engine`?"));
-        assert!(refused.to_string().contains("usage:"));
-    }
 }
 
 /// The engine form of `line`, with no config file.
@@ -84,7 +69,7 @@ coinjoin_min = 8
 "#;
 
 #[test]
-fn the_engine_form_takes_its_arguments_with_or_without_the_word() {
+fn the_engine_form_takes_its_arguments() {
     let want = EngineArgs {
         addr: "seeds".to_owned(),
         window: 16,
@@ -97,12 +82,7 @@ fn the_engine_form_takes_its_arguments_with_or_without_the_word() {
         coinjoin_min: None,
     };
     let line = "seeds 16 /data/engine bitcoin 100000 24 500000 120";
-    for line in [line.to_owned(), format!("engine {line}")] {
-        assert_eq!(
-            read(args(&line), None),
-            Ok(Command::Engine(want.clone(), None))
-        );
-    }
+    assert_eq!(read(args(line), None), Ok(Command::Engine(want, None)));
 
     // `tip` follows the chain; the batch and the peers may be left out.
     let read = typed("127.0.0.1:18444 4 e regtest tip 2").unwrap();
@@ -333,6 +313,7 @@ fn query_takes_its_options_anywhere_and_the_rest_from_the_file() {
         network: Some(Network::Regtest),
         all: true,
         details: false,
+        limits: QueryLimits::default(),
     };
     assert_eq!(got, want);
     let names = from_file.unwrap().names;
@@ -366,4 +347,49 @@ fn query_takes_its_options_anywhere_and_the_rest_from_the_file() {
         CommandError::NoEngineFolder(nothing)
     );
     assert_eq!(contents(home.path()), before);
+}
+
+#[test]
+fn the_query_limits_come_from_the_file() {
+    let home = home_with(
+        "folder = \"/data/none\"\nmemory_gb = 2\nquery_hops = 0\nquery_fan_out = 1\n\
+         query_txs = 2\nquery_nodes = 3\nquery_dust = 0\nquery_rows = 4\n",
+    );
+    let folder = home.path().join("engine");
+    drop(engine::Engine::open(&folder, 1 << 30).unwrap());
+    let line = ["17".to_string(), folder.display().to_string()];
+    let (got, from_file) = query_args(line, Some(home.path())).unwrap();
+    assert_eq!(
+        got.limits,
+        QueryLimits {
+            hops: Some(0),
+            fan_out: Some(1),
+            txs: Some(2),
+            nodes: Some(3),
+            dust: Some(0),
+            rows: Some(4),
+        }
+    );
+    assert_eq!(
+        from_file.unwrap().names,
+        [
+            "memory_gb",
+            "query_hops",
+            "query_fan_out",
+            "query_txs",
+            "query_nodes",
+            "query_dust",
+            "query_rows"
+        ]
+    );
+
+    for name in ["query_fan_out", "query_txs", "query_nodes", "query_rows"] {
+        let home = home_with(&format!("{name} = 0\n"));
+        let refused = engine_args(Vec::new(), Some(home.path())).unwrap_err();
+        let said = refused.to_string();
+        assert!(
+            said.contains(&format!("{name} must be at least 1")),
+            "{said}"
+        );
+    }
 }

@@ -13,6 +13,7 @@ use serde::Deserialize;
 use serde::de::{self, Deserializer, Unexpected, Visitor};
 use toml::Spanned;
 
+use crate::command::QueryLimits;
 use crate::memory::MIN_GB;
 
 /// The file's path as a message says it when there is no home folder.
@@ -117,6 +118,8 @@ pub struct Settings {
     pub peers: Option<usize>,
     /// The `CoinJoin` limit of the groups.
     pub coinjoin_min: Option<u32>,
+    /// The limits of `query`, written `query_hops` and so on.
+    pub query: QueryLimits,
 }
 
 /// The file as written, each value with its place in it.
@@ -132,6 +135,12 @@ struct Written {
     batch_txs: Option<Spanned<u64>>,
     peers: Option<Spanned<usize>>,
     coinjoin_min: Option<Spanned<u32>>,
+    query_hops: Option<Spanned<u32>>,
+    query_fan_out: Option<Spanned<usize>>,
+    query_txs: Option<Spanned<usize>>,
+    query_nodes: Option<Spanned<usize>>,
+    query_dust: Option<Spanned<u64>>,
+    query_rows: Option<Spanned<usize>>,
 }
 
 /// Reads the file under the home folder `home`. A file that is not there
@@ -227,7 +236,24 @@ fn settings(text: &str, home: &Path) -> Result<Settings, Wrong> {
         })
         .transpose()?;
 
+    let at_least_one = |value: Option<Spanned<usize>>, name: &str| {
+        checked(
+            value,
+            |value| *value > 0,
+            || format!("{name} must be at least 1"),
+        )
+    };
+    let query = QueryLimits {
+        hops: written.query_hops.map(Spanned::into_inner),
+        fan_out: at_least_one(written.query_fan_out, "query_fan_out")?,
+        txs: at_least_one(written.query_txs, "query_txs")?,
+        nodes: at_least_one(written.query_nodes, "query_nodes")?,
+        dust: written.query_dust.map(Spanned::into_inner),
+        rows: at_least_one(written.query_rows, "query_rows")?,
+    };
+
     Ok(Settings {
+        query,
         addr: checked(
             written.addr,
             |addr| addr == "seeds" || addr.parse::<SocketAddr>().is_ok(),

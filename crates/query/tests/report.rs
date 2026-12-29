@@ -12,7 +12,7 @@ use codec::primitives::AddrId;
 use common::{coinbase, index, outpoint, reader, tx};
 use ingest::block_source::BlockAccess;
 use query::details::BlockCache;
-use query::report::{Fetch, print};
+use query::report::{Fetch, Shown, print};
 use testkit::chain::Expected;
 
 struct Source(HashMap<BlockHash, Block>);
@@ -61,7 +61,11 @@ fn a_report_has_the_life_and_the_walks() {
     let reader = reader(dir.path());
     let text = |id, all, fetch: Option<Fetch<'_, Source>>| {
         let mut out = Vec::new();
-        print(&mut out, &reader, AddrId(id), all, fetch).unwrap();
+        let shown = Shown {
+            all,
+            ..Shown::default()
+        };
+        print(&mut out, &reader, AddrId(id), &shown, fetch).unwrap();
         String::from_utf8(out).unwrap()
     };
 
@@ -156,4 +160,39 @@ fn the_command_answers_an_address_or_its_id() {
     refused(&["hello", dir, "1"], "is not a Bitcoin address");
     refused(&[&address(2)], "the folder is missing");
     refused(&[], "the address is missing");
+}
+
+#[test]
+fn the_command_takes_its_limits_from_the_file() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().join("index");
+    index(&dir, &Expected::of(&small_chain()));
+    let file = ingest::config::path(home.path());
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let said = |settings: &str, args: &[&str]| {
+        std::fs::write(&file, settings).unwrap();
+        let mut all = vec!["0", dir.to_str().unwrap(), "1"];
+        all.extend(args);
+        let run = run(home.path(), &all);
+        assert!(run.status.success(), "{run:?}");
+        (
+            String::from_utf8(run.stdout).unwrap(),
+            String::from_utf8(run.stderr).unwrap(),
+        )
+    };
+
+    // Two rows at each end of the lifeline, and a walk of no hops.
+    let (text, told) = said("query_rows = 2\nquery_hops = 0\n", &[]);
+    assert!(text.contains("... 22 more (--all prints them)"), "{text}");
+    assert!(text.contains("may have fed: 0 within 0 hops"), "{text}");
+    assert!(told.contains("query_hops, query_rows"), "{told}");
+
+    // `--all` prints every row, whatever the file says.
+    let (text, _) = said("query_rows = 2\n", &["--all"]);
+    assert!(!text.contains("more"), "{text}");
+
+    // Each of the walk's limits reaches the walk: what was paid to 2 is
+    // under this dust.
+    let (text, _) = said("query_dust = 4000000000\n", &[]);
+    assert!(text.contains("may have fed: 0 within 3 hops"), "{text}");
 }
