@@ -1,0 +1,8 @@
+﻿% source: README.md (branch m5), CLAUDE.md (branch m5)
+\section{Architecture and Interactive Map}
+\label{sec:architecture}
+
+Satoscope splits its workload between \texttt{satoscope} (raw P2P block indexing and lookup) and \texttt{satoscope-ui} (windowed synchronization and interactive map on branch \texttt{m5}, \texttt{0.5.0-dev}). Memory passed via \texttt{--memory} is split with one quarter for the window and the remainder for sync, requiring at least 2~GB for syncing; without \texttt{last\_height} or when another process locks the folder, the UI displays the map without syncing.
+
+% source: README.md (branch m5, Open the map)
+At zoom-out, transactions fold into monthly, weekly, daily, or hourly rings with hover summaries and click-to-zoom; individual dots appear at six hours or less and at most 5,000 transactions. Lines and arcs encode coin flow and relative magnitude, clicking a dot pins its paths across pan and zoom, and \texttt{Esc} or clicking empty space releases the pin. Periodic saves occur at least every 5 seconds during live sync and on close or \texttt{Ctrl+C}.
