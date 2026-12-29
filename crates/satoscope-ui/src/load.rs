@@ -7,7 +7,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use engine::{Height, Reader};
+use engine::{Height, Reader, TxIndex};
 use logs::LogError;
 
 /// How often it looks for new saves.
@@ -17,8 +17,19 @@ const REFRESH: Duration = Duration::from_secs(2);
 /// piece by piece.
 const BATCH: u32 = 1_000;
 
-/// What the map needs of one block.
+/// A coin a transaction of a block spends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Coin {
+    /// The place in the block of the transaction that spends it.
+    pub tx: u32,
+    /// The block height and place of the one that made it.
+    pub maker: (u32, u32),
+    /// Its value, in satoshis.
+    pub amount: u64,
+}
+
+/// What the map needs of one block.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Block {
     /// Its height.
     pub height: u32,
@@ -33,6 +44,8 @@ pub struct Block {
     /// The satoshis of all its outputs, `OP_RETURN` excluded, at most
     /// [`u64::MAX`].
     pub out: u64,
+    /// The coins its transactions spend, in block order.
+    pub coins: Vec<Coin>,
 }
 
 /// What the loader tells the window.
@@ -253,6 +266,21 @@ fn read(
         let record = record.ok_or(LogError::Reorged)?;
         let links = reader.links_block(Height(height))?;
         let links = links.ok_or(LogError::Reorged)?;
+        // A block has far fewer transactions than that.
+        let txs = u32::try_from(links.len()).unwrap_or(u32::MAX);
+        let spent = reader.sources_each(
+            (0..txs).map(|tx| (Height(height), TxIndex(tx))),
+            |sources| sources,
+        )?;
+        let mut coins = Vec::new();
+        for (tx, sources) in (0..).zip(spent) {
+            let sources = sources.ok_or(LogError::Reorged)?;
+            coins.extend(sources.into_iter().map(|source| Coin {
+                tx,
+                maker: (source.made.height.0, source.made.tx_index.0),
+                amount: source.amount,
+            }));
+        }
 
         let time = before.map_or(record.header_time, |before| {
             before.time.max(record.header_time)
@@ -261,12 +289,12 @@ fn read(
             height,
             time,
             gap: before.map_or(0, |before| time - before.time),
-            // A block has far fewer transactions than that.
-            txs: u32::try_from(links.len()).unwrap_or(u32::MAX),
+            txs,
             out: links
                 .iter()
                 .flat_map(|tx| &tx.outputs)
                 .fold(0, |sum, output| sum.saturating_add(output.amount)),
+            coins,
         });
         before = Some(Sent {
             height,
@@ -283,7 +311,7 @@ mod tests {
     use std::sync::mpsc::Receiver;
 
     use codec::primitives::AddrId;
-    use codec::records::links::{LinksEntry, LinksValue};
+    use codec::records::links::{LinksEntry, LinksKey, LinksValue};
     use engine::Engine;
 
     use super::*;
@@ -298,6 +326,48 @@ mod tests {
     /// Appends a block with a transaction for each of `txs`, which pays each
     /// of its amounts to an address of its own, and saves.
     fn paying(engine: &mut Engine, branch: u8, time: u32, txs: &[&[u64]]) {
+        spending(engine, branch, time, txs, &[], &[]);
+    }
+
+    /// A coin as the engine holds it: where it was made and what it is worth.
+    type Held = (engine::UtxoKey, engine::UtxoValue);
+
+    /// The coin of `amount` at output `vout` of transaction `tx` of the block
+    /// at `height`.
+    fn held(height: u32, tx: u32, vout: u32, amount: u64) -> Held {
+        let key = engine::UtxoKey {
+            txid: [u8::try_from(height * 16 + tx).unwrap(); 32],
+            vout,
+        };
+        let value = engine::UtxoValue {
+            addr_id: AddrId(0),
+            amount,
+            made: LinksKey {
+                height: Height(height),
+                tx_index: TxIndex(tx),
+            },
+        };
+
+        (key, value)
+    }
+
+    /// As [`paying`], the block making the coins `created`, and each
+    /// transaction spending the coins listed for it in `spent`.
+    fn spending(
+        engine: &mut Engine,
+        branch: u8,
+        time: u32,
+        txs: &[&[u64]],
+        created: &[Held],
+        spent: &[&[Held]],
+    ) {
+        let sources: Vec<Vec<engine::Source>> = (0..txs.len())
+            .map(|tx| {
+                let coins = spent.get(tx).copied().unwrap_or_default();
+                coins.iter().map(|&(_, coin)| coin.into()).collect()
+            })
+            .collect();
+        let spent: Vec<Held> = spent.concat();
         let height = engine.tip().unwrap().map_or(0, |tip| tip.0 + 1);
         let mut hash = [branch; 32];
         hash[..4].copy_from_slice(&height.to_be_bytes());
@@ -326,9 +396,9 @@ mod tests {
                 bits: 0,
                 links: &links,
                 new_addresses: &new_addresses,
-                created: &[],
-                spent: &[],
-                sources: &vec![Vec::new(); txs.len()],
+                created,
+                spent: &spent,
+                sources: &sources,
             })
             .unwrap();
         engine.save().unwrap();
@@ -341,6 +411,7 @@ mod tests {
             gap,
             txs,
             out: 0,
+            coins: Vec::new(),
         }
     }
 
@@ -412,6 +483,33 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn it_reads_the_coins_each_transaction_spends() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut engine = Engine::open(dir.path(), RAM).unwrap();
+        let (first, second) = (held(0, 0, 0, 50), held(0, 0, 1, 30));
+        spending(&mut engine, 0, 1_000, &[&[50, 30]], &[first, second], &[]);
+        let third = held(1, 1, 0, 80);
+        spending(
+            &mut engine,
+            0,
+            1_600,
+            &[&[50], &[80]],
+            &[third],
+            &[&[], &[first, second]],
+        );
+        spending(&mut engine, 0, 2_200, &[&[], &[80]], &[], &[&[], &[third]]);
+
+        let (send, updates) = mpsc::channel();
+        let _loader = Loader::spawn(dir.path().into(), RAM, send, || {});
+
+        let read = blocks(&updates, 3);
+        let spent = |tx, maker, amount| Coin { tx, maker, amount };
+        assert_eq!(read[0].coins, []);
+        assert_eq!(read[1].coins, [spent(1, (0, 0), 50), spent(1, (0, 0), 30)]);
+        assert_eq!(read[2].coins, [spent(1, (1, 1), 80)]);
     }
 
     #[test]

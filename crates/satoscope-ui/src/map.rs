@@ -1,8 +1,9 @@
-//! What the map holds: the blocks read so far and one dot per transaction.
-//! Both are only ever added to, in chain order; a reorg empties them. No
-//! window and no graphics card here.
+//! What the map holds: the blocks read so far, one dot per transaction, and
+//! the coins between the dots. All are only ever added to, in chain order; a
+//! reorg empties them. No window and no graphics card here.
 
-use crate::fold::Folds;
+use crate::coins::{COIN_BYTES, Coin, Coins};
+use crate::fold::{Folds, LINK_BYTES, Level};
 use crate::load::Block;
 
 /// One transaction on the map, as the graphics card reads it.
@@ -23,7 +24,7 @@ pub struct Dot {
 pub const DOT_BYTES: u64 = 2 * size_of::<Dot>() as u64;
 
 /// A block and where its dots are.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug)]
 struct Span {
     block: Block,
     first: usize,
@@ -38,6 +39,8 @@ pub struct Found {
     pub tx: u32,
     /// The time of the block.
     pub time: u32,
+    /// Its place in [`Map::dots`], which is what [`Coin`] names it by.
+    pub dot: u32,
 }
 
 /// The dots of the blocks read so far.
@@ -46,6 +49,7 @@ pub struct Map {
     spans: Vec<Span>,
     dots: Vec<Dot>,
     folds: Folds,
+    coins: Coins,
     most: usize,
     full: bool,
 }
@@ -63,13 +67,16 @@ fn spread(height: u32, tx: u32) -> f32 {
 }
 
 impl Map {
-    /// An empty map that holds `most` dots at most.
+    /// An empty map that holds `most` dots at most, and fewer of them as
+    /// their coins and links take room: all of it together takes what `most`
+    /// dots take.
     #[must_use]
     pub fn new(most: usize) -> Self {
         Self {
             spans: Vec::new(),
             dots: Vec::new(),
             folds: Folds::default(),
+            coins: Coins::default(),
             most,
             full: false,
         }
@@ -79,17 +86,21 @@ impl Map {
     /// fit, neither it nor any later one is added.
     #[allow(clippy::cast_precision_loss)]
     pub fn add(&mut self, blocks: &[Block]) {
-        for &block in blocks {
-            let txs = block.txs as usize;
-            if self.full || self.dots.len().saturating_add(txs) > self.most {
+        for block in blocks {
+            if self.full || !self.fits(block) {
                 self.full = true;
                 return;
             }
-            self.folds.add(&block);
+            self.folds.add(block);
+            let first = self.dots.len();
             self.spans.push(Span {
-                block,
-                first: self.dots.len(),
+                block: Block {
+                    coins: Vec::new(),
+                    ..*block
+                },
+                first,
             });
+            self.join(first, &block.coins);
             self.dots.extend((0..block.txs).map(|tx| Dot {
                 time: block.time,
                 offset: -(block.gap as f32) * (block.txs - 1 - tx) as f32 / block.txs as f32,
@@ -98,11 +109,73 @@ impl Map {
         }
     }
 
+    /// Whether a block's dots, coins and links have room, taking each coin
+    /// to make a link on every level.
+    fn fits(&self, block: &Block) -> bool {
+        let dots = self.dots.len().saturating_add(block.txs as usize);
+        let each_coin = COIN_BYTES + Level::ALL.len() as u64 * LINK_BYTES;
+        let bytes = (dots as u64)
+            .saturating_mul(DOT_BYTES)
+            .saturating_add(self.coins.all().len() as u64 * COIN_BYTES)
+            .saturating_add(self.folds.links() as u64 * LINK_BYTES)
+            .saturating_add(block.coins.len() as u64 * each_coin);
+
+        dots <= self.most && bytes <= (self.most as u64).saturating_mul(DOT_BYTES)
+    }
+
+    /// Adds the coins of the block whose first dot is at `first`, and whose
+    /// span and periods are there.
+    fn join(&mut self, first: usize, coins: &[crate::load::Coin]) {
+        let mut spent = Vec::new();
+        for coins in coins.chunk_by(|a, b| a.tx == b.tx) {
+            spent.clear();
+            for coin in coins {
+                // A maker is in a block added before, or in this one.
+                let Some(maker) = self.spans.get(coin.maker.0 as usize) else {
+                    continue;
+                };
+                self.folds.spend(maker.block.time, coin.amount);
+                // No map holds more dots than that.
+                if let Ok(dot) = u32::try_from(maker.first + coin.maker.1 as usize) {
+                    spent.push((dot, coin.amount));
+                }
+            }
+            if let Ok(to) = u32::try_from(first + coins[0].tx as usize) {
+                self.coins.add(to, &mut spent);
+            }
+        }
+    }
+
+    /// The coins between the dots, in order of the spender.
+    #[must_use]
+    pub fn coins(&self) -> &[Coin] {
+        self.coins.all()
+    }
+
+    /// The coins the dot spends.
+    #[must_use]
+    pub fn spending(&self, dot: u32) -> &[Coin] {
+        self.coins.spending(dot)
+    }
+
+    /// The coins the dot made and that are spent, the last spent first.
+    pub fn spent_from(&self, dot: u32) -> impl Iterator<Item = &Coin> + '_ {
+        self.coins.spent_from(dot)
+    }
+
+    /// The coins on the ways into and out of the dot, as places in
+    /// [`Map::coins`]: [`Coins::path`].
+    #[must_use]
+    pub fn path(&self, dot: u32, most: usize) -> Vec<u32> {
+        self.coins.path(dot, most)
+    }
+
     /// Forgets every block.
     pub fn clear(&mut self) {
         self.spans.clear();
         self.dots.clear();
         self.folds.clear();
+        self.coins.clear();
         self.full = false;
     }
 
@@ -216,6 +289,7 @@ impl Map {
                         block: span.block.height,
                         tx,
                         time: span.block.time,
+                        dot: u32::try_from(span.first + tx as usize).unwrap_or(u32::MAX),
                     };
                     best = Some((far, found));
                 }
@@ -237,6 +311,7 @@ mod tests {
             gap,
             txs,
             out: 0,
+            coins: Vec::new(),
         }
     }
 
@@ -265,6 +340,55 @@ mod tests {
 
         assert_eq!(parts.dots(), whole.dots());
         assert_eq!(&parts.dots()[..2], first);
+    }
+
+    #[test]
+    fn coins_join_the_dots_of_their_maker_and_spender() {
+        let mut map = Map::new(100);
+        let spent = |tx, maker, amount| crate::load::Coin { tx, maker, amount };
+        map.add(&[block(0, 1000, 0, 2)]);
+        map.add(&[Block {
+            coins: vec![
+                spent(1, (0, 1), 5),
+                spent(2, (1, 1), 3),
+                spent(2, (0, 0), 4),
+            ],
+            ..block(1, 4_000_000, 600, 3)
+        }]);
+
+        let coin = |from, to, amount| Coin { from, to, amount };
+        assert_eq!(map.coins(), [coin(1, 3, 5), coin(0, 4, 4), coin(3, 4, 3)]);
+        assert_eq!(map.spending(4), [coin(0, 4, 4), coin(3, 4, 3)]);
+        assert_eq!(map.spent_from(3).count(), 1);
+        assert_eq!(map.path(4, 500).len(), 3);
+        // The coin within the newer month makes no link.
+        assert_eq!(map.folds().most_link(Level::Month), 9);
+
+        map.clear();
+        assert_eq!((map.coins().len(), map.folds().links()), (0, 0));
+    }
+
+    #[test]
+    fn coins_take_room_from_dots() {
+        let spent = crate::load::Coin {
+            tx: 0,
+            maker: (0, 0),
+            amount: 1,
+        };
+        let blocks = [
+            block(0, 1, 0, 1),
+            Block {
+                coins: vec![spent],
+                ..block(1, 2, 1, 1)
+            },
+        ];
+        // Room for both dots, and then for the coin as well.
+        let mut small = Map::new(2);
+        small.add(&blocks);
+        assert_eq!((small.blocks(), small.full()), (1, true));
+        let mut roomy = Map::new(20);
+        roomy.add(&blocks);
+        assert_eq!((roomy.blocks(), roomy.coins().len()), (2, 1));
     }
 
     #[test]
@@ -319,7 +443,8 @@ mod tests {
             Some(Found {
                 block: 1,
                 tx: 0,
-                time: 1600
+                time: 1600,
+                dot: 1,
             })
         );
         assert_eq!(map.at(1450.0, f64::from(dot.height), (5.0, 0.01)), None);

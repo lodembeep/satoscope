@@ -2,6 +2,8 @@
 //! the zoom asks for, the sums of each period, and what a ring is called. No
 //! screen is needed, so all of it is tested.
 
+use std::collections::HashMap;
+
 use crate::axis::{civil, date, days, month_days};
 use crate::load::Block;
 
@@ -141,11 +143,39 @@ pub struct Fold {
     pub last: u32,
 }
 
+/// What the transactions of one period spend of the coins of an earlier one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Link {
+    /// When the period the coins were made in starts, in Unix seconds.
+    pub from: i64,
+    /// When the period they were spent in starts.
+    pub to: i64,
+    /// Their value, in satoshis.
+    pub amount: u64,
+}
+
+/// What a [`Link`] takes.
+pub const LINK_BYTES: u64 = (size_of::<Link>() + size_of::<u32>()) as u64;
+
+/// The links of one level.
+#[derive(Debug, Default)]
+struct Links {
+    /// In order of `to`.
+    all: Vec<Link>,
+    /// For each period, the places in `all` of the links out of it.
+    out: Vec<Vec<u32>>,
+    /// The place in `all` of each link into the newest period, by the period
+    /// it comes from.
+    newest: HashMap<usize, usize>,
+    most: u64,
+}
+
 /// The periods of every level, built block by block as the map loads.
 #[derive(Debug, Default)]
 pub struct Folds {
     levels: [Vec<Fold>; 4],
     most: [u64; 4],
+    links: [Links; 4],
 }
 
 impl Folds {
@@ -155,6 +185,7 @@ impl Folds {
         for level in Level::ALL {
             let folds = &mut self.levels[level as usize];
             if folds.last().is_none_or(|fold| time >= fold.end) {
+                self.links[level as usize].newest.clear();
                 let (start, end) = level.period(time);
                 folds.push(Fold {
                     start,
@@ -174,6 +205,78 @@ impl Folds {
                 *most = (*most).max(fold.txs);
             }
         }
+    }
+
+    /// Adds a coin that a transaction of the block added last spends, made
+    /// by a transaction of a block of `made`.
+    pub(crate) fn spend(&mut self, made: u32, amount: u64) {
+        for level in 0..self.levels.len() {
+            let folds = &self.levels[level];
+            let from = folds.partition_point(|fold| fold.end <= i64::from(made));
+            let Some(to) = folds.len().checked_sub(1) else {
+                return;
+            };
+            // Within one period there is no line to draw.
+            if from >= to {
+                continue;
+            }
+            let (from_start, to_start) = (folds[from].start, folds[to].start);
+            let links = &mut self.links[level];
+            let at = *links.newest.entry(from).or_insert_with(|| {
+                let at = links.all.len();
+                if links.out.len() <= from {
+                    links.out.resize_with(from + 1, Vec::new);
+                }
+                // Far more links than that do not fit in memory.
+                links.out[from].push(u32::try_from(at).unwrap_or(u32::MAX));
+                links.all.push(Link {
+                    from: from_start,
+                    to: to_start,
+                    amount: 0,
+                });
+
+                at
+            });
+            let link = &mut links.all[at];
+            link.amount = link.amount.saturating_add(amount);
+            links.most = links.most.max(link.amount);
+        }
+    }
+
+    /// The links out of the period of `level` that starts at `start`, the
+    /// nearest first.
+    pub fn links_from(&self, level: Level, start: i64) -> impl Iterator<Item = Link> + '_ {
+        let folds = &self.levels[level as usize];
+        let links = &self.links[level as usize];
+        let out = folds
+            .binary_search_by_key(&start, |fold| fold.start)
+            .ok()
+            .and_then(|from| links.out.get(from));
+
+        out.into_iter().flatten().map(|&at| links.all[at as usize])
+    }
+
+    /// The links into the period of `level` that starts at `start`.
+    pub fn links_to(&self, level: Level, start: i64) -> impl Iterator<Item = Link> + '_ {
+        let all = &self.links[level as usize].all;
+        let first = all.partition_point(|link| link.to < start);
+
+        all[first..]
+            .iter()
+            .copied()
+            .take_while(move |link| link.to == start)
+    }
+
+    /// The value of the biggest link of `level`, on the whole map.
+    #[must_use]
+    pub fn most_link(&self, level: Level) -> u64 {
+        self.links[level as usize].most
+    }
+
+    /// How many links there are, on all levels.
+    #[must_use]
+    pub fn links(&self) -> usize {
+        self.links.iter().map(|links| links.all.len()).sum()
     }
 
     /// Forgets every block.
@@ -254,6 +357,7 @@ mod tests {
             gap: 0,
             txs,
             out,
+            coins: Vec::new(),
         }
     }
 
@@ -330,6 +434,43 @@ mod tests {
         folds.clear();
         assert_eq!(folds.between(Level::Month, 0.0, f64::MAX), []);
         assert_eq!(folds.most(Level::Month), 0);
+    }
+
+    #[test]
+    fn coins_link_the_periods_they_cross() {
+        let mut folds = Folds::default();
+        let (october, november, december) =
+            (at(2010, 10, 1, 0), at(2010, 11, 1, 0), at(2010, 12, 1, 0));
+        let time = |time: i64| u32::try_from(time).unwrap();
+        folds.add(&block(0, october, 1, 0));
+        folds.add(&block(1, november, 1, 0));
+        folds.spend(time(october), 5);
+        folds.add(&block(2, november + HOUR, 1, 0));
+        folds.spend(time(october), 7);
+        folds.spend(time(november), 100);
+        folds.add(&block(3, december, 1, 0));
+        folds.spend(time(october), 1);
+        folds.spend(time(november), 2);
+
+        let link = |from, to, amount| Link { from, to, amount };
+        let out: Vec<_> = folds.links_from(Level::Month, october).collect();
+        assert_eq!(
+            out,
+            [link(october, november, 12), link(october, december, 1)]
+        );
+        let into: Vec<_> = folds.links_to(Level::Month, december).collect();
+        assert_eq!(
+            into,
+            [link(october, december, 1), link(november, december, 2)]
+        );
+        assert_eq!(folds.most_link(Level::Month), 12);
+        // By the hour, the two blocks of November are apart.
+        assert_eq!(folds.most_link(Level::Hour), 100);
+        assert_eq!(folds.links_from(Level::Month, october + 1).count(), 0);
+        assert_eq!(folds.links_to(Level::Month, october).count(), 0);
+
+        folds.clear();
+        assert_eq!((folds.links(), folds.most_link(Level::Month)), (0, 0));
     }
 
     #[test]

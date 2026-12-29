@@ -3,6 +3,7 @@
 mod app;
 pub mod axis;
 pub mod camera;
+pub mod coins;
 pub mod dots;
 pub mod draw;
 pub mod fold;
