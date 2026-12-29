@@ -145,13 +145,13 @@ impl Camera {
         self.hold();
     }
 
-    /// Shows the time from `from` to `to`, as far as the ends of the chain
-    /// allow.
+    /// Shows exactly the time from `from` to `to`, even where that reaches past
+    /// an end of the chain, as far as the zoom limits allow. The next move by
+    /// hand brings the middle back inside the chain.
     pub fn show(&mut self, from: f64, to: f64) {
         self.span = (to - from).clamp(LEAST_SPAN, self.most_span());
         self.time = f64::midpoint(from, to);
         self.moved = true;
-        self.hold();
     }
 
     /// Puts a time in the middle.
@@ -208,6 +208,15 @@ mod tests {
 
     fn near(got: f64, want: f64) {
         assert!((got - want).abs() < 1e-3, "{got} is not {want}");
+    }
+
+    #[test]
+    fn a_period_past_the_newest_block_is_shown_exactly() {
+        let mut camera = Camera::new(FIRST, LAST);
+
+        camera.show(LAST - 100.0, LAST + 900.0);
+
+        assert_eq!(camera.times(), (LAST - 100.0, 1000.0));
     }
 
     #[test]
