@@ -4,9 +4,13 @@
 use crate::coins::Coin;
 use crate::map::Dot;
 
-/// A coin's line, and one that is faded while others are lit.
-const REST: [u8; 4] = [122, 196, 242, 48];
-const FADED: [u8; 4] = [122, 196, 242, 16];
+/// A coin with a dot on screen, and one that only passes through: its dots are
+/// both elsewhere.
+const REST: [u8; 4] = [122, 196, 242, 56];
+const PASSING: [u8; 4] = [122, 196, 242, 12];
+/// The same while others are lit.
+const FADED: [u8; 4] = [122, 196, 242, 18];
+const PASSING_FADED: [u8; 4] = [122, 196, 242, 5];
 /// A line on the way of the dot pointed at.
 const LIT: [u8; 4] = [235, 247, 255, 235];
 
@@ -18,10 +22,10 @@ pub fn width(amount: u64) -> f32 {
     (1.0 + 0.75 * (amount as f64 / 1e8).ln_1p() / std::f64::consts::LN_10).min(4.0) as f32
 }
 
-/// The lines of the coins with a dot on screen at either end, for a screen of
-/// `scale` pixels to the point. `on_screen` tells which dots are. The `lit`
-/// coins come last and bright, wherever their ends are, and all others fade
-/// while there are any.
+/// The lines of the coins, for a screen of `scale` pixels to the point.
+/// `on_screen` tells which dots are. The coins that only pass through come
+/// first and faint, then those with a dot on screen, then the `lit` ones,
+/// bright. The others fade while there are any lit.
 #[must_use]
 pub fn of(coins: &[Coin], on_screen: impl Fn(&Dot) -> bool, lit: &[Coin], scale: f32) -> Vec<Line> {
     let line = |coin: &Coin, colour| Line {
@@ -30,12 +34,18 @@ pub fn of(coins: &[Coin], on_screen: impl Fn(&Dot) -> bool, lit: &[Coin], scale:
         width: width(coin.amount) * scale,
         colour,
     };
-    let rest = if lit.is_empty() { REST } else { FADED };
+    let (passing, rest) = if lit.is_empty() {
+        (PASSING, REST)
+    } else {
+        (PASSING_FADED, FADED)
+    };
+    let seen = |coin: &&Coin| on_screen(&coin.from) || on_screen(&coin.to);
 
     coins
         .iter()
-        .filter(|coin| on_screen(&coin.from) || on_screen(&coin.to))
-        .map(|coin| line(coin, rest))
+        .filter(|coin| !seen(coin))
+        .map(|coin| line(coin, passing))
+        .chain(coins.iter().filter(seen).map(|coin| line(coin, rest)))
         .chain(lit.iter().map(|coin| line(coin, LIT)))
         .collect()
 }
@@ -202,28 +212,26 @@ mod tests {
     }
 
     #[test]
-    fn a_coin_has_a_line_only_with_a_dot_on_screen() {
+    fn a_coin_that_only_passes_is_faint_and_drawn_under_the_others() {
         let coins = [coin(1, 2), coin(2, 3)];
 
-        assert_eq!(
-            ends(&of(&coins, |dot| dot.time == 2, &[], 1.0)),
-            [(1, 2, false), (2, 3, false)]
-        );
-        assert_eq!(
-            ends(&of(&coins, |dot| dot.time == 1, &[], 1.0)),
-            [(1, 2, false)]
-        );
-        assert_eq!(of(&coins, |_| false, &[], 1.0), []);
+        let lines = of(&coins, |dot| dot.time == 3, &[], 1.0);
+
+        assert_eq!(ends(&lines), [(1, 2, false), (2, 3, false)]);
+        assert_eq!((lines[0].colour, lines[1].colour), (PASSING, REST));
+        // The other way about, the order turns with them.
+        let lines = of(&coins, |dot| dot.time == 1, &[], 1.0);
+        assert_eq!(ends(&lines), [(2, 3, false), (1, 2, false)]);
     }
 
     #[test]
-    fn lit_coins_are_drawn_whole_and_the_others_faded() {
+    fn lit_coins_are_drawn_last_and_the_others_faded() {
         let coins = [coin(1, 2), coin(2, 3)];
 
         let lines = of(&coins, |dot| dot.time == 1, &[coin(7, 9)], 1.0);
 
-        assert_eq!(ends(&lines), [(1, 2, false), (7, 9, true)]);
-        assert_eq!(lines[0].colour, FADED);
+        assert_eq!(ends(&lines), [(2, 3, false), (1, 2, false), (7, 9, true)]);
+        assert_eq!((lines[0].colour, lines[1].colour), (PASSING_FADED, FADED));
     }
 
     #[test]
