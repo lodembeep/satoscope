@@ -13,7 +13,7 @@ Tag `v0.4.1`.
 - A coinbase that repeats an earlier one now takes over its coin, as in Bitcoin
   Core, so the coin is recorded as made by the later block (91,842 and 91,880).
   Balances were right already. An index synced before still opens, and keeps
-  the earlier block for those two coins, which can never be spent.
+  the earlier block as the maker of those two coins.
 
 ## 0.4.0: M4, queries and one program (2026-12-29)
 
