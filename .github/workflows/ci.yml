@@ -60,3 +60,31 @@ jobs:
         run: cargo test -p engine --all-targets
         env:
           TMPDIR: /dev/shm
+
+  # The same tests on Windows. Those that crash the engine, fill its disk or
+  # read `/proc` are for Linux only and compile to nothing here. Two legs, for
+  # the reason the engine has a job of its own.
+  windows:
+    name: windows (${{ matrix.name }})
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: checks
+            packages: --workspace --exclude engine
+          - name: engine
+            packages: -p engine
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build tests
+        run: cargo test ${{ matrix.packages }} --all-targets --no-run
+
+      - name: Tests
+        run: cargo test ${{ matrix.packages }} --all-targets
