@@ -70,9 +70,9 @@ A document that breaks a hard rule is fixed in the same change.
 
 ## Git and writing
 
-- A change that is reviewed and passes its tests is pushed to `m4` without
-  asking, docs included (2026-12-29). Never to `main`, never with force, and no
-  new branch or merge without asking.
+- A change that is reviewed and passes its tests is pushed to the branch of the
+  milestone being built without asking, docs included (2026-12-29). Never to
+  `main`, never with force, and no new branch or merge without asking.
 - Docs, issues, PR texts and commit messages name nobody. Write what was
   decided, or that a maintainer decision is needed. Commit trailers and signed
   comments are the exception.
