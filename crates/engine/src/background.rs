@@ -316,6 +316,12 @@ impl Merger {
         self.installed || self.running.iter().any(|(job, _)| job.is_done())
     }
 
+    /// Whether every merge that was started is done, installed or not.
+    #[cfg(test)]
+    pub(crate) fn all_done(&self) -> bool {
+        self.running.iter().all(|(job, _)| job.is_done())
+    }
+
     /// Whether the merges that run hold `bytes` of disk between them, which
     /// they give back once they are done and a save deletes what they read.
     pub(crate) fn holds(&self, bytes: u64) -> bool {

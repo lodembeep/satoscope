@@ -1905,7 +1905,9 @@ mod tests {
             .start(stores, &mut engine.unspent.store)
             .unwrap();
         assert!(!engine.merger.is_idle());
-        while !engine.merger.owes_space() {
+        // Every one: a merge that still ran after the saves would keep the
+        // old files, and the disk as full as it was.
+        while !engine.merger.all_done() {
             std::thread::yield_now();
         }
 
