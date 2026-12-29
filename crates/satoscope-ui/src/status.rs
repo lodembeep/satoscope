@@ -36,7 +36,9 @@ pub struct Status {
     /// The height the run stops at, if it does.
     last_height: Option<usize>,
     state: State,
-    /// The block being indexed, or the last header while those arrive.
+    /// The last header, while those arrive.
+    header: usize,
+    /// The block being indexed, or the last one that was.
     block: Option<usize>,
     /// The last block there is to get.
     target: Option<usize>,
@@ -66,7 +68,7 @@ impl Status {
         match event {
             Event::Opened(_) | Event::Connected { .. } => self.to(State::Connecting),
             Event::Headers { height, target } => {
-                self.block = Some(*height);
+                self.header = *height;
                 self.target = Some(usize::try_from(*target).unwrap_or(0).max(*height));
                 self.forget_pace();
                 self.to(State::Headers);
@@ -80,8 +82,6 @@ impl Status {
                 self.peers = Some((*connected_peers, *wanted_peers));
                 self.target = Some(*target);
                 if matches!(self.state, State::Connecting | State::Headers) {
-                    // The writer has not said its block yet.
-                    self.block = None;
                     self.to(State::Syncing);
                 }
             }
@@ -156,13 +156,13 @@ impl Status {
             State::Stopped => "stopped".to_owned(),
         };
         // Writing to a string cannot fail.
-        if let (Some(block), Some(target)) = (self.block, self.target) {
-            let name = if self.state == State::Headers {
-                "header"
-            } else {
-                "block"
-            };
-            let _ = write!(line, " · {name} {} / {}", grouped(block), grouped(target));
+        let at = if self.state == State::Headers {
+            Some(("header", self.header))
+        } else {
+            self.block.map(|block| ("block", block))
+        };
+        if let (Some((name, at)), Some(target)) = (at, self.target) {
+            let _ = write!(line, " · {name} {} / {}", grouped(at), grouped(target));
         }
         let working = matches!(
             self.state,
@@ -397,6 +397,20 @@ mod tests {
         };
         status.take(&rolled, now);
         assert!(status.line().ends_with("saved through 898"));
+    }
+
+    #[test]
+    fn headers_are_not_told_as_blocks() {
+        let mut status = Status::new(None);
+        let headers = Event::Headers {
+            height: 499,
+            target: 499,
+        };
+        status.take(&headers, Instant::now());
+        assert_eq!(status.line(), "headers · header 499 / 499");
+        status.stopping();
+        status.stopped();
+        assert_eq!(status.line(), "stopped");
     }
 
     #[test]
