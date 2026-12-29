@@ -1,42 +1,35 @@
-//! Prints what an index knows about an address: its transactions, who may
-//! have fed it and whom it may have fed. It only reads the index, and a
-//! running sync never waits.
+//! `satoscope query`: prints what the index knows about an address, its
+//! transactions, who may have fed it and whom it may have fed. It only reads
+//! the index, and a running sync never waits.
 //!
-//! Usage: `cargo run --release -p query -- <address|id> [folder] [memory-gb] [--all] [--details]`
-//!
-//! The folder and the memory are read from
-//! `~/.config/satoscope/satoscope.toml` if they are not typed. The same file
-//! can set `query_hops`, `query_fan_out`, `query_txs`, `query_nodes`,
-//! `query_dust` and `query_rows`. The index holds
-//! no address as text and no txid: addresses are printed as the ids the index
-//! gave them, and an id can be asked about too. `--details` fetches the blocks
-//! that have the text and the txids of the rows printed from public peers,
-//! which then know which blocks were asked for. `--all` prints every row
-//! instead of the first and last ones.
+//! The index holds no address as text and no txid: addresses are printed as
+//! the ids the index gave them, and an id can be asked about too. `--details`
+//! fetches the blocks that have the text and the txids of the rows printed
+//! from public peers, which then know which blocks were asked for.
 
 use std::io::stdout;
-use std::path::PathBuf;
 
+use ::query::details::BlockCache;
+use ::query::find;
+use ::query::report::{Fetch, Shown, print};
 use anyhow::{Context, bail, ensure};
 use bitcoin::address::NetworkUnchecked;
 use bitcoin::{Address, Network};
 use codec::primitives::AddrId;
 use engine::Reader;
-use ingest::command::query_args;
+use ingest::command::{Typed, query_args};
 use ingest::memory::{self, Memory};
 use ingest::single_fetch::PeerBlocks;
-use query::details::BlockCache;
-use query::find;
-use query::report::{Fetch, Shown, print};
 
-fn main() -> anyhow::Result<()> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.first().is_some_and(|arg| arg == "--version") {
-        println!("{}", ingest::version::LINE);
-        return Ok(());
-    }
-    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" });
-    let (args, from_file) = query_args(args, home.map(PathBuf::from).as_deref())?;
+/// Runs `query` about `address`, an address or its id in the index.
+///
+/// # Errors
+///
+/// Returns an error if the options or the config file are wrong, the index
+/// cannot be read, or it does not have the address.
+pub fn run(address: String, typed: Typed, all: bool, details: bool) -> anyhow::Result<()> {
+    let home = crate::home();
+    let (args, from_file) = query_args(address, typed, all, details, home.as_deref())?;
     if let Some(from_file) = from_file {
         eprintln!("{from_file}");
     }

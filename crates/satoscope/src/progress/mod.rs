@@ -1,4 +1,4 @@
-//! The progress display of `index_chain`.
+//! The progress display of `satoscope sync`.
 
 use std::collections::VecDeque;
 use std::io::IsTerminal;
@@ -71,7 +71,7 @@ pub fn clusters_too_short() -> String {
 pub fn coinjoin_kept(asked: u32, stored: u32) -> String {
     format!(
         "Clusters: the config file asks for a CoinJoin limit of {asked}, the groups were made \
-         with {stored} and are kept. Run `index_chain regroup` to make them again."
+         with {stored} and are kept. Run `satoscope regroup` to make them again."
     )
 }
 
@@ -152,7 +152,7 @@ impl Display {
     }
 
     /// What the bar says beside its count, if there is a bar.
-    #[cfg_attr(not(test), expect(dead_code, reason = "for the tests of the lines"))]
+    #[allow(dead_code, reason = "for the tests of the lines")]
     pub fn bar_message(&self) -> Option<String> {
         self.bar.as_ref().map(ProgressBar::message)
     }

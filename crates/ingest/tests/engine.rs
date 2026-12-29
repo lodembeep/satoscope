@@ -19,7 +19,7 @@ use common::engine::assert_answers;
 use common::node::{Behavior, FakeNode};
 use common::{Random, block, coinbase, op_return, outpoint, script, tx_paying};
 use engine::Reader;
-use ingest::command::{Command, EngineArgs};
+use ingest::command::{EngineArgs, Typed, engine_args, regroup_args};
 use ingest::follow::{Config, Event, FollowError, Grouped, follow_engine, regroup_engine};
 use ingest::memory::Memory;
 use ingest::store_digest::{Cut, engine_state, hash_engine};
@@ -427,7 +427,7 @@ async fn a_run_says_once_how_it_shares_the_limit() {
     assert_eq!(*seen.lock().unwrap(), ["opened", "connected"]);
 }
 
-/// Runs what `index_chain` read of its command against the fake peer, whose
+/// Runs what `sync` read of its command against the fake peer, whose
 /// chain has a genesis block of its own, and says what the run grouped and
 /// which `CoinJoin` limit it said it kept.
 async fn run_command(args: &EngineArgs, chain: &[Block]) -> (Option<Grouped>, Vec<(u32, u32)>) {
@@ -461,14 +461,9 @@ async fn run_command(args: &EngineArgs, chain: &[Block]) -> (Option<Grouped>, Ve
     (grouped, kept)
 }
 
-/// The engine command of `line`, with the config file under `home`.
-fn command(line: &[&str], home: &Path) -> EngineArgs {
-    let line = line.iter().map(ToString::to_string);
-    let read = ingest::command::read(line, Some(home)).unwrap();
-    let Command::Engine(args, _) = read else {
-        panic!("{read:?}");
-    };
-    args
+/// The `sync` of what is `typed`, with the config file under `home`.
+fn command(typed: Typed, home: &Path) -> EngineArgs {
+    engine_args(typed, Some(home)).unwrap().0
 }
 
 /// The hash of every table of an engine folder.
@@ -498,8 +493,12 @@ async fn a_run_from_the_config_file_is_the_run_typed_in_full() {
     };
 
     // The address typed, the rest from the file.
+    let addressed = Typed {
+        addr: Some(peer.clone()),
+        ..Typed::default()
+    };
     write(2);
-    let from_file = command(&[&peer], home.path());
+    let from_file = command(addressed.clone(), home.path());
     let (grouped, kept) = run_command(&from_file, &chain).await;
     assert!(
         matches!(
@@ -515,18 +514,18 @@ async fn a_run_from_the_config_file_is_the_run_typed_in_full() {
 
     // Typed in full, with no file: the default limit.
     let folder = home.path().join("typed");
-    let line = [
-        &peer,
-        "4",
-        folder.to_str().unwrap(),
-        "regtest",
-        &last,
-        "1",
-        "5",
-        "1",
-    ];
+    let in_full = Typed {
+        window: Some("4".to_owned()),
+        folder: Some(folder.display().to_string()),
+        network: Some("regtest".to_owned()),
+        last_height: Some(last.clone()),
+        memory: Some("1".to_owned()),
+        batch_txs: Some("5".to_owned()),
+        peers: Some("1".to_owned()),
+        ..addressed.clone()
+    };
     let nowhere = tempfile::tempdir().unwrap();
-    run_command(&command(&line, nowhere.path()), &chain).await;
+    run_command(&command(in_full, nowhere.path()), &chain).await;
     assert_ne!(
         groups(&from_file.folder, &chain),
         groups(&folder, &chain),
@@ -536,7 +535,7 @@ async fn a_run_from_the_config_file_is_the_run_typed_in_full() {
     // Another limit in the file: the groups are kept, and it is said.
     let before = hashes(&from_file.folder);
     write(5);
-    let asked = command(&[&peer], home.path());
+    let asked = command(addressed.clone(), home.path());
     let (grouped, kept) = run_command(&asked, &chain).await;
     assert!(
         matches!(grouped, Some(Grouped::Unchanged(_))),
@@ -546,9 +545,11 @@ async fn a_run_from_the_config_file_is_the_run_typed_in_full() {
     assert_eq!(hashes(&from_file.folder), before);
 
     // `regroup` finds the folder to be the engine's.
-    let line = ["regroup", asked.folder.to_str().unwrap()].map(str::to_owned);
-    let read = ingest::command::read(line, Some(home.path())).unwrap();
-    assert!(matches!(read, Command::Regroup(..)), "{read:?}");
+    let typed = Typed {
+        folder: Some(asked.folder.display().to_string()),
+        ..Typed::default()
+    };
+    regroup_args(typed, Some(home.path())).unwrap();
 
     // `regroup` makes them with it, and then every table is as typed.
     let memory = Memory::new(1, None, None).unwrap();

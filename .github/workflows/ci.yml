@@ -73,11 +73,11 @@ jobs:
       matrix:
         include:
           - name: ingest and query
-            packages: -p ingest -p query
+            packages: -p ingest -p query -p satoscope
           - name: engine
             packages: -p engine
           - name: the rest
-            packages: --workspace --exclude engine --exclude ingest --exclude query
+            packages: --workspace --exclude engine --exclude ingest --exclude query --exclude satoscope
 
     env:
       CARGO_PROFILE_DEV_DEBUG: 0

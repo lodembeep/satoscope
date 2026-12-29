@@ -1,23 +1,7 @@
-//! Indexes the whole chain from public peers, then follows it and indexes
-//! new blocks as they come.
+//! `satoscope sync`: indexes the whole chain from public peers, then follows
+//! it and indexes new blocks as they come.
 //!
 //! Ctrl+C commits what is done and exits. Running it again resumes.
-//!
-//! With `--version` alone, it prints the version and the commit it was built
-//! from, and does nothing else.
-//!
-//! Usage: `cargo run --release -p ingest --example index_chain -- [addr] [window] [folder] [network] [last-height|tip] [memory-gb] [batch-txs] [peers]`
-//!
-//! or `... -- regroup [folder] [memory-gb]`
-//!
-//! What is not typed is read from `~/.config/satoscope/satoscope.toml`, which
-//! is only ever read, and what neither gives takes its default. The file's
-//! settings are `addr`, `window`, `folder` (a full path, or one starting with
-//! `~/`), `network`, `last_height` (a height or `"tip"`), `memory_gb`,
-//! `batch_txs`, `peers` and `coinjoin_min`, and the `query_*` limits of `query`. `addr` defaults to `seeds`,
-//! `window` to 16, `peers` to 100, `batch_txs` to what the memory suits and
-//! `coinjoin_min` to 5. The folder, the network, the last height and the
-//! memory have no default.
 //!
 //! With `seeds` as the address, it downloads from many public mainnet peers,
 //! found through the DNS seeds of Bitcoin Core. Any other address is a single
@@ -32,50 +16,36 @@
 //! engine needs an open file limit of 2048 or more: see `ulimit -n`. A run
 //! that reaches its last height also writes the days that have closed and
 //! groups the addresses. The groups keep the `CoinJoin` limit they were made
-//! with: `regroup` makes them again with the file's, from what is saved, with
-//! no peer and no new block.
-
-mod progress;
+//! with: `satoscope regroup` makes them again with the file's.
 
 use std::net::SocketAddr;
-use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use anyhow::{Context, ensure};
 use bitcoin::Network;
-use ingest::command::{self, Command, EngineArgs, Regroup};
-use ingest::follow::{Config, Event, Grouped, follow_engine, regroup_engine};
+use ingest::command::{self, EngineArgs, Typed};
+use ingest::follow::{Config, Event, Grouped, follow_engine};
 use ingest::memory::{self, Memory};
-use progress::Display;
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
-    let mut args = std::env::args().skip(1).peekable();
-    if args.peek().is_some_and(|arg| arg == "--version") {
-        println!("{}", ingest::version::LINE);
-        return Ok(());
+use crate::progress::{self, Display};
+
+/// Reads what was typed, and the config file for the rest, and syncs.
+///
+/// # Errors
+///
+/// Returns an error if a setting is wrong or missing, or the sync fails.
+pub fn run(typed: Typed) -> anyhow::Result<()> {
+    let (args, from_file) = command::engine_args(typed, crate::home().as_deref())?;
+    if let Some(from_file) = from_file {
+        eprintln!("{from_file}");
     }
-    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" });
-    let home = home.map(PathBuf::from);
-    match command::read(args, home.as_deref())? {
-        Command::Engine(engine, from_file) => {
-            if let Some(from_file) = from_file {
-                eprintln!("{from_file}");
-            }
-            run_engine(engine).await
-        }
-        Command::Regroup(regroup, from_file) => {
-            if let Some(from_file) = from_file {
-                eprintln!("{from_file}");
-            }
-            run_regroup(&regroup)
-        }
-    }
+
+    index(&args)
 }
 
 /// Says what the grouping of an engine folder did.
-fn tell_grouped(grouped: Grouped) {
+pub fn tell_grouped(grouped: Grouped) {
     match grouped {
         Grouped::TooShort => println!("{}", progress::clusters_too_short()),
         Grouped::Unchanged(through) => println!("{}", progress::clusters_unchanged(through)),
@@ -90,16 +60,6 @@ fn tell_grouped(grouped: Grouped) {
     }
 }
 
-/// Makes the groups of an engine folder again.
-fn run_regroup(args: &Regroup) -> anyhow::Result<()> {
-    let memory = Memory::new(args.memory_gb, memory::machine(), None)?;
-    let grouped = regroup_engine(&args.folder, &memory, args.coinjoin_min)
-        .context("grouping the clusters")?;
-    tell_grouped(grouped);
-
-    Ok(())
-}
-
 /// The peers `addr` names.
 fn peer_list(addr: &str, network: Network) -> anyhow::Result<Vec<SocketAddr>> {
     let peers = if addr == "seeds" {
@@ -109,10 +69,9 @@ fn peer_list(addr: &str, network: Network) -> anyhow::Result<Vec<SocketAddr>> {
         );
         ingest::peers::from_dns_seeds()
     } else {
-        vec![
-            addr.parse()
-                .with_context(|| format!("invalid address: {addr}"))?,
-        ]
+        vec![addr.parse().with_context(|| {
+            format!("invalid peer address: {addr} (see --addr, or `addr` in the file)")
+        })?]
     };
     ensure!(!peers.is_empty(), "no DNS seed answered");
 
@@ -128,12 +87,16 @@ async fn ctrl_c() {
 }
 
 /// Indexes into an engine folder.
-async fn run_engine(args: EngineArgs) -> anyhow::Result<()> {
+#[tokio::main]
+async fn index(args: &EngineArgs) -> anyhow::Result<()> {
     ensure!(
         args.batch_txs != Some(0),
-        "the batch must hold at least one transaction"
+        "the batch must hold at least one transaction: see --batch-txs, or `batch_txs` in the file"
     );
-    ensure!(args.peers > 0, "there must be at least one peer");
+    ensure!(
+        args.peers > 0,
+        "there must be at least one peer: see --peers, or `peers` in the file"
+    );
     // A batch that the memory cannot hold is refused here.
     let memory = Memory::new(args.memory_gb, memory::machine(), args.batch_txs)?;
     let batch_txs = usize::try_from(args.batch_txs.unwrap_or(memory.save_txs()))

@@ -1,10 +1,8 @@
-//! What the command `query` prints, and what it refuses.
+//! What the report of an address prints.
 
 mod common;
 
 use std::collections::HashMap;
-use std::path::Path;
-use std::process::{Command, Output};
 
 use bitcoin::hashes::Hash;
 use bitcoin::{Address, Block, BlockHash, Network, PubkeyHash, ScriptBuf};
@@ -118,81 +116,4 @@ Inheritors, whom it may have fed: 1 within 3 hops
     // Block 25 for the address and again for its transaction, and block 0.
     let end = "\nBlocks: 2 fetched, 1 found in memory (33%)\n";
     assert!(told.ends_with(end), "{told}");
-}
-
-/// Runs the command with a home folder that has no config file.
-fn run(home: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_query"))
-        .args(args)
-        .env("HOME", home)
-        .env("USERPROFILE", home)
-        .output()
-        .unwrap()
-}
-
-#[test]
-fn the_command_answers_an_address_or_its_id() {
-    let home = tempfile::tempdir().unwrap();
-    let dir = home.path().join("index");
-    index(&dir, &Expected::of(&small_chain()));
-    let dir = dir.to_str().unwrap();
-
-    let by_address = run(home.path(), &[&address(2), dir, "1"]);
-    assert!(by_address.status.success(), "{by_address:?}");
-    let by_id = run(home.path(), &["1", dir, "1"]);
-    assert_eq!(by_address.stdout, by_id.stdout);
-    let text = String::from_utf8(by_id.stdout).unwrap();
-    assert!(
-        text.contains("Balance 30.00000000 BTC at block 25"),
-        "{text}"
-    );
-
-    let refused = |args: &[&str], why: &str| {
-        let run = run(home.path(), args);
-        let said = String::from_utf8(run.stderr).unwrap();
-        assert!(!run.status.success() && said.contains(why), "{said}");
-    };
-    refused(
-        &[&address(3), dir, "1"],
-        "not in the index, which ends at block 25",
-    );
-    refused(&["2", dir, "1"], "the index has no address 2");
-    refused(&["hello", dir, "1"], "is not a Bitcoin address");
-    refused(&[&address(2)], "the folder is missing");
-    refused(&[], "the address is missing");
-}
-
-#[test]
-fn the_command_takes_its_limits_from_the_file() {
-    let home = tempfile::tempdir().unwrap();
-    let dir = home.path().join("index");
-    index(&dir, &Expected::of(&small_chain()));
-    let file = ingest::config::path(home.path());
-    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-    let said = |settings: &str, args: &[&str]| {
-        std::fs::write(&file, settings).unwrap();
-        let mut all = vec!["0", dir.to_str().unwrap(), "1"];
-        all.extend(args);
-        let run = run(home.path(), &all);
-        assert!(run.status.success(), "{run:?}");
-        (
-            String::from_utf8(run.stdout).unwrap(),
-            String::from_utf8(run.stderr).unwrap(),
-        )
-    };
-
-    // Two rows at each end of the lifeline, and a walk of no hops.
-    let (text, told) = said("query_rows = 2\nquery_hops = 0\n", &[]);
-    assert!(text.contains("... 22 more (--all prints them)"), "{text}");
-    assert!(text.contains("may have fed: 0 within 0 hops"), "{text}");
-    assert!(told.contains("query_hops, query_rows"), "{told}");
-
-    // `--all` prints every row, whatever the file says.
-    let (text, _) = said("query_rows = 2\n", &["--all"]);
-    assert!(!text.contains("more"), "{text}");
-
-    // Each of the walk's limits reaches the walk: what was paid to 2 is
-    // under this dust.
-    let (text, _) = said("query_dust = 4000000000\n", &[]);
-    assert!(text.contains("may have fed: 0 within 3 hops"), "{text}");
 }

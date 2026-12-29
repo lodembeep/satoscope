@@ -1,7 +1,7 @@
-//! The lines `index_chain` prints.
+//! The lines `satoscope sync` prints.
 
 #[allow(dead_code, reason = "the tests take their part of the module")]
-#[path = "../examples/progress/mod.rs"]
+#[path = "../src/progress/mod.rs"]
 mod progress;
 
 use std::sync::{Arc, Mutex};
@@ -121,7 +121,7 @@ const AFTER_SAVE: [&str; 2] = [
 ];
 
 #[test]
-fn the_lines_of_index_chain() {
+fn the_lines_of_sync() {
     let (mut display, lines) = display(false);
     run(&mut display);
 

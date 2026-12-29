@@ -1,5 +1,5 @@
-//! The forms of `index_chain`, what it takes from the config file, and what
-//! it refuses. Every test gives its own home folder: the real one
+//! What the commands of `satoscope` take from their options and from the
+//! config file, and what they refuse. Every test gives its own home folder: the real one
 //! is never read.
 
 use std::collections::BTreeMap;
@@ -7,15 +7,11 @@ use std::path::{Path, PathBuf};
 
 use bitcoin::Network;
 use ingest::command::{
-    Command, CommandError, EngineArgs, FromFile, QueryArgs, QueryLimits, engine_args, query_args,
-    read,
+    CommandError, EngineArgs, FromFile, QueryArgs, QueryLimits, Typed, engine_args, query_args,
+    regroup_args,
 };
 use ingest::config::{self, ConfigError};
 use ingest::multi_fetch::DEFAULT_PEERS;
-
-fn args(line: &str) -> Vec<String> {
-    line.split_whitespace().map(str::to_owned).collect()
-}
 
 /// Every file under `dir` with its bytes, or `None` if `dir` is missing.
 fn contents(dir: &Path) -> Option<BTreeMap<PathBuf, Vec<u8>>> {
@@ -37,9 +33,31 @@ fn contents(dir: &Path) -> Option<BTreeMap<PathBuf, Vec<u8>>> {
     Some(found)
 }
 
-/// The engine form of `line`, with no config file.
+/// What is typed in `line`, options with their values.
+fn options(line: &str) -> Typed {
+    let mut typed = Typed::default();
+    let mut words = line.split_whitespace();
+    while let Some(option) = words.next() {
+        let value = Some(words.next().unwrap().to_owned());
+        let place = match option {
+            "--addr" => &mut typed.addr,
+            "--window" => &mut typed.window,
+            "--folder" => &mut typed.folder,
+            "--network" => &mut typed.network,
+            "--last-height" => &mut typed.last_height,
+            "--memory" => &mut typed.memory,
+            "--batch-txs" => &mut typed.batch_txs,
+            "--peers" => &mut typed.peers,
+            _ => panic!("no such option: {option}"),
+        };
+        *place = value;
+    }
+    typed
+}
+
+/// `sync` with what is typed in `line`, and no config file.
 fn typed(line: &str) -> Result<EngineArgs, CommandError> {
-    engine_args(args(line), None).map(|(engine, from_file)| {
+    engine_args(options(line), None).map(|(engine, from_file)| {
         assert_eq!(from_file, None);
         engine
     })
@@ -69,7 +87,7 @@ coinjoin_min = 8
 "#;
 
 #[test]
-fn the_engine_form_takes_its_arguments() {
+fn sync_takes_its_options() {
     let want = EngineArgs {
         addr: "seeds".to_owned(),
         window: 16,
@@ -81,69 +99,73 @@ fn the_engine_form_takes_its_arguments() {
         peers: 120,
         coinjoin_min: None,
     };
-    let line = "seeds 16 /data/engine bitcoin 100000 24 500000 120";
-    assert_eq!(read(args(line), None), Ok(Command::Engine(want, None)));
+    let line = "--addr seeds --window 16 --folder /data/engine --network bitcoin \
+                --last-height 100000 --memory 24 --batch-txs 500000 --peers 120";
+    assert_eq!(typed(line), Ok(want));
 
-    // `tip` follows the chain; the batch and the peers may be left out.
-    let read = typed("127.0.0.1:18444 4 e regtest tip 2").unwrap();
+    // Only the folder, the last height and the memory have no default.
+    let read = typed("--folder e --last-height tip --memory 2").unwrap();
     assert_eq!(read.last_height, None);
-    assert_eq!(read.network, Network::Regtest);
+    assert_eq!((read.addr.as_str(), read.window), ("seeds", 16));
+    assert_eq!(read.network, Network::Bitcoin);
     assert_eq!((read.batch_txs, read.peers), (None, DEFAULT_PEERS));
 
-    assert!(matches!(
-        typed("seeds 16 e bitcoin 10 24 1 2 3"),
-        Err(CommandError::TooMany(extra)) if extra == "3"
-    ));
-    // A command of the removed index, with two folders, stops at its network.
-    assert!(matches!(
-        typed("seeds 128 ./main ./utxo bitcoin 100000"),
-        Err(CommandError::Invalid {
-            what: "network",
-            ..
-        })
-    ));
-    assert!(matches!(
-        typed("seeds 16 e bitcoin ten 24"),
-        Err(CommandError::Invalid {
-            what: "last height",
-            ..
-        })
-    ));
+    for (option, arg) in [
+        ("--window", "four"),
+        ("--network", "main"),
+        ("--last-height", "ten"),
+        ("--memory", "-1"),
+        ("--batch-txs", "some"),
+        ("--peers", "many"),
+    ] {
+        let whole = "--folder e --last-height 10 --memory 2";
+        let refused = typed(&format!("{whole} {option} {arg}")).unwrap_err();
+        assert_eq!(
+            refused,
+            CommandError::Invalid {
+                option,
+                arg: arg.to_owned()
+            }
+        );
+    }
 }
 
 #[test]
 fn each_setting_missing_from_both_is_named_with_the_file() {
     let home = tempfile::tempdir().unwrap();
     let file = config::path(home.path()).display().to_string();
-    let whole = args("seeds 16 e bitcoin 10 24");
-    // The address and the window have defaults.
-    let names = [
-        ("folder", "folder"),
-        ("folder", "folder"),
-        ("folder", "folder"),
-        ("network", "network"),
-        ("last height", "last_height"),
-        ("memory in GB", "memory_gb"),
+    let cases = [
+        ("", "folder", "--folder", "folder"),
+        ("--folder e", "last height", "--last-height", "last_height"),
+        (
+            "--folder e --last-height 10",
+            "memory in GB",
+            "--memory",
+            "memory_gb",
+        ),
     ];
-    for (given, (name, key)) in names.iter().enumerate() {
-        let refused = engine_args(whole[..given].to_vec(), Some(home.path())).unwrap_err();
+    for (given, what, option, key) in cases {
+        let refused = engine_args(options(given), Some(home.path())).unwrap_err();
         assert_eq!(
             refused,
             CommandError::Missing {
-                what: name,
+                what,
+                option,
                 key,
                 path: file.clone()
             },
-            "{given} given"
+            "{given}"
         );
         let text = refused.to_string();
-        assert!(text.contains(&file) && text.contains("usage:"), "{text}");
+        for part in [&file, option, key] {
+            assert!(text.contains(part), "{text}");
+        }
     }
     // Looked at, never made.
     assert_eq!(std::fs::read_dir(home.path()).unwrap().count(), 0);
 
     // With no home folder, the message still says where the file goes.
-    let text = typed("seeds").unwrap_err().to_string();
+    let text = typed("").unwrap_err().to_string();
     assert!(text.contains(config::SHOWN_PATH), "{text}");
 }
 
@@ -151,15 +173,15 @@ fn each_setting_missing_from_both_is_named_with_the_file() {
 fn a_file_alone_gives_what_typing_it_all_gives() {
     let home = home_with(WHOLE);
     let folder = home.path().join("index");
-    let line = format!(
-        "127.0.0.1:18444 4 {} regtest 100000 2 500 7",
-        folder.display()
-    );
-    let (read, from_file) = engine_args(Vec::new(), Some(home.path())).unwrap();
+    let line = "--addr 127.0.0.1:18444 --window 4 --network regtest --last-height 100000 \
+                --memory 2 --batch-txs 500 --peers 7";
+    let mut all = options(line);
+    all.folder = Some(folder.display().to_string());
+    let (read, from_file) = engine_args(Typed::default(), Some(home.path())).unwrap();
 
     let want = EngineArgs {
         coinjoin_min: Some(8),
-        ..typed(&line).unwrap()
+        ..engine_args(all, None).unwrap().0
     };
     assert_eq!(read, want);
     let from_file = from_file.unwrap();
@@ -187,8 +209,8 @@ fn a_file_alone_gives_what_typing_it_all_gives() {
 #[test]
 fn a_typed_home_folder_is_opened_on_windows_only() {
     let home = tempfile::tempdir().unwrap();
-    let line = "seeds 16 ~/index bitcoin 10 1";
-    let (read, _) = engine_args(args(line), Some(home.path())).unwrap();
+    let line = "--folder ~/index --last-height 10 --memory 1";
+    let (read, _) = engine_args(options(line), Some(home.path())).unwrap();
 
     let want = if cfg!(windows) {
         home.path().join("index")
@@ -201,8 +223,9 @@ fn a_typed_home_folder_is_opened_on_windows_only() {
 #[test]
 fn what_is_typed_wins_over_the_file() {
     let home = home_with(WHOLE);
-    let line = "seeds 9 /data/other bitcoin tip";
-    let (read, from_file) = engine_args(args(line), Some(home.path())).unwrap();
+    let line = "--addr seeds --window 9 --folder /data/other --network bitcoin \
+                --last-height tip";
+    let (read, from_file) = engine_args(options(line), Some(home.path())).unwrap();
 
     assert_eq!((read.addr.as_str(), read.window), ("seeds", 9));
     assert_eq!(read.folder, PathBuf::from("/data/other"));
@@ -216,8 +239,8 @@ fn what_is_typed_wins_over_the_file() {
 
     // And a typed height wins over `tip` in the file.
     let home = home_with("last_height = \"tip\"\n");
-    let line = "seeds 16 /data/engine bitcoin 5 1";
-    let (read, from_file) = engine_args(args(line), Some(home.path())).unwrap();
+    let line = "--folder /data/engine --last-height 5 --memory 1";
+    let (read, from_file) = engine_args(options(line), Some(home.path())).unwrap();
     assert_eq!((read.last_height, from_file), (Some(5), None));
 }
 
@@ -245,8 +268,9 @@ fn a_wrong_file_is_refused_with_its_line_and_nothing_is_made() {
         let home = home_with(&format!("# Mine.\n\n{wrong}\n"));
         let folder = home.path().join("made");
         // Everything is typed: the file is still checked.
-        let line = format!("seeds 16 {} bitcoin 10 4", folder.display());
-        let refused = engine_args(args(&line), Some(home.path())).unwrap_err();
+        let mut line = options("--network bitcoin --last-height 10 --memory 4");
+        line.folder = Some(folder.display().to_string());
+        let refused = engine_args(line, Some(home.path())).unwrap_err();
         let CommandError::Config(ConfigError::Wrong {
             path, line, reason, ..
         }) = &refused
@@ -265,7 +289,7 @@ fn a_wrong_file_is_refused_with_its_line_and_nothing_is_made() {
     // A file that cannot be read.
     let home = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(config::path(home.path())).unwrap();
-    let refused = engine_args(Vec::new(), Some(home.path())).unwrap_err();
+    let refused = engine_args(Typed::default(), Some(home.path())).unwrap_err();
     assert!(
         matches!(
             refused,
@@ -282,30 +306,36 @@ fn regroup_takes_a_folder_of_the_engine_and_makes_none() {
     std::fs::create_dir(dir("other")).unwrap();
     std::fs::write(dir("other").join("photo.jpg"), b"jpg").unwrap();
     std::fs::create_dir(dir("empty")).unwrap();
+    let folder = |name: &str| Typed {
+        folder: Some(dir(name).display().to_string()),
+        ..Typed::default()
+    };
     for name in ["missing", "empty", "other"] {
         let before = contents(&dir(name));
-        let line = format!("regroup {}", dir(name).display());
         assert_eq!(
-            read(args(&line), Some(home.path())),
+            regroup_args(folder(name), Some(home.path())),
             Err(CommandError::NoEngineFolder(dir(name))),
             "{name}"
         );
         assert_eq!(contents(&dir(name)), before);
     }
     assert!(matches!(
-        read(args("regroup"), Some(home.path())),
+        regroup_args(Typed::default(), Some(home.path())),
         Err(CommandError::Missing { key: "folder", .. })
     ));
 }
 
 #[test]
-fn query_takes_its_options_anywhere_and_the_rest_from_the_file() {
+fn query_takes_what_is_typed_and_the_rest_from_the_file() {
     let home = home_with(WHOLE);
     let folder = home.path().join("index");
     drop(engine::Engine::open(&folder, 1 << 30).unwrap());
     let before = contents(home.path());
+    let asked = |typed: Typed, all, details| {
+        query_args("1abc".to_string(), typed, all, details, Some(home.path()))
+    };
 
-    let (got, from_file) = query_args(args("--all 1abc"), Some(home.path())).unwrap();
+    let (got, from_file) = asked(Typed::default(), true, false).unwrap();
     let want = QueryArgs {
         address: "1abc".to_string(),
         folder: folder.clone(),
@@ -320,12 +350,9 @@ fn query_takes_its_options_anywhere_and_the_rest_from_the_file() {
     assert_eq!(names, ["folder", "memory_gb", "network"]);
 
     // What is typed wins, and no file is needed.
-    let typed = |line: &str| {
-        let mut args = args(line);
-        args.insert(1, folder.display().to_string());
-        query_args(args, None)
-    };
-    let (got, from_file) = typed("17 3 --details").unwrap();
+    let mut line = options("--memory 3");
+    line.folder = Some(folder.display().to_string());
+    let (got, from_file) = query_args("17".to_string(), line, false, true, None).unwrap();
     assert_eq!(
         (got.address.as_str(), got.memory_gb, got.network),
         ("17", 3, None)
@@ -333,19 +360,16 @@ fn query_takes_its_options_anywhere_and_the_rest_from_the_file() {
     assert!(got.details && !got.all);
     assert_eq!(from_file, None);
 
-    let refused = |line: &str| query_args(args(line), None).unwrap_err();
-    assert_eq!(refused("--all"), CommandError::NoAddress);
-    let unknown = CommandError::UnknownOption("--al".to_string());
-    assert_eq!(refused("17 --al"), unknown);
-    assert!(matches!(refused("17"), CommandError::Missing { .. }));
-    let too_many = CommandError::TooMany("4".to_string());
-    assert_eq!(typed("17 3 4").unwrap_err(), too_many);
+    let refused =
+        |typed: Typed| query_args("17".to_string(), typed, false, false, None).unwrap_err();
+    assert!(matches!(
+        refused(Typed::default()),
+        CommandError::Missing { key: "folder", .. }
+    ));
     let nothing = home.path().join("nothing");
-    let folder = nothing.display().to_string();
-    assert_eq!(
-        query_args(["17".to_string(), folder, "1".to_string()], None).unwrap_err(),
-        CommandError::NoEngineFolder(nothing)
-    );
+    let mut line = options("--memory 1");
+    line.folder = Some(nothing.display().to_string());
+    assert_eq!(refused(line), CommandError::NoEngineFolder(nothing));
     assert_eq!(contents(home.path()), before);
 }
 
@@ -357,8 +381,12 @@ fn the_query_limits_come_from_the_file() {
     );
     let folder = home.path().join("engine");
     drop(engine::Engine::open(&folder, 1 << 30).unwrap());
-    let line = ["17".to_string(), folder.display().to_string()];
-    let (got, from_file) = query_args(line, Some(home.path())).unwrap();
+    let line = Typed {
+        folder: Some(folder.display().to_string()),
+        ..Typed::default()
+    };
+    let (got, from_file) =
+        query_args("17".to_string(), line, false, false, Some(home.path())).unwrap();
     assert_eq!(
         got.limits,
         QueryLimits {
@@ -385,7 +413,7 @@ fn the_query_limits_come_from_the_file() {
 
     for name in ["query_fan_out", "query_txs", "query_nodes", "query_rows"] {
         let home = home_with(&format!("{name} = 0\n"));
-        let refused = engine_args(Vec::new(), Some(home.path())).unwrap_err();
+        let refused = engine_args(Typed::default(), Some(home.path())).unwrap_err();
         let said = refused.to_string();
         assert!(
             said.contains(&format!("{name} must be at least 1")),

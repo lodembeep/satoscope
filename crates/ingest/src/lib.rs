@@ -52,7 +52,7 @@ pub mod sync;
 /// A hash of every table of an engine folder.
 pub mod store_digest;
 
-/// The two forms of `index_chain`, and the folders each accepts.
+/// What each command of `satoscope` takes, and the folders it accepts.
 pub mod command;
 pub mod config;
 
