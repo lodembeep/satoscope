@@ -1,7 +1,19 @@
 # Changelog
 
 One section per milestone, newest first. Version `0.<milestone>.0`
-is a finished milestone, and `-dev` marks a build of one still being made.
+is a finished milestone, `-dev` marks a build of one still being made, and a
+later number, such as `0.4.1`, fixes a finished one.
+
+## 0.4.1: a fix after M4 (2026-12-29)
+
+Tag `v0.4.1`.
+
+### Fixed
+
+- A coinbase that repeats an earlier one now takes over its coin, as in Bitcoin
+  Core, so the coin is recorded as made by the later block (91,842 and 91,880).
+  Balances were right already. An index synced before still opens, and keeps
+  the earlier block for those two coins, which can never be spent.
 
 ## 0.4.0: M4, queries and one program (2026-12-29)
 

@@ -115,8 +115,9 @@ schema.
 
 **A repeated coinbase.** A coinbase can repeat the txid of an earlier one
 whose coins are still unspent, which happened twice in Bitcoin's history.
-It is told by its coin already being there, not by its height. The coin has
-the same address and value, so it stays as it is. The earlier coin can never
+It is told by its coin already being there, not by its height. As in Bitcoin
+Core, the new coin takes the earlier one's place: the address and value are
+the same, and its maker is the later coinbase. The earlier coin can never
 be spent now, so it counts as spent by this transaction: it is the
 transaction's input in `links`, with its address and amount, and it is taken
 from the balance. The balance after the block comes out unchanged. These two
@@ -727,7 +728,8 @@ options are read, and the help written, by `clap`
 `[workspace.package]` of the root `Cargo.toml`, and every crate takes it. It
 follows the milestones: `0.<milestone>.0` for a finished one, and `-dev` after
 it while one is being built: M4 builds were `0.4.0-dev`, and the finished M4
-is `0.4.0`. When `1.0.0` comes is not decided. `CHANGELOG.md` has a section for each finished milestone, with
+is `0.4.0`. A fix to a finished milestone raises the last number, as `0.4.1`
+did. When `1.0.0` comes is not decided. `CHANGELOG.md` has a section for each finished milestone, with
 its data format versions.
 
 `satoscope --version` prints one line and
