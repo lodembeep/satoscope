@@ -62,8 +62,9 @@ jobs:
           TMPDIR: /dev/shm
 
   # The same tests on Windows. Those that crash the engine, fill its disk or
-  # read `/proc` are for Linux only and compile to nothing here. Two legs, for
-  # the reason the engine has a job of its own.
+  # read `/proc` are for Linux only and compile to nothing here. Windows builds
+  # and syncs more slowly, so there are three legs, and no debug info: writing
+  # it is a large part of a Windows build.
   windows:
     name: windows (${{ matrix.name }})
     runs-on: windows-latest
@@ -71,10 +72,16 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: checks
-            packages: --workspace --exclude engine
+          - name: ingest and query
+            packages: -p ingest -p query
           - name: engine
             packages: -p engine
+          - name: the rest
+            packages: --workspace --exclude engine --exclude ingest --exclude query
+
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
 
     steps:
       - name: Checkout
