@@ -129,25 +129,6 @@ Print the messages of a public peer for 90 seconds:
 cargo run -p ingest --example sniff -- <peer-ip>:8333
 ```
 
-### With the test chain (Docker)
-
-Only for development tests. Satoscope does not need it to work.
-
-| Command | Effect |
-|---|---|
-| `docker compose up -d bitcoind` | starts the test chain |
-| `docker compose down` | stops and removes it |
-| `cargo run -p ingest --example handshake` | connects to it and prints what it says about itself |
-| `cargo run -p ingest --example fetch` | downloads its blocks and keeps nothing |
-| `cargo test -p ingest -- --include-ignored` | also runs the long tests and those that need it |
-
-Two scripts need a Unix shell, such as Git Bash:
-
-| Command | Effect |
-|---|---|
-| `./scripts/mine.sh` | adds blocks to the test chain |
-| `./scripts/dump-fixture.sh` | replaces `crates/ingest/fixtures/regtest-chain.hex` with the blocks of the test chain |
-
 ## 8. Type less: the config file
 
 Satoscope reads `~/.config/satoscope/satoscope.toml` if it exists. It does not

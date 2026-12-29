@@ -241,6 +241,10 @@ never needs it.
 container (prompts for how many blocks, default 101). It doesn't start or
 manage the container itself.
 
+`./scripts/dump-fixture.sh` replaces
+`crates/ingest/fixtures/regtest-chain.hex` with the blocks of that chain. On
+Windows, both scripts need a Unix shell, such as Git Bash.
+
 `docker compose down` tears it down.
 
 Some `ingest` tests need it (e.g. the real P2P handshake) and are marked
