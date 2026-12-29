@@ -1006,7 +1006,7 @@ From #17, approved the same day:
 - the optional last height that stops a run, `Config::last_height`
   (`crates/ingest/src/follow.rs`), now `--last-height`,
 - the progress events and the lines `satoscope sync` prints for them
-  (`crates/ingest/src/follow.rs`, `crates/satoscope/src/sync.rs`),
+  (`crates/ingest/src/follow.rs`, `crates/satoscope/src/progress/mod.rs`),
 - downloading blocks from several peers at once, with its peer rules and
   the 5 second connection limit (`crates/ingest/src/multi_fetch.rs`,
   `peers.rs`, `follow.rs` and `handshake.rs`),
@@ -1015,9 +1015,9 @@ From #17, approved the same day:
   and `header_sync.rs`),
 - the connected and wanted peer count in the block progress, and the
   `Peer <address> replaced: <reason>` lines (`crates/ingest/src/follow.rs`,
-  `multi_fetch.rs` and `crates/satoscope/src/sync.rs`),
+  `multi_fetch.rs` and `crates/satoscope/src/progress/mod.rs`),
 - `indicatif` progress bars, which fall back to plain lines when the
-  output is not a terminal (`crates/satoscope/src/sync.rs`).
+  output is not a terminal (`crates/satoscope/src/progress/mod.rs`).
 
 From the faster sync, approved on 2026-12-22, with the requirement that the
 RAM be easy to configure:
@@ -1033,7 +1033,7 @@ each save):
 - the `Indexing` event, and the line under the bar or every 5 seconds in a
   log: `Indexing block <h>/<target> (<p>%): <done>/<txs> txs`, or `Saving
   the blocks up to <h>/<target> (<p>%)...` (`crates/ingest/src/follow.rs`,
-  `engine_store.rs` and `crates/satoscope/src/sync.rs`),
+  `engine_store.rs` and `crates/satoscope/src/progress/mod.rs`),
 - the time of each save on the commit line, split into its parts.
 
 From the save size, after a request on 2026-12-22 to try more than 200,000
@@ -1085,7 +1085,7 @@ rollups), approved on 2026-12-29:
   <h>` when nothing changed) and a memory check against the address cache's
   share of the entered RAM limit (`crates/engine/src/grouping.rs`,
   `crates/ingest/src/engine_store.rs`,
-  `crates/satoscope/src/sync.rs`),
+  `crates/satoscope/src/progress/mod.rs`),
 - the likely CoinJoin rule, `FILTER_VERSION` = 1: a transaction with at
   least N distinct input addresses and at least N outputs of the same
   amount joins no addresses into a group, and is still indexed and counted
@@ -1109,7 +1109,7 @@ From #60 (the sync follows the entered RAM limit), approved on
   (`MemoryError::SaveTooLarge`),
 - the memory line of `satoscope sync` naming how the limit is split
   (`crates/ingest/src/memory.rs`, printed by
-  `crates/satoscope/src/sync.rs`).
+  `crates/satoscope/src/progress/mod.rs`).
 
 From #30 (the index is the same bytes however it is built), approved on
 2026-12-23:
@@ -1187,7 +1187,7 @@ From the engine (#59), approved on 2026-12-29:
 
 From #15, approved on 2026-12-22:
 - the `Reorg: rolled back N block(s), now at height H` line that
-  `satoscope sync` prints (`crates/satoscope/src/sync.rs`).
+  `satoscope sync` prints (`crates/satoscope/src/progress/mod.rs`).
 
 From #64 (the config file), decided on 2026-12-24:
 - one TOML file, `~/.config/satoscope/satoscope.toml`, holds every setting
