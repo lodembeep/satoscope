@@ -1207,7 +1207,8 @@ From #64 and the queries, decided on 2026-12-29:
 - the limits of `query` and the rows it prints are settings in the config
   file, `query_hops`, `query_fan_out`, `query_txs`, `query_nodes`,
   `query_dust` and `query_rows`, with the built-in values as their defaults
-  (`crates/ingest/src/config.rs`, `crates/query/src/report.rs`).
+  (`crates/ingest/src/config.rs`, `crates/query/src/report.rs`). The values
+  themselves still wait (`docs/Phase 3.md`, section 8).
 
 From the walks by coin, decided on 2026-12-29:
 - `sources` and `spends`, and each unspent coin keeping the transaction that

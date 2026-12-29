@@ -37,7 +37,8 @@ A document that breaks a hard rule is fixed in the same change.
 
 ## Plans
 
-- The names and commands in issues are proposals: plan first.
+- The names and commands in issues are proposals: plan first, and they need a
+  maintainer decision.
 - M4 is being built on `m4` (pull request #67). It ends with a real command
   line program, before M5 starts on pixels (#66). What is in is in
   `CHANGELOG.md`.

@@ -191,7 +191,9 @@ fake peers. No test contacts a real peer.
 
 The guide or the issues do not settle these. They are built, not approved:
 
-- half of `nodes` for the starts,
+- the `txs` limit, half of `nodes` for the starts, and the default limits,
+  which count coins and transactions. They can be set in the config file, but
+  the values are not approved,
 - taking the coins of one address between two transactions as one, and what
   `dust` does at the start of a walk,
 - the places of their own that unspent coins have beside `fan_out`,
@@ -202,9 +204,9 @@ The guide or the issues do not settle these. They are built, not approved:
   the index knows which hash is at a height,
 - the dependencies `lru`, `bytemuck`, on Windows `fs4` and `sysinfo`, and,
   for the benchmarks, `criterion`.
-- what the command prints, its two options, and a quarter of the memory for
-  fetched blocks. The command itself and its name
-  are approved (2026-12-25).
+- what the command prints (10 rows unless `query_rows` says otherwise, the
+  default limits), its two options, and a quarter of the memory for fetched
+  blocks. The command itself and its name are approved (2026-12-25).
 
 ## 9. The command
 
