@@ -32,12 +32,19 @@ pub type Shared = Arc<Mutex<Status>>;
 /// Says that the sync has ended and calls `wake`, when dropped: however the
 /// thread ends.
 struct Ending<W: Fn()> {
+    status: Shared,
     ended: Arc<AtomicBool>,
     wake: W,
 }
 
 impl<W: Fn()> Drop for Ending<W> {
     fn drop(&mut self) {
+        if thread::panicking() {
+            self.status
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .failed("the sync stopped on a panic".to_owned());
+        }
         // Set before the wake: the thread is still running as it wakes.
         self.ended.store(true, Ordering::Release);
         (self.wake)();
@@ -70,6 +77,7 @@ impl Syncer {
             .name("sync".to_owned())
             .spawn(move || {
                 let _ending = Ending {
+                    status: shared.clone(),
                     ended: ending,
                     wake: wake.clone(),
                 };

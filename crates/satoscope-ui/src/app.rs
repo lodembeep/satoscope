@@ -168,7 +168,14 @@ impl App {
     fn close(&mut self, event_loop: &ActiveEventLoop) {
         self.closing = true;
         match &mut self.sync {
-            Some(sync) if !sync.ended() => sync.stop(),
+            Some(sync) if !sync.ended() => {
+                sync.stop();
+                // Shown now: the sync may send nothing while it saves.
+                self.take();
+                if let Some(open) = &self.open {
+                    open.window.request_redraw();
+                }
+            }
             _ => event_loop.exit(),
         }
     }

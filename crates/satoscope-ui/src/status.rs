@@ -99,12 +99,13 @@ impl Status {
                 self.saved = self.saved.map(|saved| saved.min(height));
                 self.forget_pace();
             }
+            // A run with a last height ends after any catch-up, at that height
+            // or at the tip if the tip is below it.
             Event::UpToDate { height } => {
                 self.block = Some(*height);
                 self.target = Some(*height);
                 self.forget_pace();
-                let ends = self.last_height.is_some_and(|last| *height >= last);
-                self.to(if ends {
+                self.to(if self.last_height.is_some() {
                     State::Closing
                 } else {
                     State::UpToDate
@@ -365,6 +366,17 @@ mod tests {
             status.line(),
             "up to date · block 100,000 / 100,000 · saved through 100,000"
         );
+    }
+
+    #[test]
+    fn a_last_height_above_the_tip_still_ends_the_run() {
+        let mut status = Status::new(Some(100));
+        status.take(&Event::UpToDate { height: 5 }, Instant::now());
+        assert_eq!(status.line(), "writing days and groups · block 5 / 5");
+
+        status.stopped();
+
+        assert_eq!(status.line(), "up to date · block 5 / 5");
     }
 
     #[test]

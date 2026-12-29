@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use clap::Parser;
-use ingest::command::{Typed, engine_args, view_args};
+use ingest::command::{CommandError, Typed, engine_args, view_args};
 use ingest::config;
 use ingest::memory::{self, Memory};
 use satoscope_ui::Source;
@@ -66,8 +66,15 @@ fn sync(typed: Typed, home: Option<&Path>, memory_gb: u64) -> Result<Box<Plan>, 
                 .to_string(),
         );
     }
-    let (args, from_file) =
-        engine_args(typed, home).map_err(|error| format!("Map only, no sync: {error}"))?;
+    let (args, from_file) = engine_args(typed, home).map_err(|error| match error {
+        // The window has no option for it.
+        CommandError::Missing {
+            key: key @ "last_height",
+            path,
+            ..
+        } => format!("Map only, no sync: set `{key}` in {path}"),
+        error => format!("Map only, no sync: {error}"),
+    })?;
     if let Some(from_file) = from_file {
         eprintln!("{from_file}");
     }
