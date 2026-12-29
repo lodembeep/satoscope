@@ -8,7 +8,8 @@ first map, in eight steps (section 8). This records what was approved on
 syncs and draws the transactions and their coins in time, folded when zoomed
 out, with zoom and a timeline.
 
-100,000 blocks is the goal. That is 216,577 transactions (measured).
+The map has to work at any height: no block count is a limit to build for.
+100,000 blocks are 216,577 transactions (measured).
 
 ## 2. The program
 
@@ -84,6 +85,21 @@ Plain 2D. Search and the mode switch are on top, the map is in the middle, the
 details of the selected dot are on the right, only when something is selected,
 and the whole chain is a small timeline at the bottom. The sync status is in
 the bottom bar. The map opens on the whole chain, zoomed out.
+
+Approved on 2026-12-29, after trying steps 3 and 4, and not yet built:
+
+- The zoom levels stay month, week, day and hour.
+- Ring sizes come closer together, so that a quiet period is not a speck next to
+  a busy one.
+- Every coin line stays drawn, also for a transaction with very many coins.
+- Lines that only pass through the view are fainter.
+- The top left says where the view is, such as "2012 > July > 5 July", and Esc
+  goes back out.
+- Addresses, in this order: a pinned dot lists its addresses and amounts in the
+  details; a search for an address lights its transactions on the map and the
+  timeline; then the addresses mode, one stream for each address, thicker when
+  it holds more. The written addresses come from a peer, so the index does not
+  change.
 
 ## 7. Reading the index
 
