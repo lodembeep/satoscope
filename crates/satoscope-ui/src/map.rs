@@ -1,10 +1,14 @@
-//! What the map holds: the blocks read so far, one dot per transaction, and
-//! the coins between the dots. All are only ever added to, in chain order; a
-//! reorg empties them. No window and no graphics card here.
+//! What the map holds. For the whole chain only what grows slowly: each
+//! block's time and size, and the sums of the periods. Dots and coins are
+//! held for one scope at a time, the blocks in view and some around them.
+//! Where a transaction stands follows from its block, so a dot is worked out
+//! when it is needed. No window and no graphics card here.
 
-use crate::coins::{COIN_BYTES, Coin, Coins};
-use crate::fold::{Folds, LINK_BYTES, Level};
-use crate::load::Block;
+use std::ops::Range;
+
+use crate::coins::{Coin, Coins};
+use crate::fold::Folds;
+use crate::load::{self, Block, Spend};
 
 /// One transaction on the map, as the graphics card reads it.
 #[repr(C)]
@@ -20,18 +24,36 @@ pub struct Dot {
     pub height: f32,
 }
 
-/// What a dot takes, on this side and again on the graphics card.
-pub const DOT_BYTES: u64 = 2 * size_of::<Dot>() as u64;
+/// The most transactions of a scope, unless the blocks in view alone hold
+/// more.
+const SCOPE_TXS: u64 = 15_000;
+/// The bytes set aside for a scope: its dots, and some three coins each.
+const SCOPE_BYTES: u64 = 16 << 20;
 
-/// A block and where its dots are.
-#[derive(Debug)]
+/// What is kept of a block.
+#[derive(Debug, Clone, Copy)]
 struct Span {
-    block: Block,
-    first: usize,
+    time: u32,
+    gap: u32,
+    txs: u32,
+    /// The transactions of the blocks before it.
+    before: u64,
+}
+
+/// The dots and coins of some blocks.
+#[derive(Debug)]
+struct Scope {
+    /// Their heights.
+    blocks: Range<u32>,
+    /// One for each of their transactions, in chain order.
+    dots: Vec<Dot>,
+    coins: Coins,
+    /// The first block whose outgoing coins have not arrived.
+    outgoing: u32,
 }
 
 /// A dot as pointed at.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Found {
     /// The height of its block.
     pub block: u32,
@@ -39,21 +61,23 @@ pub struct Found {
     pub tx: u32,
     /// The time of the block.
     pub time: u32,
-    /// Its place in [`Map::dots`], which is what [`Coin`] names it by.
-    pub dot: u32,
+    /// Where it stands.
+    pub dot: Dot,
 }
 
-/// The dots of the blocks read so far.
+/// The blocks read so far, and the scope in view.
 #[derive(Debug)]
 pub struct Map {
+    /// By height.
     spans: Vec<Span>,
-    dots: Vec<Dot>,
     folds: Folds,
-    coins: Coins,
-    most: usize,
+    scope: Option<Scope>,
+    /// The blocks asked for that have not arrived.
+    asked: Option<Range<u32>>,
+    /// Counts the changes of the scope.
+    scope_id: u64,
     /// The bytes all it holds may take.
     room: u64,
-    full: bool,
 }
 
 /// The same for a transaction at every launch: a hash of where it is.
@@ -68,124 +92,102 @@ fn spread(height: u32, tx: u32) -> f32 {
     (x >> 40) as f32 / (1u32 << 24) as f32
 }
 
+/// The coins spent in the block at `height`: all that one transaction spends
+/// of another's is one.
+fn spends(height: u32, coins: &[load::Coin]) -> Vec<Spend> {
+    let mut spends: Vec<Spend> = coins
+        .iter()
+        .map(|coin| Spend {
+            maker: coin.maker,
+            spender: (height, coin.tx),
+            amount: coin.amount,
+        })
+        .collect();
+    spends.sort_unstable_by_key(|spend| (spend.spender, spend.maker));
+    spends.dedup_by(|next, kept| {
+        let same = (next.spender, next.maker) == (kept.spender, kept.maker);
+        if same {
+            kept.amount = kept.amount.saturating_add(next.amount);
+        }
+        same
+    });
+
+    spends
+}
+
+/// Where transaction `tx` of the block at `height` stands.
+#[allow(clippy::cast_precision_loss)]
+fn place(height: u32, span: Span, tx: u32) -> Dot {
+    Dot {
+        time: span.time,
+        offset: -(span.gap as f32) * (span.txs - 1 - tx) as f32 / span.txs as f32,
+        height: spread(height, tx),
+    }
+}
+
 impl Map {
-    /// An empty map that holds `most` dots at most, and fewer of them as
-    /// their coins and links take room: all of it together takes what `most`
-    /// dots take.
+    /// An empty map that may take `room` bytes. Every block is taken in,
+    /// whatever the room: it is the oldest arcs of hours and days that are
+    /// left out when it is short.
     #[must_use]
-    pub fn new(most: usize) -> Self {
+    pub fn new(room: u64) -> Self {
         Self {
             spans: Vec::new(),
-            dots: Vec::new(),
             folds: Folds::default(),
-            coins: Coins::default(),
-            most,
-            room: (most as u64).saturating_mul(DOT_BYTES),
-            full: false,
+            scope: None,
+            asked: None,
+            scope_id: 0,
+            room,
         }
     }
 
-    /// Lets its dots, coins and links take `bytes` together: more than the
-    /// most dots alone would, as coins and links are not held to their number.
-    pub fn set_room(&mut self, bytes: u64) {
-        self.room = bytes;
-    }
-
-    /// Adds the blocks that follow those added before. Once a block does not
-    /// fit, neither it nor any later one is added.
-    #[allow(clippy::cast_precision_loss)]
+    /// Adds the blocks that follow those added before.
     pub fn add(&mut self, blocks: &[Block]) {
         for block in blocks {
-            if self.full || !self.fits(block) {
-                self.full = true;
-                return;
-            }
             self.folds.add(block);
-            let first = self.dots.len();
             self.spans.push(Span {
-                block: Block {
-                    coins: Vec::new(),
-                    ..*block
-                },
-                first,
-            });
-            self.join(first, &block.coins);
-            self.dots.extend((0..block.txs).map(|tx| Dot {
                 time: block.time,
-                offset: -(block.gap as f32) * (block.txs - 1 - tx) as f32 / block.txs as f32,
-                height: spread(block.height, tx),
-            }));
-        }
-    }
-
-    /// Whether a block's dots, coins and links have room, taking each coin
-    /// to make a link on every level.
-    fn fits(&self, block: &Block) -> bool {
-        let dots = self.dots.len().saturating_add(block.txs as usize);
-        let each_coin = COIN_BYTES + Level::ALL.len() as u64 * LINK_BYTES;
-        let bytes = (dots as u64)
-            .saturating_mul(DOT_BYTES)
-            .saturating_add(self.coins.all().len() as u64 * COIN_BYTES)
-            .saturating_add(self.folds.links() as u64 * LINK_BYTES)
-            .saturating_add(block.coins.len() as u64 * each_coin);
-
-        dots <= self.most && bytes <= self.room
-    }
-
-    /// Adds the coins of the block whose first dot is at `first`, and whose
-    /// span and periods are there.
-    fn join(&mut self, first: usize, coins: &[crate::load::Coin]) {
-        let mut spent = Vec::new();
-        for coins in coins.chunk_by(|a, b| a.tx == b.tx) {
-            spent.clear();
-            for coin in coins {
+                gap: block.gap,
+                txs: block.txs,
+                before: self.txs(),
+            });
+            for coin in &block.coins {
                 // A maker is in a block added before, or in this one.
-                let Some(maker) = self.spans.get(coin.maker.0 as usize) else {
-                    continue;
-                };
-                self.folds.spend(maker.block.time, coin.amount);
-                // No map holds more dots than that.
-                if let Ok(dot) = u32::try_from(maker.first + coin.maker.1 as usize) {
-                    spent.push((dot, coin.amount));
+                if let Some(maker) = self.spans.get(coin.maker.0 as usize) {
+                    self.folds.spend(maker.time, coin.amount);
                 }
             }
-            if let Ok(to) = u32::try_from(first + coins[0].tx as usize) {
-                self.coins.add(to, &mut spent);
-            }
+            self.extend_scope(block);
+            let taken = (self.spans.len() * size_of::<Span>()) as u64 + SCOPE_BYTES;
+            self.folds.trim(self.room.saturating_sub(taken));
         }
     }
 
-    /// The coins between the dots, in order of the spender.
-    #[must_use]
-    pub fn coins(&self) -> &[Coin] {
-        self.coins.all()
-    }
-
-    /// The coins the dot spends.
-    #[must_use]
-    pub fn spending(&self, dot: u32) -> &[Coin] {
-        self.coins.spending(dot)
-    }
-
-    /// The coins the dot made and that are spent, the last spent first.
-    pub fn spent_from(&self, dot: u32) -> impl Iterator<Item = &Coin> + '_ {
-        self.coins.spent_from(dot)
-    }
-
-    /// The coins on the ways into and out of the dot, as places in
-    /// [`Map::coins`]: [`Coins::path`].
-    #[must_use]
-    pub fn path(&self, dot: u32, most: usize) -> Vec<u32> {
-        self.coins.path(dot, most)
+    /// Takes into the scope the coins it made that a new block spends. Only
+    /// for the makers whose outgoing coins have arrived: those to come count
+    /// this block already.
+    fn extend_scope(&mut self, block: &Block) {
+        let Some(scope) = &self.scope else {
+            return;
+        };
+        let covered = scope.blocks.start..scope.outgoing;
+        let coins: Vec<Coin> = spends(block.height, &block.coins)
+            .into_iter()
+            .filter(|spend| covered.contains(&spend.maker.0))
+            .filter_map(|spend| self.coin(spend))
+            .collect();
+        if let Some(scope) = &mut self.scope {
+            for coin in coins {
+                scope.coins.add(coin);
+            }
+        }
     }
 
     /// Forgets every block.
     pub fn clear(&mut self) {
         self.spans.clear();
-        self.dots.clear();
         self.folds.clear();
-        self.coins.clear();
-        self.full = false;
+        self.drop_scope();
     }
 
     /// The blocks summed by period.
@@ -194,10 +196,11 @@ impl Map {
         &self.folds
     }
 
-    /// Every dot, in chain order.
+    /// The time before which arcs of hours or days are missing, as they did
+    /// not fit, if any are.
     #[must_use]
-    pub fn dots(&self) -> &[Dot] {
-        &self.dots
+    pub fn left_out(&self) -> Option<i64> {
+        self.folds.dropped_before()
     }
 
     /// How many blocks it holds.
@@ -206,28 +209,28 @@ impl Map {
         self.spans.len()
     }
 
-    /// Whether blocks were left out for lack of memory.
+    /// How many transactions they have.
     #[must_use]
-    pub fn full(&self) -> bool {
-        self.full
+    pub fn txs(&self) -> u64 {
+        self.spans
+            .last()
+            .map_or(0, |span| span.before + u64::from(span.txs))
     }
 
     /// The times of the first and last block.
     #[must_use]
     pub fn times(&self) -> Option<(u32, u32)> {
-        let first = self.spans.first()?.block.time;
-        let last = self.spans.last()?.block.time;
-
-        Some((first, last))
+        Some((self.spans.first()?.time, self.spans.last()?.time))
     }
 
     /// How many transactions are in the blocks before a time.
     #[must_use]
-    pub fn count_before(&self, time: f64) -> usize {
-        let spans = &self.spans;
-        let after = spans.partition_point(|span| f64::from(span.block.time) < time);
+    pub fn count_before(&self, time: f64) -> u64 {
+        let after = self
+            .spans
+            .partition_point(|span| f64::from(span.time) < time);
 
-        spans.get(after).map_or(self.dots.len(), |span| span.first)
+        self.spans.get(after).map_or(self.txs(), |span| span.before)
     }
 
     /// How busy each of `parts` equal parts of the chain is: its
@@ -240,10 +243,10 @@ impl Map {
         };
         let (first, length) = (f64::from(first), f64::from(last - first).max(1.0));
         let mut before = 0;
-        let counts: Vec<usize> = (1..=parts)
+        let counts: Vec<u64> = (1..=parts)
             .map(|part| {
                 let end = if part == parts {
-                    self.dots.len()
+                    self.txs()
                 } else {
                     self.count_before(first + length * part as f64 / parts as f64)
                 };
@@ -260,45 +263,219 @@ impl Map {
             .collect()
     }
 
-    /// The blocks that may have a dot between two times.
-    fn between(&self, from: f64, to: f64) -> &[Span] {
-        let start = self
-            .spans
-            .partition_point(|span| f64::from(span.block.time) < from);
-        let end = self
-            .spans
-            .partition_point(|span| f64::from(span.block.time - span.block.gap) <= to);
+    /// Where a transaction stands, if the map has it.
+    #[must_use]
+    pub fn dot(&self, block: u32, tx: u32) -> Option<Dot> {
+        let span = *self.spans.get(block as usize)?;
 
-        &self.spans[start..end.max(start)]
+        (tx < span.txs).then(|| place(block, span, tx))
     }
 
-    /// The dots that may show between two times.
+    /// The heights of the blocks that may have a dot between two times.
     #[must_use]
-    pub fn visible(&self, from: f64, to: f64) -> std::ops::Range<usize> {
-        let spans = self.between(from, to);
-        match (spans.first(), spans.last()) {
-            (Some(first), Some(last)) => first.first..last.first + last.block.txs as usize,
-            _ => 0..0,
+    pub fn blocks_in(&self, from: f64, to: f64) -> Range<u32> {
+        let start = self
+            .spans
+            .partition_point(|span| f64::from(span.time) < from);
+        let end = self
+            .spans
+            .partition_point(|span| f64::from(span.time - span.gap) <= to);
+        // There are fewer blocks than that.
+        let height = |at: usize| u32::try_from(at).unwrap_or(u32::MAX);
+
+        height(start)..height(end.max(start))
+    }
+
+    /// The blocks to ask the loader for, so that the dots between two times
+    /// show: given once, and `None` while what is held or asked has them.
+    pub fn wants(&mut self, from: f64, to: f64) -> Option<Range<u32>> {
+        let need = self.blocks_in(from, to);
+        if need.is_empty() {
+            return None;
         }
+        let has = |held: &Range<u32>| held.start <= need.start && need.end <= held.end;
+        let held = self.scope.as_ref().map(|scope| &scope.blocks);
+        if held.is_some_and(has) || self.asked.as_ref().is_some_and(has) {
+            return None;
+        }
+        let wanted = self.around(need);
+        self.asked = Some(wanted.clone());
+
+        Some(wanted)
+    }
+
+    /// `blocks` and as many again on each side, as far as a scope has room.
+    fn around(&self, blocks: Range<u32>) -> Range<u32> {
+        let txs = |height: u32| u64::from(self.spans[height as usize].txs);
+        let mut held: u64 = blocks.clone().map(txs).sum();
+        let mut wide = blocks.clone();
+        for _ in 0..blocks.len() {
+            if wide.start > 0 && held + txs(wide.start - 1) <= SCOPE_TXS {
+                wide.start -= 1;
+                held += txs(wide.start);
+            }
+            if (wide.end as usize) < self.spans.len() && held + txs(wide.end) <= SCOPE_TXS {
+                held += txs(wide.end);
+                wide.end += 1;
+            }
+        }
+
+        wide
+    }
+
+    /// Takes in the coins spent in `blocks`, one list for each, and holds
+    /// their dots in place of the scope before.
+    pub fn set_scope(&mut self, blocks: Range<u32>, coins: &[Vec<load::Coin>]) {
+        if self.asked.as_ref() == Some(&blocks) {
+            self.asked = None;
+        }
+        // Asked before a reorg emptied the map.
+        if blocks.end as usize > self.spans.len() || coins.len() != blocks.len() {
+            return;
+        }
+        let mut dots = Vec::new();
+        let mut held = Coins::default();
+        for (height, coins) in blocks.clone().zip(coins) {
+            let span = self.spans[height as usize];
+            dots.extend((0..span.txs).map(|tx| place(height, span, tx)));
+            for spend in spends(height, coins) {
+                if let Some(coin) = self.coin(spend) {
+                    held.add(coin);
+                }
+            }
+        }
+        self.scope = Some(Scope {
+            outgoing: blocks.start,
+            blocks,
+            dots,
+            coins: held,
+        });
+        self.scope_id += 1;
+    }
+
+    /// A coin with its ends placed, if the map has both.
+    fn coin(&self, spend: Spend) -> Option<Coin> {
+        Some(Coin {
+            maker: spend.maker,
+            spender: spend.spender,
+            from: self.dot(spend.maker.0, spend.maker.1)?,
+            to: self.dot(spend.spender.0, spend.spender.1)?,
+            amount: spend.amount,
+        })
+    }
+
+    /// The coins of `spends` with their ends placed, as for an
+    /// [`Update::Path`](crate::load::Update::Path).
+    #[must_use]
+    pub fn placed(&self, spends: &[Spend]) -> Vec<Coin> {
+        spends
+            .iter()
+            .filter_map(|&spend| self.coin(spend))
+            .collect()
+    }
+
+    /// Takes in the coins that `blocks` of the scope made and that are spent
+    /// after it. They arrive in order.
+    pub fn add_outgoing(&mut self, blocks: Range<u32>, spends: &[Spend]) {
+        let coins = self.placed(spends);
+        let Some(scope) = &mut self.scope else {
+            return;
+        };
+        if blocks.start != scope.outgoing || blocks.end > scope.blocks.end {
+            return;
+        }
+        scope.outgoing = blocks.end;
+        for coin in coins {
+            scope.coins.add(coin);
+        }
+    }
+
+    /// Lets the dots and coins go, as none show.
+    pub fn drop_scope(&mut self) {
+        self.asked = None;
+        if self.scope.take().is_some() {
+            self.scope_id += 1;
+        }
+    }
+
+    /// Changes whenever [`Map::dots`] is replaced.
+    #[must_use]
+    pub fn scope_id(&self) -> u64 {
+        self.scope_id
+    }
+
+    /// The dots of the scope, in chain order.
+    #[must_use]
+    pub fn dots(&self) -> &[Dot] {
+        self.scope.as_ref().map_or(&[], |scope| &scope.dots)
+    }
+
+    /// The coins that the scope spends or made, one for each maker and
+    /// spender. The other end of one may be far from it.
+    #[must_use]
+    pub fn coins(&self) -> &[Coin] {
+        self.scope.as_ref().map_or(&[], |scope| scope.coins.all())
+    }
+
+    /// The coins on the ways into and out of a transaction of the scope,
+    /// nearest first, through `most` transactions at most: [`Coins::path`].
+    /// `None` if the scope does not have it.
+    #[must_use]
+    pub fn path(&self, block: u32, tx: u32, most: usize) -> Option<Vec<Coin>> {
+        let scope = self.scope.as_ref()?;
+
+        scope
+            .blocks
+            .contains(&block)
+            .then(|| scope.coins.path((block, tx), most))
+    }
+
+    /// The blocks of the scope that may have a dot between two times, and
+    /// where their dots start in [`Map::dots`].
+    fn shown(&self, from: f64, to: f64) -> Option<(Range<u32>, usize)> {
+        let scope = self.scope.as_ref()?;
+        let near = self.blocks_in(from, to);
+        let start = near.start.max(scope.blocks.start);
+        let end = near.end.min(scope.blocks.end);
+        let first = self.spans.get(scope.blocks.start as usize)?.before;
+        let skipped = self.spans.get(start as usize)?.before - first;
+
+        (start < end).then_some((start..end, usize::try_from(skipped).ok()?))
+    }
+
+    /// The dots of [`Map::dots`] that may show between two times.
+    #[must_use]
+    pub fn visible(&self, from: f64, to: f64) -> Range<usize> {
+        let Some((blocks, start)) = self.shown(from, to) else {
+            return 0..0;
+        };
+        let count: usize = blocks
+            .map(|height| self.spans[height as usize].txs as usize)
+            .sum();
+
+        start..start + count
     }
 
     /// The dot nearest to a time and height, among those within `reach`: so
     /// many seconds across and so much of the height down.
     #[must_use]
     pub fn at(&self, time: f64, height: f64, reach: (f64, f64)) -> Option<Found> {
+        let (blocks, mut start) = self.shown(time - reach.0, time + reach.0)?;
         let mut best: Option<(f64, Found)> = None;
-        for span in self.between(time - reach.0, time + reach.0) {
-            let dots = &self.dots[span.first..span.first + span.block.txs as usize];
-            for (tx, dot) in (0..).zip(dots) {
+        for block in blocks {
+            let span = self.spans[block as usize];
+            let dots = self.dots().get(start..start + span.txs as usize)?;
+            start += span.txs as usize;
+            for (tx, &dot) in (0..).zip(dots) {
                 let across = (f64::from(dot.time) + f64::from(dot.offset) - time) / reach.0;
                 let down = (f64::from(dot.height) - height) / reach.1;
                 let far = across * across + down * down;
                 if far <= 1.0 && best.is_none_or(|(nearest, _)| far < nearest) {
                     let found = Found {
-                        block: span.block.height,
+                        block,
                         tx,
-                        time: span.block.time,
-                        dot: u32::try_from(span.first + tx as usize).unwrap_or(u32::MAX),
+                        time: span.time,
+                        dot,
                     };
                     best = Some((far, found));
                 }
@@ -312,6 +489,9 @@ impl Map {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::coins::At;
+
+    const ROOM: u64 = 1 << 30;
 
     fn block(height: u32, time: u32, gap: u32, txs: u32) -> Block {
         Block {
@@ -324,135 +504,206 @@ mod tests {
         }
     }
 
+    fn spent(tx: u32, maker: At, amount: u64) -> load::Coin {
+        load::Coin { tx, maker, amount }
+    }
+
+    /// The map of `blocks`, holding the scope of `held`.
+    fn scoped(blocks: &[Block], held: Range<u32>) -> Map {
+        let mut map = Map::new(ROOM);
+        map.add(blocks);
+        let coins: Vec<_> = blocks[held.start as usize..held.end as usize]
+            .iter()
+            .map(|block| block.coins.clone())
+            .collect();
+        map.set_scope(held, &coins);
+
+        map
+    }
+
+    fn places(dots: &[Dot]) -> Vec<f64> {
+        dots.iter()
+            .map(|dot| f64::from(dot.time) + f64::from(dot.offset))
+            .collect()
+    }
+
     #[test]
     fn a_blocks_dots_stand_in_order_since_the_block_before() {
-        let mut map = Map::new(100);
-        map.add(&[block(0, 1000, 0, 1), block(1, 1600, 600, 3)]);
+        let map = scoped(&[block(0, 1000, 0, 1), block(1, 1600, 600, 3)], 0..2);
 
-        let places: Vec<_> = map
-            .dots()
-            .iter()
-            .map(|dot| f64::from(dot.time) + f64::from(dot.offset))
+        assert_eq!(places(map.dots()), [1000.0, 1200.0, 1400.0, 1600.0]);
+        assert_eq!(map.dot(1, 0), map.dots().get(1).copied());
+        assert_eq!(map.dot(1, 3), None);
+        assert_eq!(map.dot(2, 0), None);
+    }
+
+    #[test]
+    fn the_whole_chain_is_counted_with_no_scope() {
+        let mut map = Map::new(ROOM);
+        map.add(&[block(0, 1000, 0, 1)]);
+        map.add(&[block(1, 1100, 100, 1), block(2, 1900, 800, 4)]);
+
+        assert_eq!((map.blocks(), map.txs()), (3, 6));
+        assert_eq!(map.times(), Some((1000, 1900)));
+        assert_eq!(map.count_before(1100.0), 1);
+        assert_eq!(map.count_before(5000.0), 6);
+        assert_eq!(map.activity(3), [0.5, 0.0, 1.0]);
+        assert_eq!(map.activity(1), [1.0]);
+        assert_eq!(Map::new(ROOM).activity(3), Vec::<f32>::new());
+        assert_eq!(map.dots(), []);
+        assert_eq!(map.visible(0.0, 5000.0), 0..0);
+
+        map.clear();
+        assert_eq!((map.blocks(), map.txs(), map.times()), (0, 0, None));
+    }
+
+    #[test]
+    fn a_scope_is_asked_once_and_replaced_as_the_view_moves() {
+        let blocks: Vec<_> = (0..10)
+            .map(|height| block(height, 1000 * (height + 1), 1000, 2))
             .collect();
-        assert_eq!(places, [1000.0, 1200.0, 1400.0, 1600.0]);
+        let mut map = Map::new(ROOM);
+        map.add(&blocks);
+
+        // Blocks 4 and 5 may show: two more on each side.
+        assert_eq!(map.wants(4500.0, 5500.0), Some(2..8));
+        assert_eq!(map.wants(4500.0, 5500.0), None);
+        map.set_scope(2..8, &vec![Vec::new(); 6]);
+        assert_eq!(map.scope_id(), 1);
+        assert_eq!(map.dots().len(), 12);
+        assert_eq!(map.wants(3500.0, 7500.0), None);
+        assert_eq!(map.visible(4500.0, 5500.0), 4..8);
+        assert_eq!(map.visible(0.0, 50_000.0), 0..12);
+        assert_eq!(map.visible(0.0, 500.0), 0..0);
+
+        // Past its end: more is asked, and the newest ask counts.
+        assert_eq!(map.wants(8500.0, 9500.0), Some(6..10));
+        map.drop_scope();
+        assert_eq!((map.dots().len(), map.scope_id()), (0, 2));
+        assert_eq!(map.wants(0.0, 500.0), Some(0..2));
+        // An answer from before a reorg, to a shorter map.
+        map.set_scope(8..12, &vec![Vec::new(); 4]);
+        assert_eq!(map.dots(), []);
     }
 
     #[test]
-    fn blocks_added_later_move_no_dot() {
-        let blocks = [block(0, 1000, 0, 2), block(1, 1600, 600, 3)];
-        let mut whole = Map::new(100);
-        whole.add(&blocks);
-        let mut parts = Map::new(100);
-        parts.add(&blocks[..1]);
-        let first = parts.dots().to_vec();
-        parts.add(&blocks[1..]);
-
-        assert_eq!(parts.dots(), whole.dots());
-        assert_eq!(&parts.dots()[..2], first);
-    }
-
-    #[test]
-    fn coins_join_the_dots_of_their_maker_and_spender() {
-        let mut map = Map::new(100);
-        let spent = |tx, maker, amount| crate::load::Coin { tx, maker, amount };
-        map.add(&[block(0, 1000, 0, 2)]);
-        map.add(&[Block {
-            coins: vec![
-                spent(1, (0, 1), 5),
-                spent(2, (1, 1), 3),
-                spent(2, (0, 0), 4),
-            ],
-            ..block(1, 4_000_000, 600, 3)
-        }]);
-
-        let coin = |from, to, amount| Coin { from, to, amount };
-        assert_eq!(map.coins(), [coin(1, 3, 5), coin(0, 4, 4), coin(3, 4, 3)]);
-        assert_eq!(map.spending(4), [coin(0, 4, 4), coin(3, 4, 3)]);
-        assert_eq!(map.spent_from(3).count(), 1);
-        assert_eq!(map.path(4, 500).len(), 3);
-        // The coin within the newer month makes no link.
-        assert_eq!(map.folds().most_link(Level::Month), 9);
-
-        map.clear();
-        assert_eq!((map.coins().len(), map.folds().links()), (0, 0));
-    }
-
-    #[test]
-    fn coins_may_have_more_room_than_the_most_dots_take() {
-        let mut map = Map::new(2);
-        map.set_room(1_000_000);
-        map.add(&[block(0, 1000, 0, 2), block(1, 1600, 600, 1)]);
-
-        // The number of dots still holds.
-        assert_eq!((map.blocks(), map.full()), (1, true));
-    }
-
-    #[test]
-    fn coins_take_room_from_dots() {
-        let spent = crate::load::Coin {
-            tx: 0,
-            maker: (0, 0),
-            amount: 1,
-        };
-        let blocks = [
-            block(0, 1, 0, 1),
-            Block {
-                coins: vec![spent],
-                ..block(1, 2, 1, 1)
-            },
-        ];
-        // Room for both dots, and then for the coin as well.
-        let mut small = Map::new(2);
-        small.add(&blocks);
-        assert_eq!((small.blocks(), small.full()), (1, true));
-        let mut roomy = Map::new(20);
-        roomy.add(&blocks);
-        assert_eq!((roomy.blocks(), roomy.coins().len()), (2, 1));
-    }
-
-    #[test]
-    fn a_full_map_keeps_the_first_blocks_only() {
-        let mut map = Map::new(3);
-        map.add(&[block(0, 1, 0, 2), block(1, 2, 1, 2), block(2, 3, 1, 1)]);
-        assert_eq!((map.dots().len(), map.blocks(), map.full()), (2, 1, true));
-
-        map.clear();
-        assert_eq!((map.dots().len(), map.blocks(), map.full()), (0, 0, false));
-        assert_eq!(map.times(), None);
-    }
-
-    #[test]
-    fn only_the_blocks_in_view_are_drawn() {
-        let mut map = Map::new(100);
+    fn a_scope_holds_its_blocks_even_when_they_are_too_many_for_its_room() {
+        let mut map = Map::new(ROOM);
+        let busy = u32::try_from(SCOPE_TXS).unwrap();
         map.add(&[
             block(0, 1000, 0, 1),
-            block(1, 2000, 1000, 2),
+            block(1, 2000, 1000, busy),
             block(2, 3000, 1000, 1),
         ]);
 
-        assert_eq!(map.visible(1500.0, 1600.0), 1..3);
-        assert_eq!(map.visible(0.0, 5000.0), 0..4);
-        assert_eq!(map.visible(4000.0, 5000.0), 0..0);
+        assert_eq!(map.wants(1500.0, 1600.0), Some(1..2));
     }
 
     #[test]
-    fn activity_is_each_parts_share_of_the_busiest() {
-        let mut map = Map::new(100);
-        map.add(&[
-            block(0, 1000, 0, 1),
-            block(1, 1100, 100, 1),
-            block(2, 1900, 800, 4),
-        ]);
+    fn coins_join_a_dot_of_the_scope_to_its_maker_anywhere() {
+        let month = 4_000_000;
+        let blocks = [
+            block(0, 1000, 0, 2),
+            Block {
+                coins: vec![
+                    spent(1, (0, 1), 5),
+                    spent(2, (1, 1), 3),
+                    spent(2, (0, 0), 4),
+                ],
+                ..block(1, month, 600, 3)
+            },
+        ];
+        let map = scoped(&blocks, 1..2);
 
-        assert_eq!(map.activity(3), [0.5, 0.0, 1.0]);
-        assert_eq!(map.activity(1), [1.0]);
-        assert_eq!(Map::new(1).activity(3), Vec::<f32>::new());
+        let coin = |maker: At, spender: At, amount| Coin {
+            maker,
+            spender,
+            from: map.dot(maker.0, maker.1).unwrap(),
+            to: map.dot(spender.0, spender.1).unwrap(),
+            amount,
+        };
+        assert_eq!(
+            map.coins(),
+            [
+                coin((0, 1), (1, 1), 5),
+                coin((0, 0), (1, 2), 4),
+                coin((1, 1), (1, 2), 3),
+            ]
+        );
+        assert_eq!(map.path(1, 2, 500).map(|path| path.len()), Some(3));
+        // The maker's block is not in the scope.
+        assert_eq!(map.path(0, 0, 500), None);
+        // The coin within the newer month makes no arc.
+        assert_eq!(map.folds().most_link(crate::fold::Level::Month), 9);
     }
 
     #[test]
-    fn pointing_finds_the_dot_under_the_mouse() {
-        let mut map = Map::new(100);
-        map.add(&[block(0, 1000, 0, 1), block(1, 1600, 600, 2)]);
+    fn the_coins_that_leave_the_scope_follow_it_in_order() {
+        let blocks: Vec<_> = (0..4)
+            .map(|height| block(height, 1000 * (height + 1), 1000, 1))
+            .collect();
+        let mut map = scoped(&blocks, 0..2);
+        let spend = |maker, spender| Spend {
+            maker: (maker, 0),
+            spender: (spender, 0),
+            amount: 1,
+        };
+
+        // Out of order: the first blocks are still to come.
+        map.add_outgoing(1..2, &[spend(1, 3)]);
+        assert_eq!(map.coins(), []);
+        // A spender the map does not have is left out.
+        map.add_outgoing(0..1, &[spend(0, 2), spend(0, 9)]);
+        map.add_outgoing(1..2, &[spend(1, 3)]);
+        assert_eq!(map.coins(), map.placed(&[spend(0, 2), spend(1, 3)]));
+        assert_eq!(map.path(0, 0, 500).map(|path| path.len()), Some(1));
+
+        // A block synced later spends from both: two coins of one maker are one.
+        map.add(&[Block {
+            coins: vec![
+                load::Coin {
+                    tx: 0,
+                    maker: (1, 0),
+                    amount: 2,
+                },
+                load::Coin {
+                    tx: 0,
+                    maker: (1, 0),
+                    amount: 3,
+                },
+            ],
+            ..block(4, 5000, 1000, 1)
+        }]);
+        assert_eq!(
+            map.coins().last().map(|coin| (coin.spender, coin.amount)),
+            Some(((4, 0), 5))
+        );
+    }
+
+    #[test]
+    fn with_no_room_the_oldest_arcs_go_and_no_block_is_left_out() {
+        let blocks: Vec<_> = (0..5)
+            .map(|height| Block {
+                coins: (height > 0)
+                    .then(|| spent(0, (height - 1, 0), 1))
+                    .into_iter()
+                    .collect(),
+                ..block(height, 3600 * height, 3600, 1)
+            })
+            .collect();
+        let mut map = Map::new(0);
+        map.add(&blocks);
+
+        assert_eq!((map.blocks(), map.folds().links()), (5, 0));
+        assert_eq!(map.left_out(), Some(5 * 3600));
+        let mut roomy = Map::new(ROOM);
+        roomy.add(&blocks);
+        assert_eq!((roomy.folds().links(), roomy.left_out()), (4, None));
+    }
+
+    #[test]
+    fn pointing_finds_the_dot_of_the_scope_under_the_mouse() {
+        let map = scoped(&[block(0, 1000, 0, 1), block(1, 1600, 600, 2)], 0..2);
         let dot = map.dots()[1];
 
         let found = map.at(1301.0, f64::from(dot.height), (5.0, 0.01));
@@ -463,7 +714,7 @@ mod tests {
                 block: 1,
                 tx: 0,
                 time: 1600,
-                dot: 1,
+                dot,
             })
         );
         assert_eq!(map.at(1450.0, f64::from(dot.height), (5.0, 0.01)), None);

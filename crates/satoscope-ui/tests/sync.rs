@@ -109,8 +109,12 @@ fn loaded(folder: &Path, least: usize) -> usize {
     while blocks < least {
         match updates.recv_timeout(WAIT).expect("blocks to load") {
             Update::Blocks(batch) => blocks += batch.len(),
-            Update::Waiting(_) => {}
             Update::Reset => blocks = 0,
+            // Nothing here asks for a scope or a path.
+            Update::Waiting(_)
+            | Update::Scope { .. }
+            | Update::Outgoing { .. }
+            | Update::Path { .. } => {}
         }
     }
 

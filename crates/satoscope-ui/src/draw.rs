@@ -61,6 +61,8 @@ pub struct Painter {
     dots: Dots,
     lines: Lines,
     egui: Renderer,
+    /// The map's scope whose dots the card has.
+    scope: u64,
 }
 
 impl Painter {
@@ -73,6 +75,7 @@ impl Painter {
         Self {
             dots,
             lines,
+            scope: 0,
             egui: Renderer::new(device, format, RendererOptions::default()),
         }
     }
@@ -109,6 +112,10 @@ impl Painter {
         let (left, span) = camera.times();
         let (top, part) = camera.heights();
         let left = left.max(0.0);
+        if shown.map.scope_id() != self.scope {
+            self.scope = shown.map.scope_id();
+            self.dots.forget();
+        }
         self.dots.take(device, queue, shown.map.dots());
         self.dots.look(
             queue,
@@ -133,14 +140,14 @@ impl Painter {
         // The coins of the transactions that show by themselves, and the lit
         // ones, which stay when the view is folded or far from their dots.
         let coins = {
-            // The range takes in whole blocks: not all their dots are on screen.
+            // A scope takes in whole blocks: not all their dots are on screen.
             let tall = part / f64::from(height) * f64::from(RADIUS * laid.scale);
             let on_screen = |dot: &Dot| {
                 let time = f64::from(dot.time) + f64::from(dot.offset);
                 (left - spare..=left + span + spare).contains(&time)
                     && (top - tall..=top + part + tall).contains(&f64::from(dot.height))
             };
-            lines::of(&shown.map, range.clone(), on_screen, &shown.lit, laid.scale)
+            lines::of(shown.map.coins(), on_screen, &shown.lit, laid.scale)
         };
         self.lines.take(device, queue, &coins);
 

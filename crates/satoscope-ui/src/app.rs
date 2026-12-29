@@ -18,7 +18,6 @@ use winit::window::{Window, WindowId};
 
 use crate::draw::{Painter, lay_out};
 use crate::load::{Loader, Update};
-use crate::map::DOT_BYTES;
 use crate::status::Status;
 use crate::syncer::{Plan, Syncer};
 use crate::ui::Shown;
@@ -149,6 +148,8 @@ impl Open {
 }
 
 struct App {
+    /// What reads the index, if there is one.
+    loader: Option<Loader>,
     display: OwnedDisplayHandle,
     context: egui::Context,
     shown: Shown,
@@ -271,7 +272,18 @@ impl ApplicationHandler<Wake> for App {
                 open.resize(size.width, size.height);
                 open.window.request_redraw();
             }
-            WindowEvent::RedrawRequested => open.draw(&self.context, &mut self.shown),
+            WindowEvent::RedrawRequested => {
+                open.draw(&self.context, &mut self.shown);
+                // What the frame found it has no dots for.
+                if let Some(loader) = &self.loader {
+                    if let Some(blocks) = self.shown.ask.take() {
+                        loader.ask(blocks);
+                    }
+                    if let Some(at) = self.shown.ask_path.take() {
+                        loader.ask_path(at);
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -330,11 +342,8 @@ pub fn run(source: Source) -> anyhow::Result<()> {
             ram_bytes,
             sync,
         } => {
-            // Half for the reader of the index, half for the dots.
-            let most = usize::try_from(ram_bytes / 2 / DOT_BYTES).unwrap_or(usize::MAX);
-            shown = Shown::new(most.min(crate::dots::MOST));
-            // The card's most dots must not hold the coins and links too.
-            shown.map.set_room(ram_bytes / 2);
+            // Half for the reader of the index, half for the map.
+            shown = Shown::new(ram_bytes / 2);
             let wake = event_loop.create_proxy();
             loader = Some(Loader::spawn(folder, ram_bytes / 2, send, move || {
                 // It fails once the window is closed.
@@ -357,6 +366,7 @@ pub fn run(source: Source) -> anyhow::Result<()> {
         updates,
         proxy: event_loop.create_proxy(),
         plan,
+        loader,
         sync: None,
         closing: false,
         open: None,
@@ -367,7 +377,7 @@ pub fn run(source: Source) -> anyhow::Result<()> {
     event_loop.run_app(&mut app)?;
     // Waits for the sync to save, if it still runs.
     drop(app.sync.take());
-    drop(loader);
+    drop(app.loader.take());
 
     app.failed.map_or(Ok(()), Err)
 }

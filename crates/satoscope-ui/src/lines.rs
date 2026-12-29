@@ -1,10 +1,8 @@
 //! The coin lines on the graphics card: one curve for each, from the dot that
 //! made a coin to the dot that spent it.
 
-use std::ops::Range;
-
 use crate::coins::Coin;
-use crate::map::{Dot, Map};
+use crate::map::Dot;
 
 /// A coin's line, and one that is faded while others are lit.
 const REST: [u8; 4] = [122, 196, 242, 48];
@@ -20,88 +18,26 @@ pub fn width(amount: u64) -> f32 {
     (1.0 + 0.75 * (amount as f64 / 1e8).ln_1p() / std::f64::consts::LN_10).min(4.0) as f32
 }
 
-/// A coin on a lit way. It holds its own ends, so that it can be drawn when
-/// its dots are not at hand.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Lit {
-    /// The dot it leaves.
-    pub from: Dot,
-    /// The dot it arrives at.
-    pub to: Dot,
-    /// Its value, in satoshis.
-    pub amount: u64,
-}
-
-/// The coins at the places of `path` in [`Map::coins`], as [`Map::path`] tells
-/// them.
-#[must_use]
-pub fn lit(map: &Map, path: &[u32]) -> Vec<Lit> {
-    let dots = map.dots();
-
-    path.iter()
-        .filter_map(|&at| {
-            let coin = map.coins().get(at as usize)?;
-
-            Some(Lit {
-                from: *dots.get(coin.from as usize)?,
-                to: *dots.get(coin.to as usize)?,
-                amount: coin.amount,
-            })
-        })
-        .collect()
-}
-
 /// The lines of the coins with a dot on screen at either end, for a screen of
-/// `scale` pixels to the point. `shown` holds every dot that may be on screen,
-/// and `on_screen` tells which are. The `lit` coins come last and bright,
-/// wherever their ends are, and all others fade while there are any.
+/// `scale` pixels to the point. `on_screen` tells which dots are. The `lit`
+/// coins come last and bright, wherever their ends are, and all others fade
+/// while there are any.
 #[must_use]
-pub fn of(
-    map: &Map,
-    shown: Range<usize>,
-    on_screen: impl Fn(&Dot) -> bool,
-    lit: &[Lit],
-    scale: f32,
-) -> Vec<Line> {
-    let coins = map.coins();
-    let dots = map.dots();
-    let line = |coin: &Coin, colour| {
-        Some(Line {
-            from: *dots.get(coin.from as usize)?,
-            to: *dots.get(coin.to as usize)?,
-            width: width(coin.amount) * scale,
-            colour,
-        })
-    };
-    let seen = |line: &Line| on_screen(&line.from) || on_screen(&line.to);
-    let rest = if lit.is_empty() { REST } else { FADED };
-
-    // Those spent by a dot of `shown`, which `coins` holds side by side.
-    let first = coins.partition_point(|coin| (coin.to as usize) < shown.start);
-    let end = coins.partition_point(|coin| (coin.to as usize) < shown.end);
-    let mut lines: Vec<Line> = coins[first..end]
-        .iter()
-        .filter_map(|coin| line(coin, rest))
-        .filter(seen)
-        .collect();
-    // Those made by one and spent after them all.
-    for dot in shown.clone() {
-        let Ok(dot) = u32::try_from(dot) else { break };
-        lines.extend(
-            map.spent_from(dot)
-                .filter(|coin| coin.to as usize >= shown.end)
-                .filter_map(|coin| line(coin, rest))
-                .filter(seen),
-        );
-    }
-    lines.extend(lit.iter().map(|coin| Line {
+pub fn of(coins: &[Coin], on_screen: impl Fn(&Dot) -> bool, lit: &[Coin], scale: f32) -> Vec<Line> {
+    let line = |coin: &Coin, colour| Line {
         from: coin.from,
         to: coin.to,
         width: width(coin.amount) * scale,
-        colour: LIT,
-    }));
+        colour,
+    };
+    let rest = if lit.is_empty() { REST } else { FADED };
 
-    lines
+    coins
+        .iter()
+        .filter(|coin| on_screen(&coin.from) || on_screen(&coin.to))
+        .map(|coin| line(coin, rest))
+        .chain(lit.iter().map(|coin| line(coin, LIT)))
+        .collect()
 }
 
 /// One line, as `lines.wgsl` reads it.
@@ -240,34 +176,21 @@ impl Lines {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::load::Block;
 
-    /// Four blocks of one transaction each: the second spends the first's
-    /// coin, the third the second's, and the fourth one more of the first's.
-    fn map() -> Map {
-        let spends = [None, Some(0), Some(1), Some(0)];
-        let blocks: Vec<Block> = (0..)
-            .zip(spends)
-            .map(|(height, maker): (u32, Option<u32>)| Block {
-                height,
-                time: 1_000 + height * 600,
-                gap: if height == 0 { 0 } else { 600 },
-                txs: 1,
-                out: 0,
-                coins: maker
-                    .into_iter()
-                    .map(|maker| crate::load::Coin {
-                        tx: 0,
-                        maker: (maker, 0),
-                        amount: 100_000_000,
-                    })
-                    .collect(),
-            })
-            .collect();
-        let mut map = Map::new(100);
-        map.add(&blocks);
+    fn coin(from: u32, to: u32) -> Coin {
+        let dot = |time| Dot {
+            time,
+            offset: 0.0,
+            height: 0.0,
+        };
 
-        map
+        Coin {
+            maker: (from, 0),
+            spender: (to, 0),
+            from: dot(from),
+            to: dot(to),
+            amount: 100_000_000,
+        }
     }
 
     /// The times at the ends of each line, and whether it is lit.
@@ -279,45 +202,28 @@ mod tests {
     }
 
     #[test]
-    fn a_coin_with_an_end_in_view_has_a_line() {
-        let map = map();
+    fn a_coin_has_a_line_only_with_a_dot_on_screen() {
+        let coins = [coin(1, 2), coin(2, 3)];
 
-        // Only the second is in view: what it spends, and what spends it.
         assert_eq!(
-            ends(&of(&map, 1..2, |dot| dot.time == 1_600, &[], 1.0)),
-            [(1_000, 1_600, false), (1_600, 2_200, false)]
+            ends(&of(&coins, |dot| dot.time == 2, &[], 1.0)),
+            [(1, 2, false), (2, 3, false)]
         );
-        // The third: the coin of the first passes over it and is left out.
-        let third = of(&map, 2..3, |dot| dot.time == 2_200, &[], 1.0);
-        assert_eq!(ends(&third), [(1_600, 2_200, false)]);
-        assert_eq!(of(&map, 0..0, |_| true, &[], 1.0), []);
+        assert_eq!(
+            ends(&of(&coins, |dot| dot.time == 1, &[], 1.0)),
+            [(1, 2, false)]
+        );
+        assert_eq!(of(&coins, |_| false, &[], 1.0), []);
     }
 
     #[test]
-    fn a_dot_off_screen_brings_no_line() {
-        let map = map();
+    fn lit_coins_are_drawn_whole_and_the_others_faded() {
+        let coins = [coin(1, 2), coin(2, 3)];
 
-        // All four are of blocks in view, but none or one is on screen.
-        assert_eq!(of(&map, 0..4, |_| false, &[], 1.0), []);
-        assert_eq!(
-            ends(&of(&map, 0..4, |dot| dot.time == 2_800, &[], 1.0)),
-            [(1_000, 2_800, false)]
-        );
-        // A lit way is drawn whole all the same.
-        let path = lit(&map, &map.path(2, 500));
-        assert_eq!(of(&map, 0..4, |_| false, &path, 1.0).len(), 2);
-    }
+        let lines = of(&coins, |dot| dot.time == 1, &[coin(7, 9)], 1.0);
 
-    #[test]
-    fn the_coins_on_a_path_are_lit_and_the_others_faded() {
-        let map = map();
-        let path = lit(&map, &map.path(2, 500));
-
-        let lines = of(&map, 0..4, |_| true, &path, 1.0);
-
-        let bright: Vec<_> = ends(&lines).into_iter().filter(|line| line.2).collect();
-        assert_eq!(bright, [(1_600, 2_200, true), (1_000, 1_600, true)]);
-        assert!(lines[..3].iter().all(|line| line.colour == FADED));
+        assert_eq!(ends(&lines), [(1, 2, false), (7, 9, true)]);
+        assert_eq!(lines[0].colour, FADED);
     }
 
     #[test]

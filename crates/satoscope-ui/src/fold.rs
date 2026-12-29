@@ -170,12 +170,37 @@ struct Links {
     most: u64,
 }
 
+impl Links {
+    /// Drops the `count` oldest links.
+    fn drop_oldest(&mut self, count: usize) {
+        // Nothing holds so many links.
+        let cut = u32::try_from(count).unwrap_or(u32::MAX);
+        self.all.drain(..count);
+        self.all.shrink_to(self.all.len() * 2);
+        for places in &mut self.out {
+            places.retain_mut(|place| {
+                let kept = *place >= cut;
+                *place = place.saturating_sub(cut);
+                kept
+            });
+            places.shrink_to(places.len() * 2);
+        }
+        self.newest.retain(|_, place| {
+            let kept = *place >= count;
+            *place = place.saturating_sub(count);
+            kept
+        });
+    }
+}
+
 /// The periods of every level, built block by block as the map loads.
 #[derive(Debug, Default)]
 pub struct Folds {
     levels: [Vec<Fold>; 4],
     most: [u64; 4],
     links: [Links; 4],
+    /// Hour or day links into periods before this were dropped.
+    dropped: Option<i64>,
 }
 
 impl Folds {
@@ -277,6 +302,32 @@ impl Folds {
     #[must_use]
     pub fn links(&self) -> usize {
         self.links.iter().map(|links| links.all.len()).sum()
+    }
+
+    /// Drops the oldest links of hours, and then of days, until the links
+    /// take `room` bytes at most. Months and weeks are few and stay.
+    pub(crate) fn trim(&mut self, room: u64) {
+        for level in [Level::Hour, Level::Day] {
+            while self.links() as u64 * LINK_BYTES > room {
+                let links = &mut self.links[level as usize];
+                if links.all.is_empty() {
+                    break;
+                }
+                // Half at a time, so that it is not done at every block.
+                let count = links.all.len().div_ceil(2);
+                let last = links.all[count - 1].to;
+                links.drop_oldest(count);
+                let before = level.period(last).1;
+                self.dropped = self.dropped.max(Some(before));
+            }
+        }
+    }
+
+    /// The time before which arcs of hours or days are missing, as they did
+    /// not fit, if any are.
+    #[must_use]
+    pub fn dropped_before(&self) -> Option<i64> {
+        self.dropped
     }
 
     /// Forgets every block.
@@ -471,6 +522,33 @@ mod tests {
 
         folds.clear();
         assert_eq!((folds.links(), folds.most_link(Level::Month)), (0, 0));
+    }
+
+    #[test]
+    fn the_oldest_hour_arcs_are_dropped_when_they_do_not_fit() {
+        let mut folds = Folds::default();
+        let start = at(2010, 11, 1, 0);
+        let time = |hour: u32| u32::try_from(start).unwrap() + hour * 3_600;
+        for hour in 0..9 {
+            folds.add(&block(hour, i64::from(time(hour)), 1, 0));
+            if hour > 0 {
+                folds.spend(time(hour - 1), u64::from(hour));
+            }
+        }
+        assert_eq!((folds.links(), folds.dropped_before()), (8, None));
+
+        // Room for four of the eight.
+        folds.trim(4 * LINK_BYTES);
+
+        assert_eq!(folds.links(), 4);
+        assert_eq!(folds.dropped_before(), Some(i64::from(time(5))));
+        let out = |hour| folds.links_from(Level::Hour, i64::from(time(hour))).count();
+        assert_eq!((out(3), out(4), out(7)), (0, 1, 1));
+        assert_eq!(folds.links_to(Level::Hour, i64::from(time(8))).count(), 1);
+        // Later ones still come in.
+        folds.spend(time(2), 100);
+        assert_eq!(folds.links_to(Level::Hour, i64::from(time(8))).count(), 2);
+        assert_eq!(folds.links_from(Level::Hour, i64::from(time(2))).count(), 1);
     }
 
     #[test]

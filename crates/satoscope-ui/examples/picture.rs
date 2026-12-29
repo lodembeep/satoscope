@@ -58,6 +58,20 @@ fn made_up() -> Vec<Block> {
         .collect()
 }
 
+/// Answers what the last frame asked for, as the loader would.
+fn answer(shown: &mut Shown, blocks: &[Block]) {
+    if let Some(asked) = shown.ask.take() {
+        let coins = blocks[asked.start as usize..asked.end as usize]
+            .iter()
+            .map(|block| block.coins.clone())
+            .collect();
+        shown.take(Update::Scope {
+            blocks: asked,
+            coins,
+        });
+    }
+}
+
 fn main() -> anyhow::Result<()> {
     let mut args = std::env::args().skip(1);
     let path = args.next().context("give the picture's path")?;
@@ -94,8 +108,9 @@ fn main() -> anyhow::Result<()> {
     let mut painter = Painter::new(&device, format);
     let context = egui::Context::default();
     context.set_visuals(egui::Visuals::dark());
-    let mut shown = Shown::new(usize::MAX);
-    shown.take(Update::Blocks(made_up()));
+    let mut shown = Shown::new(u64::MAX);
+    let blocks = made_up();
+    shown.take(Update::Blocks(blocks.clone()));
     let input = egui::RawInput {
         screen_rect: Some(egui::Rect::from_min_size(
             egui::Pos2::ZERO,
@@ -116,12 +131,14 @@ fn main() -> anyhow::Result<()> {
             camera.zoom(zoom, 1.0, 900.0, 330.0, size);
         }
         painter.draw(&device, &queue, &view, [WIDTH, HEIGHT], laid, &shown);
+        answer(&mut shown, &blocks);
     }
     let mut pointed = input.clone();
     pointed.events.extend(mouse.map(egui::Event::PointerMoved));
     // The tooltip of what is pointed at shows from the frame after.
     let (laid, _) = lay_out(&context, pointed, &mut shown);
     painter.draw(&device, &queue, &view, [WIDTH, HEIGHT], laid, &shown);
+    answer(&mut shown, &blocks);
     let (laid, _) = lay_out(&context, input, &mut shown);
     painter.draw(&device, &queue, &view, [WIDTH, HEIGHT], laid, &shown);
 

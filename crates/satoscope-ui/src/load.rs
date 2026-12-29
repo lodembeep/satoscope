@@ -1,14 +1,19 @@
 //! Reads the blocks of the index on a thread of its own, through the same
 //! read-only [`Reader`] as `satoscope query`, so that the window never waits
-//! for the disk, and follows a sync that writes meanwhile.
+//! for the disk, and follows a sync that writes meanwhile. It also reads what
+//! the window asks for: the coins of the blocks in view, its scope.
 
+use std::collections::{HashSet, VecDeque};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use engine::{Height, Reader, TxIndex};
 use logs::LogError;
+
+use crate::coins::At;
 
 /// How often it looks for new saves.
 const REFRESH: Duration = Duration::from_secs(2);
@@ -16,6 +21,21 @@ const REFRESH: Duration = Duration::from_secs(2);
 /// The most blocks of one [`Update::Blocks`], so that a long index shows up
 /// piece by piece.
 const BATCH: u32 = 1_000;
+/// A batch also ends once it holds this many transactions, so that a scope
+/// that is asked meanwhile does not wait long.
+const BATCH_TXS: u32 = 20_000;
+/// The transactions whose outgoing coins are looked up for one
+/// [`Update::Outgoing`].
+const OUTGOING_TXS: usize = 2_000;
+/// The most transactions a path goes through.
+const PATH_TXS: usize = 500;
+
+/// What the window asks for.
+#[derive(Debug)]
+enum Ask {
+    Scope(Range<u32>),
+    Path(At),
+}
 
 /// A coin a transaction of a block spends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -25,6 +45,18 @@ pub struct Coin {
     /// The block height and place of the one that made it.
     pub maker: (u32, u32),
     /// Its value, in satoshis.
+    pub amount: u64,
+}
+
+/// What one transaction spends of the coins another made, all of them
+/// together.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Spend {
+    /// The one that made them.
+    pub maker: At,
+    /// The one that spends them.
+    pub spender: At,
+    /// Their value, in satoshis.
     pub amount: u64,
 }
 
@@ -54,6 +86,21 @@ pub enum Update {
     /// The blocks that follow those already sent. It also ends a
     /// [`Update::Waiting`], with no blocks if there are no new ones.
     Blocks(Vec<Block>),
+    /// The coins spent in the blocks asked with [`Loader::ask`], one list for
+    /// each block.
+    Scope {
+        blocks: Range<u32>,
+        coins: Vec<Vec<Coin>>,
+    },
+    /// The coins that `blocks` of the scope made and that are spent after the
+    /// scope. They follow it, a few blocks at a time and in order.
+    Outgoing {
+        blocks: Range<u32>,
+        coins: Vec<Spend>,
+    },
+    /// The coins on the ways into and out of the transaction asked with
+    /// [`Loader::ask_path`], nearest first.
+    Path { at: At, coins: Vec<Spend> },
     /// The chain changed below what was sent (a reorg): forget all of it, as
     /// it comes again.
     Reset,
@@ -64,8 +111,8 @@ pub enum Update {
 /// The thread that reads the index. Dropping it stops the thread.
 #[derive(Debug)]
 pub struct Loader {
-    /// Dropped to stop: the thread waits on the other end.
-    stop: Option<Sender<()>>,
+    /// What is asked for. Dropped to stop: the thread waits on the other end.
+    asks: Option<Sender<Ask>>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -82,13 +129,16 @@ impl Loader {
         updates: Sender<Update>,
         wake: impl Fn() + Send + 'static,
     ) -> Self {
-        let (stop, stopped) = mpsc::channel();
+        let (asks, asked) = mpsc::channel();
         let mut follow = Follow {
             folder,
             ram_bytes,
             updates,
             wake,
-            stopped,
+            asked,
+            scope: None,
+            outgoing: None,
+            path: None,
             reader: None,
             sent: None,
             waiting: None,
@@ -99,15 +149,35 @@ impl Loader {
             .expect("a thread for the loader");
 
         Self {
-            stop: Some(stop),
+            asks: Some(asks),
             thread: Some(thread),
+        }
+    }
+
+    /// Asks for the coins spent in `blocks`, which were sent before: they
+    /// come as an [`Update::Scope`]. Only the newest ask is answered.
+    pub fn ask(&self, blocks: Range<u32>) {
+        self.send(Ask::Scope(blocks));
+    }
+
+    /// Asks for the ways into and out of the transaction, through the whole
+    /// chain: they come as an [`Update::Path`]. Only the newest ask is
+    /// answered.
+    pub fn ask_path(&self, at: At) {
+        self.send(Ask::Path(at));
+    }
+
+    fn send(&self, ask: Ask) {
+        if let Some(asks) = &self.asks {
+            // The thread is gone only once nothing is read any more.
+            let _ = asks.send(ask);
         }
     }
 }
 
 impl Drop for Loader {
     fn drop(&mut self) {
-        self.stop = None;
+        self.asks = None;
         if let Some(thread) = self.thread.take() {
             // A panic of the loader was already printed.
             let _ = thread.join();
@@ -132,7 +202,13 @@ struct Follow<W> {
     ram_bytes: u64,
     updates: Sender<Update>,
     wake: W,
-    stopped: Receiver<()>,
+    asked: Receiver<Ask>,
+    /// The newest scope asked and not yet sent.
+    scope: Option<Range<u32>>,
+    /// The blocks of the scope sent last whose outgoing coins are to come.
+    outgoing: Option<Range<u32>>,
+    /// The newest path asked and not yet sent.
+    path: Option<At>,
     reader: Option<Reader>,
     sent: Option<Sent>,
     /// Why nothing can be read, as last sent.
@@ -142,8 +218,84 @@ struct Follow<W> {
 impl<W: Fn()> Follow<W> {
     fn run(&mut self) {
         while self.look().is_ok() {
-            if self.stopped.recv_timeout(REFRESH) != Err(RecvTimeoutError::Timeout) {
+            if self.wait_for_asks().is_err() {
                 break;
+            }
+        }
+    }
+
+    /// Answers what is asked until it is time to look again.
+    fn wait_for_asks(&mut self) -> Result<(), Stopped> {
+        let again = Instant::now() + REFRESH;
+        loop {
+            let left = again.saturating_duration_since(Instant::now());
+            match self.asked.recv_timeout(left) {
+                Ok(ask) => self.note(ask),
+                Err(RecvTimeoutError::Timeout) => return Ok(()),
+                Err(RecvTimeoutError::Disconnected) => return Err(Stopped),
+            }
+            if let Some(reader) = self.reader.take() {
+                let answered = self.answer(&reader);
+                self.reader = Some(reader);
+                match answered {
+                    Ok(()) => {}
+                    Err(Failed::Stopped) => return Err(Stopped),
+                    // The next look sees what is wrong, and it is read again.
+                    Err(Failed::Read(_)) => return Ok(()),
+                }
+            }
+        }
+    }
+
+    /// Notes what is asked: the newest of each kind counts.
+    fn note(&mut self, ask: Ask) {
+        match ask {
+            Ask::Scope(blocks) => {
+                self.scope = Some(blocks);
+                self.outgoing = None;
+            }
+            Ask::Path(at) => self.path = Some(at),
+        }
+    }
+
+    /// Sends what is asked and not sent yet, the outgoing coins of a scope
+    /// last. What cannot be read stays asked. Also how the thread learns to
+    /// stop while it reads.
+    fn answer(&mut self, reader: &Reader) -> Result<(), Failed> {
+        loop {
+            match self.asked.try_recv() {
+                Ok(ask) => {
+                    self.note(ask);
+                    continue;
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => return Err(Failed::Stopped),
+            }
+            // Only what was sent: the rest went with a reorg, or is to come.
+            let Some(sent) = self.sent.map(|sent| sent.height + 1) else {
+                return Ok(());
+            };
+            if let Some(at) = self.path {
+                let coins = path(reader, at, PATH_TXS, sent)?;
+                self.send(Update::Path { at, coins })?;
+                self.path = None;
+            } else if let Some(blocks) = self.scope.clone().filter(|blocks| blocks.end <= sent) {
+                let coins = blocks
+                    .clone()
+                    .map(|height| block_coins(reader, height))
+                    .collect::<Result<_, _>>()?;
+                self.send(Update::Scope {
+                    blocks: blocks.clone(),
+                    coins,
+                })?;
+                self.scope = None;
+                self.outgoing = Some(blocks);
+            } else if let Some(rest) = self.outgoing.clone().filter(|rest| rest.end <= sent) {
+                let (blocks, coins) = outgoing(reader, rest.clone(), sent)?;
+                self.outgoing = (blocks.end < rest.end).then_some(blocks.end..rest.end);
+                self.send(Update::Outgoing { blocks, coins })?;
+            } else {
+                return Ok(());
             }
         }
     }
@@ -160,7 +312,7 @@ impl<W: Fn()> Follow<W> {
             Err(error) => return self.wait(error),
         };
 
-        match self.follow(&reader) {
+        match self.follow(&reader).and_then(|()| self.answer(&reader)) {
             Ok(()) => self.reader = Some(reader),
             Err(Failed::Stopped) => return Err(Stopped),
             // The chain changed while it was read: the next look sees how.
@@ -182,6 +334,9 @@ impl<W: Fn()> Follow<W> {
             if now.is_none_or(|now| now.hash != sent.hash) {
                 self.send(Update::Reset)?;
                 self.sent = None;
+                self.scope = None;
+                self.outgoing = None;
+                self.path = None;
             }
         }
         if blocks == 0 {
@@ -191,14 +346,13 @@ impl<W: Fn()> Follow<W> {
 
         let mut next = self.sent.map_or(0, |sent| sent.height + 1);
         while next < blocks {
-            if self.stopped.try_recv() == Err(TryRecvError::Disconnected) {
-                return Err(Failed::Stopped);
-            }
+            // What is asked does not wait for the whole chain.
+            self.answer(reader)?;
             let (batch, last) = read(reader, next..blocks.min(next + BATCH), self.sent)?;
+            next += u32::try_from(batch.len()).unwrap_or(BATCH);
             self.send(Update::Blocks(batch))?;
             self.sent = last;
             self.waiting = None;
-            next = blocks.min(next + BATCH);
         }
         if self.waiting.take().is_some() {
             self.send(Update::Blocks(Vec::new()))?;
@@ -253,13 +407,170 @@ fn open(folder: &Path, ram_bytes: u64) -> Result<Reader, String> {
         .map_err(|error| format!("could not open the index {}: {error}", folder.display()))
 }
 
-/// The blocks at `heights`, which follow `before`, and the last of them.
+/// The coins spent by the transactions of `spenders`, in chain order and each
+/// there once, that `keep` wants by their maker, one for each maker.
+fn spent_by(
+    reader: &Reader,
+    spenders: &[At],
+    keep: impl Fn(At) -> bool,
+) -> Result<Vec<Spend>, engine::Error> {
+    let rows = reader.sources_each(
+        spenders
+            .iter()
+            .map(|&(height, tx)| (Height(height), TxIndex(tx))),
+        |sources| sources,
+    )?;
+    let mut spends = Vec::new();
+    for (&spender, sources) in spenders.iter().zip(rows) {
+        let mut made: Vec<_> = sources
+            .ok_or(LogError::Reorged)?
+            .into_iter()
+            .map(|source| {
+                let maker = (source.made.height.0, source.made.tx_index.0);
+                (maker, source.amount)
+            })
+            .filter(|&(maker, _)| keep(maker))
+            .collect();
+        made.sort_unstable_by_key(|&(maker, _)| maker);
+        spends.extend(made.chunk_by(|a, b| a.0 == b.0).map(|coins| {
+            Spend {
+                maker: coins[0].0,
+                spender,
+                amount: coins
+                    .iter()
+                    .fold(0u64, |sum, &(_, amount)| sum.saturating_add(amount)),
+            }
+        }));
+    }
+
+    Ok(spends)
+}
+
+/// The transactions below `end` that spend coins of `maker`, which has the row
+/// `links`, added to `spenders`.
+macro_rules! add_spenders {
+    ($reader:expr, $maker:expr, $links:expr, $end:expr, $spenders:expr) => {
+        for output in &$links.outputs {
+            let (height, tx) = $maker;
+            for (_, by) in $reader.spends(output.addr_id, Height(height), TxIndex(tx))? {
+                if by.height.0 < $end {
+                    $spenders.push((by.height.0, by.tx_index.0));
+                }
+            }
+        }
+    };
+}
+
+/// The coins that the first blocks of `scope` made, [`OUTGOING_TXS`]
+/// transactions of them or so, and that are spent after it, below `end`. Also
+/// which blocks those were.
+fn outgoing(
+    reader: &Reader,
+    scope: Range<u32>,
+    end: u32,
+) -> Result<(Range<u32>, Vec<Spend>), engine::Error> {
+    let mut spenders = Vec::new();
+    let (mut next, mut held) = (scope.start, 0);
+    while next < scope.end && held < OUTGOING_TXS {
+        let links = reader.links_block(Height(next))?;
+        let links = links.ok_or(LogError::Reorged)?;
+        held += links.len();
+        for (tx, links) in (0..).zip(&links) {
+            add_spenders!(reader, (next, tx), links, end, spenders);
+        }
+        next += 1;
+    }
+    spenders.retain(|&(height, _)| height >= scope.end);
+    spenders.sort_unstable();
+    spenders.dedup();
+    let coins = spent_by(reader, &spenders, |(height, _)| {
+        (scope.start..next).contains(&height)
+    })?;
+
+    Ok((scope.start..next, coins))
+}
+
+/// The coins on the ways into and out of `at`, nearest first: back through
+/// what was spent to make it, and on through what spends it, in the blocks
+/// below `end`. They touch `most` transactions at most.
+fn path(reader: &Reader, at: At, most: usize, end: u32) -> Result<Vec<Spend>, engine::Error> {
+    let mut path = Vec::new();
+    let mut touched = HashSet::from([at]);
+    let mut seen = HashSet::from([(at, false), (at, true)]);
+    let mut queue = VecDeque::from([(at, false), (at, true)]);
+    while let Some((here, onward)) = queue.pop_front() {
+        let found = if onward {
+            let Some(links) = reader.links(Height(here.0), TxIndex(here.1))? else {
+                continue;
+            };
+            let mut spenders = Vec::new();
+            add_spenders!(reader, here, links, end, spenders);
+            spenders.sort_unstable();
+            spenders.dedup();
+            spent_by(reader, &spenders, |maker| maker == here)?
+        } else if reader.links(Height(here.0), TxIndex(here.1))?.is_some() && here.0 < end {
+            spent_by(reader, &[here], |_| true)?
+        } else {
+            continue;
+        };
+        for coin in found {
+            let other = if onward { coin.spender } else { coin.maker };
+            if !touched.contains(&other) {
+                if touched.len() >= most {
+                    continue;
+                }
+                touched.insert(other);
+            }
+            path.push(coin);
+            if seen.insert((other, onward)) {
+                queue.push_back((other, onward));
+            }
+        }
+    }
+
+    Ok(path)
+}
+
+/// The coins the transactions of the block at `height` spend.
+fn block_coins(reader: &Reader, height: u32) -> Result<Vec<Coin>, engine::Error> {
+    let links = reader.links_block(Height(height))?;
+    let links = links.ok_or(LogError::Reorged)?;
+
+    coins_of(
+        reader,
+        height,
+        u32::try_from(links.len()).unwrap_or(u32::MAX),
+    )
+}
+
+/// The coins spent by the `txs` transactions of the block at `height`.
+fn coins_of(reader: &Reader, height: u32, txs: u32) -> Result<Vec<Coin>, engine::Error> {
+    let spent = reader.sources_each(
+        (0..txs).map(|tx| (Height(height), TxIndex(tx))),
+        |sources| sources,
+    )?;
+    let mut coins = Vec::new();
+    for (tx, sources) in (0..).zip(spent) {
+        let sources = sources.ok_or(LogError::Reorged)?;
+        coins.extend(sources.into_iter().map(|source| Coin {
+            tx,
+            maker: (source.made.height.0, source.made.tx_index.0),
+            amount: source.amount,
+        }));
+    }
+
+    Ok(coins)
+}
+
+/// The blocks at `heights`, which follow `before`, and the last of them: fewer
+/// than asked once they hold [`BATCH_TXS`] transactions.
 fn read(
     reader: &Reader,
-    heights: std::ops::Range<u32>,
+    heights: Range<u32>,
     mut before: Option<Sent>,
 ) -> Result<(Vec<Block>, Option<Sent>), engine::Error> {
     let mut blocks = Vec::with_capacity(heights.len());
+    let mut held = 0;
     for height in heights {
         // Below the tip, so it is there unless the chain was cut meanwhile.
         let record = reader.block(Height(height))?;
@@ -268,19 +579,6 @@ fn read(
         let links = links.ok_or(LogError::Reorged)?;
         // A block has far fewer transactions than that.
         let txs = u32::try_from(links.len()).unwrap_or(u32::MAX);
-        let spent = reader.sources_each(
-            (0..txs).map(|tx| (Height(height), TxIndex(tx))),
-            |sources| sources,
-        )?;
-        let mut coins = Vec::new();
-        for (tx, sources) in (0..).zip(spent) {
-            let sources = sources.ok_or(LogError::Reorged)?;
-            coins.extend(sources.into_iter().map(|source| Coin {
-                tx,
-                maker: (source.made.height.0, source.made.tx_index.0),
-                amount: source.amount,
-            }));
-        }
 
         let time = before.map_or(record.header_time, |before| {
             before.time.max(record.header_time)
@@ -294,13 +592,17 @@ fn read(
                 .iter()
                 .flat_map(|tx| &tx.outputs)
                 .fold(0, |sum, output| sum.saturating_add(output.amount)),
-            coins,
+            coins: coins_of(reader, height, txs)?,
         });
         before = Some(Sent {
             height,
             hash: record.hash,
             time,
         });
+        held += txs;
+        if held >= BATCH_TXS {
+            break;
+        }
     }
 
     Ok((blocks, before))
@@ -538,7 +840,7 @@ mod tests {
             match next(&updates) {
                 Update::Blocks(batch) => got.extend(batch),
                 Update::Waiting(_) => {}
-                Update::Reset => panic!("no reorg yet"),
+                other => panic!("{other:?}, with no reorg and nothing asked"),
             }
         }
         assert_eq!(got, [block(0, 1_000, 0, 1), block(1, 1_600, 600, 1)]);
@@ -593,6 +895,120 @@ mod tests {
             next(&updates),
             Update::Blocks(vec![block(BATCH, BATCH, 1, 0)])
         );
+    }
+
+    #[test]
+    fn a_batch_ends_once_it_holds_enough_transactions() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut engine = Engine::open(dir.path(), RAM).unwrap();
+        append(&mut engine, 0, 1_000, BATCH_TXS as usize);
+        append(&mut engine, 0, 1_600, 1);
+
+        let (send, updates) = mpsc::channel();
+        let _loader = Loader::spawn(dir.path().into(), RAM, send, || {});
+
+        assert_eq!(blocks(&updates, 1).len(), 1);
+        assert_eq!(blocks(&updates, 1).len(), 1);
+    }
+
+    #[test]
+    fn it_sends_the_coins_of_the_newest_scope_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut engine = Engine::open(dir.path(), RAM).unwrap();
+        let first = held(0, 0, 0, 50);
+        spending(&mut engine, 0, 1_000, &[&[50]], &[first], &[]);
+        spending(&mut engine, 0, 1_600, &[&[], &[50]], &[], &[&[], &[first]]);
+        append(&mut engine, 0, 2_200, 1);
+
+        let (send, updates) = mpsc::channel();
+        let loader = Loader::spawn(dir.path().into(), RAM, send, || {});
+        blocks(&updates, 3);
+        loader.ask(1..3);
+
+        let coin = Coin {
+            tx: 1,
+            maker: (0, 0),
+            amount: 50,
+        };
+        assert_eq!(
+            next(&updates),
+            Update::Scope {
+                blocks: 1..3,
+                coins: vec![vec![coin], Vec::new()],
+            }
+        );
+        let none = Update::Outgoing {
+            blocks: 1..3,
+            coins: Vec::new(),
+        };
+        assert_eq!(next(&updates), none);
+        // Past what was sent there is nothing to say: the newer ask counts.
+        loader.ask(2..9);
+        loader.ask(0..1);
+        assert_eq!(
+            next(&updates),
+            Update::Scope {
+                blocks: 0..1,
+                coins: vec![Vec::new()],
+            }
+        );
+    }
+
+    #[test]
+    fn it_follows_coins_out_of_a_scope_and_both_ways_from_a_transaction() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut engine = Engine::open(dir.path(), RAM).unwrap();
+        // A coin is looked up by the address its maker paid, so each names it.
+        let of = |addr, (key, mut coin): Held| {
+            coin.addr_id = AddrId(addr);
+            (key, coin)
+        };
+        let (first, second) = (held(0, 0, 0, 50), of(1, held(0, 0, 1, 30)));
+        spending(&mut engine, 0, 1_000, &[&[50, 30]], &[first, second], &[]);
+        let third = of(3, held(1, 1, 0, 80));
+        spending(
+            &mut engine,
+            0,
+            1_600,
+            &[&[50], &[80]],
+            &[third],
+            &[&[], &[first, second]],
+        );
+        spending(&mut engine, 0, 2_200, &[&[], &[80]], &[], &[&[], &[third]]);
+
+        let (send, updates) = mpsc::channel();
+        let loader = Loader::spawn(dir.path().into(), RAM, send, || {});
+        blocks(&updates, 3);
+        let hop = |maker, spender| Spend {
+            maker,
+            spender,
+            amount: 80,
+        };
+        let (deep, shallow) = (hop((0, 0), (1, 1)), hop((1, 1), (2, 1)));
+
+        loader.ask(0..1);
+        let Update::Scope { .. } = next(&updates) else {
+            panic!("no scope");
+        };
+        assert_eq!(
+            next(&updates),
+            Update::Outgoing {
+                blocks: 0..1,
+                coins: vec![deep],
+            }
+        );
+
+        for (at, coins) in [
+            ((1, 1), vec![deep, shallow]),
+            ((0, 0), vec![deep, shallow]),
+            ((2, 1), vec![shallow, deep]),
+            ((1, 0), Vec::new()),
+            // There is no such transaction.
+            ((9, 9), Vec::new()),
+        ] {
+            loader.ask_path(at);
+            assert_eq!(next(&updates), Update::Path { at, coins });
+        }
     }
 
     #[test]

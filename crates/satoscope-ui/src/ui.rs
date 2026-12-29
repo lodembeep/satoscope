@@ -1,12 +1,14 @@
 //! What egui draws over and around the map, and what the mouse does on it.
 
+use std::ops::Range;
+
 use egui::epaint::CubicBezierShape;
 use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, pos2, vec2};
 
 use crate::axis::{date, ticks};
 use crate::camera::{Camera, Size};
+use crate::coins::{At, Coin};
 use crate::fold::{Fold, Folds, Level, Link, btc, grouped, short};
-use crate::lines::{self, Lit};
 use crate::load::Update;
 use crate::map::{Dot, Found, Map};
 use crate::syncer::Shared;
@@ -50,24 +52,40 @@ pub struct Pin {
     pub block: u32,
     /// Its place in the block.
     pub tx: u32,
-    /// Its place in [`Map::dots`].
-    at: u32,
     /// Where it stands.
     dot: Dot,
-    /// The coins on its ways.
-    coins: Vec<Lit>,
+    /// The coins on its ways, as far as they have been seen. They hold their
+    /// own ends, so they stay when the map lets the scope go.
+    coins: Vec<Coin>,
 }
 
 impl Pin {
-    /// The pin of the dot at `at`, which holds transaction `tx` of `block`.
-    fn new(map: &Map, block: u32, tx: u32, at: u32) -> Option<Self> {
-        Some(Self {
-            block,
-            tx,
-            at,
-            dot: *map.dots().get(at as usize)?,
-            coins: lines::lit(map, &map.path(at, MOST_LIT)),
-        })
+    /// The pin of the dot found.
+    fn new(map: &Map, found: Found) -> Self {
+        let mut pin = Self {
+            block: found.block,
+            tx: found.tx,
+            dot: found.dot,
+            coins: Vec::new(),
+        };
+        pin.look(map);
+
+        pin
+    }
+
+    /// True if it is the pin of the dot found.
+    fn is(&self, found: Found) -> bool {
+        (self.block, self.tx) == (found.block, found.tx)
+    }
+
+    /// Adds the coins on its ways that the map now holds. None is taken away,
+    /// so a lit way does not shrink as the view moves.
+    fn look(&mut self, map: &Map) {
+        for coin in map.path(self.block, self.tx, MOST_LIT).unwrap_or_default() {
+            if !self.coins.contains(&coin) {
+                self.coins.push(coin);
+            }
+        }
     }
 }
 
@@ -84,23 +102,30 @@ pub struct Shown {
     pub sync: String,
     /// Where the sync writes its status, if one runs.
     pub sync_status: Option<Shared>,
+    /// The blocks to ask the loader for, as a frame found it has no dots for
+    /// them.
+    pub ask: Option<Range<u32>>,
+    /// The transaction whose whole way to ask the loader for.
+    pub ask_path: Option<At>,
     /// The dot clicked, if one is.
     pub pin: Option<Pin>,
     /// The coins to draw bright: those of the pinned dot, or else of the one
     /// pointed at.
-    pub lit: Vec<Lit>,
+    pub lit: Vec<Coin>,
 }
 
 impl Shown {
-    /// An empty map that holds `most` dots at most.
+    /// An empty map that may take `room` bytes.
     #[must_use]
-    pub fn new(most: usize) -> Self {
+    pub fn new(room: u64) -> Self {
         Self {
-            map: Map::new(most),
+            map: Map::new(room),
             camera: None,
             waiting: None,
             sync: String::new(),
             sync_status: None,
+            ask: None,
+            ask_path: None,
             pin: None,
             lit: Vec::new(),
         }
@@ -112,7 +137,9 @@ impl Shown {
             Update::Waiting(why) => self.waiting = Some(why),
             Update::Reset => {
                 self.map.clear();
-                // The places of the dots change.
+                self.ask = None;
+                self.ask_path = None;
+                // Another transaction may stand where it did.
                 self.pin = None;
                 self.lit.clear();
                 return true;
@@ -120,10 +147,6 @@ impl Shown {
             Update::Blocks(blocks) => {
                 self.waiting = None;
                 self.map.add(&blocks);
-                // Its coins may have been spent in these blocks.
-                if let Some(pin) = &self.pin {
-                    self.pin = Pin::new(&self.map, pin.block, pin.tx, pin.at);
-                }
                 if let Some((first, last)) = self.map.times() {
                     let (first, last) = (f64::from(first), f64::from(last));
                     match &mut self.camera {
@@ -132,9 +155,32 @@ impl Shown {
                     }
                 }
             }
+            Update::Scope { blocks, coins } => {
+                self.map.set_scope(blocks, &coins);
+                self.look();
+            }
+            Update::Outgoing { blocks, coins } => {
+                self.map.add_outgoing(blocks, &coins);
+                self.look();
+            }
+            Update::Path { at, coins } => {
+                // The pin may have moved on since it was asked.
+                if let Some(pin) = &mut self.pin
+                    && (pin.block, pin.tx) == at
+                {
+                    pin.coins = self.map.placed(&coins);
+                }
+            }
         }
 
         false
+    }
+
+    /// Adds what the map now holds to the way of the pin.
+    fn look(&mut self) {
+        if let Some(pin) = &mut self.pin {
+            pin.look(&self.map);
+        }
     }
 
     /// The period the map is folded by when it is `width` points across, or
@@ -144,7 +190,7 @@ impl Shown {
         let (left, span) = self.camera.as_ref()?.times();
         let count = self.map.count_before(left + span) - self.map.count_before(left);
 
-        Level::of(span, width, count)
+        Level::of(span, width, usize::try_from(count).unwrap_or(usize::MAX))
     }
 
     /// The line at the top.
@@ -152,16 +198,18 @@ impl Shown {
         if let Some(why) = &self.waiting {
             return why.clone();
         }
-        if self.map.blocks() == 0 && !self.map.full() {
+        if self.map.blocks() == 0 {
             return "Reading the index...".to_string();
         }
         let mut status = format!(
             "{} transactions in {} blocks",
-            self.map.dots().len(),
+            self.map.txs(),
             self.map.blocks()
         );
-        if self.map.full() {
-            status.push_str(". No more dots fit: the rest is not shown");
+        if let Some(before) = self.map.left_out() {
+            status.push_str(". Arcs of hours and days before ");
+            status.push_str(&date(before));
+            status.push_str(" do not fit in memory and are left out");
         }
 
         status
@@ -429,8 +477,15 @@ fn click(shown: &mut Shown, area: Rect, mouse: Pos2) {
             shown.pin = None;
         }
     } else {
-        shown.pin = dot_at(&shown.map, camera, area, mouse)
-            .and_then(|found| Pin::new(&shown.map, found.block, found.tx, found.dot));
+        match dot_at(&shown.map, camera, area, mouse) {
+            // Clicked again, it keeps what it has seen.
+            Some(found) if shown.pin.as_ref().is_some_and(|pin| pin.is(found)) => {}
+            found => {
+                shown.pin = found.map(|found| Pin::new(&shown.map, found));
+                // The way beyond the scope is read from the index.
+                shown.ask_path = found.map(|found| (found.block, found.tx));
+            }
+        }
     }
 }
 
@@ -451,7 +506,10 @@ fn point(
     if let Some(found) = found
         && shown.pin.is_none()
     {
-        shown.lit = lines::lit(&shown.map, &shown.map.path(found.dot, MOST_LIT));
+        shown.lit = shown
+            .map
+            .path(found.block, found.tx, MOST_LIT)
+            .unwrap_or_default();
     }
     let white = Color32::from_rgb(235, 247, 255);
     for coin in &shown.lit {
@@ -463,10 +521,8 @@ fn point(
     if !response.dragged() {
         response.ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    if let Some(&dot) = shown.map.dots().get(found.dot as usize) {
-        mark(painter, place(camera, area, dot), white);
-    }
-    let click = if shown.pin.as_ref().is_some_and(|pin| pin.at == found.dot) {
+    mark(painter, place(camera, area, found.dot), white);
+    let click = if shown.pin.as_ref().is_some_and(|pin| pin.is(found)) {
         "pinned: Esc or a click on empty space lets go"
     } else {
         "click: keep its threads lit"
@@ -517,6 +573,12 @@ fn map(ui: &mut egui::Ui, shown: &mut Shown) -> Rect {
         return area;
     };
     let (left, span) = camera.times();
+    // Dots and coins are held only while they show.
+    if level.is_some() {
+        shown.map.drop_scope();
+    } else if let Some(blocks) = shown.map.wants(left, left + span) {
+        shown.ask = Some(blocks);
+    }
     let painter = ui.painter_at(area);
     for tick in ticks(left, span, size.width, LABEL_GAP) {
         let x = area.min.x + camera.x(tick.time as f64, size) as f32;
@@ -637,7 +699,24 @@ fn timeline(ui: &mut egui::Ui, shown: &mut Shown) {
 mod tests {
     use super::*;
     use crate::draw::lay_out;
-    use crate::load::{Block, Coin};
+    use crate::load::{self, Block};
+
+    /// Room for any map of these tests.
+    const ROOM: u64 = 1 << 30;
+
+    /// Answers what the last frame asked for, as the loader would.
+    fn answer(shown: &mut Shown, blocks: &[Block]) {
+        if let Some(asked) = shown.ask.take() {
+            let coins = blocks[asked.start as usize..asked.end as usize]
+                .iter()
+                .map(|block| block.coins.clone())
+                .collect();
+            shown.take(Update::Scope {
+                blocks: asked,
+                coins,
+            });
+        }
+    }
 
     fn blocks() -> Vec<Block> {
         vec![Block {
@@ -662,7 +741,7 @@ mod tests {
                 coins: Vec::new(),
             })
             .collect();
-        let mut shown = Shown::new(10_000);
+        let mut shown = Shown::new(ROOM);
         shown.take(Update::Blocks(blocks));
 
         shown
@@ -811,7 +890,7 @@ mod tests {
                 out: 0,
                 coins: spends
                     .iter()
-                    .map(|&(maker, bitcoins)| Coin {
+                    .map(|&(maker, bitcoins)| load::Coin {
                         tx: 0,
                         maker: (maker, 0),
                         amount: bitcoins * 100_000_000,
@@ -819,8 +898,7 @@ mod tests {
                     .collect(),
             })
             .collect();
-        // Coins take room from dots: enough for both.
-        let mut shown = Shown::new(1_000);
+        let mut shown = Shown::new(ROOM);
         shown.take(Update::Blocks(blocks));
 
         shown
@@ -855,20 +933,8 @@ mod tests {
         assert!((arc_width(100, 100) - 6.0).abs() < 1e-6);
     }
 
-    /// Three blocks ten minutes apart, each but the first spending the one
-    /// before, seen close enough for single dots.
-    fn close() -> (Shown, egui::Context) {
-        let mut shown = Shown::new(1_000);
-        shown.take(Update::Blocks((0..3).map(spender).collect()));
-        shown.camera.as_mut().unwrap().show(400.0, 2_800.0);
-        let context = egui::Context::default();
-        frame(&context, &mut shown, Vec::new());
-        frame(&context, &mut shown, Vec::new());
-
-        (shown, context)
-    }
-
-    /// The block at `height` of [`close`].
+    /// The block at `height` of a chain of one transaction every ten minutes,
+    /// each spending the one before.
     fn spender(height: u32) -> Block {
         Block {
             height,
@@ -877,7 +943,7 @@ mod tests {
             txs: 1,
             out: 0,
             coins: (height > 0)
-                .then(|| Coin {
+                .then(|| load::Coin {
                     tx: 0,
                     maker: (height - 1, 0),
                     amount: 100_000_000,
@@ -887,11 +953,29 @@ mod tests {
         }
     }
 
-    /// Where the dot of the block at `height` is in the window.
-    fn on_screen(shown: &mut Shown, context: &egui::Context, height: usize) -> Pos2 {
-        let (area, _) = frame(context, shown, Vec::new());
+    fn chain(blocks: u32) -> Vec<Block> {
+        (0..blocks).map(spender).collect()
+    }
 
-        place(&shown.camera.unwrap(), area, shown.map.dots()[height])
+    /// The first three blocks of [`chain`], seen close enough for single dots.
+    fn close() -> (Shown, egui::Context) {
+        let mut shown = Shown::new(ROOM);
+        shown.take(Update::Blocks(chain(3)));
+        shown.camera.as_mut().unwrap().show(400.0, 2_800.0);
+        let context = egui::Context::default();
+        frame(&context, &mut shown, Vec::new());
+        frame(&context, &mut shown, Vec::new());
+        answer(&mut shown, &chain(3));
+
+        (shown, context)
+    }
+
+    /// Where the dot of the block at `height` is in the window.
+    fn on_screen(shown: &mut Shown, context: &egui::Context, height: u32) -> Pos2 {
+        let (area, _) = frame(context, shown, Vec::new());
+        let dot = shown.map.dot(height, 0).unwrap();
+
+        place(&shown.camera.unwrap(), area, dot)
     }
 
     fn click_at(shown: &mut Shown, context: &egui::Context, pos: Pos2) {
@@ -934,8 +1018,9 @@ mod tests {
         assert_eq!(pinned(&shown), Some(1));
         assert_eq!(shown.lit.len(), 2);
 
-        // Folded into rings, and far from its dots.
+        // Folded into rings, where no dot is held.
         shown.camera.as_mut().unwrap().show(1_000.0, 2_200.0);
+        shown.map.drop_scope();
         frame(&context, &mut shown, Vec::new());
         assert_eq!(shown.lit.len(), 2);
     }
@@ -979,7 +1064,7 @@ mod tests {
     }
 
     #[test]
-    fn a_pinned_way_grows_as_blocks_arrive_and_goes_with_a_reset() {
+    fn a_pinned_way_grows_with_new_blocks_and_never_shrinks() {
         let (mut shown, context) = close();
         let at = on_screen(&mut shown, &context, 2);
         click_at(&mut shown, &context, at);
@@ -987,11 +1072,67 @@ mod tests {
 
         shown.take(Update::Blocks(vec![spender(3)]));
         frame(&context, &mut shown, Vec::new());
+        answer(&mut shown, &chain(4));
+        frame(&context, &mut shown, Vec::new());
+        assert_eq!(shown.lit.len(), 3);
+
+        // A scope with only its first coins.
+        shown.take(Update::Scope {
+            blocks: 0..2,
+            coins: chain(2).into_iter().map(|block| block.coins).collect(),
+        });
+        frame(&context, &mut shown, Vec::new());
         assert_eq!(shown.lit.len(), 3);
 
         shown.take(Update::Reset);
         assert_eq!(pinned(&shown), None);
         assert_eq!(shown.lit, []);
+    }
+
+    #[test]
+    fn a_pin_asks_for_its_whole_way_and_takes_only_its_own() {
+        let (mut shown, context) = close();
+        let at = on_screen(&mut shown, &context, 1);
+        click_at(&mut shown, &context, at);
+        assert_eq!(shown.ask_path.take(), Some((1, 0)));
+
+        let whole = |at, coins: u32| Update::Path {
+            at,
+            coins: (1..=coins)
+                .map(|spender| load::Spend {
+                    maker: (spender - 1, 0),
+                    spender: (spender, 0),
+                    amount: 100_000_000,
+                })
+                .collect(),
+        };
+        // Asked for a pin that has moved since.
+        shown.take(whole((0, 0), 1));
+        frame(&context, &mut shown, Vec::new());
+        assert_eq!(shown.lit.len(), 2);
+
+        shown.take(Update::Blocks(vec![spender(3)]));
+        shown.take(whole((1, 0), 3));
+        frame(&context, &mut shown, Vec::new());
+        assert_eq!(shown.lit.len(), 3);
+    }
+
+    #[test]
+    fn single_dots_ask_for_their_blocks_once_and_rings_let_them_go() {
+        let (mut shown, context) = close();
+        assert_eq!(shown.map.dots().len(), 3);
+
+        frame(&context, &mut shown, Vec::new());
+        assert_eq!(shown.ask, None);
+
+        let mut years = years();
+        years
+            .camera
+            .as_mut()
+            .unwrap()
+            .show(1_231_006_505.0, 1_231_009_000.0);
+        frame(&context, &mut years, Vec::new());
+        assert!(years.ask.is_some());
     }
 
     #[test]
@@ -1017,10 +1158,18 @@ mod tests {
     }
 
     #[test]
-    fn a_map_too_small_says_so() {
+    fn a_map_short_of_room_says_what_it_left_out() {
         let mut shown = Shown::new(1);
-        shown.take(Update::Blocks(blocks()));
+        // Seven blocks an hour apart, so arcs between hours.
+        let blocks = (0..7)
+            .map(|height| Block {
+                time: 1_000 + height * 3_600,
+                gap: if height == 0 { 0 } else { 3_600 },
+                ..spender(height)
+            })
+            .collect();
+        shown.take(Update::Blocks(blocks));
 
-        assert!(shown.status().contains("not shown"));
+        assert!(shown.status().contains("left out"), "{}", shown.status());
     }
 }
