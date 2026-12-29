@@ -724,8 +724,8 @@ options are read, and the help written, by `clap`
 **The version (#65),** approved on 2026-12-24. The number is written once, in
 `[workspace.package]` of the root `Cargo.toml`, and every crate takes it. It
 follows the milestones: `0.<milestone>.0` for a finished one, and `-dev` after
-it while one is being built, so M4 builds are `0.4.0-dev`. When `1.0.0` comes
-is not decided. `CHANGELOG.md` has a section for each finished milestone, with
+it while one is being built: M4 builds were `0.4.0-dev`, and the finished M4
+is `0.4.0`. When `1.0.0` comes is not decided. `CHANGELOG.md` has a section for each finished milestone, with
 its data format versions.
 
 `satoscope --version` prints one line and

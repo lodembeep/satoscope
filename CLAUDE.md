@@ -39,9 +39,8 @@ A document that breaks a hard rule is fixed in the same change.
 
 - The names and commands in issues are proposals: plan first, and they need a
   maintainer decision.
-- M4 is being built on `m4` (pull request #67). It ends with a real command
-  line program, before M5 starts on pixels (#66). What is in is in
-  `CHANGELOG.md`.
+- M4 (`0.4.0`, pull request #67) made a real command line program (#66),
+  before M5 starts on pixels. What is in is in `CHANGELOG.md`.
 - A fast and solid sync with minimal data comes first. Range and fast scan
   modes and other toggles come after.
 - 100,000 blocks are enough (2026-12-22), and there are no full syncs before

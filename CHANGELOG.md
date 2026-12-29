@@ -3,7 +3,7 @@
 One section per milestone, newest first. Version `0.<milestone>.0`
 is a finished milestone, and `-dev` marks a build of one still being made.
 
-## 0.4.0-dev: M4, not finished
+## 0.4.0: M4, queries and one program (2026-12-29)
 
 ### Added
 
@@ -43,6 +43,16 @@ is a finished milestone, and `-dev` marks a build of one still being made.
   `profile_rollups`. The storage engine is the only index. An index made with
   LMDB cannot be opened, and there is no migration: sync it again.
   `hash_store` now compares two engine folders.
+
+### Data formats
+
+| Format                  | Version |
+|-------------------------|---------|
+| Index schema            | 5       |
+| CoinJoin rule           | 1       |
+| Engine list             | 3       |
+| Engine sorted files     | 1       |
+| Engine sorted sections  | 1       |
 
 ## 0.3.0: M3, rollups and clusters (2026-12-24)
 

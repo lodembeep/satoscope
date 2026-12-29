@@ -359,14 +359,14 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
 name = "codec"
-version = "0.4.0-dev"
+version = "0.4.0"
 dependencies = [
  "proptest",
 ]
 
 [[package]]
 name = "coins"
-version = "0.4.0-dev"
+version = "0.4.0"
 dependencies = [
  "codec",
  "proptest",
@@ -497,7 +497,7 @@ checksum = "34aa73646ffb006b8f5147f3dc182bd4bcb190227ce861fc4a4844bf8e3cb2c0"
 
 [[package]]
 name = "engine"
-version = "0.4.0-dev"
+version = "0.4.0"
 dependencies = [
  "bitcoin",
  "codec",
@@ -535,7 +535,7 @@ checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 
 [[package]]
 name = "faults"
-version = "0.4.0-dev"
+version = "0.4.0"
 dependencies = [
  "tempfile",
 ]
@@ -679,7 +679,7 @@ dependencies = [
 
 [[package]]
 name = "ingest"
-version = "0.4.0-dev"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "bitcoin",
@@ -742,7 +742,7 @@ checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
 
 [[package]]
 name = "logs"
-version = "0.4.0-dev"
+version = "0.4.0"
 dependencies = [
  "codec",
  "faults",
@@ -761,7 +761,7 @@ dependencies = [
 
 [[package]]
 name = "map"
-version = "0.4.0-dev"
+version = "0.4.0"
 
 [[package]]
 name = "memchr"
@@ -831,7 +831,7 @@ checksum = "d6790f58c7ff633d8771f42965289203411a5e5c68388703c06e14f24770b41e"
 
 [[package]]
 name = "os"
-version = "0.4.0-dev"
+version = "0.4.0"
 dependencies = [
  "fs4",
  "rustix",
@@ -930,7 +930,7 @@ dependencies = [
 
 [[package]]
 name = "query"
-version = "0.4.0-dev"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "bitcoin",
@@ -1083,7 +1083,7 @@ dependencies = [
 
 [[package]]
 name = "satoscope"
-version = "0.4.0-dev"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "bitcoin",
@@ -1205,7 +1205,7 @@ dependencies = [
 
 [[package]]
 name = "sorted"
-version = "0.4.0-dev"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "codec",
@@ -1272,7 +1272,7 @@ dependencies = [
 
 [[package]]
 name = "testkit"
-version = "0.4.0-dev"
+version = "0.4.0"
 dependencies = [
  "bitcoin",
  "codec",
