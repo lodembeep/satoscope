@@ -31,6 +31,9 @@ pub struct Tree {
     pub nodes: Vec<Node>,
     /// What one of them spends of another, on the ways into and out of `at`.
     pub coins: Vec<Spend>,
+    /// How many transactions next to those of `nodes` the tree left out at
+    /// its limit. There may be more past them.
+    pub beyond: u32,
     /// Whose coins each of `nodes` spends: the one that made a coin, the one
     /// that spends it and the id of its address.
     pub spends: Vec<(At, At, u32)>,
@@ -175,6 +178,7 @@ mod tests {
             at: (0, 0),
             nodes,
             coins: coins.to_vec(),
+            beyond: 0,
             spends: Vec::new(),
             pays: Vec::new(),
         }

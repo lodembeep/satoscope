@@ -2135,6 +2135,7 @@ mod tests {
             at: (1, 0),
             nodes: vec![node(1), node(0), node(2)],
             coins: vec![coin(0, 1), coin(1, 2)],
+            beyond: 0,
             spends: vec![((0, 0), (1, 0), 1), ((1, 0), (2, 0), 2)],
             pays: vec![((0, 0), 1), ((1, 0), 2), ((1, 0), 1)],
         }));

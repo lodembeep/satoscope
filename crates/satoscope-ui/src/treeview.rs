@@ -14,7 +14,7 @@ use crate::address::{self, PANEL};
 use crate::coins::At;
 use crate::fold::grouped;
 use crate::tree::{self, Tree};
-use crate::ui::Shown;
+use crate::ui::{Shown, ZOOM_PER_POINT};
 
 /// The least transactions a straight chain has for it to fold.
 const LEAST_FOLDED: usize = 4;
@@ -24,6 +24,14 @@ const STEP: f32 = 170.0;
 
 /// How far apart the rows are, in points.
 const ROW: f32 = 76.0;
+
+/// The least points a line of small text takes down.
+const AMOUNT: f32 = 14.0;
+
+/// The room kept left and right of a tree that fits, for what is written
+/// there, and above and below it.
+const SIDES: f32 = 300.0;
+const ENDS: f32 = 130.0;
 
 /// Half the width and height of a folded chain, in points.
 const PILL: Vec2 = vec2(58.0, 15.0);
@@ -44,6 +52,8 @@ pub struct TreeView {
     unfolded: HashSet<At>,
     /// How far it was dragged.
     pan: Vec2,
+    /// How far apart the rows are: 1 as they open, less when packed.
+    zoom: f32,
     /// The address whose way is lit.
     traced: Option<u32>,
 }
@@ -55,6 +65,7 @@ impl TreeView {
             tree: None,
             unfolded: HashSet::new(),
             pan: Vec2::ZERO,
+            zoom: 1.0,
             traced: None,
         }
     }
@@ -108,15 +119,13 @@ struct Unit {
     unspent: u64,
     /// What it spends that the tree does not show the way of.
     elsewhere: u64,
-    more_back: u32,
-    more_on: u32,
     /// The step it stands on: below 0 before the tree's transaction.
     step: i32,
     row: f32,
 }
 
 /// Where everything of a tree stands.
-#[derive(Debug, Default, PartialEq)]
+#[derive(Debug, PartialEq)]
 struct Layout {
     /// The tree's transaction first.
     units: Vec<Unit>,
@@ -126,6 +135,12 @@ struct Layout {
     unspent: HashMap<usize, f32>,
     /// The place in `units` of each transaction.
     place: HashMap<At, usize>,
+    /// How many rows off the nearest thing on its step each unit stands.
+    space: Vec<f32>,
+    /// The same for each "not spent" stub, by the place of its unit.
+    stub_space: HashMap<usize, f32>,
+    /// The steps and rows that everything is within.
+    bounds: Rect,
 }
 
 /// The units and coins of a [`Layout`] that a lit way goes through.
@@ -175,7 +190,15 @@ fn units(tree: &Tree, unfolded: &HashSet<At>) -> Layout {
         *into.entry(coin.spender).or_default() += coin.amount;
     }
 
-    let mut layout = Layout::default();
+    let mut layout = Layout {
+        units: Vec::new(),
+        coins: Vec::new(),
+        unspent: HashMap::new(),
+        place: HashMap::new(),
+        space: Vec::new(),
+        stub_space: HashMap::new(),
+        bounds: Rect::ZERO,
+    };
     let mut place: HashMap<At, usize> = HashMap::new();
     for node in &tree.nodes {
         let fold = folded.get(&node.at).map(|&index| &folds[index]);
@@ -188,8 +211,6 @@ fn units(tree: &Tree, unfolded: &HashSet<At>) -> Layout {
                 paid_out: fold.map_or(0, |fold| fold.paid_out),
                 unspent: 0,
                 elsewhere: 0,
-                more_back: 0,
-                more_on: 0,
                 step: 0,
                 row: 0.0,
             });
@@ -197,8 +218,6 @@ fn units(tree: &Tree, unfolded: &HashSet<At>) -> Layout {
         });
         place.insert(node.at, index);
         let unit = &mut layout.units[index];
-        unit.more_back += node.more_back;
-        unit.more_on += node.more_on;
         if fold.is_none() {
             unit.unspent = node.unspent;
             unit.elsewhere = node
@@ -346,8 +365,112 @@ fn layout(tree: &Tree, unfolded: &HashSet<At>) -> Layout {
             layout.unspent.insert(unit, row - level);
         }
     }
+    spread(&mut layout);
 
     layout
+}
+
+/// Notes how much room each thing of `layout` has on its step, and the steps
+/// and rows they are all within.
+#[allow(clippy::cast_precision_loss)]
+fn spread(layout: &mut Layout) {
+    // The step and row of each thing: a unit, or else its stub.
+    let mut taken: Vec<(i32, f32, bool, usize)> = layout
+        .units
+        .iter()
+        .enumerate()
+        .map(|(index, unit)| (unit.step, unit.row, false, index))
+        .collect();
+    taken.extend(
+        layout
+            .unspent
+            .iter()
+            .map(|(&index, &row)| (layout.units[index].step + 1, row, true, index)),
+    );
+    taken.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
+    layout.space = vec![f32::INFINITY; layout.units.len()];
+    for (place, &(step, row, stub, index)) in taken.iter().enumerate() {
+        let off = |other: Option<&(i32, f32, bool, usize)>| {
+            other
+                .filter(|other| other.0 == step)
+                .map_or(f32::INFINITY, |other| (other.1 - row).abs())
+        };
+        let before = place.checked_sub(1).and_then(|before| taken.get(before));
+        let space = off(before).min(off(taken.get(place + 1)));
+        if stub {
+            layout.stub_space.insert(index, space);
+        } else {
+            layout.space[index] = space;
+        }
+        let at = pos2(step as f32, row);
+        layout.bounds.extend_with(at);
+    }
+}
+
+/// How far apart the steps and the rows are when the rows are packed to
+/// `zoom` of their full distance. Steps close up only as far as it takes for
+/// them all to be in `room`.
+fn scale(layout: &Layout, room: Vec2, zoom: f32) -> Vec2 {
+    let across = (room.x - SIDES) / (layout.bounds.width().max(1.0) * STEP);
+
+    vec2(STEP * zoom.max(across.clamp(0.05, 1.0)), ROW * zoom)
+}
+
+/// The zoom at which every row of `layout` is in `room`.
+fn fit(layout: &Layout, room: Vec2) -> f32 {
+    let down = (room.y - ENDS) / (layout.bounds.height().max(1.0) * ROW);
+
+    down.clamp(0.001, 1.0)
+}
+
+/// Where step 0, row 0 stands before any drag: in the middle of `room`, so
+/// that the tree's transaction is there. A tree that is all in `room` as it
+/// opens stands in the middle instead.
+fn home(layout: &Layout, room: Rect) -> Pos2 {
+    let down = if fit(layout, room.size()) < 1.0 {
+        0.0
+    } else {
+        layout.bounds.center().y * ROW
+    };
+
+    room.center() - vec2(0.0, down)
+}
+
+impl TreeView {
+    /// Packs or spreads the rows as the mouse over `response` scrolls. What
+    /// is under it stays there, and a tree that is all in `room` once packed
+    /// stands in the middle of it.
+    fn wheel(&mut self, ui: &egui::Ui, response: &egui::Response, layout: &Layout, room: Rect) {
+        let Some(mouse) = response.hover_pos() else {
+            return;
+        };
+        let by = ui.input(|input| {
+            (input.smooth_scroll_delta.y * ZOOM_PER_POINT).exp() * input.zoom_delta()
+        });
+        let zoom = (self.zoom * by).clamp(fit(layout, room.size()), 1.0);
+        if (zoom - self.zoom).abs() <= f32::EPSILON {
+            return;
+        }
+        let (old, new) = (
+            scale(layout, room.size(), self.zoom),
+            scale(layout, room.size(), zoom),
+        );
+        let home = home(layout, room);
+        let from = mouse - (home + self.pan);
+        self.pan += from - from * (new / old);
+        if zoom < self.zoom {
+            let middle = room.center() - layout.bounds.center().to_vec2() * new - home;
+            let size = layout.bounds.size() * new;
+            // Packed to fit, it is that size to within a rounding.
+            if size.x <= room.width() - SIDES + 1.0 {
+                self.pan.x = middle.x;
+            }
+            if size.y <= room.height() - ENDS + 1.0 {
+                self.pan.y = middle.y;
+            }
+        }
+        self.zoom = zoom;
+    }
 }
 
 /// The time between two transactions, in a few letters.
@@ -379,14 +502,18 @@ struct Draw<'a> {
     shown: &'a Shown,
     /// Where step 0, row 0 stands.
     middle: Pos2,
+    /// How far apart the steps and the rows are.
+    scale: Vec2,
     /// Where each amount was written, and the satoshis: a click copies it.
     amounts: RefCell<Vec<(Rect, u64)>>,
+    /// Where the labels of the tree are: none is written over another.
+    labels: RefCell<Vec<Rect>>,
 }
 
 impl Draw<'_> {
     #[allow(clippy::cast_precision_loss)]
     fn place(&self, step: i32, row: f32) -> Pos2 {
-        self.middle + vec2(step as f32 * STEP, row * ROW)
+        self.middle + vec2(step as f32, row) * self.scale
     }
 
     fn time(&self, at: At) -> i64 {
@@ -430,6 +557,43 @@ impl Draw<'_> {
         response.clone().on_hover_text_at_pointer(hint);
     }
 
+    /// What is written around a tree in `room`: which way is which, that its
+    /// rows pack if `packs`, and that it was cut off.
+    fn captions(&self, room: Rect, tree: Option<&Tree>, packs: bool) {
+        let grey = Color32::from_gray(120);
+        let bottom = room.max.y - 10.0;
+        if packs {
+            let middle = pos2(room.center().x, bottom);
+            let hint = "scroll: pack the rows or spread them";
+            self.text(middle, Align2::CENTER_BOTTOM, hint, 12.0, grey);
+        }
+        if let Some(tree) = tree.filter(|tree| tree.beyond > 0) {
+            let beside = room.min + vec2(86.0, 22.0);
+            let text = format!(
+                "the tree stops at {} transactions: at least {} more are left out",
+                grouped(tree.nodes.len() as u64),
+                grouped(u64::from(tree.beyond))
+            );
+            self.text(beside, Align2::LEFT_CENTER, text, 13.0, address::GOLD);
+        }
+        let back = pos2(room.min.x + 16.0, bottom);
+        self.text(
+            back,
+            Align2::LEFT_BOTTOM,
+            "\u{2039} where it came from",
+            12.0,
+            grey,
+        );
+        let on = pos2(room.max.x - 16.0, bottom);
+        self.text(
+            on,
+            Align2::RIGHT_BOTTOM,
+            "where it went \u{203a}",
+            12.0,
+            grey,
+        );
+    }
+
     /// Everything of a tree: coins first, those of the lit `way` last of
     /// them.
     fn all(&self, layout: &Layout, root: At, pointed: Option<usize>, way: Option<tree::Way>) {
@@ -443,15 +607,29 @@ impl Draw<'_> {
             })
             .collect();
         coins.sort_by_key(|coin| coin.0);
-        for (on, from, to, amount) in coins {
+        for &(on, from, to, amount) in &coins {
             self.coin(&layout.units[from], &layout.units[to], amount, on);
+        }
+        // Labels after all the lines, those of the lit way and of the
+        // biggest coins first, so that they are the ones with room.
+        coins.sort_by_key(|&(on, .., amount)| (on != Some(true), Reverse(amount)));
+        for (on, from, to, amount) in coins {
+            // Written near the end away from the tree's transaction.
+            let far = if layout.units[to].step > 0 { to } else { from };
+            let space = layout.space[far] * self.scale.y;
+            self.coin_label(&layout.units[from], &layout.units[to], amount, on, space);
         }
         for (index, unit) in layout.units.iter().enumerate() {
             // A stub is what many addresses hold: it is no part of one's way.
             let off = lit.as_ref().map(|_| false);
-            self.stubs(unit, layout.unspent.get(&index).copied(), off);
+            let space = layout.space[index] * self.scale.y;
+            let stub = layout
+                .unspent
+                .get(&index)
+                .map(|&row| (row, layout.stub_space[&index]));
+            self.stubs(unit, stub, off, space);
             let on = lit.as_ref().map(|lit| lit.units.contains(&index));
-            self.unit(unit, unit.at == root, pointed == Some(index), on);
+            self.unit(unit, unit.at == root, pointed == Some(index), on, space);
         }
     }
 
@@ -467,27 +645,88 @@ impl Draw<'_> {
             .text(at, align, text, FontId::proportional(size), colour)
     }
 
+    /// Half the width and height of a folded chain.
+    fn pill(&self) -> Vec2 {
+        vec2(
+            PILL.x * (self.scale.x / STEP).max(0.35),
+            (self.scale.y * 0.45).clamp(2.0, PILL.y),
+        )
+    }
+
+    /// The radius of a transaction's dot.
+    fn radius(&self) -> f32 {
+        (self.scale.y * 0.45).clamp(1.0, 6.0)
+    }
+
+    /// The width of a line of `width` among rows this close.
+    fn width(&self, width: f32) -> f32 {
+        width.min((self.scale.y * 0.8).max(0.6))
+    }
+
+    /// Writes a label of the tree if it is in view and there is room for it
+    /// there, and returns where.
+    fn label(
+        &self,
+        at: Pos2,
+        align: Align2,
+        text: String,
+        size: f32,
+        colour: Color32,
+    ) -> Option<Rect> {
+        let font = FontId::proportional(size);
+        let galley = self
+            .painter
+            .layout_no_wrap(text, font, Color32::PLACEHOLDER);
+        let rect = align.anchor_size(at, galley.size());
+        let mut labels = self.labels.borrow_mut();
+        let inner = rect.shrink(1.0);
+        if !self.painter.clip_rect().intersects(rect)
+            || labels.iter().any(|label| label.intersects(inner))
+        {
+            return None;
+        }
+        labels.push(rect);
+        self.painter.galley(rect.min, galley, colour);
+
+        Some(rect)
+    }
+
     /// Notes that the amount `satoshis` is written at `rect`.
     fn amount(&self, rect: Rect, satoshis: u64) {
         self.amounts.borrow_mut().push((rect, satoshis));
     }
 
     /// The line of a coin, with its amount and how long it waited.
-    fn coin(&self, from: &Unit, to: &Unit, amount: u64, on: Option<bool>) {
+    /// Where the line of a coin leaves and where it arrives.
+    fn ends(&self, from: &Unit, to: &Unit) -> (Pos2, Pos2) {
         let (a, b) = (self.place(from.step, from.row), self.place(to.step, to.row));
-        let start = if from.txs > 1 {
-            vec2(PILL.x, 0.0)
-        } else {
-            Vec2::ZERO
-        };
-        let end = if to.txs > 1 {
-            vec2(PILL.x, 0.0)
-        } else {
-            Vec2::ZERO
-        };
-        let (a, b) = (a + start, b - end);
+        let pill = vec2(self.pill().x, 0.0);
+        let start = if from.txs > 1 { pill } else { Vec2::ZERO };
+        let end = if to.txs > 1 { pill } else { Vec2::ZERO };
+
+        (a + start, b - end)
+    }
+
+    /// The line of a coin.
+    fn coin(&self, from: &Unit, to: &Unit, amount: u64, on: Option<bool>) {
+        let (a, b) = self.ends(from, to);
         let more = if on == Some(true) { 2.0 } else { 0.0 };
-        self.curve(a, b, thickness(amount) + more, mark(COIN, on));
+        // Where the rows are packed the lines are faint, as dense fans are.
+        let faint = (self.scale.y / 6.0).clamp(0.4, 1.0);
+        let colour = match on {
+            Some(true) => mark(COIN, on),
+            _ => mark(COIN, on).gamma_multiply(faint),
+        };
+        self.curve(a, b, self.width(thickness(amount)) + more, colour);
+    }
+
+    /// The amount of a coin and how long it waited. `space` is how many
+    /// points the end they are written at has to itself.
+    fn coin_label(&self, from: &Unit, to: &Unit, amount: u64, on: Option<bool>, space: f32) {
+        if space < AMOUNT {
+            return;
+        }
+        let (a, b) = self.ends(from, to);
         // Written near the end away from the tree's transaction, where the
         // lines of a fan are apart.
         let near = if to.step > 0 {
@@ -495,15 +734,20 @@ impl Draw<'_> {
         } else {
             pos2(a.x + (b.x - a.x).min(STEP) * 0.3, a.y)
         };
-        let written = self.text(
+        let Some(written) = self.label(
             near - vec2(0.0, 8.0),
             Align2::CENTER_BOTTOM,
             address::amount(amount),
             12.0,
             mark(Color32::from_gray(225), on),
-        );
+        ) else {
+            return;
+        };
         self.amount(written, amount);
-        self.text(
+        if space < AMOUNT * 2.0 {
+            return;
+        }
+        self.label(
             near + vec2(0.0, 8.0),
             Align2::CENTER_TOP,
             gap(self.time(to.at) - self.time(from.last)),
@@ -514,69 +758,78 @@ impl Draw<'_> {
 
     /// The stubs of a unit: what is not spent, what comes from elsewhere and
     /// what the tree leaves out.
-    fn stubs(&self, unit: &Unit, unspent: Option<f32>, on: Option<bool>) {
+    fn stubs(&self, unit: &Unit, unspent: Option<(f32, f32)>, on: Option<bool>, space: f32) {
         let at = self.place(unit.step, unit.row);
         let grey = mark(Color32::from_gray(150), on);
         let node = mark(NODE, on);
-        if let Some(row) = unspent {
+        if let Some((row, stub_space)) = unspent {
             let end = self.place(unit.step + 1, row);
             let faint = mark(COIN.gamma_multiply(0.6), on);
-            self.curve(at, end, thickness(unit.unspent), faint);
-            self.painter.circle(end, 5.0, BACK, Stroke::new(2.0, node));
-            let text = format!("{} not spent", address::amount(unit.unspent));
-            let written = self.text(end + vec2(10.0, 0.0), Align2::LEFT_CENTER, text, 12.0, grey);
-            self.amount(written, unit.unspent);
+            self.curve(at, end, self.width(thickness(unit.unspent)), faint);
+            let radius = self.radius() * 0.8;
+            let rim = Stroke::new((radius * 0.5).min(2.0), node);
+            self.painter.circle(end, radius, BACK, rim);
+            if stub_space * self.scale.y >= AMOUNT {
+                let text = format!("{} not spent", address::amount(unit.unspent));
+                let beside = end + vec2(10.0, 0.0);
+                if let Some(written) = self.label(beside, Align2::LEFT_CENTER, text, 12.0, grey) {
+                    self.amount(written, unit.unspent);
+                }
+            }
         }
         if unit.elsewhere > 0 && unit.step > 0 {
-            let start = at + vec2(-56.0, 30.0);
+            let start = at + vec2(-56.0, 30.0 * self.scale.y / ROW);
             let faint = mark(COIN.gamma_multiply(0.45), on);
-            self.curve(start, at, thickness(unit.elsewhere), faint);
-            self.painter
-                .circle_filled(start, 3.0, mark(COIN.gamma_multiply(0.7), on));
-            let text = format!("{} from elsewhere", address::amount(unit.elsewhere));
-            let written = self.text(start + vec2(0.0, 6.0), Align2::CENTER_TOP, text, 11.0, grey);
-            self.amount(written, unit.elsewhere);
-        }
-        let below = at + vec2(0.0, 14.0);
-        if unit.more_back > 0 {
-            let text = format!("+{} more before", grouped(u64::from(unit.more_back)));
-            self.text(below, Align2::RIGHT_TOP, text, 12.0, node);
-        }
-        if unit.more_on > 0 {
-            let text = format!("+{} more after", grouped(u64::from(unit.more_on)));
-            self.text(below, Align2::LEFT_TOP, text, 12.0, node);
+            self.curve(start, at, self.width(thickness(unit.elsewhere)), faint);
+            let dot = mark(COIN.gamma_multiply(0.7), on);
+            self.painter.circle_filled(start, self.radius() / 2.0, dot);
+            // It is written below the stub, which hangs below its unit.
+            if space >= AMOUNT * 3.5 {
+                let text = format!("{} from elsewhere", address::amount(unit.elsewhere));
+                let below = start + vec2(0.0, 6.0);
+                if let Some(written) = self.label(below, Align2::CENTER_TOP, text, 11.0, grey) {
+                    self.amount(written, unit.elsewhere);
+                }
+            }
         }
     }
 
     /// A transaction or a folded chain. `root` for the tree's own.
-    fn unit(&self, unit: &Unit, root: bool, pointed: bool, on: Option<bool>) {
+    fn unit(&self, unit: &Unit, root: bool, pointed: bool, on: Option<bool>, space: f32) {
         let at = self.place(unit.step, unit.row);
         let rim = if pointed { WHITE } else { mark(NODE, on) };
         let white = mark(WHITE, on);
         if unit.txs > 1 {
-            let pill = Rect::from_center_size(at, PILL * 2.0);
+            let half = self.pill();
+            let pill = Rect::from_center_size(at, half * 2.0);
             self.painter.rect(
                 pill,
-                PILL.y,
+                half.y,
                 Color32::from_rgb(34, 54, 72),
                 Stroke::new(if on == Some(true) { 3.0 } else { 1.5 }, rim),
                 egui::StrokeKind::Middle,
             );
-            let text = format!("{} payments", grouped(unit.txs as u64));
-            self.text(at, Align2::CENTER_CENTER, text, 13.0, white);
+            if half.y * 2.0 >= AMOUNT {
+                let text = format!("{} payments", grouped(unit.txs as u64));
+                self.label(at, Align2::CENTER_CENTER, text, 13.0, white);
+            }
+            if space < AMOUNT * 4.0 {
+                return;
+            }
             let paid = format!("{} paid out", address::amount(unit.paid_out));
             let over = gap(self.time(unit.last) - self.time(unit.at));
             let grey = mark(Color32::from_gray(150), on.filter(|&on| !on));
-            let written = self.text(
+            if let Some(written) = self.label(
                 at - vec2(0.0, PILL.y + 4.0),
                 Align2::CENTER_BOTTOM,
                 paid,
                 11.0,
                 grey,
-            );
-            self.amount(written, unit.paid_out);
+            ) {
+                self.amount(written, unit.paid_out);
+            }
             let text = format!("over {over}, click to unfold");
-            self.text(
+            self.label(
                 at + vec2(0.0, PILL.y + 4.0),
                 Align2::CENTER_TOP,
                 text,
@@ -585,56 +838,67 @@ impl Draw<'_> {
             );
         } else if unit.at.1 == 0 && unit.step < 0 {
             // New coins: the transaction that was mined.
+            let size = self.radius() + 1.0;
             let points = [
-                vec2(0.0, -7.0),
-                vec2(7.0, 0.0),
-                vec2(0.0, 7.0),
-                vec2(-7.0, 0.0),
+                vec2(0.0, -size),
+                vec2(size, 0.0),
+                vec2(0.0, size),
+                vec2(-size, 0.0),
             ]
             .map(|corner| at + corner);
             self.painter.add(egui::Shape::convex_polygon(
                 points.to_vec(),
                 BACK,
-                Stroke::new(2.0, rim),
+                Stroke::new((size * 0.3).min(2.0), rim),
             ));
             let beside = at - vec2(12.0, 0.0);
             let grey = mark(Color32::from_gray(160), on.filter(|&on| !on));
-            self.text(beside, Align2::RIGHT_CENTER, "mined", 12.0, grey);
+            if space >= AMOUNT {
+                self.label(
+                    beside,
+                    Align2::RIGHT_CENTER,
+                    "mined".to_string(),
+                    12.0,
+                    grey,
+                );
+            }
         } else if root {
             self.painter.circle_filled(at, 8.0, white);
             self.painter
                 .circle_stroke(at, 12.0, Stroke::new(1.5, white));
         } else {
-            self.painter
-                .circle_filled(at, if pointed { 8.0 } else { 6.0 }, rim);
+            let radius = self.radius();
+            let radius = if pointed {
+                (radius + 2.0).max(4.0)
+            } else {
+                radius
+            };
+            self.painter.circle_filled(at, radius, rim);
         }
     }
 }
 
-/// The unit under the mouse.
+/// The unit under the mouse, the nearest where they are packed.
 fn unit_at(draw: &Draw<'_>, layout: &Layout, mouse: Pos2) -> Option<usize> {
-    layout.units.iter().position(|unit| {
+    let off = |unit: &Unit| {
         let at = draw.place(unit.step, unit.row);
-        if unit.txs > 1 {
-            Rect::from_center_size(at, PILL * 2.0).contains(mouse)
+        let near = at.distance(mouse);
+        let on = if unit.txs > 1 {
+            Rect::from_center_size(at, draw.pill() * 2.0).contains(mouse)
         } else {
-            at.distance(mouse) <= 10.0
-        }
-    })
-}
+            near <= 10.0
+        };
 
-/// The row halfway between the highest and the lowest.
-fn middle_row(layout: &Layout) -> f32 {
-    let rows = layout
+        on.then_some(near)
+    };
+
+    layout
         .units
         .iter()
-        .map(|unit| unit.row)
-        .chain(layout.unspent.values().copied());
-    let (top, bottom) = rows.fold((0.0_f32, 0.0_f32), |(top, bottom), row| {
-        (top.min(row), bottom.max(row))
-    });
-
-    f32::midpoint(top, bottom)
+        .enumerate()
+        .filter_map(|(index, unit)| Some((index, off(unit)?)))
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(index, _)| index)
 }
 
 /// The tree in the room of the map, with room left at the right for the panel
@@ -654,12 +918,21 @@ pub(crate) fn show(ui: &mut egui::Ui, shown: &mut Shown, typing: bool) -> Rect {
         pos2(area.max.x - PANEL.min(area.width() / 2.0), area.max.y),
     );
     let layout = view.tree.as_ref().map(|tree| layout(tree, &view.unfolded));
-    let level = layout.as_ref().map_or(0.0, middle_row);
+    if let Some(layout) = &layout {
+        view.wheel(ui, &response, layout, room);
+    }
     let draw = Draw {
         amounts: RefCell::default(),
+        labels: RefCell::default(),
         painter: ui.painter_at(room),
         shown,
-        middle: room.center() - vec2(0.0, level * ROW) + view.pan,
+        middle: layout
+            .as_ref()
+            .map_or(room.center(), |layout| home(layout, room))
+            + view.pan,
+        scale: layout.as_ref().map_or(vec2(STEP, ROW), |layout| {
+            scale(layout, room.size(), view.zoom)
+        }),
     };
     let mut clicked = None;
     if let Some(layout) = &layout {
@@ -695,24 +968,10 @@ pub(crate) fn show(ui: &mut egui::Ui, shown: &mut Shown, typing: bool) -> Rect {
             grey,
         );
     }
-    let grey = Color32::from_gray(120);
-    let bottom = room.max.y - 10.0;
-    let back = pos2(room.min.x + 16.0, bottom);
-    draw.text(
-        back,
-        Align2::LEFT_BOTTOM,
-        "\u{2039} where it came from",
-        12.0,
-        grey,
-    );
-    let on = pos2(room.max.x - 16.0, bottom);
-    draw.text(
-        on,
-        Align2::RIGHT_BOTTOM,
-        "where it went \u{203a}",
-        12.0,
-        grey,
-    );
+    let packs = layout
+        .as_ref()
+        .is_some_and(|layout| fit(layout, room.size()) < 1.0);
+    draw.captions(room, view.tree.as_ref(), packs);
 
     let button = Rect::from_min_size(room.min + vec2(10.0, 10.0), vec2(64.0, 24.0));
     let escaped = !typing && ui.input(|input| input.key_pressed(egui::Key::Escape));
@@ -789,6 +1048,7 @@ mod tests {
             at: (at, 1),
             nodes,
             coins: coins.to_vec(),
+            beyond: 0,
             spends: Vec::new(),
             pays: Vec::new(),
         }
@@ -871,5 +1131,49 @@ mod tests {
         assert_eq!(gap(86_400), "1 day");
         assert_eq!(gap(3_000_000), "4 weeks");
         assert_eq!(gap(8_000_000), "3 months");
+    }
+
+    #[test]
+    fn a_wide_fan_opens_on_its_transaction_and_packs_to_fit() {
+        let coins: Vec<Spend> = (1..=100).map(|to| coin(0, to, 10)).collect();
+        let tree = tree(0, &coins);
+        let laid = layout(&tree, &HashSet::new());
+        // The room of a window of 1280 by 720, beside the panel.
+        let room = Rect::from_min_max(Pos2::ZERO, pos2(1280.0 - PANEL, 720.0));
+        assert_eq!(home(&laid, room), room.center());
+        // Each of the fan is a row from the next.
+        assert!(
+            laid.space[1..]
+                .iter()
+                .all(|&space| (space - 1.0).abs() < 1e-3)
+        );
+
+        let context = egui::Context::default();
+        let mut shown = Shown::new(1 << 30);
+        shown.open_tree((0, 1));
+        shown.take(crate::load::Update::Tree(tree));
+        let frame = |shown: &mut Shown, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0))),
+                events,
+                ..Default::default()
+            };
+            let mut out = context.run_ui(input, |ui| {
+                show(ui, shown, false);
+            });
+            out.textures_delta.clear();
+        };
+        frame(&mut shown, Vec::new());
+        frame(
+            &mut shown,
+            vec![egui::Event::PointerMoved(pos2(300.0, 300.0))],
+        );
+        frame(&mut shown, vec![egui::Event::Zoom(0.001)]);
+
+        // All its rows are in the room, the first one near its top.
+        let view = shown.tree.as_ref().expect("still open");
+        assert!((view.zoom - fit(&laid, room.size())).abs() < 1e-3);
+        let top = home(&laid, room).y + view.pan.y;
+        assert!((top - ENDS / 2.0).abs() < 2.0, "{top}");
     }
 }
