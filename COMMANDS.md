@@ -253,6 +253,10 @@ or "+N more after", for the coins not followed. Click a transaction
 in it for its own tree, drag to move, and press Esc or the map button to go back.
 A search, the top left or the timeline also closes it.
 
+While the window is still reading, it says so at the top of the map: a bar while
+it reads the chain at the start, and a line while a view's dots, addresses or
+balances have not come.
+
 The map reaches the last block of the index. It reads dots and lines only for
 what is in view, so they can take a moment to show. If the arcs of hours and
 days do not fit in the window's memory, the oldest are left out and the top bar

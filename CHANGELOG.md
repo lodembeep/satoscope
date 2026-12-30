@@ -48,6 +48,8 @@ later number, such as `0.4.1`, fixes a finished one.
 - A transaction dot is bigger the more its transaction pays, on a log scale, and
   newly mined ones are green. In the addresses mode a dot by each name is sized
   by the address's transaction count, and green if it was paid newly mined coins.
+- While the window is reading it says so at the top of the map, with a bar for
+  the chain at the start and for the balances of the addresses mode.
 - The map reaches the last block of the index, whatever its height. For the whole
   chain it keeps only each block's time and size and the totals of the periods.
   Dots and coins are read for one scope, the blocks in view and some around

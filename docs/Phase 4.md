@@ -22,6 +22,7 @@ that `satoscope` gets no window or graphics libraries. It uses the same config f
 
 Opening it starts the sync with the settings of the config file, and the map
 grows as blocks arrive. A line above the timeline shows what the sync is doing.
+While something shown has not been read yet, the top of the map says so.
 Closing the window or Ctrl+C saves first.
 
 ## 3. Two modes
