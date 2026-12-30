@@ -50,6 +50,12 @@ later number, such as `0.4.1`, fixes a finished one.
   by the address's transaction count, and green if it was paid newly mined coins.
 - While the window is reading it says so at the top of the map, with a bar for
   the chain at the start and for the balances of the addresses mode.
+- A lock scale button in the transactions mode keeps what across and up stand
+  for while zooming.
+- In a money tree, a click on an address lights its way: the transactions it is
+  in and its coins between them.
+- Text pastes into the search box, and a button on an address of the panel copies
+  it in full.
 - The map reaches the last block of the index, whatever its height. For the whole
   chain it keeps only each block's time and size and the totals of the periods.
   Dots and coins are read for one scope, the blocks in view and some around

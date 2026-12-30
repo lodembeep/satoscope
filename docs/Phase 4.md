@@ -52,6 +52,8 @@ Transactions mode is built first.
   change.
 - The rings, the timeline and the rows of the addresses mode go by a time that
   is never earlier than the block before.
+- A lock keeps those axes while zooming, in the transactions mode (#80). Where
+  there are too many transactions for dots, the rings show and the map says why.
 - Labels go from years to months, days and hours as the view zooms in. Quiet
   stretches stay true to time. Pointing shows the date and the block number.
 - The same data gives the same picture. Git lanes are used only once a dot is
@@ -98,6 +100,8 @@ the left, what it pays goes on to the right, with long straight chains folded
 and "+N more" where the limit of 500 transactions stops a branch. The walk
 starts from a transaction and is made of the index's own spends, not of
 `query::walk`, which starts from an address or a group only.
+In the tree, a click on an address of the panel lights its way: the transactions
+that pay it or spend what it has, and its coins between them (#82).
 
 ## 6. The screen
 

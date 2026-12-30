@@ -208,6 +208,10 @@ A dot is bigger the more its transaction pays, and the dots of newly mined
 coins are green. In Addresses, a dot by each name is bigger the more
 transactions the address has, and green if it was paid newly mined coins.
 
+The lock scale button, in Transactions, keeps what across and up stand for while
+you zoom. If there get to be too many transactions in view for dots, the rings
+show and the map says why.
+
 Lines show the money. Between dots, a line goes from the transaction that made
 coins to the one that spends them. Pointing at a dot lights where its coins came
 from and went as far as what is in view goes, and a click shows all of it (500
@@ -253,9 +257,16 @@ or "+N more after", for the coins not followed. Click a transaction
 in it for its own tree, drag to move, and press Esc or the map button to go back.
 A search, the top left or the timeline also closes it.
 
+In a tree, clicking an address in the panel lights its way instead of searching
+it: the transactions that pay it or spend what it has, and the coins between
+them. Click it again or press Esc to let go.
+
+Pointing at an address in the panel shows a button that copies it in full, and
+you can paste into the search box.
+
 While the window is still reading, it says so at the top of the map: a bar while
-it reads the chain at the start, and a line while a view's dots, addresses or
-balances have not come.
+it reads the chain at the start or the balances in Addresses, and a line while a
+view's dots or addresses have not come.
 
 The map reaches the last block of the index. It reads dots and lines only for
 what is in view, so they can take a moment to show. If the arcs of hours and
