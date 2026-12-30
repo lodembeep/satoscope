@@ -45,6 +45,9 @@ later number, such as `0.4.1`, fixes a finished one.
   from to the left and where it went to the right, the biggest coin straight on.
   Straight chains of four or more payments fold into one. A tree stops at 500
   transactions, and marks where it cuts and how many coins it did not follow.
+- A transaction dot is bigger the more its transaction pays, on a log scale, and
+  newly mined ones are green. In the addresses mode a dot by each name is sized
+  by the address's transaction count, and green if it was paid newly mined coins.
 - The map reaches the last block of the index, whatever its height. For the whole
   chain it keeps only each block's time and size and the totals of the periods.
   Dots and coins are read for one scope, the blocks in view and some around

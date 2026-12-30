@@ -4,7 +4,7 @@
 
 Phase 4 draws the index as a 2D map of the whole chain. It is milestone M5, the
 first map, in eight steps (section 8). This records what was approved on
-2026-12-29. What is built is in `CHANGELOG.md`: so far steps 1 to 6 and 8: a window that syncs and draws the transactions and their
+2026-12-29. What is built is in `CHANGELOG.md`: so far steps 1 to 6 and 8, and step 7 but for its toggle: a window that syncs and draws the transactions and their
 coins in time, folded when zoomed out, or a row for each address, with zoom and a
 timeline.
 
@@ -177,6 +177,9 @@ Built as proposed, each easy to change, and not yet confirmed:
   written addresses,
 - the look of the rings, and the zoom levels at which they change,
 - the spans at which the time axes of the dots change (2 days and 3 hours),
+- the size of a transaction dot by what it pays, on a log scale up to 2.5 times
+  the smallest, green for newly mined coins, and in the addresses mode a dot by
+  each name sized by its transaction count,
 - a money tree opens on the second click on a dot or bar, folds straight chains
   from 4 transactions, and stops at 500 transactions,
 - the rows of the addresses mode: the searched address, then those of the pinned
@@ -201,4 +204,5 @@ chains with the fake peer, on a shared machine:
 So it costs about 8% where the processor sets the pace, and nothing seen where
 the peer does. No pauses were seen.
 
-Open: what the size and colour of a transaction dot show.
+Not built from step 7: the toggle that sizes the dots of the addresses mode by
+link count instead of transaction count. It needs a maintainer decision.

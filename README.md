@@ -245,6 +245,10 @@ three hours, across is the hour and up is the minute; closer, across is the
 block and up is the place in it. The top of the map says which, and the dots
 slide when the axes change.
 
+A dot is bigger the more its transaction pays, and the dots of newly mined
+coins are green. In Addresses, a dot by each name is bigger the more
+transactions the address has, and green if it was paid newly mined coins.
+
 Lines show the money. Between dots, a line goes from the transaction that made
 coins to the one that spends them. Pointing at a dot lights where its coins came
 from and went as far as what is in view goes, and a click shows all of it (500
