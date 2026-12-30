@@ -13,10 +13,11 @@ use crate::fold::{Fold, Folds, Level, Link, btc, grouped, short};
 use crate::lines::Gold;
 use crate::load::Update;
 use crate::map::{Dot, Found, Map};
+use crate::streams::{self, Streams};
 use crate::syncer::Shared;
 
 /// The nearest two time labels stand, in points.
-const LABEL_GAP: f64 = 90.0;
+pub(crate) const LABEL_GAP: f64 = 90.0;
 
 /// The timeline's height, in points.
 const TIMELINE_HEIGHT: f32 = 40.0;
@@ -29,7 +30,7 @@ const REACH: f64 = 5.0;
 
 /// How much one point of scrolling zooms: a wheel notch of 50 points zooms by
 /// about a quarter.
-const ZOOM_PER_POINT: f32 = 0.0045;
+pub(crate) const ZOOM_PER_POINT: f32 = 0.0045;
 
 /// The widest a ring gets, in points.
 const MOST_RING: f64 = 46.0;
@@ -96,6 +97,16 @@ impl Pin {
     }
 }
 
+/// What a dot or a row stands for.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Mode {
+    /// A dot is a transaction, a line is a coin.
+    #[default]
+    Transactions,
+    /// A row is an address, a bar is a transaction.
+    Addresses,
+}
+
 /// What the window shows.
 #[derive(Debug)]
 pub struct Shown {
@@ -125,6 +136,16 @@ pub struct Shown {
     pub ask_texts: Option<Vec<u32>>,
     /// What is known of addresses.
     pub addresses: Addresses,
+    /// Which of the two modes is on.
+    pub mode: Mode,
+    /// What the addresses mode holds.
+    pub streams: Streams,
+    /// The blocks to ask the loader for, for the addresses of their
+    /// transactions.
+    pub ask_flows: Option<Range<u32>>,
+    /// The ids whose balances to ask the loader for, in place of those asked
+    /// before.
+    pub ask_history: Option<Vec<u32>>,
     /// The gold lines of this frame.
     pub gold: Vec<Gold>,
     /// The dot clicked, if one is.
@@ -151,10 +172,36 @@ impl Shown {
             ask_search: None,
             ask_texts: None,
             addresses: Addresses::default(),
+            mode: Mode::default(),
+            streams: Streams::default(),
+            ask_flows: None,
+            ask_history: None,
             gold: Vec::new(),
             pin: None,
             lit: Vec::new(),
         }
+    }
+
+    /// Pins the transaction at `at`, or lets the pin go with none.
+    pub(crate) fn pin_at(&mut self, at: Option<At>) {
+        let found = at.and_then(|(block, tx)| {
+            let dot = self.map.dot(block, tx)?;
+            Some(Found {
+                block,
+                tx,
+                time: dot.time,
+                dot,
+            })
+        });
+        // Clicked again, it keeps what it has seen.
+        if let Some(found) = found
+            && self.pin.as_ref().is_some_and(|pin| pin.is(found))
+        {
+            return;
+        }
+        self.pin = found.map(|found| Pin::new(&self.map, found));
+        // The way beyond the scope is read from the index.
+        self.ask_path = at;
     }
 
     /// Takes in what the loader tells. True if the dots held are forgotten.
@@ -172,6 +219,9 @@ impl Shown {
                 self.ask_card = None;
                 self.ask_texts = None;
                 self.ask_search = self.addresses.reset();
+                self.streams = Streams::default();
+                self.ask_flows = None;
+                self.ask_history = None;
                 return true;
             }
             Update::Restored(saved) => {
@@ -184,6 +234,7 @@ impl Shown {
                 self.map.add(&blocks);
                 if !blocks.is_empty() {
                     self.look_up_again();
+                    self.streams.stale();
                 }
                 if let Some((first, last)) = self.map.times() {
                     let (first, last) = (f64::from(first), f64::from(last));
@@ -193,6 +244,8 @@ impl Shown {
                     }
                 }
             }
+            Update::Flows { blocks, txs } => self.streams.take_flows(blocks, txs),
+            Update::History { id, steps } => self.streams.take_history(id, steps),
             Update::Scope { blocks, coins } => {
                 self.map.set_scope(blocks, &coins);
                 self.look();
@@ -324,7 +377,7 @@ fn crumbs(left: f64, span: f64) -> Vec<Crumb> {
 /// One step out: to the narrowest period around that is wider than the view,
 /// or else to the whole chain.
 #[allow(clippy::cast_precision_loss)]
-fn step_out(camera: &mut Camera) {
+pub(crate) fn step_out(camera: &mut Camera) {
     let (left, span) = camera.times();
     let wider = crumbs(left, span)
         .into_iter()
@@ -368,6 +421,9 @@ pub fn panels(ui: &mut egui::Ui, shown: &mut Shown) -> Rect {
         ui.horizontal(|ui| {
             typing = address::search_bar(ui, shown);
             ui.separator();
+            ui.selectable_value(&mut shown.mode, Mode::Transactions, "Transactions");
+            ui.selectable_value(&mut shown.mode, Mode::Addresses, "Addresses");
+            ui.separator();
             trail(ui, shown);
             let right = egui::Layout::right_to_left(egui::Align::Center);
             ui.with_layout(right, |ui| ui.label(shown.status()));
@@ -383,9 +439,20 @@ pub fn panels(ui: &mut egui::Ui, shown: &mut Shown) -> Rect {
     egui::CentralPanel::default()
         .frame(egui::Frame::NONE)
         .show(ui, |ui| {
-            area = map(ui, shown, typing);
-            let folded = shown.fold_level(f64::from(area.width())).is_some();
-            address::over(ui, shown, area, folded);
+            let (folded, rows) = match shown.mode {
+                Mode::Transactions => {
+                    area = map(ui, shown, typing);
+                    let folded = shown.fold_level(f64::from(area.width())).is_some();
+                    (folded, Vec::new())
+                }
+                // It has no thread lines: the searched address has a row.
+                Mode::Addresses => {
+                    let (all, rows) = streams::show(ui, shown, typing);
+                    area = all;
+                    (true, rows)
+                }
+            };
+            address::over(ui, shown, area, folded, rows);
         });
 
     area
@@ -900,6 +967,7 @@ mod tests {
     use super::*;
     use crate::draw::lay_out;
     use crate::load::{self, Block};
+    use crate::rows::Flow;
 
     /// Room for any map of these tests.
     const ROOM: u64 = 1 << 30;
@@ -1587,5 +1655,65 @@ mod tests {
         shown.take(Update::Blocks(blocks));
 
         assert!(shown.status().contains("left out"), "{}", shown.status());
+    }
+
+    /// The three blocks of [`close`] in the addresses mode, where in each the
+    /// address 7 pays the address 8.
+    fn in_rows() -> (Shown, egui::Context) {
+        let (mut shown, context) = close();
+        shown.mode = Mode::Addresses;
+        frame(&context, &mut shown, Vec::new());
+        let blocks = shown.ask_flows.take().unwrap();
+        let txs = blocks
+            .clone()
+            .map(|height| Flow {
+                at: (height, 0),
+                inputs: vec![(7, 10)],
+                outputs: vec![(8, 9)],
+            })
+            .collect();
+        shown.take(Update::Flows { blocks, txs });
+        frame(&context, &mut shown, Vec::new());
+
+        (shown, context)
+    }
+
+    #[test]
+    fn the_addresses_mode_keeps_the_view_and_asks_for_what_its_rows_need() {
+        let (mut shown, context) = close();
+        let view = shown.camera.unwrap().times();
+        shown.mode = Mode::Addresses;
+        frame(&context, &mut shown, Vec::new());
+        assert_eq!(shown.camera.unwrap().times(), view);
+        // No dots are held while rows show.
+        assert_eq!(shown.map.dots().len(), 0);
+        assert!(shown.ask_flows.is_some());
+
+        let (shown, _) = in_rows();
+        assert_eq!(shown.ask_history, Some(vec![7, 8]));
+        assert_eq!(shown.ask_texts, Some(vec![7, 8]));
+    }
+
+    #[test]
+    fn a_name_clicked_is_searched_and_a_bar_clicked_is_pinned() {
+        let (mut shown, context) = in_rows();
+        let (area, _) = frame(&context, &mut shown, Vec::new());
+
+        click_at(&mut shown, &context, area.min + vec2(30.0, 58.0));
+        assert_eq!(shown.ask_search.as_deref(), Some("id 7"));
+
+        // Between the two rows, at the time of the second block.
+        let plot = f64::from(area.width() - 170.0);
+        let size = Size {
+            width: plot,
+            height: f64::from(area.height() - 70.0),
+        };
+        let dot = shown.map.dot(1, 0).unwrap();
+        let time = f64::from(dot.time) + f64::from(dot.offset);
+        #[allow(clippy::cast_possible_truncation)]
+        let x = 170.0 + shown.camera.unwrap().x(time, size) as f32;
+        click_at(&mut shown, &context, area.min + vec2(x, 86.0));
+        assert_eq!(pinned(&shown), Some(1));
+        assert_eq!(shown.ask_path, Some((1, 0)));
     }
 }

@@ -19,6 +19,7 @@ use engine::{Height, Reader, TxIndex};
 use logs::LogError;
 
 use crate::coins::At;
+use crate::rows::Flow;
 use crate::saved::{self, Saved};
 
 /// How often it looks for new saves.
@@ -72,6 +73,8 @@ enum Ask {
     Path(At),
     Card(At),
     Search(String),
+    Flows(Range<u32>),
+    History(Vec<u32>),
     Save(Vec<u8>),
 }
 
@@ -188,6 +191,12 @@ pub enum Update {
     /// The written address of `id`, as a public peer's block has it: `None`
     /// for one with no written form, such as a bare public key.
     Text { id: u32, text: Option<String> },
+    /// The addresses of each transaction of `blocks`, asked with
+    /// [`Loader::ask_flows`], in chain order.
+    Flows { blocks: Range<u32>, txs: Vec<Flow> },
+    /// The balance of the address `id` after each of its transactions among
+    /// the blocks sent, in chain order: asked with [`Loader::ask_history`].
+    History { id: u32, steps: Vec<(At, u64)> },
     /// The chain changed below what was sent (a reorg): forget all of it, as
     /// it comes again.
     Reset,
@@ -243,6 +252,8 @@ impl Loader {
             path: None,
             card: None,
             search: None,
+            flows: None,
+            history: VecDeque::new(),
             marks,
             saved: 0,
             copy: None,
@@ -293,6 +304,18 @@ impl Loader {
         self.send(Ask::Search(text));
     }
 
+    /// Asks for the addresses of the transactions of `blocks`: they come as
+    /// an [`Update::Flows`]. Only the newest ask is answered.
+    pub fn ask_flows(&self, blocks: Range<u32>) {
+        self.send(Ask::Flows(blocks));
+    }
+
+    /// Asks for the balances over time of the addresses `ids`, in place of
+    /// those asked before: each comes as an [`Update::History`].
+    pub fn ask_history(&self, ids: Vec<u32>) {
+        self.send(Ask::History(ids));
+    }
+
     fn send(&self, ask: Ask) {
         if let Some(asks) = &self.asks {
             // The thread is gone only once nothing is read any more.
@@ -338,6 +361,10 @@ struct Follow<W> {
     /// The newest card and search asked and not yet sent.
     card: Option<At>,
     search: Option<String>,
+    /// The newest blocks whose flows are asked and not yet sent.
+    flows: Option<Range<u32>>,
+    /// The addresses whose history is asked and not yet sent.
+    history: VecDeque<u32>,
     marks: Marks,
     /// The blocks the last copy marked or read back holds.
     saved: u32,
@@ -393,6 +420,8 @@ impl<W: Fn()> Follow<W> {
             Ask::Path(at) => self.path = Some(at),
             Ask::Card(at) => self.card = Some(at),
             Ask::Search(text) => self.search = Some(text),
+            Ask::Flows(blocks) => self.flows = Some(blocks),
+            Ask::History(ids) => self.history = ids.into(),
             Ask::Save(bytes) => self.copy = Some(bytes),
         }
     }
@@ -438,6 +467,14 @@ impl<W: Fn()> Follow<W> {
                 })?;
                 self.scope = None;
                 self.outgoing = Some(blocks);
+            } else if let Some(blocks) = self.flows.clone().filter(|blocks| blocks.end <= sent) {
+                let txs = flows(reader, blocks.clone())?;
+                self.send(Update::Flows { blocks, txs })?;
+                self.flows = None;
+            } else if let Some(&id) = self.history.front() {
+                let steps = history(reader, AddrId(id), sent)?;
+                self.send(Update::History { id, steps })?;
+                self.history.pop_front();
             } else if let Some(rest) = self.outgoing.clone().filter(|rest| rest.end <= sent) {
                 let (blocks, coins) = outgoing(reader, rest.clone(), sent)?;
                 self.outgoing = (blocks.end < rest.end).then_some(blocks.end..rest.end);
@@ -500,6 +537,8 @@ impl<W: Fn()> Follow<W> {
                 self.path = None;
                 self.card = None;
                 self.search = None;
+                self.flows = None;
+                self.history.clear();
                 self.saved = 0;
                 self.copy = None;
             }
@@ -826,6 +865,43 @@ fn search(reader: &Reader, text: &str, end: u32) -> Result<Option<Found>, engine
         balance: reader.balance(addr_id)?,
         txs,
     }))
+}
+
+/// The addresses of each transaction of `blocks`, from their `links` rows.
+fn flows(reader: &Reader, blocks: Range<u32>) -> Result<Vec<Flow>, engine::Error> {
+    let side = |entries: &[LinksEntry]| {
+        entries
+            .iter()
+            .map(|entry| (entry.addr_id.0, entry.amount))
+            .collect()
+    };
+    let mut flows = Vec::new();
+    for height in blocks {
+        let links = reader.links_block(Height(height))?;
+        let links = links.ok_or(LogError::Reorged)?;
+        flows.extend((0..).zip(&links).map(|(tx, links)| Flow {
+            at: (height, tx),
+            inputs: side(&links.inputs),
+            outputs: side(&links.outputs),
+        }));
+    }
+
+    Ok(flows)
+}
+
+/// The balance of an address after each of its transactions in the blocks
+/// below `end`.
+fn history(reader: &Reader, addr_id: AddrId, end: u32) -> Result<Vec<(At, u64)>, engine::Error> {
+    let mut steps = Vec::new();
+    for row in reader.history_iter(addr_id)? {
+        let (key, value) = row?;
+        if key.height.0 >= end {
+            break;
+        }
+        steps.push(((key.height.0, key.tx_index.0), value.balance));
+    }
+
+    Ok(steps)
 }
 
 /// The coins the transactions of the block at `height` spend.
@@ -1432,11 +1508,11 @@ mod tests {
         (address.to_string(), hash.to_byte_array())
     }
 
-    #[test]
-    fn it_tells_the_addresses_of_a_transaction_and_finds_one_searched() {
+    /// An index of three blocks where addresses 0 and 1 are paid and then
+    /// spend together, to 2 with change to 0, and 2 then pays 1.
+    fn joined_payments() -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
         let mut engine = Engine::open(dir.path(), RAM).unwrap();
-        let (typed, _) = address(0);
         let side = |entries: &[(u32, u64)]| {
             let entry = |&(id, amount)| LinksEntry {
                 addr_id: AddrId(id),
@@ -1473,7 +1549,6 @@ mod tests {
                 .unwrap();
             engine.save().unwrap();
         };
-        // Addresses 0 and 1 are paid, then spend together: to 2, and change to 0.
         let (first, second) = (of(0, held(0, 0, 0, 50)), of(1, held(0, 0, 1, 30)));
         append(
             &[links(&[], &[(0, 50), (1, 30)])],
@@ -1498,6 +1573,45 @@ mod tests {
             &[&[], &[third]],
         );
 
+        dir
+    }
+
+    #[test]
+    fn it_tells_the_addresses_of_the_blocks_asked_and_balances_over_time() {
+        let dir = joined_payments();
+        let (send, updates) = mpsc::channel();
+        let loader = Loader::spawn(dir.path().into(), RAM, send, || {});
+        blocks(&updates, 3);
+
+        loader.ask_flows(1..2);
+        let flow = |at, inputs: &[(u32, u64)], outputs: &[(u32, u64)]| Flow {
+            at,
+            inputs: inputs.to_vec(),
+            outputs: outputs.to_vec(),
+        };
+        assert_eq!(
+            next(&updates),
+            Update::Flows {
+                blocks: 1..2,
+                txs: vec![
+                    flow((1, 0), &[], &[(3, 5)]),
+                    flow((1, 1), &[(0, 50), (1, 30)], &[(2, 70), (0, 10)]),
+                ],
+            }
+        );
+        loader.ask_history(vec![1, 0]);
+        for (id, steps) in [
+            (1, vec![((0, 0), 30), ((1, 1), 0), ((2, 1), 60)]),
+            (0, vec![((0, 0), 50), ((1, 1), 10)]),
+        ] {
+            assert_eq!(next(&updates), Update::History { id, steps });
+        }
+    }
+
+    #[test]
+    fn it_tells_the_addresses_of_a_transaction_and_finds_one_searched() {
+        let dir = joined_payments();
+        let (typed, _) = address(0);
         let (send, updates) = mpsc::channel();
         let loader = Loader::spawn(dir.path().into(), RAM, send, || {});
         blocks(&updates, 3);

@@ -76,7 +76,7 @@ pub struct Addresses {
 }
 
 /// An amount with four decimals, or all eight for one that would show as none.
-fn amount(satoshis: u64) -> String {
+pub(crate) fn amount(satoshis: u64) -> String {
     if (1..10_000).contains(&satoshis) {
         return format!("0.{satoshis:08} BTC");
     }
@@ -134,6 +134,25 @@ impl Addresses {
         });
 
         asked
+    }
+
+    /// What an address is called.
+    pub(crate) fn name(&self, id: u32) -> String {
+        name(&self.texts, id)
+    }
+
+    /// The id of the searched address, once it was found.
+    pub(crate) fn searched(&self) -> Option<u32> {
+        self.trail().map(|trail| trail.id)
+    }
+
+    /// The ids of the pinned transaction: those it spends from, then those
+    /// it pays.
+    pub(crate) fn card_ids(&self) -> impl Iterator<Item = u32> {
+        self.card
+            .iter()
+            .flat_map(|card| card.inputs.iter().chain(&card.outputs))
+            .map(|side| side.id)
     }
 
     fn trail(&self) -> Option<&Trail> {
@@ -251,6 +270,16 @@ impl Addresses {
 }
 
 impl Shown {
+    /// Searches the address of an id, as a click on it does.
+    pub(crate) fn search_id(&mut self, id: u32) {
+        let asked = format!("id {id}");
+        let typed = match self.addresses.texts.get(&id) {
+            Some(Some(text)) => text.clone(),
+            _ => asked.clone(),
+        };
+        self.ask_search = Some(self.addresses.start(asked, typed));
+    }
+
     /// Asks again for what may have changed with new blocks: the balance and
     /// the transactions of the searched address, and who spent what the
     /// pinned one paid.
@@ -486,9 +515,16 @@ fn list<'a>(
 
 /// The panel of the pinned dot, over the right side of the map at `area`, and
 /// the gold lines: the thread of the searched address as far as it is on
-/// screen, and the ties of the row pointed at. `folded` when the map shows
-/// rings.
-pub(crate) fn over(ui: &egui::Ui, shown: &mut Shown, area: Rect, folded: bool) {
+/// screen, and the ties of the row pointed at. `folded` when the map has no
+/// single dots. `wanted` are the other ids on screen, whose texts are wanted
+/// too.
+pub(crate) fn over(
+    ui: &egui::Ui,
+    shown: &mut Shown,
+    area: Rect,
+    folded: bool,
+    mut wanted: Vec<u32>,
+) {
     let mut gold = Vec::new();
     if !folded && let Some(camera) = &shown.camera {
         let (left, span) = camera.times();
@@ -500,7 +536,6 @@ pub(crate) fn over(ui: &egui::Ui, shown: &mut Shown, area: Rect, folded: bool) {
         }));
     }
 
-    let mut wanted = Vec::new();
     if let Some(pin) = &shown.pin {
         let width = PANEL.min(area.width() / 2.0);
         let corner = pos2(area.max.x - width, area.min.y);
@@ -535,16 +570,11 @@ pub(crate) fn over(ui: &egui::Ui, shown: &mut Shown, area: Rect, folded: bool) {
                         gold.extend(ties(&shown.map, pin.dot(), pointed));
                     }
                     clicked = row;
-                    wanted = seen;
+                    wanted.extend(seen);
                 });
             });
         if let Some(id) = clicked {
-            let asked = format!("id {id}");
-            let typed = match shown.addresses.texts.get(&id) {
-                Some(Some(text)) => text.clone(),
-                _ => asked.clone(),
-            };
-            shown.ask_search = Some(shown.addresses.start(asked, typed));
+            shown.search_id(id);
         }
     }
 

@@ -14,6 +14,7 @@ pub mod map;
 pub mod rows;
 pub mod saved;
 pub mod status;
+pub mod streams;
 pub mod syncer;
 pub mod texts;
 pub mod ui;
