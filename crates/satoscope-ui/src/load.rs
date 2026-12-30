@@ -228,6 +228,9 @@ pub enum Update {
     Reset,
     /// There is nothing to read, and why. The loader keeps looking.
     Waiting(String),
+    /// How many blocks the index has, sent before those not sent yet are
+    /// read, so that the window can say how far it is.
+    Reading { total: u32 },
 }
 
 /// The thread that reads the index. Dropping it stops the thread.
@@ -642,6 +645,9 @@ impl<W: Fn()> Follow<W> {
 
         let mut next = self.sent.map_or(0, |sent| sent.height + 1);
         let mark = self.marks.next(blocks, self.saved);
+        if next < blocks {
+            self.send(Update::Reading { total: blocks })?;
+        }
         while next < blocks {
             // What is asked does not wait for the whole chain.
             self.answer(reader)?;
@@ -1311,8 +1317,28 @@ mod tests {
         }
     }
 
+    /// The next update, but for those that only say how many blocks there are.
     fn next(updates: &Receiver<Update>) -> Update {
-        updates.recv_timeout(Duration::from_secs(30)).unwrap()
+        loop {
+            match updates.recv_timeout(Duration::from_secs(30)).unwrap() {
+                Update::Reading { .. } => {}
+                update => return update,
+            }
+        }
+    }
+
+    #[test]
+    fn it_says_how_many_blocks_there_are_before_it_reads_them() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut engine = Engine::open(folder.path(), RAM).unwrap();
+        append(&mut engine, 0, 1_000, 1);
+        engine.save().unwrap();
+
+        let (send, updates) = mpsc::channel();
+        let _loader = Loader::spawn(folder.path().to_owned(), RAM, send, || {});
+
+        let first = updates.recv_timeout(Duration::from_secs(30)).unwrap();
+        assert_eq!(first, Update::Reading { total: 1 });
     }
 
     /// The blocks of the next updates, until there are `count`.

@@ -480,6 +480,18 @@ impl Map {
         }
     }
 
+    /// True while dots asked for between two times have not come.
+    #[must_use]
+    pub fn lacks(&self, from: f64, to: f64) -> bool {
+        let need = self.blocks_in(from, to);
+        let has = self
+            .scope
+            .as_ref()
+            .is_some_and(|scope| scope.blocks.start <= need.start && need.end <= scope.blocks.end);
+
+        !need.is_empty() && self.asked.is_some() && !has
+    }
+
     /// Changes whenever [`Map::dots`] is replaced.
     #[must_use]
     pub fn scope_id(&self) -> u64 {

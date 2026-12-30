@@ -112,6 +112,7 @@ fn loaded(folder: &Path, least: usize) -> usize {
             Update::Reset => blocks = 0,
             // Nothing here asks for a scope or a path.
             Update::Waiting(_)
+            | Update::Reading { .. }
             | Update::Scope { .. }
             | Update::Outgoing { .. }
             | Update::Path { .. }

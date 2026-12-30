@@ -106,6 +106,21 @@ impl Streams {
         Some(wide)
     }
 
+    /// True while the addresses asked for, of the blocks `need`, have not
+    /// come.
+    pub(crate) fn lacks(&self, need: Range<u32>) -> bool {
+        let has = self.held.start <= need.start && need.end <= self.held.end;
+
+        !need.is_empty() && self.asked.is_some() && !has
+    }
+
+    /// How many of `ids` have their balances.
+    pub(crate) fn come(&self, ids: &[u32]) -> usize {
+        ids.iter()
+            .filter(|id| self.history.contains_key(id))
+            .count()
+    }
+
     /// The ids of `shown` to ask the history of, when one is not asked for
     /// yet: all that have none, as an ask replaces the one before.
     fn missing(&mut self, shown: &[u32]) -> Option<Vec<u32>> {

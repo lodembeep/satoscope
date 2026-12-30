@@ -11,6 +11,7 @@ pub mod draw;
 pub mod fold;
 pub mod lines;
 pub mod load;
+pub mod loading;
 pub mod map;
 pub mod rows;
 pub mod saved;

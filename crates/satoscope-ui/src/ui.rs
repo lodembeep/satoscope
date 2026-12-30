@@ -13,6 +13,7 @@ use crate::coins::{At, Coin};
 use crate::fold::{Fold, Folds, Level, Link, btc, grouped, short};
 use crate::lines::Gold;
 use crate::load::Update;
+use crate::loading;
 use crate::map::{Dot, Found, Map};
 use crate::streams::{self, Streams};
 use crate::syncer::Shared;
@@ -122,6 +123,8 @@ pub struct Shown {
     pub camera: Option<Camera>,
     /// Why there is nothing to read, if so.
     pub waiting: Option<String>,
+    /// How many blocks the loader has to read, once it said so.
+    pub(crate) reading: Option<u32>,
     /// What the sync says, or why there is none.
     pub sync: String,
     /// Where the sync writes its status, if one runs.
@@ -180,6 +183,7 @@ impl Shown {
             map: Map::new(room),
             camera: None,
             waiting: None,
+            reading: None,
             sync: String::new(),
             sync_status: None,
             ask: None,
@@ -231,8 +235,10 @@ impl Shown {
     pub fn take(&mut self, update: Update) -> bool {
         match update {
             Update::Waiting(why) => self.waiting = Some(why),
+            Update::Reading { total } => self.reading = Some(total),
             Update::Reset => {
                 self.map.clear();
+                self.reading = None;
                 self.ask = None;
                 self.ask_path = None;
                 // Another transaction may stand where it did.
@@ -537,6 +543,7 @@ pub fn panels(ui: &mut egui::Ui, shown: &mut Shown) -> Rect {
                     }
                 }
             };
+            loading::over(ui, shown, area, &rows);
             address::over(ui, shown, area, folded, rows);
         });
 
