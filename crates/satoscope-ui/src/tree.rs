@@ -1,7 +1,7 @@
 //! The money tree of a transaction: what the transactions on the ways into and
 //! out of it move, and which of them make long straight chains.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::coins::At;
 use crate::load::Spend;
@@ -31,6 +31,37 @@ pub struct Tree {
     pub nodes: Vec<Node>,
     /// What one of them spends of another, on the ways into and out of `at`.
     pub coins: Vec<Spend>,
+    /// Whose coins each of `nodes` spends: the one that made a coin, the one
+    /// that spends it and the id of its address.
+    pub spends: Vec<(At, At, u32)>,
+    /// Whom each of `nodes` pays, by the ids of the addresses.
+    pub pays: Vec<(At, u32)>,
+}
+
+/// Where the money of one address goes through a tree.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Way {
+    /// The transactions that pay it or spend what it has.
+    pub txs: HashSet<At>,
+    /// Its coins, by the one that made them and the one that spends them.
+    pub coins: HashSet<(At, At)>,
+}
+
+impl Tree {
+    /// The way of the address `id` through the tree.
+    #[must_use]
+    pub fn way(&self, id: u32) -> Way {
+        let mut way = Way::default();
+        for &(tx, _) in self.pays.iter().filter(|pay| pay.1 == id) {
+            way.txs.insert(tx);
+        }
+        for &(maker, spender, _) in self.spends.iter().filter(|spend| spend.2 == id) {
+            way.txs.insert(spender);
+            way.coins.insert((maker, spender));
+        }
+
+        way
+    }
 }
 
 /// A straight chain of a tree.
@@ -144,7 +175,22 @@ mod tests {
             at: (0, 0),
             nodes,
             coins: coins.to_vec(),
+            spends: Vec::new(),
+            pays: Vec::new(),
         }
+    }
+
+    #[test]
+    fn the_way_of_an_address_is_its_coins_and_who_pays_or_spends_it() {
+        let mut tree = tree(&[coin(0, 1, 5), coin(1, 2, 5), coin(1, 3, 5)]);
+        // 0 pays address 7, 1 spends it and 2 pays it again. 3 spends 8.
+        tree.spends = vec![((0, 0), (0, 1), 7), ((0, 1), (0, 3), 8)];
+        tree.pays = vec![((0, 0), 7), ((0, 2), 7), ((0, 3), 9)];
+
+        let way = tree.way(7);
+
+        assert_eq!(way.txs, HashSet::from([(0, 0), (0, 1), (0, 2)]));
+        assert_eq!(way.coins, HashSet::from([((0, 0), (0, 1))]));
     }
 
     fn fold(txs: &[u32], paid_out: u64) -> Fold {

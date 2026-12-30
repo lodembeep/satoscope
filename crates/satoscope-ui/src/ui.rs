@@ -1176,6 +1176,7 @@ mod tests {
     use crate::load::{self, Block};
     use crate::rows::Flow;
     use crate::tree::{Node, Tree};
+    use crate::treeview::TreeView;
 
     /// Room for any map of these tests.
     const ROOM: u64 = 1 << 30;
@@ -2053,10 +2054,28 @@ mod tests {
             at: (1, 0),
             nodes: vec![node(1), node(0), node(2)],
             coins: vec![coin(0, 1), coin(1, 2)],
+            spends: vec![((0, 0), (1, 0), 1), ((1, 0), (2, 0), 2)],
+            pays: vec![((0, 0), 1), ((1, 0), 2), ((1, 0), 1)],
         }));
         frame(&context, &mut shown, Vec::new());
         // The map is not drawn under it.
         assert_eq!(shown.map.dots().len(), 0);
+
+        // A click on an address lights its way, and does not search it.
+        shown.take(Update::Card(card()));
+        frame(&context, &mut shown, Vec::new());
+        frame(&context, &mut shown, Vec::new());
+        let traced = |shown: &Shown| shown.tree.as_ref().and_then(TreeView::traced);
+        let first = row(&context, 1);
+        click_at(&mut shown, &context, first);
+        assert_eq!(traced(&shown), Some(1));
+        assert_eq!(shown.ask_search, None);
+        click_at(&mut shown, &context, first);
+        assert_eq!(traced(&shown), None);
+        click_at(&mut shown, &context, first);
+        frame(&context, &mut shown, vec![key(egui::Key::Escape)]);
+        assert_eq!(traced(&shown), None);
+        assert!(shown.tree.is_some());
 
         frame(&context, &mut shown, vec![key(egui::Key::Escape)]);
         assert!(shown.tree.is_none());

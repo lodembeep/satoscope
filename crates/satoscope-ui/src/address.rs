@@ -11,6 +11,7 @@ use crate::fold::{Fold, grouped};
 use crate::lines::{self, Gold};
 use crate::load::{self, Card, Side};
 use crate::map::{Dot, Map};
+use crate::treeview::TreeView;
 use crate::ui::{Mode, Shown};
 
 /// The colour of a searched address.
@@ -509,11 +510,16 @@ fn paint(ui: &egui::Ui, rect: Rect, title: &str, under: &str, value: &str, colou
 fn list<'a>(
     ui: &mut egui::Ui,
     addresses: &Addresses,
+    tree: Option<&TreeView>,
     card: &'a Card,
 ) -> (Option<Row<'a>>, Option<u32>, Vec<u32>) {
     let rows = rows(card);
     let from: HashSet<u32> = card.inputs.iter().map(|side| side.id).collect();
-    let searched = addresses.trail().map(|trail| trail.id);
+    // With a tree open it is the address whose way is lit.
+    let marked = match tree {
+        Some(view) => view.traced(),
+        None => addresses.trail().map(|trail| trail.id),
+    };
     let (mut pointed, mut clicked, mut seen) = (None, None, Vec::new());
 
     // Room is left under the rows for the hint.
@@ -550,7 +556,7 @@ fn list<'a>(
                 };
                 seen.push(side.id);
                 let response = ui.interact(rect, Id::unique(("row", index)), Sense::click());
-                let gold = searched == Some(side.id);
+                let gold = marked == Some(side.id);
                 if gold {
                     ui.painter()
                         .rect_filled(rect, 4.0, GOLD.gamma_multiply(0.16));
@@ -615,7 +621,7 @@ pub(crate) fn over(
         let width = PANEL.min(area.width() / 2.0);
         let corner = pos2(area.max.x - width, area.min.y);
         let mut clicked = None;
-        let addresses = &shown.addresses;
+        let (addresses, tree) = (&shown.addresses, shown.tree.as_ref());
         egui::Area::new(Id::unique("card"))
             .fixed_pos(corner)
             .fade_in(false)
@@ -639,8 +645,12 @@ pub(crate) fn over(
                         ui.weak("reading...");
                         return;
                     };
-                    let (pointed, row, seen) = list(ui, addresses, card);
-                    ui.weak("point at a row: its line lights. click: search it");
+                    let (pointed, row, seen) = list(ui, addresses, tree, card);
+                    ui.weak(if tree.is_some() {
+                        "click a row: its way lights. again or Esc: let go"
+                    } else {
+                        "point at a row: its line lights. click: search it"
+                    });
                     // The addresses mode has no dots to tie.
                     if let Some(pointed) = pointed
                         && shown.mode == Mode::Transactions
@@ -653,7 +663,10 @@ pub(crate) fn over(
                 });
             });
         if let Some(id) = clicked {
-            shown.search_id(id);
+            match &mut shown.tree {
+                Some(view) => view.trace(id),
+                None => shown.search_id(id),
+            }
         }
     }
 

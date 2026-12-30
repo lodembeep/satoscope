@@ -902,6 +902,8 @@ fn tree(reader: &Reader, at: At, most: usize, end: u32) -> Result<Tree, engine::
         at,
         nodes: Vec::new(),
         coins: Vec::new(),
+        spends: Vec::new(),
+        pays: Vec::new(),
     };
     let links_of = |(height, tx): At| reader.links(Height(height), TxIndex(tx));
     if at.0 >= end || links_of(at)?.is_none() {
@@ -914,7 +916,12 @@ fn tree(reader: &Reader, at: At, most: usize, end: u32) -> Result<Tree, engine::
             .map(|&(height, tx)| (Height(height), TxIndex(tx))),
         |sources| {
             let amounts = sources.iter().map(|source| source.amount);
-            amounts.fold(0u64, u64::saturating_add)
+            let spent = amounts.fold(0u64, u64::saturating_add);
+            let from = sources.iter().map(|source| {
+                let maker = (source.made.height.0, source.made.tx_index.0);
+                (maker, source.addr_id.0)
+            });
+            (spent, from.collect::<Vec<_>>())
         },
     )?;
     let mut outs = Vec::with_capacity(walk.txs.len());
@@ -923,6 +930,8 @@ fn tree(reader: &Reader, at: At, most: usize, end: u32) -> Result<Tree, engine::
         let links = links_of(here)?.ok_or(LogError::Reorged)?;
         let amounts = links.outputs.iter().map(|output| output.amount);
         outs.push(amounts.fold(0u64, u64::saturating_add));
+        let paid = links.outputs.iter().map(|output| (here, output.addr_id.0));
+        tree.pays.extend(paid);
         add_spenders!(reader, here, links, end, spenders);
     }
     // All that spend from the walk, within it or not.
@@ -935,10 +944,13 @@ fn tree(reader: &Reader, at: At, most: usize, end: u32) -> Result<Tree, engine::
         *gone = gone.saturating_add(coin.amount);
     }
     for ((&here, spent), out) in walk.txs.iter().zip(spent).zip(outs) {
+        let (spent, from) = spent.ok_or(LogError::Reorged)?;
+        tree.spends
+            .extend(from.into_iter().map(|(maker, id)| (maker, here, id)));
         let (more_back, more_on) = walk.left_out.get(&here).copied().unwrap_or_default();
         tree.nodes.push(Node {
             at: here,
-            spent: spent.ok_or(LogError::Reorged)?,
+            spent,
             out,
             unspent: out.saturating_sub(gone.get(&here).copied().unwrap_or(0)),
             more_back,
@@ -1856,6 +1868,18 @@ mod tests {
                     node((2, 1), 70, 60, 60, 0),
                 ],
                 coins: vec![back, coin((1, 1), (2, 1), 70)],
+                spends: vec![
+                    ((0, 0), (1, 1), 0),
+                    ((0, 0), (1, 1), 1),
+                    ((1, 1), (2, 1), 2),
+                ],
+                pays: vec![
+                    ((1, 1), 2),
+                    ((1, 1), 0),
+                    ((0, 0), 0),
+                    ((0, 0), 1),
+                    ((2, 1), 1),
+                ],
             })
         );
 

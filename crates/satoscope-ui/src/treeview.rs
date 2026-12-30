@@ -43,6 +43,8 @@ pub struct TreeView {
     unfolded: HashSet<At>,
     /// How far it was dragged.
     pan: Vec2,
+    /// The address whose way is lit.
+    traced: Option<u32>,
 }
 
 impl TreeView {
@@ -52,6 +54,7 @@ impl TreeView {
             tree: None,
             unfolded: HashSet::new(),
             pan: Vec2::ZERO,
+            traced: None,
         }
     }
 
@@ -59,6 +62,16 @@ impl TreeView {
     #[must_use]
     pub fn at(&self) -> At {
         self.at
+    }
+
+    /// The address whose way is lit.
+    pub(crate) fn traced(&self) -> Option<u32> {
+        self.traced
+    }
+
+    /// Lights the way of the address `id`, or lets go of it if it is lit.
+    pub(crate) fn trace(&mut self, id: u32) {
+        self.traced = (self.traced != Some(id)).then_some(id);
     }
 }
 
@@ -110,6 +123,38 @@ struct Layout {
     coins: Vec<(usize, usize, u64)>,
     /// The row of the "not spent" stub of a unit, by its place.
     unspent: HashMap<usize, f32>,
+    /// The place in `units` of each transaction.
+    place: HashMap<At, usize>,
+}
+
+/// The units and coins of a [`Layout`] that a lit way goes through.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Lit {
+    units: HashSet<usize>,
+    coins: HashSet<(usize, usize)>,
+}
+
+fn lit(layout: &Layout, way: &tree::Way) -> Lit {
+    let place = |at| layout.place.get(at).copied();
+
+    Lit {
+        units: way.txs.iter().filter_map(place).collect(),
+        coins: way
+            .coins
+            .iter()
+            .filter_map(|(maker, spender)| Some((place(maker)?, place(spender)?)))
+            .collect(),
+    }
+}
+
+/// `colour` while a way is lit: gold on it, faint off it. As it is while
+/// none is, when `on` is `None`.
+fn mark(colour: Color32, on: Option<bool>) -> Color32 {
+    match on {
+        None => colour,
+        Some(true) => address::GOLD,
+        Some(false) => colour.gamma_multiply(0.35),
+    }
 }
 
 /// The units of a tree and what goes between them: each chain of `folds` that
@@ -175,6 +220,7 @@ fn units(tree: &Tree, unfolded: &HashSet<At>) -> Layout {
         .map(|((from, to), amount)| (from, to, amount))
         .collect();
     layout.coins.sort_unstable();
+    layout.place = place;
 
     layout
 }
@@ -358,13 +404,38 @@ impl Draw<'_> {
         ));
     }
 
+    /// Everything of a tree: coins first, those of the lit `way` last of
+    /// them.
+    fn all(&self, layout: &Layout, root: At, pointed: Option<usize>, way: Option<tree::Way>) {
+        let lit = way.map(|way| lit(layout, &way));
+        let mut coins: Vec<_> = layout
+            .coins
+            .iter()
+            .map(|&(from, to, amount)| {
+                let on = lit.as_ref().map(|lit| lit.coins.contains(&(from, to)));
+                (on, from, to, amount)
+            })
+            .collect();
+        coins.sort_by_key(|coin| coin.0);
+        for (on, from, to, amount) in coins {
+            self.coin(&layout.units[from], &layout.units[to], amount, on);
+        }
+        for (index, unit) in layout.units.iter().enumerate() {
+            // A stub is what many addresses hold: it is no part of one's way.
+            let off = lit.as_ref().map(|_| false);
+            self.stubs(unit, layout.unspent.get(&index).copied(), off);
+            let on = lit.as_ref().map(|lit| lit.units.contains(&index));
+            self.unit(unit, unit.at == root, pointed == Some(index), on);
+        }
+    }
+
     fn text(&self, at: Pos2, align: Align2, text: impl ToString, size: f32, colour: Color32) {
         self.painter
             .text(at, align, text, FontId::proportional(size), colour);
     }
 
     /// The line of a coin, with its amount and how long it waited.
-    fn coin(&self, from: &Unit, to: &Unit, amount: u64) {
+    fn coin(&self, from: &Unit, to: &Unit, amount: u64, on: Option<bool>) {
         let (a, b) = (self.place(from.step, from.row), self.place(to.step, to.row));
         let start = if from.txs > 1 {
             vec2(PILL.x, 0.0)
@@ -377,7 +448,8 @@ impl Draw<'_> {
             Vec2::ZERO
         };
         let (a, b) = (a + start, b - end);
-        self.curve(a, b, thickness(amount), COIN);
+        let more = if on == Some(true) { 2.0 } else { 0.0 };
+        self.curve(a, b, thickness(amount) + more, mark(COIN, on));
         // Written near the end away from the tree's transaction, where the
         // lines of a fan are apart.
         let near = if to.step > 0 {
@@ -390,71 +462,70 @@ impl Draw<'_> {
             Align2::CENTER_BOTTOM,
             address::amount(amount),
             12.0,
-            Color32::from_gray(225),
+            mark(Color32::from_gray(225), on),
         );
         self.text(
             near + vec2(0.0, 8.0),
             Align2::CENTER_TOP,
             gap(self.time(to.at) - self.time(from.last)),
             11.0,
-            Color32::from_gray(130),
+            mark(Color32::from_gray(130), on.filter(|&on| !on)),
         );
     }
 
     /// The stubs of a unit: what is not spent, what comes from elsewhere and
     /// what the tree leaves out.
-    fn stubs(&self, unit: &Unit, unspent: Option<f32>) {
+    fn stubs(&self, unit: &Unit, unspent: Option<f32>, on: Option<bool>) {
         let at = self.place(unit.step, unit.row);
-        let grey = Color32::from_gray(150);
+        let grey = mark(Color32::from_gray(150), on);
+        let node = mark(NODE, on);
         if let Some(row) = unspent {
             let end = self.place(unit.step + 1, row);
-            self.curve(at, end, thickness(unit.unspent), COIN.gamma_multiply(0.6));
-            self.painter.circle(end, 5.0, BACK, Stroke::new(2.0, NODE));
+            let faint = mark(COIN.gamma_multiply(0.6), on);
+            self.curve(at, end, thickness(unit.unspent), faint);
+            self.painter.circle(end, 5.0, BACK, Stroke::new(2.0, node));
             let text = format!("{} not spent", address::amount(unit.unspent));
             self.text(end + vec2(10.0, 0.0), Align2::LEFT_CENTER, text, 12.0, grey);
         }
         if unit.elsewhere > 0 && unit.step > 0 {
             let start = at + vec2(-56.0, 30.0);
-            self.curve(
-                start,
-                at,
-                thickness(unit.elsewhere),
-                COIN.gamma_multiply(0.45),
-            );
+            let faint = mark(COIN.gamma_multiply(0.45), on);
+            self.curve(start, at, thickness(unit.elsewhere), faint);
             self.painter
-                .circle_filled(start, 3.0, COIN.gamma_multiply(0.7));
+                .circle_filled(start, 3.0, mark(COIN.gamma_multiply(0.7), on));
             let text = format!("{} from elsewhere", address::amount(unit.elsewhere));
             self.text(start + vec2(0.0, 6.0), Align2::CENTER_TOP, text, 11.0, grey);
         }
         let below = at + vec2(0.0, 14.0);
         if unit.more_back > 0 {
             let text = format!("+{} more before", grouped(u64::from(unit.more_back)));
-            self.text(below, Align2::RIGHT_TOP, text, 12.0, NODE);
+            self.text(below, Align2::RIGHT_TOP, text, 12.0, node);
         }
         if unit.more_on > 0 {
             let text = format!("+{} more after", grouped(u64::from(unit.more_on)));
-            self.text(below, Align2::LEFT_TOP, text, 12.0, NODE);
+            self.text(below, Align2::LEFT_TOP, text, 12.0, node);
         }
     }
 
     /// A transaction or a folded chain. `root` for the tree's own.
-    fn unit(&self, unit: &Unit, root: bool, pointed: bool) {
+    fn unit(&self, unit: &Unit, root: bool, pointed: bool, on: Option<bool>) {
         let at = self.place(unit.step, unit.row);
-        let rim = if pointed { WHITE } else { NODE };
+        let rim = if pointed { WHITE } else { mark(NODE, on) };
+        let white = mark(WHITE, on);
         if unit.txs > 1 {
             let pill = Rect::from_center_size(at, PILL * 2.0);
             self.painter.rect(
                 pill,
                 PILL.y,
                 Color32::from_rgb(34, 54, 72),
-                Stroke::new(1.5, rim),
+                Stroke::new(if on == Some(true) { 3.0 } else { 1.5 }, rim),
                 egui::StrokeKind::Middle,
             );
             let text = format!("{} payments", grouped(unit.txs as u64));
-            self.text(at, Align2::CENTER_CENTER, text, 13.0, WHITE);
+            self.text(at, Align2::CENTER_CENTER, text, 13.0, white);
             let paid = format!("{} paid out", address::amount(unit.paid_out));
             let over = gap(self.time(unit.last) - self.time(unit.at));
-            let grey = Color32::from_gray(150);
+            let grey = mark(Color32::from_gray(150), on.filter(|&on| !on));
             self.text(
                 at - vec2(0.0, PILL.y + 4.0),
                 Align2::CENTER_BOTTOM,
@@ -485,12 +556,12 @@ impl Draw<'_> {
                 Stroke::new(2.0, rim),
             ));
             let beside = at - vec2(12.0, 0.0);
-            let grey = Color32::from_gray(160);
+            let grey = mark(Color32::from_gray(160), on.filter(|&on| !on));
             self.text(beside, Align2::RIGHT_CENTER, "mined", 12.0, grey);
         } else if root {
-            self.painter.circle_filled(at, 8.0, WHITE);
+            self.painter.circle_filled(at, 8.0, white);
             self.painter
-                .circle_stroke(at, 12.0, Stroke::new(1.5, WHITE));
+                .circle_stroke(at, 12.0, Stroke::new(1.5, white));
         } else {
             self.painter
                 .circle_filled(at, if pointed { 8.0 } else { 6.0 }, rim);
@@ -552,13 +623,13 @@ pub(crate) fn show(ui: &mut egui::Ui, shown: &mut Shown, typing: bool) -> Rect {
         let pointed = response
             .hover_pos()
             .and_then(|mouse| unit_at(&draw, layout, mouse));
-        for &(from, to, amount) in &layout.coins {
-            draw.coin(&layout.units[from], &layout.units[to], amount);
-        }
-        for (index, unit) in layout.units.iter().enumerate() {
-            draw.stubs(unit, layout.unspent.get(&index).copied());
-            draw.unit(unit, unit.at == view.at, pointed == Some(index));
-        }
+        let traced = view.traced.zip(view.tree.as_ref());
+        draw.all(
+            layout,
+            view.at,
+            pointed,
+            traced.map(|(id, tree)| tree.way(id)),
+        );
         if let Some(index) = pointed {
             let unit = &layout.units[index];
             if !response.dragged() {
@@ -598,11 +669,14 @@ pub(crate) fn show(ui: &mut egui::Ui, shown: &mut Shown, typing: bool) -> Rect {
     );
 
     let button = Rect::from_min_size(room.min + vec2(10.0, 10.0), vec2(64.0, 24.0));
-    let closed = ui.put(button, egui::Button::new("\u{2039} map")).clicked()
-        || (!typing && ui.input(|input| input.key_pressed(egui::Key::Escape)));
-    if closed {
+    let escaped = !typing && ui.input(|input| input.key_pressed(egui::Key::Escape));
+    // Esc lets go of a lit way first.
+    if ui.put(button, egui::Button::new("\u{2039} map")).clicked()
+        || (escaped && view.traced.take().is_none())
+    {
         return area;
     }
+    let traced = view.traced;
     shown.tree = Some(view);
     if let Some(unit) = clicked {
         if unit.txs > 1 {
@@ -612,6 +686,10 @@ pub(crate) fn show(ui: &mut egui::Ui, shown: &mut Shown, typing: bool) -> Rect {
         } else if shown.tree.as_ref().is_some_and(|view| view.at != unit.at) {
             shown.pin_at(Some(unit.at));
             shown.open_tree(unit.at);
+            // The lit way stays in the tree that grows from there.
+            if let Some(view) = &mut shown.tree {
+                view.traced = traced;
+            }
         }
     }
 
@@ -665,6 +743,8 @@ mod tests {
             at: (at, 1),
             nodes,
             coins: coins.to_vec(),
+            spends: Vec::new(),
+            pays: Vec::new(),
         }
     }
 
