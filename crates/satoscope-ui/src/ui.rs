@@ -257,6 +257,8 @@ impl Shown {
             }
             Update::Flows { blocks, txs } => self.streams.take_flows(blocks, txs),
             Update::History { id, steps } => self.streams.take_history(id, steps),
+            // Nothing asks for one until the tree is drawn.
+            Update::Tree(_) => {}
             Update::Scope { blocks, coins } => {
                 self.map.set_scope(blocks, &coins);
                 self.look();

@@ -3,7 +3,7 @@
 //! for the disk, and follows a sync that writes meanwhile. It also reads what
 //! the window asks for: the coins of the blocks in view, its scope.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
@@ -21,6 +21,7 @@ use logs::LogError;
 use crate::coins::At;
 use crate::rows::Flow;
 use crate::saved::{self, Saved};
+use crate::tree::{Node, Tree};
 
 /// How often it looks for new saves.
 const REFRESH: Duration = Duration::from_secs(2);
@@ -71,6 +72,7 @@ impl Marks {
 enum Ask {
     Scope(Range<u32>),
     Path(At),
+    Tree(At),
     Card(At),
     Search(String),
     Flows(Range<u32>),
@@ -197,6 +199,8 @@ pub enum Update {
     /// The balance of the address `id` after each of its transactions among
     /// the blocks sent, in chain order: asked with [`Loader::ask_history`].
     History { id: u32, steps: Vec<(At, u64)> },
+    /// The money tree of the transaction asked with [`Loader::ask_tree`].
+    Tree(Tree),
     /// The chain changed below what was sent (a reorg): forget all of it, as
     /// it comes again.
     Reset,
@@ -250,6 +254,7 @@ impl Loader {
             scope: None,
             outgoing: None,
             path: None,
+            tree: None,
             card: None,
             search: None,
             flows: None,
@@ -316,6 +321,12 @@ impl Loader {
         self.send(Ask::History(ids));
     }
 
+    /// Asks for the money tree of the transaction `at`: it comes as an
+    /// [`Update::Tree`]. Only the newest ask is answered.
+    pub fn ask_tree(&self, at: At) {
+        self.send(Ask::Tree(at));
+    }
+
     fn send(&self, ask: Ask) {
         if let Some(asks) = &self.asks {
             // The thread is gone only once nothing is read any more.
@@ -358,6 +369,7 @@ struct Follow<W> {
     outgoing: Option<Range<u32>>,
     /// The newest path asked and not yet sent.
     path: Option<At>,
+    tree: Option<At>,
     /// The newest card and search asked and not yet sent.
     card: Option<At>,
     search: Option<String>,
@@ -418,6 +430,7 @@ impl<W: Fn()> Follow<W> {
                 self.outgoing = None;
             }
             Ask::Path(at) => self.path = Some(at),
+            Ask::Tree(at) => self.tree = Some(at),
             Ask::Card(at) => self.card = Some(at),
             Ask::Search(text) => self.search = Some(text),
             Ask::Flows(blocks) => self.flows = Some(blocks),
@@ -445,9 +458,13 @@ impl<W: Fn()> Follow<W> {
                 return Ok(());
             };
             if let Some(at) = self.path {
-                let coins = path(reader, at, PATH_TXS, sent)?;
+                let coins = path(reader, at, PATH_TXS, sent)?.coins;
                 self.send(Update::Path { at, coins })?;
                 self.path = None;
+            } else if let Some(at) = self.tree {
+                let tree = tree(reader, at, PATH_TXS, sent)?;
+                self.send(Update::Tree(tree))?;
+                self.tree = None;
             } else if let Some(at) = self.card {
                 let card = card(reader, at, sent)?;
                 self.send(Update::Card(card))?;
@@ -536,6 +553,7 @@ impl<W: Fn()> Follow<W> {
                 self.outgoing = None;
                 self.path = None;
                 self.card = None;
+                self.tree = None;
                 self.search = None;
                 self.flows = None;
                 self.history.clear();
@@ -735,11 +753,26 @@ fn outgoing(
     Ok((scope.start..next, coins))
 }
 
-/// The coins on the ways into and out of `at`, nearest first: back through
-/// what was spent to make it, and on through what spends it, in the blocks
-/// below `end`. They touch `most` transactions at most.
-fn path(reader: &Reader, at: At, most: usize, end: u32) -> Result<Vec<Spend>, engine::Error> {
-    let mut path = Vec::new();
+/// What a walk from a transaction finds.
+struct Walk {
+    /// The coins on the ways into and out of it, nearest first.
+    coins: Vec<Spend>,
+    /// The transactions they touch, it first, then nearest first.
+    txs: Vec<At>,
+    /// For each of those, how many of the coins it spends and how many of its
+    /// that are spent the walk leaves out at its limit.
+    left_out: HashMap<At, (u32, u32)>,
+}
+
+/// The ways into and out of `at`: back through what was spent to make it, and
+/// on through what spends it, in the blocks below `end`. They touch `most`
+/// transactions at most.
+fn path(reader: &Reader, at: At, most: usize, end: u32) -> Result<Walk, engine::Error> {
+    let mut walk = Walk {
+        coins: Vec::new(),
+        txs: vec![at],
+        left_out: HashMap::new(),
+    };
     let mut touched = HashSet::from([at]);
     let mut seen = HashSet::from([(at, false), (at, true)]);
     let mut queue = VecDeque::from([(at, false), (at, true)]);
@@ -762,18 +795,82 @@ fn path(reader: &Reader, at: At, most: usize, end: u32) -> Result<Vec<Spend>, en
             let other = if onward { coin.spender } else { coin.maker };
             if !touched.contains(&other) {
                 if touched.len() >= most {
+                    let left_out = walk.left_out.entry(here).or_default();
+                    let side = if onward {
+                        &mut left_out.1
+                    } else {
+                        &mut left_out.0
+                    };
+                    *side = side.saturating_add(1);
                     continue;
                 }
                 touched.insert(other);
+                walk.txs.push(other);
             }
-            path.push(coin);
+            walk.coins.push(coin);
             if seen.insert((other, onward)) {
                 queue.push_back((other, onward));
             }
         }
     }
 
-    Ok(path)
+    Ok(walk)
+}
+
+/// The money tree of `at` in the blocks below `end`: its walk, and what each
+/// transaction of it spends, pays and keeps unspent. It has none if `at` is
+/// not in those blocks.
+fn tree(reader: &Reader, at: At, most: usize, end: u32) -> Result<Tree, engine::Error> {
+    let mut tree = Tree {
+        at,
+        nodes: Vec::new(),
+        coins: Vec::new(),
+    };
+    let links_of = |(height, tx): At| reader.links(Height(height), TxIndex(tx));
+    if at.0 >= end || links_of(at)?.is_none() {
+        return Ok(tree);
+    }
+    let walk = path(reader, at, most, end)?;
+    let spent = reader.sources_each(
+        walk.txs
+            .iter()
+            .map(|&(height, tx)| (Height(height), TxIndex(tx))),
+        |sources| {
+            let amounts = sources.iter().map(|source| source.amount);
+            amounts.fold(0u64, u64::saturating_add)
+        },
+    )?;
+    let mut outs = Vec::with_capacity(walk.txs.len());
+    let mut spenders = Vec::new();
+    for &here in &walk.txs {
+        let links = links_of(here)?.ok_or(LogError::Reorged)?;
+        let amounts = links.outputs.iter().map(|output| output.amount);
+        outs.push(amounts.fold(0u64, u64::saturating_add));
+        add_spenders!(reader, here, links, end, spenders);
+    }
+    // All that spend from the walk, within it or not.
+    spenders.sort_unstable();
+    spenders.dedup();
+    let touched: HashSet<At> = walk.txs.iter().copied().collect();
+    let mut gone: HashMap<At, u64> = HashMap::new();
+    for coin in spent_by(reader, &spenders, |maker| touched.contains(&maker))? {
+        let gone = gone.entry(coin.maker).or_default();
+        *gone = gone.saturating_add(coin.amount);
+    }
+    for ((&here, spent), out) in walk.txs.iter().zip(spent).zip(outs) {
+        let (more_back, more_on) = walk.left_out.get(&here).copied().unwrap_or_default();
+        tree.nodes.push(Node {
+            at: here,
+            spent: spent.ok_or(LogError::Reorged)?,
+            out,
+            unspent: out.saturating_sub(gone.get(&here).copied().unwrap_or(0)),
+            more_back,
+            more_on,
+        });
+    }
+    tree.coins = walk.coins;
+
+    Ok(tree)
 }
 
 /// How many transactions the thread of an address has.
@@ -1574,6 +1671,52 @@ mod tests {
         );
 
         dir
+    }
+
+    #[test]
+    fn the_money_tree_of_a_transaction_has_both_ways_and_what_is_unspent() {
+        let dir = joined_payments();
+        let (send, updates) = mpsc::channel();
+        let loader = Loader::spawn(dir.path().into(), RAM, send, || {});
+        blocks(&updates, 3);
+        let node = |at, spent, out, unspent, more_on| Node {
+            at,
+            spent,
+            out,
+            unspent,
+            more_back: 0,
+            more_on,
+        };
+        let coin = |maker, spender, amount| Spend {
+            maker,
+            spender,
+            amount,
+        };
+        let back = coin((0, 0), (1, 1), 80);
+
+        loader.ask_tree((1, 1));
+        assert_eq!(
+            next(&updates),
+            Update::Tree(Tree {
+                at: (1, 1),
+                nodes: vec![
+                    node((1, 1), 80, 80, 10, 0),
+                    node((0, 0), 0, 80, 0, 0),
+                    node((2, 1), 70, 60, 60, 0),
+                ],
+                coins: vec![back, coin((1, 1), (2, 1), 70)],
+            })
+        );
+
+        // With room for one more only, the way on is left out and counted.
+        let reader = open(dir.path(), RAM).unwrap();
+        let cut = tree(&reader, (1, 1), 2, 3).unwrap();
+        assert_eq!(
+            cut.nodes,
+            [node((1, 1), 80, 80, 10, 1), node((0, 0), 0, 80, 0, 0)]
+        );
+        assert_eq!(cut.coins, [back]);
+        assert_eq!(tree(&reader, (1, 1), 2, 1).unwrap().nodes, []);
     }
 
     #[test]
