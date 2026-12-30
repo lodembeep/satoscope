@@ -1560,6 +1560,22 @@ mod tests {
     }
 
     #[test]
+    fn no_row_of_the_panel_is_tied_in_the_addresses_mode() {
+        let (mut shown, context) = close();
+        let at = on_screen(&mut shown, &context, 1);
+        click_at(&mut shown, &context, at);
+        shown.take(Update::Card(card()));
+        shown.mode = Mode::Addresses;
+        frame(&context, &mut shown, Vec::new());
+        frame(&context, &mut shown, Vec::new());
+
+        let to = row(&context, 3);
+        frame(&context, &mut shown, vec![egui::Event::PointerMoved(to)]);
+        frame(&context, &mut shown, Vec::new());
+        assert_eq!(shown.gold.len(), 0);
+    }
+
+    #[test]
     fn a_searched_address_is_threaded_in_gold() {
         let (mut shown, context) = close();
 

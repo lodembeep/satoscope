@@ -11,7 +11,7 @@ use crate::fold::{Fold, grouped};
 use crate::lines::{self, Gold};
 use crate::load::{self, Card, Side};
 use crate::map::{Dot, Map};
-use crate::ui::Shown;
+use crate::ui::{Mode, Shown};
 
 /// The colour of a searched address.
 pub(crate) const GOLD: Color32 = Color32::from_rgb(255, 196, 92);
@@ -566,7 +566,10 @@ pub(crate) fn over(
                     };
                     let (pointed, row, seen) = list(ui, addresses, card);
                     ui.weak("point at a row: its line lights. click: search it");
-                    if let Some(pointed) = pointed {
+                    // The addresses mode has no dots to tie.
+                    if let Some(pointed) = pointed
+                        && shown.mode == Mode::Transactions
+                    {
                         gold.extend(ties(&shown.map, pin.dot(), pointed));
                     }
                     clicked = row;

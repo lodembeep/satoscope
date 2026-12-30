@@ -145,6 +145,27 @@ fn parts(steps: &[(At, u64)], when: impl Fn(At) -> f64, from: f64, to: f64) -> V
     parts
 }
 
+/// Where the parts of a stream are drawn across, with `x` telling where a
+/// time is: from, to and the balance. One under a point wide joins the next,
+/// unless nothing was held for a while between them.
+fn runs(parts: &[Part], x: impl Fn(f64) -> f32) -> Vec<(f32, f32, u64)> {
+    let mut runs = Vec::new();
+    let (mut start, mut reached) = (0.0, f32::NEG_INFINITY);
+    for part in parts {
+        let (from, to) = (x(part.from), x(part.to));
+        if from - reached >= 1.0 {
+            start = from;
+        }
+        if to - start >= 1.0 {
+            runs.push((start, to, part.balance));
+            start = to;
+        }
+        reached = to;
+    }
+
+    runs
+}
+
 /// How thick a stream that holds `balance` satoshis is, in points.
 #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
 fn thickness(balance: u64) -> f32 {
@@ -295,21 +316,14 @@ fn streams(painter: &egui::Painter, shown: &Shown, camera: &Camera, grid: Grid, 
         } else {
             STREAM.gamma_multiply(0.4)
         };
-        let mut drawn = f32::NEG_INFINITY;
-        for part in parts(steps, when, left, left + span) {
-            let from = across(camera, grid.plot, part.from).max(drawn);
-            let to = across(camera, grid.plot, part.to);
-            // A part under a point wide is left to the one after it.
-            if to - from < 1.0 {
-                continue;
-            }
-            let half = thickness(part.balance) / 2.0;
+        let parts = parts(steps, when, left, left + span);
+        for (from, to, balance) in runs(&parts, |time| across(camera, grid.plot, time)) {
+            let half = thickness(balance) / 2.0;
             painter.rect_filled(
                 Rect::from_x_y_ranges(from..=to, y - half..=y + half),
                 0.0,
                 colour,
             );
-            drawn = to;
         }
     }
 }
@@ -437,8 +451,9 @@ fn dates(painter: &egui::Painter, camera: &Camera, area: Rect, plot: Rect) {
     }
 }
 
-/// What is said instead of rows, or under them.
-fn say(painter: &egui::Painter, area: Rect, rows: usize, below: usize, folded: bool) {
+/// What is said instead of rows, or under them. `read` once all the view
+/// needs is here.
+fn say(painter: &egui::Painter, area: Rect, rows: usize, below: usize, folded: bool, read: bool) {
     let small = FontId::proportional(12.0);
     let grey = Color32::from_gray(140);
     painter.text(
@@ -452,6 +467,8 @@ fn say(painter: &egui::Painter, area: Rect, rows: usize, below: usize, folded: b
     if rows == 0 {
         let why = if folded {
             "zoom in to see the addresses, or search one"
+        } else if read {
+            "no transactions in view"
         } else {
             "reading..."
         };
@@ -590,7 +607,17 @@ pub(crate) fn show(ui: &mut egui::Ui, shown: &mut Shown, typing: bool) -> (Rect,
         pos2(plot.min.x, plot.max.y),
     ));
     names(&column, shown, grid, area.min.x, &rows, named);
-    say(&painter, area, rows.len(), rows.len() - seen.end, folded);
+    let need = shown.map.blocks_in(left, left + span);
+    let held = &shown.streams.held;
+    let read = need.is_empty() || (held.start <= need.start && need.end <= held.end);
+    say(
+        &painter,
+        area,
+        rows.len(),
+        rows.len() - seen.end,
+        folded,
+        read,
+    );
 
     let ids: Vec<u32> = seen.map(|place| rows[place].id).collect();
     let tip = pointed.map(|bar| {
@@ -635,6 +662,21 @@ mod tests {
         );
         assert_eq!(parts(&steps, when, 0.0, 5.0), []);
         assert_eq!(parts(&steps, when, 50.0, 60.0), [part(50.0, 60.0, 2)]);
+    }
+
+    #[test]
+    #[allow(clippy::cast_possible_truncation)]
+    fn short_parts_join_and_a_gap_stays_a_gap() {
+        // A transaction every half point, all the way.
+        let parts: Vec<Part> = (0..200)
+            .map(|at| part(f64::from(at) * 0.5, f64::from(at + 1) * 0.5, 5))
+            .collect();
+        let drawn = runs(&parts, |time| time as f32);
+        assert!(drawn.windows(2).all(|pair| pair[0].1 >= pair[1].0));
+        assert!((drawn[0].0).abs() < 1e-6 && (drawn[drawn.len() - 1].1 - 100.0).abs() < 1e-6);
+
+        let held = [part(0.0, 0.25, 5), part(10.0, 20.0, 5)];
+        assert_eq!(runs(&held, |time| time as f32), [(10.0, 20.0, 5)]);
     }
 
     #[test]
