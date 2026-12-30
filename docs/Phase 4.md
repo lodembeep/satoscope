@@ -4,7 +4,8 @@
 
 Phase 4 draws the index as a 2D map of the whole chain. It is milestone M5, the
 first map, in eight steps (section 8). This records what was approved on
-2026-12-29. What is built is in `CHANGELOG.md`: so far steps 1 to 6 and 8, and step 7 but for its toggle: a window that syncs and draws the transactions and their
+2026-12-29. What is built is in `CHANGELOG.md`: so far steps 1 to 4 and 6 to 8, and step 5 but for the transaction id and total
+amount of a pinned dot: a window that syncs and draws the transactions and their
 coins in time, folded when zoomed out, or a row for each address, with zoom and a
 timeline.
 
@@ -204,5 +205,6 @@ chains with the fake peer, on a shared machine:
 So it costs about 8% where the processor sets the pace, and nothing seen where
 the peer does. No pauses were seen.
 
-Not built from step 7: the toggle that sizes the dots of the addresses mode by
-link count instead of transaction count. It needs a maintainer decision.
+Still to build from step 5: the transaction id and the total amount of a pinned
+dot. Sizing the dots of the addresses mode by link count, with its switch, was
+dropped (2026-12-30).
