@@ -44,7 +44,8 @@ fn blocks_come_in_order_from_several_peers() {
 #[test]
 fn bad_peers_are_replaced() {
     let blocks = linked_chain(200);
-    let honest = FakeNode::start(&blocks);
+    // Slow enough that the bad ones are asked before it has all the blocks.
+    let honest = FakeNode::start_as(&blocks, Behavior::Paced(10));
     let drops = FakeNode::start_as(&blocks, Behavior::DropsOnGetData);
     let wrong = FakeNode::start_as(&blocks, Behavior::SendsWrongBlocks);
     let pruned = FakeNode::start_as(&blocks, Behavior::Pruned);
