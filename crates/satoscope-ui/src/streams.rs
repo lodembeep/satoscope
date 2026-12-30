@@ -528,6 +528,24 @@ fn steer(ui: &egui::Ui, shown: &mut Shown, response: &egui::Response, plot: Rect
     }
 }
 
+/// What is told of the bar of the transaction at `at`.
+fn about(shown: &Shown, at: At) -> String {
+    let when = shown.map.dot(at.0, at.1).map_or(0, |dot| dot.time);
+    let pinned = shown.pin.as_ref().map(|pin| (pin.block, pin.tx));
+    let click = if pinned == Some(at) {
+        "click again: its money tree"
+    } else {
+        "click: pin it"
+    };
+
+    format!(
+        "{}\nblock {}, transaction {}\n{click}",
+        date(i64::from(when)),
+        at.0,
+        at.1
+    )
+}
+
 /// The addresses mode in the room left for the map. Returns where it is, and
 /// the ids of the rows on screen, whose written addresses are wanted.
 #[allow(clippy::cast_precision_loss)]
@@ -620,15 +638,7 @@ pub(crate) fn show(ui: &mut egui::Ui, shown: &mut Shown, typing: bool) -> (Rect,
     );
 
     let ids: Vec<u32> = seen.map(|place| rows[place].id).collect();
-    let tip = pointed.map(|bar| {
-        let when = shown.map.dot(bar.at.0, bar.at.1).map_or(0, |dot| dot.time);
-        format!(
-            "{}\nblock {}, transaction {}\nclick: pin it",
-            date(i64::from(when)),
-            bar.at.0,
-            bar.at.1
-        )
-    });
+    let tip = pointed.map(|bar| about(shown, bar.at));
     shown.streams.scroll = grid.scroll;
     if let Some(missing) = shown.streams.missing(&ids) {
         shown.ask_history = Some(missing);

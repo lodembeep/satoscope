@@ -17,7 +17,7 @@ use crate::ui::{Mode, Shown};
 pub(crate) const GOLD: Color32 = Color32::from_rgb(255, 196, 92);
 
 /// How wide the panel is, in points, in a window wide enough for it.
-const PANEL: f32 = 360.0;
+pub(crate) const PANEL: f32 = 360.0;
 
 /// How tall one row of the panel is, in points.
 const ROW: f32 = 36.0;
@@ -572,6 +572,7 @@ pub(crate) fn over(
                     // The addresses mode has no dots to tie.
                     if let Some(pointed) = pointed
                         && shown.mode == Mode::Transactions
+                        && shown.tree.is_none()
                     {
                         gold.extend(ties(&shown.map, pin.dot(), pointed));
                     }

@@ -293,6 +293,9 @@ impl ApplicationHandler<Wake> for App {
                     if let Some(at) = self.shown.ask_card.take() {
                         loader.ask_card(at);
                     }
+                    if let Some(at) = self.shown.ask_tree.take() {
+                        loader.ask_tree(at);
+                    }
                     if let Some(text) = self.shown.ask_search.take() {
                         loader.ask_search(text);
                     }

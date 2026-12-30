@@ -19,6 +19,7 @@ pub mod streams;
 pub mod syncer;
 pub mod texts;
 pub mod tree;
+pub mod treeview;
 pub mod ui;
 
 pub use app::{Source, run};

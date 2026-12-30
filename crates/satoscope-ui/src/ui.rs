@@ -16,6 +16,7 @@ use crate::load::Update;
 use crate::map::{Dot, Found, Map};
 use crate::streams::{self, Streams};
 use crate::syncer::Shared;
+use crate::treeview::{self, TreeView};
 
 /// The nearest two time labels stand, in points.
 pub(crate) const LABEL_GAP: f64 = 90.0;
@@ -155,6 +156,10 @@ pub struct Shown {
     /// The ids whose balances to ask the loader for, in place of those asked
     /// before.
     pub ask_history: Option<Vec<u32>>,
+    /// The money tree that is open, in place of the map.
+    pub tree: Option<TreeView>,
+    /// The transaction whose tree to ask the loader for.
+    pub ask_tree: Option<At>,
     /// The gold lines of this frame.
     pub gold: Vec<Gold>,
     /// The dot clicked, if one is.
@@ -187,6 +192,8 @@ impl Shown {
             streams: Streams::default(),
             ask_flows: None,
             ask_history: None,
+            tree: None,
+            ask_tree: None,
             gold: Vec::new(),
             pin: None,
             lit: Vec::new(),
@@ -204,10 +211,11 @@ impl Shown {
                 dot,
             })
         });
-        // Clicked again, it keeps what it has seen.
+        // Clicked again, its tree opens.
         if let Some(found) = found
             && self.pin.as_ref().is_some_and(|pin| pin.is(found))
         {
+            self.open_tree((found.block, found.tx));
             return;
         }
         self.pin = found.map(|found| Pin::new(&self.map, found));
@@ -233,6 +241,9 @@ impl Shown {
                 self.streams = Streams::default();
                 self.ask_flows = None;
                 self.ask_history = None;
+                // Another transaction may stand where it did.
+                self.tree = None;
+                self.ask_tree = None;
                 return true;
             }
             Update::Restored(saved) => {
@@ -246,6 +257,8 @@ impl Shown {
                 if !blocks.is_empty() {
                     self.look_up_again();
                     self.streams.stale();
+                    // New blocks may spend what it paid.
+                    self.ask_tree = self.tree.as_ref().map(TreeView::at);
                 }
                 if let Some((first, last)) = self.map.times() {
                     let (first, last) = (f64::from(first), f64::from(last));
@@ -258,7 +271,7 @@ impl Shown {
             Update::Flows { blocks, txs } => self.streams.take_flows(blocks, txs),
             Update::History { id, steps } => self.streams.take_history(id, steps),
             // Nothing asks for one until the tree is drawn.
-            Update::Tree(_) => {}
+            Update::Tree(tree) => self.tree_came(tree),
             Update::Scope { blocks, coins } => {
                 self.map.set_scope(blocks, &coins);
                 self.look();
@@ -460,8 +473,14 @@ pub fn panels(ui: &mut egui::Ui, shown: &mut Shown) -> Rect {
         ui.horizontal(|ui| {
             typing = address::search_bar(ui, shown);
             ui.separator();
-            ui.selectable_value(&mut shown.mode, Mode::Transactions, "Transactions");
-            ui.selectable_value(&mut shown.mode, Mode::Addresses, "Addresses");
+            for (mode, name) in [
+                (Mode::Transactions, "Transactions"),
+                (Mode::Addresses, "Addresses"),
+            ] {
+                if ui.selectable_value(&mut shown.mode, mode, name).clicked() {
+                    shown.tree = None;
+                }
+            }
             ui.separator();
             trail(ui, shown);
             let right = egui::Layout::right_to_left(egui::Align::Center);
@@ -478,17 +497,23 @@ pub fn panels(ui: &mut egui::Ui, shown: &mut Shown) -> Rect {
     egui::CentralPanel::default()
         .frame(egui::Frame::NONE)
         .show(ui, |ui| {
-            let (folded, rows) = match shown.mode {
-                Mode::Transactions => {
-                    area = map(ui, shown, typing);
-                    let folded = shown.fold_level(f64::from(area.width())).is_some();
-                    (folded, Vec::new())
-                }
-                // It has no thread lines: the searched address has a row.
-                Mode::Addresses => {
-                    let (all, rows) = streams::show(ui, shown, typing);
-                    area = all;
-                    (true, rows)
+            // The tree stands in place of either mode.
+            let (folded, rows) = if shown.tree.is_some() {
+                area = treeview::show(ui, shown, typing);
+                (true, Vec::new())
+            } else {
+                match shown.mode {
+                    Mode::Transactions => {
+                        area = map(ui, shown, typing);
+                        let folded = shown.fold_level(f64::from(area.width())).is_some();
+                        (folded, Vec::new())
+                    }
+                    // It has no thread lines: the searched address has a row.
+                    Mode::Addresses => {
+                        let (all, rows) = streams::show(ui, shown, typing);
+                        area = all;
+                        (true, rows)
+                    }
                 }
             };
             address::over(ui, shown, area, folded, rows);
@@ -735,8 +760,10 @@ fn click(shown: &mut Shown, area: Rect, mouse: Pos2) {
         }
     } else {
         match dot_at(&shown.map, camera, area, shown.lay, mouse) {
-            // Clicked again, it keeps what it has seen.
-            Some(found) if shown.pin.as_ref().is_some_and(|pin| pin.is(found)) => {}
+            // Clicked again, its tree opens.
+            Some(found) if shown.pin.as_ref().is_some_and(|pin| pin.is(found)) => {
+                shown.open_tree((found.block, found.tx));
+            }
             found => {
                 shown.pin = found.map(|found| Pin::new(&shown.map, found));
                 // The way beyond the scope is read from the index.
@@ -780,7 +807,7 @@ fn point(
     }
     mark(painter, place(camera, area, shown.lay, found.dot), white);
     let click = if shown.pin.as_ref().is_some_and(|pin| pin.is(found)) {
-        "pinned: Esc or a click on empty space lets go"
+        "click again: its money tree. Esc lets go"
     } else {
         "click: keep its threads lit"
     };
@@ -1057,6 +1084,7 @@ mod tests {
     use crate::draw::lay_out;
     use crate::load::{self, Block};
     use crate::rows::Flow;
+    use crate::tree::{Node, Tree};
 
     /// Room for any map of these tests.
     const ROOM: u64 = 1 << 30;
@@ -1847,5 +1875,42 @@ mod tests {
             frame(&context, &mut shown, Vec::new());
         }
         assert!((shown.lay.done - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_pinned_dot_clicked_again_opens_its_tree_and_escape_goes_back() {
+        let (mut shown, context) = close();
+        let at = on_screen(&mut shown, &context, 1);
+
+        click_at(&mut shown, &context, at);
+        assert!(shown.tree.is_none());
+        click_at(&mut shown, &context, at);
+        assert_eq!(shown.ask_tree.take(), Some((1, 0)));
+        let node = |block| Node {
+            at: (block, 0),
+            spent: 100,
+            out: 100,
+            unspent: 0,
+            more_back: 0,
+            more_on: 0,
+        };
+        let coin = |maker, spender| load::Spend {
+            maker: (maker, 0),
+            spender: (spender, 0),
+            amount: 100,
+        };
+        shown.take(Update::Tree(Tree {
+            at: (1, 0),
+            nodes: vec![node(1), node(0), node(2)],
+            coins: vec![coin(0, 1), coin(1, 2)],
+        }));
+        frame(&context, &mut shown, Vec::new());
+        // The map is not drawn under it.
+        assert_eq!(shown.map.dots().len(), 0);
+
+        frame(&context, &mut shown, vec![key(egui::Key::Escape)]);
+        assert!(shown.tree.is_none());
+        // The pin stays.
+        assert_eq!(pinned(&shown), Some(1));
     }
 }
