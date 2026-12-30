@@ -2760,6 +2760,7 @@ dependencies = [
  "logs",
  "pollster",
  "query",
+ "sorted",
  "tempfile",
  "testkit",
  "thiserror 2.0.21",

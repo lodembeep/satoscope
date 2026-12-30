@@ -21,6 +21,7 @@ ingest = { path = "../ingest" }
 logs = { path = "../logs" }
 pollster = "0.4"
 query = { path = "../query" }
+sorted = { path = "../sorted" }
 tokio = { version = "1.55.0", features = ["rt-multi-thread", "sync"] }
 wgpu = "30"
 winit = "0.30.13"

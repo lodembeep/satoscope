@@ -7,6 +7,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -236,6 +237,16 @@ pub enum Update {
     Reading { total: u32 },
 }
 
+/// How often the loader looks whether the newer reader is made.
+const REREAD_LOOK: Duration = Duration::from_millis(50);
+
+/// What [`Reader::newer`] gave.
+type Reread = Result<Option<Reader>, engine::Error>;
+
+/// The reader the loader answers with, `None` while it has none. Take the
+/// [`Arc`] and let the lock go.
+pub type SharedReader = Arc<Mutex<Option<Arc<Reader>>>>;
+
 /// The thread that reads the index. Dropping it stops the thread.
 #[derive(Debug)]
 pub struct Loader {
@@ -292,6 +303,11 @@ impl Loader {
             copy: None,
             tip: 0,
             reader: None,
+            shared: SharedReader::default(),
+            reread: None,
+            read_next: Instant::now(),
+            before: Weak::new(),
+            stale: false,
             sent: None,
             waiting: None,
         };
@@ -435,7 +451,18 @@ struct Follow<W> {
     copy: Option<Vec<u8>>,
     /// The blocks the index had at the last look.
     tip: u32,
-    reader: Option<Reader>,
+    reader: Option<Arc<Reader>>,
+    /// The reader that answers, for the other threads.
+    shared: SharedReader,
+    /// The reader of a newer save while it is made, and since when.
+    reread: Option<(Receiver<Reread>, Instant)>,
+    /// When the next one may start.
+    read_next: Instant,
+    /// The reader before this one, for as long as anything holds it.
+    before: Weak<Reader>,
+    /// Whether the newest save does not fit beside the reader, so what is
+    /// shown is older.
+    stale: bool,
     sent: Option<Sent>,
     /// Why nothing can be read, as last sent.
     waiting: Option<String>,
@@ -454,10 +481,19 @@ impl<W: Fn()> Follow<W> {
     fn wait_for_asks(&mut self) -> Result<(), Stopped> {
         let again = Instant::now() + REFRESH;
         loop {
-            let left = again.saturating_duration_since(Instant::now());
+            let mut left = again.saturating_duration_since(Instant::now());
+            if self.reread.is_some() {
+                left = left.min(REREAD_LOOK);
+            }
             match self.asked.recv_timeout(left) {
                 Ok(ask) => self.note(ask),
-                Err(RecvTimeoutError::Timeout) => return Ok(()),
+                Err(RecvTimeoutError::Timeout) if Instant::now() >= again => return Ok(()),
+                Err(RecvTimeoutError::Timeout) => {
+                    if self.take_reread()? {
+                        return Ok(());
+                    }
+                    continue;
+                }
                 Err(RecvTimeoutError::Disconnected) => return Err(Stopped),
             }
             if let Some(reader) = self.reader.take() {
@@ -581,14 +617,20 @@ impl<W: Fn()> Follow<W> {
 
     /// Takes in what was saved since the last look, and sends what is new.
     fn look(&mut self) -> Result<(), Stopped> {
-        // A reader that cannot take in the new save is opened again.
-        let reader = self.reader.take().and_then(|mut reader| {
-            reader.refresh().ok()?;
-            Some(reader)
-        });
-        let reader = match reader.map_or_else(|| open(&self.folder, self.ram_bytes), Ok) {
-            Ok(reader) => reader,
-            Err(error) => return self.wait(error),
+        self.take_reread()?;
+        let reader = match self.reader.take() {
+            Some(reader) => {
+                self.start_reread(&reader);
+                reader
+            }
+            None => match open(&self.folder, self.ram_bytes) {
+                Ok(reader) => {
+                    let reader = Arc::new(reader);
+                    self.share(Some(&reader));
+                    reader
+                }
+                Err(error) => return self.wait(error),
+            },
         };
 
         match self.follow(&reader).and_then(|()| self.answer(&reader)) {
@@ -602,6 +644,85 @@ impl<W: Fn()> Follow<W> {
         }
 
         Ok(())
+    }
+
+    /// Starts to make the reader of a newer save on a thread of its own, so
+    /// that what is asked is answered meanwhile. One at a time, and none
+    /// while the one before the last is still held: there are never more
+    /// than two.
+    fn start_reread(&mut self, reader: &Arc<Reader>) {
+        if self.reread.is_some()
+            || Instant::now() < self.read_next
+            || self.before.strong_count() > 0
+        {
+            return;
+        }
+        let (made, coming) = mpsc::channel();
+        let old = Arc::clone(reader);
+        // Without the thread, the next look tries again.
+        let started = thread::Builder::new()
+            .name("reread".to_owned())
+            .spawn(move || {
+                let _ = made.send(old.newer());
+            });
+        if started.is_ok() {
+            self.reread = Some((coming, Instant::now()));
+        }
+    }
+
+    /// Takes the reader made of a newer save, if it is there, and says
+    /// whether it is to be followed at once.
+    fn take_reread(&mut self) -> Result<bool, Stopped> {
+        let Some((coming, since)) = &self.reread else {
+            return Ok(false);
+        };
+        let made = match coming.try_recv() {
+            Ok(made) => Some(made),
+            Err(TryRecvError::Empty) => return Ok(false),
+            Err(TryRecvError::Disconnected) => None,
+        };
+        // As long a pause as it took, so that a running sync has the disk
+        // half of the time at least.
+        self.read_next = Instant::now() + since.elapsed();
+        self.reread = None;
+        match made {
+            Some(Ok(Some(newer))) => {
+                let newer = Arc::new(newer);
+                self.before = self.reader.as_ref().map_or_else(Weak::new, Arc::downgrade);
+                self.share(Some(&newer));
+                self.reader = Some(Arc::clone(&newer));
+                // Once the old one is gone. Answers are right without them.
+                if let Err(error) = newer.read_filters() {
+                    eprintln!("some of the index is read more slowly: {error}");
+                }
+                self.stale = false;
+
+                Ok(true)
+            }
+            Some(Ok(None)) => Ok(false),
+            Some(Err(
+                error
+                @ (engine::Error::Ram(_) | engine::Error::Tables(sorted::Error::Share { .. })),
+            )) => {
+                self.stale = true;
+                self.wait(format!(
+                    "new blocks are not shown: they do not fit in the RAM beside what is read: {error}"
+                ))?;
+
+                Ok(false)
+            }
+            // It is opened again, and says what is wrong if it cannot be.
+            Some(Err(_)) | None => {
+                self.share(None);
+                self.reader = None;
+
+                Ok(true)
+            }
+        }
+    }
+
+    fn share(&self, reader: Option<&Arc<Reader>>) {
+        *self.shared.lock().unwrap_or_else(PoisonError::into_inner) = reader.map(Arc::clone);
     }
 
     /// Writes the marked copy, once the newest blocks it leaves out are in
@@ -667,13 +788,15 @@ impl<W: Fn()> Follow<W> {
             next += u32::try_from(batch.len()).unwrap_or(BATCH);
             self.send(Update::Blocks(batch))?;
             self.sent = last;
-            self.waiting = None;
+            if !self.stale {
+                self.waiting = None;
+            }
             if let Some(last) = last.filter(|_| next == mark) {
                 self.send(Update::Mark { hash: last.hash })?;
                 self.saved = next;
             }
         }
-        if self.waiting.take().is_some() {
+        if !self.stale && self.waiting.take().is_some() {
             self.send(Update::Blocks(Vec::new()))?;
         }
 
@@ -845,6 +968,8 @@ struct Walk {
     /// For each of those, how many of the coins it spends and how many of its
     /// that are spent the walk leaves out at its limit.
     left_out: HashMap<At, (u32, u32)>,
+    /// The transactions next to those of `txs` that the limit leaves out.
+    beyond: HashSet<At>,
 }
 
 /// The ways into and out of `at`: back through what was spent to make it, and
@@ -855,6 +980,7 @@ fn path(reader: &Reader, at: At, most: usize, end: u32) -> Result<Walk, engine::
         coins: Vec::new(),
         txs: vec![at],
         left_out: HashMap::new(),
+        beyond: HashSet::new(),
     };
     let mut touched = HashSet::from([at]);
     let mut seen = HashSet::from([(at, false), (at, true)]);
@@ -885,6 +1011,7 @@ fn path(reader: &Reader, at: At, most: usize, end: u32) -> Result<Walk, engine::
                         &mut left_out.0
                     };
                     *side = side.saturating_add(1);
+                    walk.beyond.insert(other);
                     continue;
                 }
                 touched.insert(other);
@@ -908,6 +1035,7 @@ fn tree(reader: &Reader, at: At, most: usize, end: u32) -> Result<Tree, engine::
         at,
         nodes: Vec::new(),
         coins: Vec::new(),
+        beyond: 0,
         spends: Vec::new(),
         pays: Vec::new(),
     };
@@ -963,6 +1091,7 @@ fn tree(reader: &Reader, at: At, most: usize, end: u32) -> Result<Tree, engine::
             more_on,
         });
     }
+    tree.beyond = u32::try_from(walk.beyond.len()).unwrap_or(u32::MAX);
     tree.coins = walk.coins;
 
     Ok(tree)
@@ -1880,6 +2009,7 @@ mod tests {
                     node((2, 1), 70, 60, 60, 0),
                 ],
                 coins: vec![back, coin((1, 1), (2, 1), 70)],
+                beyond: 0,
                 spends: vec![
                     ((0, 0), (1, 1), 0),
                     ((0, 0), (1, 1), 1),
@@ -1903,6 +2033,7 @@ mod tests {
             [node((1, 1), 80, 80, 10, 1), node((0, 0), 0, 80, 0, 0)]
         );
         assert_eq!(cut.coins, [back]);
+        assert_eq!(cut.beyond, 1);
         assert_eq!(tree(&reader, (1, 1), 2, 1).unwrap().nodes, []);
     }
 
