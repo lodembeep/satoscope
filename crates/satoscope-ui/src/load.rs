@@ -15,6 +15,7 @@ use bitcoin::address::NetworkUnchecked;
 use bitcoin::hashes::{Hash, sha256};
 use codec::primitives::AddrId;
 use codec::records::links::LinksEntry;
+use codec::records::threads::{ThreadsKey, ThreadsValue};
 use engine::{Height, Reader, TxIndex};
 use logs::LogError;
 
@@ -37,6 +38,8 @@ const BATCH_TXS: u32 = 20_000;
 const OUTGOING_TXS: usize = 2_000;
 /// The most transactions a path goes through.
 const PATH_TXS: usize = 500;
+/// The most transactions of a searched address sent at once.
+const PIECE: usize = 50_000;
 
 /// The newest blocks a saved copy leaves out, as a reorg can change them.
 const UNSAVED: u32 = 100;
@@ -75,6 +78,7 @@ enum Ask {
     Tree(At),
     Card(At),
     Search(String),
+    Newer(String, At),
     Flows(Range<u32>),
     History(Vec<u32>),
     Save(Vec<u8>),
@@ -133,8 +137,11 @@ pub struct Found {
     pub id: u32,
     /// In satoshis.
     pub balance: u64,
-    /// Its transactions among the blocks sent, in chain order.
+    /// Its transactions among the blocks sent, in chain order: the first of
+    /// them if there are `more`.
     pub txs: Vec<At>,
+    /// True if more of them follow, as [`Update::More`].
+    pub more: bool,
 }
 
 /// What the map needs of one block.
@@ -190,6 +197,16 @@ pub enum Update {
     /// What `text`, asked with [`Loader::ask_search`], stands for: `None` if
     /// it is no address or id that the index has.
     Search { text: String, found: Option<Found> },
+    /// The transactions that follow those sent of the address `text` stands
+    /// for, in chain order, and its balance now. After an
+    /// [`Update::Search`], or asked with [`Loader::ask_newer`].
+    More {
+        text: String,
+        balance: u64,
+        txs: Vec<At>,
+        /// True if more of them follow.
+        more: bool,
+    },
     /// The written address of `id`, as a public peer's block has it: `None`
     /// for one with no written form, such as a bare public key.
     Text { id: u32, text: Option<String> },
@@ -303,10 +320,19 @@ impl Loader {
         self.send(Ask::Card(at));
     }
 
-    /// Asks for the address that `text` names, an address or `id 1234`: it
-    /// comes as an [`Update::Search`]. Only the newest ask is answered.
+    /// Asks what an address or an id (`id 1234`) stands for: it comes as an
+    /// [`Update::Search`], with an [`Update::More`] for each further piece of
+    /// the transactions of a very busy address. Only the newest ask is
+    /// answered: an empty `text` stops the one under way.
     pub fn ask_search(&self, text: String) {
         self.send(Ask::Search(text));
+    }
+
+    /// Asks for the transactions after `after` of the address found as
+    /// `text`, and its balance: they come as [`Update::More`]. In place of
+    /// any other search.
+    pub fn ask_newer(&self, text: String, after: At) {
+        self.send(Ask::Newer(text, after));
     }
 
     /// Asks for the addresses of the transactions of `blocks`: they come as
@@ -357,6 +383,20 @@ struct Sent {
 struct Stopped;
 
 /// What the thread holds.
+/// A search under way.
+#[derive(Debug, Clone)]
+struct Searching {
+    text: String,
+    /// The last transaction the window has of it, if it has any.
+    after: Option<At>,
+}
+
+/// The history rows of the address searched, partly read.
+struct Walking<'a> {
+    addr_id: AddrId,
+    rows: Box<dyn Iterator<Item = Result<(ThreadsKey, ThreadsValue), engine::Error>> + 'a>,
+}
+
 struct Follow<W> {
     folder: PathBuf,
     ram_bytes: u64,
@@ -372,7 +412,7 @@ struct Follow<W> {
     tree: Option<At>,
     /// The newest card and search asked and not yet sent.
     card: Option<At>,
-    search: Option<String>,
+    search: Option<Searching>,
     /// The newest blocks whose flows are asked and not yet sent.
     flows: Option<Range<u32>>,
     /// The addresses whose history is asked and not yet sent.
@@ -432,7 +472,15 @@ impl<W: Fn()> Follow<W> {
             Ask::Path(at) => self.path = Some(at),
             Ask::Tree(at) => self.tree = Some(at),
             Ask::Card(at) => self.card = Some(at),
-            Ask::Search(text) => self.search = Some(text),
+            Ask::Search(text) => {
+                self.search = (!text.trim().is_empty()).then_some(Searching { text, after: None });
+            }
+            Ask::Newer(text, after) => {
+                self.search = Some(Searching {
+                    text,
+                    after: Some(after),
+                });
+            }
             Ask::Flows(blocks) => self.flows = Some(blocks),
             Ask::History(ids) => self.history = ids.into(),
             Ask::Save(bytes) => self.copy = Some(bytes),
@@ -443,9 +491,14 @@ impl<W: Fn()> Follow<W> {
     /// last. What cannot be read stays asked. Also how the thread learns to
     /// stop while it reads.
     fn answer(&mut self, reader: &Reader) -> Result<(), Failed> {
+        // The rows of the search under way, kept from one piece to the next.
+        let mut walk = None;
         loop {
             match self.asked.try_recv() {
                 Ok(ask) => {
+                    if matches!(ask, Ask::Search(_) | Ask::Newer(..)) {
+                        walk = None;
+                    }
                     self.note(ask);
                     continue;
                 }
@@ -469,10 +522,6 @@ impl<W: Fn()> Follow<W> {
                 let card = card(reader, at, sent)?;
                 self.send(Update::Card(card))?;
                 self.card = None;
-            } else if let Some(text) = self.search.clone() {
-                let found = search(reader, &text, sent)?;
-                self.send(Update::Search { text, found })?;
-                self.search = None;
             } else if let Some(blocks) = self.scope.clone().filter(|blocks| blocks.end <= sent) {
                 let coins = blocks
                     .clone()
@@ -496,6 +545,22 @@ impl<W: Fn()> Follow<W> {
                 let (blocks, coins) = outgoing(reader, rest.clone(), sent)?;
                 self.outgoing = (blocks.end < rest.end).then_some(blocks.end..rest.end);
                 self.send(Update::Outgoing { blocks, coins })?;
+            } else if let Some(search) = self.search.clone() {
+                // Last, so that the view does not wait for a long history.
+                let found = piece(reader, &mut walk, &search, PIECE, sent)?;
+                let next = found
+                    .as_ref()
+                    .filter(|found| found.more)
+                    .and_then(|found| found.txs.last())
+                    .map(|&after| Searching {
+                        text: search.text.clone(),
+                        after: Some(after),
+                    });
+                self.send(told(search, found))?;
+                if next.is_none() {
+                    walk = None;
+                }
+                self.search = next;
             } else {
                 return Ok(());
             }
@@ -931,37 +996,79 @@ fn card(reader: &Reader, at: At, end: u32) -> Result<Card, engine::Error> {
     Ok(card)
 }
 
-/// The address that `text` names, an address or its id with or without `id `
-/// before it, and its transactions in the blocks below `end`.
-fn search(reader: &Reader, text: &str, end: u32) -> Result<Option<Found>, engine::Error> {
+/// The id of the address that `text`, an address or `id 1234`, stands for.
+fn address_of(reader: &Reader, text: &str) -> Result<Option<AddrId>, engine::Error> {
     let text = text.trim();
     let number = text.strip_prefix("id ").unwrap_or(text).trim();
-    let addr_id = if let Ok(id) = number.parse() {
-        (id < reader.next_addr_id()?.0).then_some(AddrId(id))
+    if let Ok(id) = number.parse() {
+        Ok((id < reader.next_addr_id()?.0).then_some(AddrId(id)))
     } else if let Ok(address) = text.parse::<Address<NetworkUnchecked>>() {
         // The index has no network of its own: the script says it all.
         let script = address.assume_checked().script_pubkey();
-        reader.addr_id(&sha256::Hash::hash(script.as_bytes()).to_byte_array())?
+        reader.addr_id(&sha256::Hash::hash(script.as_bytes()).to_byte_array())
     } else {
-        None
-    };
-    let Some(addr_id) = addr_id else {
-        return Ok(None);
+        Ok(None)
+    }
+}
+
+/// The next piece of a search: at most `most` of the transactions of its
+/// address after those sent, in the blocks below `end`. `None` if the text
+/// stands for no address. `walk` keeps the place for the piece after.
+fn piece<'a>(
+    reader: &'a Reader,
+    walk: &mut Option<Walking<'a>>,
+    search: &Searching,
+    most: usize,
+    end: u32,
+) -> Result<Option<Found>, engine::Error> {
+    let walking = if let Some(walking) = walk {
+        walking
+    } else {
+        let Some(addr_id) = address_of(reader, &search.text)? else {
+            return Ok(None);
+        };
+        walk.insert(Walking {
+            addr_id,
+            rows: Box::new(reader.history_iter(addr_id)?),
+        })
     };
     let mut txs = Vec::new();
-    for row in reader.history_iter(addr_id)? {
+    while txs.len() < most
+        && let Some(row) = walking.rows.next()
+    {
         let (key, _) = row?;
         if key.height.0 >= end {
             break;
         }
-        txs.push((key.height.0, key.tx_index.0));
+        let at = (key.height.0, key.tx_index.0);
+        if search.after.is_none_or(|after| at > after) {
+            txs.push(at);
+        }
     }
 
     Ok(Some(Found {
-        id: addr_id.0,
-        balance: reader.balance(addr_id)?,
+        id: walking.addr_id.0,
+        balance: reader.balance(walking.addr_id)?,
+        more: txs.len() == most,
         txs,
     }))
+}
+
+/// What a piece of a search tells the window: the first one as the search's
+/// answer, those after it, and those asked as newer, as more of it.
+fn told(search: Searching, found: Option<Found>) -> Update {
+    match found {
+        Some(found) if search.after.is_some() => Update::More {
+            text: search.text,
+            balance: found.balance,
+            txs: found.txs,
+            more: found.more,
+        },
+        found => Update::Search {
+            text: search.text,
+            found,
+        },
+    }
 }
 
 /// The addresses of each transaction of `blocks`, from their `links` rows.
@@ -1720,6 +1827,49 @@ mod tests {
     }
 
     #[test]
+    fn a_long_history_is_searched_in_pieces() {
+        let dir = joined_payments();
+        let reader = open(dir.path(), RAM).unwrap();
+        let mut search = Searching {
+            text: "id 1".to_owned(),
+            after: None,
+        };
+        let mut walk = None;
+        for (txs, more) in [(vec![(0, 0), (1, 1)], true), (vec![(2, 1)], false)] {
+            let found = piece(&reader, &mut walk, &search, 2, 3).unwrap().unwrap();
+            assert_eq!(found.txs, txs);
+            assert_eq!((found.balance, found.more), (60, more));
+            search.after = found.txs.last().copied();
+        }
+        // Begun again after what was sent, as after a failed read.
+        search.after = Some((0, 0));
+        let found = piece(&reader, &mut None, &search, 2, 3).unwrap().unwrap();
+        assert_eq!(found.txs, [(1, 1), (2, 1)]);
+    }
+
+    #[test]
+    fn only_what_is_newer_is_told_when_asked_and_an_empty_search_stops() {
+        let dir = joined_payments();
+        let (send, updates) = mpsc::channel();
+        let loader = Loader::spawn(dir.path().into(), RAM, send, || {});
+        blocks(&updates, 3);
+
+        loader.ask_newer("id 1".to_owned(), (1, 1));
+        assert_eq!(
+            next(&updates),
+            Update::More {
+                text: "id 1".to_owned(),
+                balance: 60,
+                txs: vec![(2, 1)],
+                more: false,
+            }
+        );
+        loader.ask_search(String::new());
+        loader.ask_card((1, 1));
+        assert!(matches!(next(&updates), Update::Card(_)));
+    }
+
+    #[test]
     fn it_tells_the_addresses_of_the_blocks_asked_and_balances_over_time() {
         let dir = joined_payments();
         let (send, updates) = mpsc::channel();
@@ -1780,6 +1930,7 @@ mod tests {
                 id,
                 balance,
                 txs: txs.to_vec(),
+                more: false,
             })
         };
         for (text, found) in [

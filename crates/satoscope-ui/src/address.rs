@@ -37,6 +37,20 @@ struct Trail {
     dots: Vec<Dot>,
 }
 
+impl Trail {
+    /// Adds those of `txs`, in chain order, that come after what it has.
+    fn add(&mut self, map: &Map, txs: &[At]) {
+        for &at in txs {
+            if self.txs.last().is_none_or(|&last| at > last)
+                && let Some(dot) = map.dot(at.0, at.1)
+            {
+                self.txs.push(at);
+                self.dots.push(dot);
+            }
+        }
+    }
+}
+
 /// What a search came to.
 #[derive(Debug)]
 enum Answer {
@@ -52,8 +66,38 @@ struct Search {
     asked: String,
     /// True until the last ask of it is answered.
     waiting: bool,
+    /// True while the answer is coming in pieces.
+    more: bool,
+    /// True until the first whole answer.
+    fresh: bool,
     /// The answer, once one came.
     answer: Option<Answer>,
+}
+
+impl Search {
+    /// Once the first answer is whole with none of its transactions in view,
+    /// the view moves to them all.
+    fn settle(&mut self, camera: Option<&mut Camera>) {
+        if self.more || !self.fresh {
+            return;
+        }
+        self.fresh = false;
+        if let Some(Answer::Trail(trail)) = &self.answer
+            && let Some(camera) = camera
+            && let (Some(&start), Some(&end)) = (trail.dots.first(), trail.dots.last())
+        {
+            let (left, span) = camera.times();
+            let seen = trail
+                .dots
+                .iter()
+                .any(|&dot| (left..=left + span).contains(&when(dot)));
+            if !seen {
+                // An hour at the least, around one alone.
+                let spare = ((when(end) - when(start)) * 0.05).max(1_800.0);
+                camera.show(when(start) - spare, when(end) + spare);
+            }
+        }
+    }
 }
 
 /// What the window knows of addresses.
@@ -130,6 +174,8 @@ impl Addresses {
         self.search = Some(Search {
             asked: asked.clone(),
             waiting: true,
+            more: false,
+            fresh: true,
             answer: None,
         });
 
@@ -162,8 +208,12 @@ impl Addresses {
         }
     }
 
-    /// Takes in the answer to a search. A first answer with none of its
-    /// transactions in view moves the view to them all.
+    /// The search that `text` was asked for: none if it was typed over.
+    fn asked(&mut self, text: &str) -> Option<&mut Search> {
+        self.search.as_mut().filter(|search| search.asked == text)
+    }
+
+    /// Takes in the answer to a search, or its first piece.
     pub(crate) fn found(
         &mut self,
         map: &Map,
@@ -171,43 +221,44 @@ impl Addresses {
         text: &str,
         found: Option<load::Found>,
     ) {
-        // One that was typed over is not wanted any more.
-        let Some(search) = self.search.as_mut().filter(|search| search.asked == text) else {
+        let Some(search) = self.asked(text) else {
             return;
         };
-        let first = search.answer.is_none();
-        let trail = found.map(|found| {
-            let (txs, dots) = found
-                .txs
-                .iter()
-                .filter_map(|&at| Some((at, map.dot(at.0, at.1)?)))
-                .unzip();
-
-            Trail {
+        search.more = found.as_ref().is_some_and(|found| found.more);
+        search.waiting = search.more;
+        search.answer = Some(found.map_or(Answer::Unknown, |found| {
+            let mut trail = Trail {
                 id: found.id,
                 balance: found.balance,
-                txs,
-                dots,
-            }
-        });
-        if first
-            && let Some(trail) = &trail
-            && let Some(camera) = camera
-            && let (Some(&start), Some(&end)) = (trail.dots.first(), trail.dots.last())
-        {
-            let (left, span) = camera.times();
-            let seen = trail
-                .dots
-                .iter()
-                .any(|&dot| (left..=left + span).contains(&when(dot)));
-            if !seen {
-                // An hour at the least, around one alone.
-                let spare = ((when(end) - when(start)) * 0.05).max(1_800.0);
-                camera.show(when(start) - spare, when(end) + spare);
-            }
-        }
-        search.waiting = false;
-        search.answer = Some(trail.map_or(Answer::Unknown, Answer::Trail));
+                txs: Vec::new(),
+                dots: Vec::new(),
+            };
+            trail.add(map, &found.txs);
+
+            Answer::Trail(trail)
+        }));
+        search.settle(camera);
+    }
+
+    /// Takes in the transactions that follow those it has.
+    pub(crate) fn add(
+        &mut self,
+        map: &Map,
+        camera: Option<&mut Camera>,
+        text: &str,
+        (balance, txs, more): (u64, &[At], bool),
+    ) {
+        let Some(search) = self.asked(text) else {
+            return;
+        };
+        let Some(Answer::Trail(trail)) = &mut search.answer else {
+            return;
+        };
+        trail.balance = balance;
+        trail.add(map, txs);
+        search.more = more;
+        search.waiting = more;
+        search.settle(camera);
     }
 
     /// Takes in the addresses of a transaction.
@@ -263,6 +314,8 @@ impl Addresses {
         self.wanted.clear();
         let search = self.search.as_mut()?;
         search.waiting = true;
+        search.more = false;
+        search.fresh = true;
         search.answer = None;
 
         Some(search.asked.clone())
@@ -278,17 +331,25 @@ impl Shown {
             _ => asked.clone(),
         };
         self.ask_search = Some(self.addresses.start(asked, typed));
+        self.ask_newer = None;
     }
 
-    /// Asks again for what may have changed with new blocks: the balance and
-    /// the transactions of the searched address, and who spent what the
-    /// pinned one paid.
+    /// Asks again for what may have changed with new blocks: the balance of
+    /// the searched address and its transactions after those it has, and who
+    /// spent what the pinned one paid.
     pub(crate) fn look_up_again(&mut self) {
         if let Some(search) = &mut self.addresses.search
             && !search.waiting
         {
             search.waiting = true;
-            self.ask_search = Some(search.asked.clone());
+            let last = match &search.answer {
+                Some(Answer::Trail(trail)) => trail.txs.last(),
+                _ => None,
+            };
+            match last {
+                Some(&last) => self.ask_newer = Some((search.asked.clone(), last)),
+                None => self.ask_search = Some(search.asked.clone()),
+            }
         }
         if self.addresses.card.is_some() && !self.addresses.card_waiting {
             self.addresses.card_waiting = true;
@@ -320,12 +381,15 @@ pub(crate) fn search_bar(ui: &mut egui::Ui, shown: &mut Shown) -> bool {
     let text = addresses.typed.trim().to_string();
     if written.lost_focus() && ui.input(|input| input.key_pressed(Key::Enter)) && !text.is_empty() {
         shown.ask_search = Some(addresses.start(text.clone(), text));
+        shown.ask_newer = None;
     }
     let typing = written.has_focus() || written.lost_focus();
     if !addresses.typed.is_empty() && ui.button("x").clicked() {
         addresses.typed.clear();
         addresses.search = None;
-        shown.ask_search = None;
+        // An empty one stops what is still coming.
+        shown.ask_search = Some(String::new());
+        shown.ask_newer = None;
     }
     let Some(search) = &addresses.search else {
         return typing;
@@ -340,7 +404,8 @@ pub(crate) fn search_bar(ui: &mut egui::Ui, shown: &mut Shown) -> bool {
     };
     let count = trail.txs.len() as u64;
     let plural = if count == 1 { "" } else { "s" };
-    ui.colored_label(GOLD, format!("{} tx{plural}", grouped(count)));
+    let so_far = if search.more { " so far..." } else { "" };
+    ui.colored_label(GOLD, format!("{} tx{plural}{so_far}", grouped(count)));
     ui.weak(format!("balance {}", amount(trail.balance)));
     let Some(camera) = &mut shown.camera else {
         return typing;

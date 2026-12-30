@@ -118,11 +118,23 @@ struct Part {
     balance: u64,
 }
 
+/// The most transactions to a column for each to have a part of its own.
+const EACH: usize = 4;
+
 /// The parts of a stream between two times, from the balance after each of its
-/// transactions, in chain order. `when` tells the time of one.
-fn parts(steps: &[(At, u64)], when: impl Fn(At) -> f64, from: f64, to: f64) -> Vec<Part> {
+/// transactions, in chain order. `when` tells the time of one. With many more
+/// of them than the `columns` it is drawn over, a part is a column.
+fn parts(
+    steps: &[(At, u64)],
+    when: impl Fn(At) -> f64,
+    (from, to): (f64, f64),
+    columns: usize,
+) -> Vec<Part> {
     let first = steps.partition_point(|&(at, _)| when(at) < from);
     let end = steps.partition_point(|&(at, _)| when(at) <= to);
+    if end - first > EACH * columns {
+        return sampled(steps, when, (from, to), columns, first..end);
+    }
     let mut balance = first.checked_sub(1).map_or(0, |before| steps[before].1);
     let mut start = from;
     let mut parts = Vec::new();
@@ -140,6 +152,46 @@ fn parts(steps: &[(At, u64)], when: impl Fn(At) -> f64, from: f64, to: f64) -> V
         to,
         balance,
     });
+    parts.retain(|part| part.balance > 0);
+
+    parts
+}
+
+/// The parts of a very busy stream, a column each, without walking through its
+/// transactions `within` the view. A column holds the most seen on the way
+/// into it, after its first few and after its last.
+#[allow(clippy::cast_precision_loss)]
+fn sampled(
+    steps: &[(At, u64)],
+    when: impl Fn(At) -> f64,
+    (from, to): (f64, f64),
+    columns: usize,
+    within: Range<usize>,
+) -> Vec<Part> {
+    let wide = (to - from) / columns as f64;
+    let mut low = within.start;
+    let mut parts = Vec::new();
+    for column in 0..columns {
+        let start = from + wide * column as f64;
+        let until = if column + 1 == columns {
+            to
+        } else {
+            start + wide
+        };
+        let high = low + steps[low..within.end].partition_point(|&(at, _)| when(at) <= until);
+        let mut balance = low.checked_sub(1).map_or(0, |before| steps[before].1);
+        // Neighbours, as what comes and goes at once takes turns.
+        let ends = steps[low..high].iter().take(EACH);
+        for &(_, after) in ends.chain(steps[low..high].last()) {
+            balance = balance.max(after);
+        }
+        parts.push(Part {
+            from: start,
+            to: until,
+            balance,
+        });
+        low = high;
+    }
     parts.retain(|part| part.balance > 0);
 
     parts
@@ -316,7 +368,9 @@ fn streams(painter: &egui::Painter, shown: &Shown, camera: &Camera, grid: Grid, 
         } else {
             STREAM.gamma_multiply(0.4)
         };
-        let parts = parts(steps, when, left, left + span);
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let columns = grid.plot.width().max(1.0) as usize;
+        let parts = parts(steps, when, (left, left + span), columns);
         for (from, to, balance) in runs(&parts, |time| across(camera, grid.plot, time)) {
             let half = thickness(balance) / 2.0;
             painter.rect_filled(
@@ -667,11 +721,14 @@ mod tests {
         let steps = [((10, 0), 5), ((20, 0), 0), ((30, 0), 7), ((40, 0), 2)];
 
         assert_eq!(
-            parts(&steps, when, 15.0, 35.0),
+            parts(&steps, when, (15.0, 35.0), 1_000),
             [part(15.0, 20.0, 5), part(30.0, 35.0, 7)]
         );
-        assert_eq!(parts(&steps, when, 0.0, 5.0), []);
-        assert_eq!(parts(&steps, when, 50.0, 60.0), [part(50.0, 60.0, 2)]);
+        assert_eq!(parts(&steps, when, (0.0, 5.0), 1_000), []);
+        assert_eq!(
+            parts(&steps, when, (50.0, 60.0), 1_000),
+            [part(50.0, 60.0, 2)]
+        );
     }
 
     #[test]
@@ -734,5 +791,20 @@ mod tests {
         streams.take_history(2, Vec::new());
         streams.stale();
         assert_eq!(streams.missing(&[1, 2]), Some(vec![1, 2]));
+    }
+
+    #[test]
+    fn a_very_busy_stream_is_sampled_a_column_each() {
+        // A transaction every second, holding 5 or nothing by turns.
+        let steps: Vec<(At, u64)> = (0..10_000)
+            .map(|tx| ((0, tx), u64::from(tx % 2) * 5))
+            .collect();
+        let when = |at: At| f64::from(at.1);
+
+        let parts = parts(&steps, when, (0.0, 10_000.0), 10);
+
+        assert_eq!(parts.len(), 10);
+        assert!(parts.iter().all(|part| part.balance == 5));
+        assert!((parts[9].to - 10_000.0).abs() < 1e-6);
     }
 }

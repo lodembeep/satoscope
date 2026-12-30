@@ -299,6 +299,9 @@ impl ApplicationHandler<Wake> for App {
                     if let Some(text) = self.shown.ask_search.take() {
                         loader.ask_search(text);
                     }
+                    if let Some((text, after)) = self.shown.ask_newer.take() {
+                        loader.ask_newer(text, after);
+                    }
                     if let Some(blocks) = self.shown.ask_flows.take() {
                         loader.ask_flows(blocks);
                     }

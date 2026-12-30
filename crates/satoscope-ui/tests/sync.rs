@@ -122,7 +122,8 @@ fn loaded(folder: &Path, least: usize) -> usize {
             | Update::Text { .. }
             | Update::Flows { .. }
             | Update::History { .. }
-            | Update::Tree(_) => {}
+            | Update::Tree(_)
+            | Update::More { .. } => {}
         }
     }
 

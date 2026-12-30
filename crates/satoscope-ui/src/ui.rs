@@ -137,6 +137,9 @@ pub struct Shown {
     pub ask_card: Option<At>,
     /// The search to ask the loader for.
     pub ask_search: Option<String>,
+    /// The searched address and its last transaction, to ask the loader for
+    /// those after it.
+    pub ask_newer: Option<(String, At)>,
     /// The ids whose written addresses the loader is to fetch, in place of
     /// those asked before.
     pub ask_texts: Option<Vec<u32>>,
@@ -184,6 +187,7 @@ impl Shown {
             save: None,
             ask_card: None,
             ask_search: None,
+            ask_newer: None,
             ask_texts: None,
             addresses: Addresses::default(),
             lay: Lay::default(),
@@ -238,6 +242,7 @@ impl Shown {
                 self.ask_card = None;
                 self.ask_texts = None;
                 self.ask_search = self.addresses.reset();
+                self.ask_newer = None;
                 self.streams = Streams::default();
                 self.ask_flows = None;
                 self.ask_history = None;
@@ -270,7 +275,6 @@ impl Shown {
             }
             Update::Flows { blocks, txs } => self.streams.take_flows(blocks, txs),
             Update::History { id, steps } => self.streams.take_history(id, steps),
-            // Nothing asks for one until the tree is drawn.
             Update::Tree(tree) => self.tree_came(tree),
             Update::Scope { blocks, coins } => {
                 self.map.set_scope(blocks, &coins);
@@ -292,6 +296,16 @@ impl Shown {
             Update::Search { text, found } => {
                 self.addresses
                     .found(&self.map, self.camera.as_mut(), &text, found);
+            }
+            Update::More {
+                text,
+                balance,
+                txs,
+                more,
+            } => {
+                let piece = (balance, txs.as_slice(), more);
+                self.addresses
+                    .add(&self.map, self.camera.as_mut(), &text, piece);
             }
             Update::Text { id, text } => self.addresses.take_text(id, text),
         }
@@ -1628,6 +1642,7 @@ mod tests {
                 id: 9,
                 balance: 0,
                 txs: txs.to_vec(),
+                more: false,
             }),
         }
     }
@@ -1716,10 +1731,55 @@ mod tests {
 
         // New blocks may bring more of its transactions.
         shown.take(Update::Blocks(vec![spender(3)]));
-        assert_eq!(shown.ask_search.take().as_deref(), Some("id 9"));
+        assert_eq!(shown.ask_newer.take(), Some(("id 9".to_string(), (2, 0))));
+        shown.take(Update::More {
+            text: "id 9".to_string(),
+            balance: 0,
+            txs: vec![(2, 0), (3, 0)],
+            more: false,
+        });
+        frame(&context, &mut shown, Vec::new());
+        assert_eq!(shown.gold.len(), 3);
         shown.take(Update::Reset);
         assert_eq!(shown.gold, []);
         assert_eq!(shown.ask_search.take().as_deref(), Some("id 9"));
+    }
+
+    #[test]
+    fn a_search_in_pieces_moves_the_view_once_whole() {
+        let mut shown = Shown::new(ROOM);
+        shown.take(Update::Blocks(chain(100)));
+        shown.camera.as_mut().unwrap().show(1_000.0, 2_800.0);
+        let context = egui::Context::default();
+        search(&mut shown, &context, "id 9");
+        let before = shown.camera.unwrap().times();
+
+        shown.take(Update::Search {
+            text: "id 9".to_string(),
+            found: Some(load::Found {
+                id: 9,
+                balance: 0,
+                txs: vec![(50, 0)],
+                more: true,
+            }),
+        });
+        assert_eq!(shown.camera.unwrap().times(), before);
+        // What is still coming is not asked for again.
+        shown.take(Update::Blocks(vec![spender(100)]));
+        assert_eq!(shown.ask_newer, None);
+
+        shown.take(Update::More {
+            text: "id 9".to_string(),
+            balance: 0,
+            txs: vec![(60, 0)],
+            more: false,
+        });
+        let (left, span) = shown.camera.unwrap().times();
+        let times = shown.addresses.dots().iter().map(|dot| f64::from(dot.time));
+        assert_eq!(times.clone().count(), 2);
+        for time in times {
+            assert!((left..=left + span).contains(&time));
+        }
     }
 
     #[test]
