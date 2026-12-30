@@ -6,10 +6,11 @@ use std::ops::Range;
 
 use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, pos2, vec2};
 
-use crate::address::GOLD;
+use crate::address::{GOLD, MINED};
 use crate::axis::{date, ticks};
 use crate::camera::{Camera, Size};
 use crate::coins::At;
+use crate::fold::grouped;
 use crate::rows::{self, Flow, Row};
 use crate::ui::{self, LABEL_GAP, Shown, ZOOM_PER_POINT};
 
@@ -45,6 +46,8 @@ pub struct Streams {
     asked: Option<Range<u32>>,
     /// The balance of an address after each of its transactions.
     history: HashMap<u32, Vec<(At, u64)>>,
+    /// Those of them that were paid newly mined coins.
+    miners: HashSet<u32>,
     /// The ids whose history is as new as the blocks.
     fresh: HashSet<u32>,
     /// The ids of the last ask for histories.
@@ -65,6 +68,16 @@ impl Streams {
 
     /// Takes in the balances of an address.
     pub(crate) fn take_history(&mut self, id: u32, steps: Vec<(At, u64)>) {
+        // A coinbase is the first transaction of its block.
+        let befores = std::iter::once(0).chain(steps.iter().map(|&(_, after)| after));
+        let mined = befores
+            .zip(&steps)
+            .any(|(before, &((_, tx), after))| tx == 0 && after > before);
+        if mined {
+            self.miners.insert(id);
+        } else {
+            self.miners.remove(&id);
+        }
         self.history.insert(id, steps);
         self.fresh.insert(id);
     }
@@ -471,14 +484,42 @@ fn names(
         } else {
             Color32::from_gray(200)
         };
+        if let Some(count) = shown.streams.history.get(&id).map(Vec::len) {
+            let tint = if shown.streams.miners.contains(&id) {
+                MINED
+            } else {
+                STREAM
+            };
+            painter.circle_filled(pos2(left + 14.0, grid.y(place)), size(count), tint);
+        }
         painter.text(
-            pos2(left + 12.0, grid.y(place)),
+            pos2(left + 28.0, grid.y(place)),
             Align2::LEFT_CENTER,
             shown.addresses.name(id),
             FontId::monospace(13.0),
             colour,
         );
     }
+}
+
+/// How big the dot by a name is, in points: by how many transactions the
+/// address has.
+#[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+fn size(count: usize) -> f32 {
+    (3.0 + 1.5 * (count.max(1) as f64).log10()).min(9.0) as f32
+}
+
+/// What is told of the name of the address `id`.
+fn who(shown: &Shown, id: u32) -> Option<String> {
+    let count = shown.streams.history.get(&id)?.len() as u64;
+    let plural = if count == 1 { "" } else { "s" };
+    let mined = if shown.streams.miners.contains(&id) {
+        "\nwas paid newly mined coins"
+    } else {
+        ""
+    };
+
+    Some(format!("{} transaction{plural}{mined}", grouped(count)))
 }
 
 /// Dates along the bottom, and a faint line up from each.
@@ -692,7 +733,10 @@ pub(crate) fn show(ui: &mut egui::Ui, shown: &mut Shown, typing: bool) -> (Rect,
     );
 
     let ids: Vec<u32> = seen.map(|place| rows[place].id).collect();
-    let tip = pointed.map(|bar| about(shown, bar.at));
+    let tip = match pointed {
+        Some(bar) => Some(about(shown, bar.at)),
+        None => named.and_then(|row| who(shown, rows[row].id)),
+    };
     shown.streams.scroll = grid.scroll;
     if let Some(missing) = shown.streams.missing(&ids) {
         shown.ask_history = Some(missing);
@@ -806,5 +850,17 @@ mod tests {
         assert_eq!(parts.len(), 10);
         assert!(parts.iter().all(|part| part.balance == 5));
         assert!((parts[9].to - 10_000.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn an_address_paid_by_a_coinbase_is_a_miner() {
+        let mut streams = Streams::default();
+        streams.take_history(1, vec![((0, 0), 50), ((1, 2), 0)]);
+        // It spends in the first transaction of no block.
+        streams.take_history(2, vec![((0, 1), 50), ((1, 0), 40)]);
+
+        assert!(streams.miners.contains(&1));
+        assert!(!streams.miners.contains(&2));
+        assert!(size(1) < size(10) && size(1_000_000) <= 9.0);
     }
 }

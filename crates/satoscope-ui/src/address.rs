@@ -16,6 +16,9 @@ use crate::ui::{Mode, Shown};
 /// The colour of a searched address.
 pub(crate) const GOLD: Color32 = Color32::from_rgb(255, 196, 92);
 
+/// The tint of newly mined coins, and of who was paid them.
+pub(crate) const MINED: Color32 = Color32::from_rgb(140, 214, 150);
+
 /// How wide the panel is, in points, in a window wide enough for it.
 pub(crate) const PANEL: f32 = 360.0;
 
