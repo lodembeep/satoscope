@@ -982,11 +982,14 @@ mod tests {
 
         fn next_block(&mut self) -> io::Result<Option<bitcoin::Block>> {
             thread::sleep(Duration::from_millis(20));
-            let block = self.blocks.pop_front();
-            if block.is_none() {
-                self.saved_on_the_way = self.saved.try_recv().is_ok();
-            }
-            Ok(block)
+            // The source ends once a save is seen. A slow disk only makes
+            // that take more blocks.
+            self.saved_on_the_way = self.saved_on_the_way || self.saved.try_recv().is_ok();
+            Ok(if self.saved_on_the_way {
+                None
+            } else {
+                self.blocks.pop_front()
+            })
         }
     }
 
@@ -994,7 +997,9 @@ mod tests {
     fn a_save_is_made_by_time_while_blocks_keep_coming() {
         let dir = tempfile::tempdir().unwrap();
         let mut store = EngineStore::open(dir.path(), 1_000_000_000, None).unwrap();
-        let chain = chain(50);
+        // Far more blocks than any save takes: only a save that waits for
+        // the end runs through them all.
+        let chain = chain(3_000);
         let writer = store.writer(chain.len()).unwrap();
         let (saved, last_saved) = mpsc::channel();
         let mut source = Steady {
