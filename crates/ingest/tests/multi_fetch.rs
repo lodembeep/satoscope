@@ -29,7 +29,7 @@ fn read_all(source: &mut MultiPeerSource) -> Vec<Block> {
 }
 
 #[test]
-fn blocks_come_in_order_and_every_peer_helps() {
+fn blocks_come_in_order_from_several_peers() {
     // More than are handed out ahead, and not a whole number of chunks.
     let blocks = linked_chain(1005);
     let nodes = [(); 4].map(|()| FakeNode::start(&blocks));
@@ -37,9 +37,8 @@ fn blocks_come_in_order_and_every_peer_helps() {
     let mut source = source(&nodes.each_ref(), &blocks);
     assert_eq!(read_all(&mut source), blocks);
     assert!(source.next_block().unwrap().is_none(), "stays at the end");
-
-    let requests = nodes.map(|node| node.requests.load(Ordering::Relaxed));
-    assert!(requests.iter().all(|&count| count > 0), "{requests:?}");
+    // Which of them got work depends on which were first. That all do is
+    // checked where they are slow enough to make it certain, with 100.
 }
 
 #[test]
