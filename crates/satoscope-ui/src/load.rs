@@ -639,13 +639,16 @@ impl<W: Fn()> Follow<W> {
             self.wait("the index has no blocks yet".to_owned())?;
             return Ok(());
         }
-        if self.sent.is_none() {
+        let first = self.sent.is_none();
+        if first {
             self.restore(reader, blocks)?;
         }
 
         let mut next = self.sent.map_or(0, |sent| sent.height + 1);
         let mark = self.marks.next(blocks, self.saved);
-        if next < blocks {
+        // What each save of a running sync adds is read at once: it is not
+        // told, or the bar would flash over the map.
+        if next < blocks && (first || blocks - next > BATCH) {
             self.send(Update::Reading { total: blocks })?;
         }
         while next < blocks {
@@ -1349,8 +1352,14 @@ mod tests {
         let (send, updates) = mpsc::channel();
         let _loader = Loader::spawn(folder.path().to_owned(), RAM, send, || {});
 
-        let first = updates.recv_timeout(Duration::from_secs(30)).unwrap();
-        assert_eq!(first, Update::Reading { total: 1 });
+        let update = || updates.recv_timeout(Duration::from_secs(30)).unwrap();
+        assert_eq!(update(), Update::Reading { total: 1 });
+        assert!(matches!(update(), Update::Blocks(_)));
+
+        // A save of a few more blocks is read without a word.
+        append(&mut engine, 0, 1_600, 1);
+        engine.save().unwrap();
+        assert!(matches!(update(), Update::Blocks(_)));
     }
 
     /// The blocks of the next updates, until there are `count`.
