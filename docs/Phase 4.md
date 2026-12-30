@@ -95,8 +95,8 @@ The totals are saved between launches (section 8).
 Step 5 built the click. A first click on a dot pins it, keeps its ways lit
 while the view moves, and lists its addresses (section 6). A second click opens
 its branches as a git view in place of the map: the coins it spends go back to
-the left, what it pays goes on to the right, with long straight chains folded
-and "+N more" where the limit of 500 transactions stops a branch. The walk
+the left, what it pays goes on to the right, with long straight chains folded.
+A tree stops at 500 transactions and says how many more at least are left out. The walk
 starts from a transaction and is made of the index's own spends, not of
 `query::walk`, which starts from an address or a group only.
 In the tree, a click on an address of the panel lights its way: the transactions
@@ -181,7 +181,7 @@ Built as proposed, each easy to change, and not yet confirmed:
 - the sync runs in the same process as the window,
 - under the window the sync saves on a full batch, as `satoscope sync` does,
   and also once 5 seconds have passed since the last save,
-- the window takes a quarter of the memory entered, an eighth of it for the
+- the window takes a quarter of the memory entered, a sixteenth of it for the
   written addresses,
 - the look of the rings, and the zoom levels at which they change,
 - the spans at which the time axes of the dots change (2 days and 3 hours),

@@ -37,7 +37,7 @@ later number, such as `0.4.1`, fixes a finished one.
   address or its id and marks its transactions in gold on the map and the
   timeline. A very busy address arrives in pieces and can be stopped. The written address is read from a block fetched from a public peer,
   on mainnet only; until then the id is shown. That peer learns which blocks are
-  looked at. An eighth of the window's memory is kept for it.
+  looked at. A sixteenth of the window's memory is kept for it.
 - The addresses mode, by a switch on top: a row through time for each address in
   view, thicker when it holds more, and a bar for each transaction that joins
   the rows it spends from and pays. A click on a name searches the address, and
@@ -46,7 +46,8 @@ later number, such as `0.4.1`, fixes a finished one.
 - A pinned dot or bar clicked again opens its money tree: where its money came
   from to the left and where it went to the right, the biggest coin straight on.
   Straight chains of four or more payments fold into one. A tree stops at 500
-  transactions, and marks where it cuts and how many coins it did not follow.
+  transactions and says how many more at least are left out. Its rows pack with
+  the scroll wheel.
 - A transaction dot is bigger the more its transaction pays, on a log scale, and
   newly mined ones are green. In the addresses mode a dot by each name is sized
   by the address's transaction count, and green if it was paid newly mined coins.

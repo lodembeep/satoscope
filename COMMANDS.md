@@ -234,8 +234,8 @@ its count grows for a while, and the x button stops it.
 The index keeps only hashes of addresses and no transaction ids, so on mainnet
 both are read from blocks fetched from a public peer: an address from the block
 that first paid it, checked against the index. That peer learns which blocks you
-look at. Until an address arrives, and on other chains, its id is shown. An
-eighth of the window's memory is kept for this.
+look at. Until an address arrives, and on other chains, its id is shown. A
+sixteenth of the window's memory is kept for this.
 
 The switch on top changes between Transactions and Addresses, and keeps the time
 in view and the pinned dot. In Addresses, each address in view has a row, and its
@@ -252,9 +252,10 @@ tree in place of the map: where its money came from to the left, where it went t
 the right, a step for each transaction. The biggest coin goes straight on and
 smaller ones branch off, each with its amount and how long it waited. Four or
 more payments in a straight chain fold into one, which a click unfolds. A tree
-stops at 500 transactions, and marks each one it cuts at with "+N more before"
-or "+N more after", for the coins not followed. Click a transaction
-in it for its own tree, drag to move, and press Esc or the map button to go back.
+stops at 500 transactions, and then says how many more at least are left out. A
+big one opens on its own transaction: scroll to pack the rows or spread them,
+and amounts are written where there is room. Click a transaction in it for its
+own tree, drag to move, and press Esc or the map button to go back.
 A search, the top left or the timeline also closes it.
 
 In a tree, clicking an address in the panel lights its way instead of searching
