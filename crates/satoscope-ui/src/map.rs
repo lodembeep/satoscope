@@ -56,7 +56,7 @@ const LATE: f64 = 4.0 * 3_600.0;
 
 /// The most transactions of a scope, unless the blocks in view alone hold
 /// more.
-const SCOPE_TXS: u64 = 15_000;
+pub(crate) const SCOPE_TXS: u64 = 15_000;
 /// The bytes set aside for a scope: its dots, and some three coins each.
 const SCOPE_BYTES: u64 = 16 << 20;
 

@@ -14,7 +14,7 @@ use crate::fold::{Fold, Folds, Level, Link, btc, grouped, short};
 use crate::lines::Gold;
 use crate::load::Update;
 use crate::loading;
-use crate::map::{Dot, Found, Map};
+use crate::map::{Dot, Found, Map, SCOPE_TXS};
 use crate::streams::{self, Streams};
 use crate::syncer::Shared;
 use crate::treeview::{self, TreeView};
@@ -125,6 +125,8 @@ pub struct Shown {
     pub waiting: Option<String>,
     /// How many blocks the loader has to read, once it said so.
     pub(crate) reading: Option<u32>,
+    /// The axes the dots keep while the scale is locked, whatever the zoom.
+    pub lock: Option<Axes>,
     /// What the sync says, or why there is none.
     pub sync: String,
     /// Where the sync writes its status, if one runs.
@@ -184,6 +186,7 @@ impl Shown {
             camera: None,
             waiting: None,
             reading: None,
+            lock: None,
             sync: String::new(),
             sync_status: None,
             ask: None,
@@ -361,6 +364,16 @@ impl Shown {
     #[must_use]
     pub fn fold_level(&self, width: f64) -> Option<Level> {
         let (left, span) = self.camera.as_ref()?.times();
+        // Locked, the dots stay as far as a scope has room for all that would
+        // be read for them.
+        if let Some(axes) = self.lock {
+            let near = f64::from(axes.column());
+            let held =
+                self.map.count_before(left + span + near) - self.map.count_before(left - near);
+            if held <= SCOPE_TXS {
+                return None;
+            }
+        }
         let count = self.map.count_before(left + span) - self.map.count_before(left);
 
         Level::of(span, width, usize::try_from(count).unwrap_or(usize::MAX))
@@ -507,6 +520,9 @@ pub fn panels(ui: &mut egui::Ui, shown: &mut Shown) -> Rect {
                 if ui.selectable_value(&mut shown.mode, mode, name).clicked() {
                     shown.tree = None;
                 }
+            }
+            if shown.mode == Mode::Transactions {
+                lock_button(ui, shown);
             }
             ui.separator();
             trail(ui, shown);
@@ -848,10 +864,28 @@ fn point(
     ))
 }
 
+/// What across and up stand for, while dots show, or why a locked scale
+/// shows none.
+fn scale(
+    painter: &egui::Painter,
+    camera: &Camera,
+    area: Rect,
+    shown: &Shown,
+    level: Option<Level>,
+) {
+    let locked = shown.lock.is_some();
+    if level.is_none() {
+        heights(painter, camera, area, shown.lay.to, locked);
+    } else if locked {
+        let why = "scale locked: too many transactions here for dots, zoom in";
+        corner(painter, area, why);
+    }
+}
+
 /// What up stands for: a faint line at each named height, and at the top
-/// what across and up are.
+/// what across and up are. `locked` if the zoom does not change them.
 #[allow(clippy::cast_possible_truncation)]
-fn heights(painter: &egui::Painter, camera: &Camera, area: Rect, axes: Axes) {
+fn heights(painter: &egui::Painter, camera: &Camera, area: Rect, axes: Axes, locked: bool) {
     let size = size(area);
     let small = FontId::proportional(12.0);
     for (height, name) in axes.marks() {
@@ -869,26 +903,49 @@ fn heights(painter: &egui::Painter, camera: &Camera, area: Rect, axes: Axes) {
             Color32::GRAY,
         );
     }
+    let mut told = axes.told().to_string();
+    if locked {
+        told.push_str(" (locked)");
+    }
+    corner(painter, area, told);
+}
+
+/// Writes at the top left of the map.
+fn corner(painter: &egui::Painter, area: Rect, text: impl ToString) {
     painter.text(
         pos2(area.min.x + 4.0, area.min.y + 4.0),
         Align2::LEFT_TOP,
-        axes.told(),
-        small,
+        text,
+        FontId::proportional(12.0),
         Color32::GRAY,
     );
+}
+
+/// The button that keeps what across and up stand for, whatever the zoom.
+fn lock_button(ui: &mut egui::Ui, shown: &mut Shown) {
+    let mut locked = shown.lock.is_some();
+    let hint = "zoom without changing what across and up stand for";
+    if ui
+        .toggle_value(&mut locked, "lock scale")
+        .on_hover_text(hint)
+        .changed()
+    {
+        shown.lock = locked.then_some(shown.lay.to);
+    }
 }
 
 /// Holds the dots and coins of the view while they show, folded by no
 /// `level`, and lays them out.
 fn hold(ui: &egui::Ui, shown: &mut Shown, level: Option<Level>, (left, span): (f64, f64)) {
+    let axes = shown.lock.unwrap_or(Axes::of(span));
     if level.is_some() {
         shown.map.drop_scope();
         shown.slid = None;
         // What is drawn over the rings goes by the zoom, not by what showed.
-        shown.lay = Lay::still(Axes::of(span));
+        shown.lay = Lay::still(axes);
         return;
     }
-    if shown.slide(Axes::of(span), ui.input(|input| input.time)) {
+    if shown.slide(axes, ui.input(|input| input.time)) {
         ui.ctx().request_repaint();
     }
     let near = shown.lay.reach();
@@ -943,9 +1000,7 @@ fn map(ui: &mut egui::Ui, shown: &mut Shown, typing: bool) -> Rect {
     let (left, span) = camera.times();
     hold(ui, shown, level, (left, span));
     let painter = ui.painter_at(area);
-    if level.is_none() {
-        heights(&painter, &camera, area, shown.lay.to);
-    }
+    scale(&painter, &camera, area, shown, level);
     // Inside a column, across is not the time: no label is finer than one.
     let column = level.map_or(i64::from(shown.lay.to.column()), |_| 0);
     for tick in ticks(left, span, size.width, LABEL_GAP)
@@ -2007,5 +2062,28 @@ mod tests {
         assert!(shown.tree.is_none());
         // The pin stays.
         assert_eq!(pinned(&shown), Some(1));
+    }
+
+    #[test]
+    fn a_locked_scale_keeps_the_axes_and_the_dots_when_zoomed_out() {
+        // A transaction every ten minutes, for two days.
+        let mut shown = Shown::new(ROOM);
+        shown.take(Update::Blocks(chain(300)));
+        shown.camera.as_mut().unwrap().show(1_000.0, 4_600.0);
+        let context = egui::Context::default();
+        frame(&context, &mut shown, Vec::new());
+        frame(&context, &mut shown, Vec::new());
+        shown.lock = Some(shown.lay.to);
+        assert_eq!(shown.lock, Some(Axes::Blocks));
+
+        // Two days across: unlocked, columns would be days.
+        shown.camera.as_mut().unwrap().show(1_000.0, 173_800.0);
+        frame(&context, &mut shown, Vec::new());
+        assert_eq!(shown.lay, Lay::still(Axes::Blocks));
+        assert_eq!(shown.fold_level(1280.0), None);
+
+        shown.lock = None;
+        frame(&context, &mut shown, Vec::new());
+        assert_eq!(shown.lay.to, Axes::of(shown.camera.unwrap().times().1));
     }
 }
