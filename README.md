@@ -236,8 +236,14 @@ window or Ctrl+C saves first.
 
 Zoomed out, the transactions of a month, week, day or hour fold into one ring,
 and a bigger ring holds more of them. Point at a ring for its dates, count,
-blocks and output total (change included), and click it to zoom to it. Single
-dots show when six hours or less, and 5,000 transactions at most, are in view.
+blocks and output total (change included), and click it to zoom to it.
+
+Single dots show while a day is wide enough to be a column and at most 5,000
+transactions are in view. They stand on two time axes that follow the zoom: with
+two days or more in view, across is the day and up is the time of day; from
+three hours, across is the hour and up is the minute; closer, across is the
+block and up is the place in it. The top of the map says which, and the dots
+slide when the axes change.
 
 Lines show the money. Between dots, a line goes from the transaction that made
 coins to the one that spends them. Pointing at a dot lights where its coins came

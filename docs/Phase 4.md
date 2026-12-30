@@ -41,12 +41,17 @@ Transactions mode is built first.
 ## 4. Where things are
 
 - **x is time**, from the block headers (`blocks`), never earlier than the
-  block before. So no line runs left. The transactions of one block sit side by
-  side in block order.
+  block before.
+- **Single dots** stand on two time axes that follow the zoom. From 2 days in
+  view a column is a day and up is the time of day; from 3 hours a column is an
+  hour and up is the minute; closer, each block stands at its time and up is the
+  place in it, the first one lowest. Within a day or an hour, the transactions of
+  a block are spread across the column in block order, so a line never runs to an
+  earlier column. The dots slide when the axes change.
 - Labels go from years to months, days and hours as the view zooms in. Quiet
   stretches stay true to time. Pointing shows the date and the block number.
-- **y**, zoomed out, spreads the dots evenly, and the same data gives the same
-  picture. Git lanes are used only once a dot is opened.
+- The same data gives the same picture. Git lanes are used only once a dot is
+  opened.
 
 ## 5. Folding and clicking
 
@@ -60,8 +65,8 @@ Step 3 built the folding by time: one ring per period on one middle line,
 bigger the more transactions it has (by the fourth root of the count, so that
 quiet periods are not specks). The period (month, week, day or hour, by UTC) follows the zoom,
 pointing at a ring tells its dates, count, blocks and output total (change
-included), and a click zooms to it. Single dots show when six hours or less, and
-5,000 transactions at most, are in view. Summing each block's outputs added
+included), and a click zooms to it. Single dots show while a day is at least 24 points wide and at
+most 5,000 transactions are in view. Summing each block's outputs added
 about 1% to loading at most (measured).
 
 Step 4 built the coin lines. All that one transaction spends of another's coins
@@ -167,6 +172,7 @@ Built as proposed, each easy to change, and not yet confirmed:
 - the window takes a quarter of the memory entered, an eighth of it for the
   written addresses,
 - the look of the rings, and the zoom levels at which they change,
+- the spans at which the time axes of the dots change (2 days and 3 hours),
 - the rows of the addresses mode: the searched address, then those of the pinned
   transaction, then those that moved most in view, all of them, and only the
   first two kinds when zoomed out to rings,

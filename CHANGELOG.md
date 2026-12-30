@@ -16,8 +16,11 @@ later number, such as `0.4.1`, fixes a finished one.
   line, and the map grows as blocks arrive. Closing it saves first.
 - Zoomed out, the transactions of a month, week, day or hour fold into one ring,
   bigger the more there are. Pointing at it shows its dates, count, blocks and output
-  total, and a click zooms to it. Single dots show when six hours or less, and
-  5,000 transactions at most, are in view.
+  total, and a click zooms to it. Single dots show while a day is wide enough to
+  be a column, and 5,000 transactions at most are in view.
+- Single dots stand on two time axes that follow the zoom: days across and the
+  time of day up, hours across and the minute up, or blocks across and the place
+  in the block up. They slide when the axes change.
 - Coins are drawn: between single dots as lines, thicker for more money, when
   an end of the coin is on screen, and very faint when neither is. Zoomed out, each ring shows its biggest link to
   a later period as an arc, and all its links when pointed at. Pointing at a dot
