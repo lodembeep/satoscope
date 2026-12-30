@@ -668,7 +668,13 @@ impl<W: Fn()> Follow<W> {
             Err(Failed::Read(engine::Error::Logs(LogError::Reorged))) => {
                 self.reader = Some(reader);
             }
-            Err(Failed::Read(error)) => return self.wait(error.to_string()),
+            // It is given up, for the others too, and opened again once they
+            // have let it go.
+            Err(Failed::Read(error)) => {
+                self.before = Arc::downgrade(&reader);
+                self.share(None);
+                return self.wait(error.to_string());
+            }
         }
 
         Ok(())
