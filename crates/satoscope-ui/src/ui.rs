@@ -831,7 +831,7 @@ fn point(
 
     Some(format!(
         "{}\nblock {}, transaction {}\n{click}",
-        date(i64::from(found.time)),
+        date(i64::from(found.dot.clock)),
         found.block,
         found.tx
     ))
