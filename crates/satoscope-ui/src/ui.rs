@@ -469,13 +469,16 @@ fn trail(ui: &mut egui::Ui, shown: &mut Shown) {
         return;
     };
     let (left, span) = camera.times();
+    // A way on the map closes the tree that stands over it.
     if ui.add(egui::Button::new("All").frame(false)).clicked() {
         camera.fit();
+        shown.tree = None;
     }
     for crumb in crumbs(left, span) {
         ui.label("\u{203a}");
         if ui.add(egui::Button::new(crumb.name).frame(false)).clicked() {
             camera.show(crumb.start as f64, crumb.end as f64);
+            shown.tree = None;
         }
     }
 }
@@ -870,6 +873,8 @@ fn hold(ui: &egui::Ui, shown: &mut Shown, level: Option<Level>, (left, span): (f
     if level.is_some() {
         shown.map.drop_scope();
         shown.slid = None;
+        // What is drawn over the rings goes by the zoom, not by what showed.
+        shown.lay = Lay::still(Axes::of(span));
         return;
     }
     if shown.slide(Axes::of(span), ui.input(|input| input.time)) {
@@ -930,7 +935,12 @@ fn map(ui: &mut egui::Ui, shown: &mut Shown, typing: bool) -> Rect {
     if level.is_none() {
         heights(&painter, &camera, area, shown.lay.to);
     }
-    for tick in ticks(left, span, size.width, LABEL_GAP) {
+    // Inside a column, across is not the time: no label is finer than one.
+    let column = level.map_or(i64::from(shown.lay.to.column()), |_| 0);
+    for tick in ticks(left, span, size.width, LABEL_GAP)
+        .into_iter()
+        .filter(|tick| column == 0 || tick.time % column == 0)
+    {
         let x = area.min.x + camera.x(tick.time as f64, size) as f32;
         painter.vline(
             x,
@@ -1065,6 +1075,7 @@ fn timeline(ui: &mut egui::Ui, shown: &mut Shown) {
     let width = f64::from(rect.width());
     if let Some(mouse) = response.interact_pointer_pos() {
         camera.jump(f64::from(mouse.x - rect.min.x), width);
+        shown.tree = None;
     }
     bars(&painter, rect, &shown.map);
     let (first, length) = (f64::from(first), f64::from(last - first).max(1.0));
@@ -1121,6 +1132,7 @@ mod tests {
         vec![Block {
             height: 0,
             time: 1000,
+            clock: 1000,
             gap: 0,
             txs: 2,
             out: 0,
@@ -1134,6 +1146,7 @@ mod tests {
             .map(|height| Block {
                 height,
                 time: 1_231_006_505 + height * 86_400,
+                clock: 1_231_006_505 + height * 86_400,
                 gap: if height == 0 { 0 } else { 86_400 },
                 txs: if height == 729 { 900 } else { 1 },
                 out: 5_000_000_000,
@@ -1359,6 +1372,7 @@ mod tests {
             .map(|(height, spends)| Block {
                 height,
                 time: 1_231_006_505 + height * 31 * 86_400,
+                clock: 1_231_006_505 + height * 31 * 86_400,
                 gap: if height == 0 { 0 } else { 31 * 86_400 },
                 txs: 1,
                 out: 0,
@@ -1413,6 +1427,7 @@ mod tests {
         Block {
             height,
             time: 1_000 + height * 600,
+            clock: 1_000 + height * 600,
             gap: if height == 0 { 0 } else { 600 },
             txs: 1,
             out: 0,

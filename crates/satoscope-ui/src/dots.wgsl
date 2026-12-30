@@ -23,13 +23,13 @@ struct Out {
 
 // Where a dot stands with columns of `column` seconds: seconds from the left
 // edge, and the height. As `Axes::spot` in `axes.rs`.
-fn spot(time: u32, order: f32, column: u32) -> vec2<f32> {
-    var start = time;
+fn spot(clock: u32, order: f32, column: u32) -> vec2<f32> {
+    var start = clock;
     var within = 0.0;
     var rise = max(order, 0.0);
     if column > 0u {
-        let into = time % column;
-        start = time - into;
+        let into = clock % column;
+        start = clock - into;
         let spread = select(order, 0.5, order < 0.0);
         within = f32(column) * (0.5 + 0.8 * (spread - 0.5));
         rise = f32(into) / f32(column);
@@ -42,12 +42,12 @@ fn spot(time: u32, order: f32, column: u32) -> vec2<f32> {
 @vertex
 fn vertex(
     @builtin(vertex_index) corner: u32,
-    @location(0) time: u32,
+    @location(0) clock: u32,
     @location(2) order: f32,
 ) -> Out {
     let dot = mix(
-        spot(time, order, view.column_from),
-        spot(time, order, view.column_to),
+        spot(clock, order, view.column_from),
+        spot(clock, order, view.column_to),
         view.done,
     );
     let middle = vec2<f32>(

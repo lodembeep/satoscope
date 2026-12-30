@@ -70,7 +70,7 @@ impl Dots {
                 buffers: &[Some(wgpu::VertexBufferLayout {
                     array_stride: size_of::<Dot>() as u64,
                     step_mode: wgpu::VertexStepMode::Instance,
-                    attributes: &wgpu::vertex_attr_array![0 => Uint32, 1 => Float32, 2 => Float32],
+                    attributes: &wgpu::vertex_attr_array![0 => Uint32, 1 => Float32, 2 => Float32, 3 => Uint32],
                 })],
             },
             primitive: wgpu::PrimitiveState {

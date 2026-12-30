@@ -123,6 +123,7 @@ mod tests {
     /// A dot that tells its transaction: the `n`th of block 0.
     fn dot(n: u32) -> Dot {
         Dot {
+            clock: n,
             time: n,
             offset: 0.0,
             order: 0.0,

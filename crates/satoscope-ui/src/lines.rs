@@ -134,9 +134,9 @@ impl Lines {
                     array_stride: size_of::<Line>() as u64,
                     step_mode: wgpu::VertexStepMode::Instance,
                     attributes: &wgpu::vertex_attr_array![
-                        0 => Uint32, 1 => Float32, 2 => Float32,
-                        3 => Uint32, 4 => Float32, 5 => Float32,
-                        6 => Float32, 7 => Unorm8x4
+                        0 => Uint32, 1 => Float32, 2 => Float32, 3 => Uint32,
+                        4 => Uint32, 5 => Float32, 6 => Float32, 7 => Uint32,
+                        8 => Float32, 9 => Unorm8x4
                     ],
                 })],
             },
@@ -212,6 +212,7 @@ mod tests {
 
     fn coin(from: u32, to: u32) -> Coin {
         let dot = |time| Dot {
+            clock: time,
             time,
             offset: 0.0,
             order: 0.0,

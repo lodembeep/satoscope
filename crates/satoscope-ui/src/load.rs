@@ -152,6 +152,9 @@ pub struct Block {
     /// The time of its header, or of the block before if that is later: time
     /// never runs backwards on the map.
     pub time: u32,
+    /// The time of its header as it is, which can be earlier than that of the
+    /// block before.
+    pub clock: u32,
     /// The seconds from the time of the block before to this one's, zero for
     /// the first block.
     pub gap: u32,
@@ -1163,6 +1166,7 @@ fn read(
         blocks.push(Block {
             height,
             time,
+            clock: record.header_time,
             gap: before.map_or(0, |before| time - before.time),
             txs,
             out: links
@@ -1291,6 +1295,7 @@ mod tests {
         Block {
             height,
             time,
+            clock: time,
             gap,
             txs,
             out: 0,
@@ -1332,7 +1337,10 @@ mod tests {
             [
                 block(0, 1_000, 0, 1),
                 block(1, 1_600, 600, 3),
-                block(2, 1_600, 0, 2),
+                Block {
+                    clock: 1_500,
+                    ..block(2, 1_600, 0, 2)
+                },
                 block(3, 2_000, 400, 1),
             ]
         );

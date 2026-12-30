@@ -1,6 +1,7 @@
 //! Time on both axes of the transactions mode: the big step of time across,
 //! the finer one up. Which two they are follows the zoom. A dot's place comes
-//! from its block's time and its place in the block, and nothing else.
+//! from the clock of its block's header and its place in the block, and
+//! nothing else.
 //! `dots.wgsl` and `lines.wgsl` work it out the same way.
 
 use crate::map::Dot;
@@ -64,15 +65,15 @@ impl Axes {
     pub fn spot(self, dot: Dot) -> (f64, f32) {
         let column = self.column();
         if column == 0 {
-            return (f64::from(dot.time), rise(dot.order.max(0.0)));
+            return (f64::from(dot.clock), rise(dot.order.max(0.0)));
         }
-        let into = dot.time % column;
+        let into = dot.clock % column;
         // The only one of its block stands in the middle of its column.
         let order = if dot.order < 0.0 { 0.5 } else { dot.order };
         let across = f64::from(column) * (0.5 + WIDE * (f64::from(order) - 0.5));
 
         (
-            f64::from(dot.time - into) + across,
+            f64::from(dot.clock - into) + across,
             rise(into as f32 / column as f32),
         )
     }
@@ -152,6 +153,7 @@ mod tests {
 
     fn dot(order: f32) -> Dot {
         Dot {
+            clock: TIME,
             time: TIME,
             offset: 0.0,
             order,
@@ -184,6 +186,16 @@ mod tests {
             assert!((across - f64::from(TIME)).abs() < 1e-6);
             assert!((height - at).abs() < 1e-6);
         }
+    }
+
+    #[test]
+    fn a_dot_stands_at_its_clock_even_when_that_is_behind() {
+        let behind = Dot {
+            clock: TIME - 100,
+            ..dot(0.0)
+        };
+        let (across, _) = Axes::Blocks.spot(behind);
+        assert!((across - f64::from(TIME - 100)).abs() < 1e-6);
     }
 
     #[test]

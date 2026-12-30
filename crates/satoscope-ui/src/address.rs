@@ -332,6 +332,8 @@ impl Shown {
         };
         self.ask_search = Some(self.addresses.start(asked, typed));
         self.ask_newer = None;
+        // What it finds shows on the map.
+        self.tree = None;
     }
 
     /// Asks again for what may have changed with new blocks: the balance of
@@ -382,6 +384,7 @@ pub(crate) fn search_bar(ui: &mut egui::Ui, shown: &mut Shown) -> bool {
     if written.lost_focus() && ui.input(|input| input.key_pressed(Key::Enter)) && !text.is_empty() {
         shown.ask_search = Some(addresses.start(text.clone(), text));
         shown.ask_newer = None;
+        shown.tree = None;
     }
     let typing = written.has_focus() || written.lost_focus();
     if !addresses.typed.is_empty() && ui.button("x").clicked() {
@@ -418,6 +421,7 @@ pub(crate) fn search_bar(ui: &mut egui::Ui, shown: &mut Shown) -> bool {
             && let Some(time) = time
         {
             camera.go_to(time);
+            shown.tree = None;
         }
     }
 
@@ -667,6 +671,7 @@ mod tests {
 
     fn dot(time: u32) -> Dot {
         Dot {
+            clock: time,
             time,
             offset: 0.0,
             order: 0.5,

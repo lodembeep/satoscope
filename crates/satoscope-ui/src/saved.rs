@@ -16,12 +16,13 @@ const NAME: &str = "map";
 /// With the process after it, so that two windows do not write into one.
 const NEW: &str = "map.new";
 /// What a file starts with. The last byte is the version of what follows.
-const MAGIC: [u8; 8] = *b"SATOMAP\x01";
+const MAGIC: [u8; 8] = *b"SATOMAP\x02";
 
 /// What is kept of one block.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Kept {
     pub(crate) time: u32,
+    pub(crate) clock: u32,
     pub(crate) gap: u32,
     pub(crate) txs: u32,
 }
@@ -131,6 +132,7 @@ pub(crate) fn encode(
     out.count(blocks.len());
     for block in blocks {
         out.u32(block.time);
+        out.u32(block.clock);
         out.u32(block.gap);
         out.u32(block.txs);
     }
@@ -156,6 +158,7 @@ fn decode(bytes: &[u8]) -> Option<Saved> {
     let blocks = cursor.list(|cursor| {
         Some(Kept {
             time: cursor.u32()?,
+            clock: cursor.u32()?,
             gap: cursor.u32()?,
             txs: cursor.u32()?,
         })
@@ -212,6 +215,7 @@ mod tests {
         folds.add(&Block {
             height: 0,
             time: 1000,
+            clock: 900,
             gap: 0,
             txs: 2,
             out: 7,
@@ -219,6 +223,7 @@ mod tests {
         });
         let block = Kept {
             time: 1000,
+            clock: 900,
             gap: 0,
             txs: 2,
         };

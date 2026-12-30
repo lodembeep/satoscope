@@ -29,13 +29,13 @@ struct Out {
 
 // Where a dot stands with columns of `column` seconds: seconds from the left
 // edge, and the height. As `Axes::spot` in `axes.rs`.
-fn spot(time: u32, order: f32, column: u32) -> vec2<f32> {
-    var start = time;
+fn spot(clock: u32, order: f32, column: u32) -> vec2<f32> {
+    var start = clock;
     var within = 0.0;
     var rise = max(order, 0.0);
     if column > 0u {
-        let into = time % column;
-        start = time - into;
+        let into = clock % column;
+        start = clock - into;
         let spread = select(order, 0.5, order < 0.0);
         within = f32(column) * (0.5 + 0.8 * (spread - 0.5));
         rise = f32(into) / f32(column);
@@ -46,10 +46,10 @@ fn spot(time: u32, order: f32, column: u32) -> vec2<f32> {
 }
 
 // Where a dot is, in pixels of the map.
-fn place(time: u32, order: f32) -> vec2<f32> {
+fn place(clock: u32, order: f32) -> vec2<f32> {
     let dot = mix(
-        spot(time, order, view.column_from),
-        spot(time, order, view.column_to),
+        spot(clock, order, view.column_from),
+        spot(clock, order, view.column_to),
         view.done,
     );
     return vec2<f32>(
@@ -61,15 +61,15 @@ fn place(time: u32, order: f32) -> vec2<f32> {
 @vertex
 fn vertex(
     @builtin(vertex_index) index: u32,
-    @location(0) from_time: u32,
+    @location(0) from_clock: u32,
     @location(2) from_order: f32,
-    @location(3) to_time: u32,
-    @location(5) to_order: f32,
-    @location(6) width: f32,
-    @location(7) colour: vec4<f32>,
+    @location(4) to_clock: u32,
+    @location(6) to_order: f32,
+    @location(8) width: f32,
+    @location(9) colour: vec4<f32>,
 ) -> Out {
-    var a = place(from_time, from_order);
-    var b = place(to_time, to_order);
+    var a = place(from_clock, from_order);
+    var b = place(to_clock, to_order);
     // An end far off screen is brought near the edge, so that the part in
     // view stays smooth.
     a.x = max(a.x, -0.25 * view.size.x);

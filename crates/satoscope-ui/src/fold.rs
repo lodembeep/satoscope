@@ -493,6 +493,7 @@ mod tests {
         Block {
             height,
             time: u32::try_from(time).unwrap(),
+            clock: u32::try_from(time).unwrap(),
             gap: 0,
             txs,
             out,

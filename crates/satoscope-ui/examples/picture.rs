@@ -38,6 +38,7 @@ fn made_up() -> Vec<Block> {
             Block {
                 height,
                 time,
+                clock: time,
                 gap,
                 txs,
                 out: u64::from(txs) * 5_000_000_000,

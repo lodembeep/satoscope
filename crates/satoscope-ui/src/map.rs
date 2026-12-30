@@ -17,8 +17,9 @@ use crate::saved::{self, Kept, Saved};
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct Dot {
-    /// The time of its block, in Unix seconds.
-    pub time: u32,
+    /// The time of its block's header as it is, which can be earlier than
+    /// that of the block before. The two time axes go by this.
+    pub clock: u32,
     /// When it is told apart from the others of its block, in seconds before
     /// that time, zero or less: they are side by side, in block order, over the
     /// time since the block before. The thread, the timeline and the rows of
@@ -27,7 +28,14 @@ pub struct Dot {
     /// Its place in its block, from 0 for the first to 1 for the last, and
     /// below 0 for the only one.
     pub order: f32,
+    /// The time of its block on the map, in Unix seconds: it never runs
+    /// backwards.
+    pub time: u32,
 }
+
+/// The most seconds a header's clock is taken to stand before the time of a
+/// block ahead of it.
+const LATE: f64 = 4.0 * 3_600.0;
 
 /// The most transactions of a scope, unless the blocks in view alone hold
 /// more.
@@ -39,6 +47,7 @@ const SCOPE_BYTES: u64 = 16 << 20;
 #[derive(Debug, Clone, Copy)]
 struct Span {
     time: u32,
+    clock: u32,
     gap: u32,
     txs: u32,
     /// The transactions of the blocks before it.
@@ -112,6 +121,7 @@ fn spends(height: u32, coins: &[load::Coin]) -> Vec<Spend> {
 #[allow(clippy::cast_precision_loss)]
 fn place(span: Span, tx: u32) -> Dot {
     Dot {
+        clock: span.clock,
         time: span.time,
         offset: -(span.gap as f32) * (span.txs - 1 - tx) as f32 / span.txs as f32,
         order: if span.txs < 2 {
@@ -144,6 +154,7 @@ impl Map {
             self.folds.add(block);
             self.spans.push(Span {
                 time: block.time,
+                clock: block.clock,
                 gap: block.gap,
                 txs: block.txs,
                 before: self.txs(),
@@ -171,6 +182,7 @@ impl Map {
     pub fn save(&self, hash: [u8; 32]) -> Vec<u8> {
         let blocks = self.spans.iter().map(|span| Kept {
             time: span.time,
+            clock: span.clock,
             gap: span.gap,
             txs: span.txs,
         });
@@ -186,6 +198,7 @@ impl Map {
             .extend(saved.blocks.into_iter().map(|block: Kept| {
                 let span = Span {
                     time: block.time,
+                    clock: block.clock,
                     gap: block.gap,
                     txs: block.txs,
                     before,
@@ -314,6 +327,16 @@ impl Map {
         let end = self
             .spans
             .partition_point(|span| f64::from(span.time - span.gap) <= to);
+        // One with an early clock stands left of its place in chain order.
+        let late = self.spans[end..]
+            .iter()
+            .take_while(|span| f64::from(span.time) <= to + LATE)
+            .zip(1..)
+            .filter(|(span, _)| f64::from(span.clock) <= to)
+            .map(|(_, count)| count)
+            .last()
+            .unwrap_or(0);
+        let end = end + late;
         // There are fewer blocks than that.
         let height = |at: usize| u32::try_from(at).unwrap_or(u32::MAX);
 
@@ -525,6 +548,7 @@ impl Map {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::axes::Axes;
     use crate::coins::At;
 
     const ROOM: u64 = 1 << 30;
@@ -533,6 +557,7 @@ mod tests {
         Block {
             height,
             time,
+            clock: time,
             gap,
             txs,
             out: 0,
@@ -800,5 +825,25 @@ mod tests {
             })
         );
         assert_eq!(map.at(1450.0, height, (5.0, 0.01), lay), None);
+    }
+
+    #[test]
+    fn a_block_with_an_early_clock_is_pointed_at_and_read_where_its_clock_is() {
+        // The second block's header is 500 s behind the first's.
+        let early = Block {
+            clock: 500,
+            ..block(1, 1_000, 0, 1)
+        };
+        let blocks = [block(0, 1_000, 0, 1), early, block(2, 4_000, 3_000, 1)];
+        let map = scoped(&blocks, 0..3);
+        let lay = Lay::still(Axes::Blocks);
+
+        for (time, block) in [(1_000.0, 0), (500.0, 1)] {
+            let (_, height) = lay.spot(map.dot(block, 0).unwrap());
+            let found = map.at(time, f64::from(height), (50.0, 0.1), lay);
+            assert_eq!(found.map(|found| found.block), Some(block));
+        }
+        // A view that ends before the first one's time still takes it in.
+        assert_eq!(map.blocks_in(400.0, 600.0), 0..2);
     }
 }
