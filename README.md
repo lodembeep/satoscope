@@ -279,6 +279,14 @@ more rows, click a name to search it, and click a bar to pin its transaction.
 Zoomed out to where dots fold into rings, only the searched and pinned addresses
 have rows.
 
+Click the pinned dot again, or the pinned bar in Addresses, to open its money
+tree in place of the map: where its money came from to the left, where it went to
+the right, a step for each transaction. The biggest coin goes straight on and
+smaller ones branch off, each with its amount and how long it waited. Four or
+more payments in a straight chain fold into one, which a click unfolds. A tree
+stops at 500 transactions and says how many more there are. Click a transaction
+in it for its own tree, drag to move, and press Esc or the map button to go back.
+
 The map reaches the last block of the index. It reads dots and lines only for
 what is in view, so they can take a moment to show. If the arcs of hours and
 days do not fit in the window's memory, the oldest are left out and the top bar

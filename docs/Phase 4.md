@@ -4,8 +4,7 @@
 
 Phase 4 draws the index as a 2D map of the whole chain. It is milestone M5, the
 first map, in eight steps (section 8). This records what was approved on
-2026-12-29. What is built is in `CHANGELOG.md`: so far steps 1 to 4, 6 and 8, and of step 5 the
-details and the search: a window that syncs and draws the transactions and their
+2026-12-29. What is built is in `CHANGELOG.md`: so far steps 1 to 6 and 8: a window that syncs and draws the transactions and their
 coins in time, folded when zoomed out, or a row for each address, with zoom and a
 timeline.
 
@@ -87,11 +86,13 @@ beside the window and dropped when the view leaves. Coins spent after the scope
 arrive after its dots, and the way of a clicked dot is looked up through the whole chain.
 The totals are saved between launches (section 8).
 
-So far a click on a dot pins it, keeps its ways lit while the view moves, and
-lists its addresses (section 6). The rest of step 5 is the branches: a click on
-a dot opens them as a git view, with long straight chains folded and "+N more"
-where a limit stops a branch. This needs a walk that starts from a transaction:
-`query::walk` starts from an address or a group only.
+Step 5 built the click. A first click on a dot pins it, keeps its ways lit
+while the view moves, and lists its addresses (section 6). A second click opens
+its branches as a git view in place of the map: the coins it spends go back to
+the left, what it pays goes on to the right, with long straight chains folded
+and "+N more" where the limit of 500 transactions stops a branch. The walk
+starts from a transaction and is made of the index's own spends, not of
+`query::walk`, which starts from an address or a group only.
 
 ## 6. The screen
 
@@ -173,6 +174,8 @@ Built as proposed, each easy to change, and not yet confirmed:
   written addresses,
 - the look of the rings, and the zoom levels at which they change,
 - the spans at which the time axes of the dots change (2 days and 3 hours),
+- a money tree opens on the second click on a dot or bar, folds straight chains
+  from 4 transactions, and stops at 500 transactions,
 - the rows of the addresses mode: the searched address, then those of the pinned
   transaction, then those that moved most in view, all of them, and only the
   first two kinds when zoomed out to rings,
