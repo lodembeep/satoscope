@@ -366,7 +366,7 @@ impl Shown {
         let (left, span) = self.camera.as_ref()?.times();
         // Locked, the dots stay as far as a scope has room for all that would
         // be read for them.
-        if let Some(axes) = self.lock {
+        if let Some(axes) = self.lock.filter(|_| self.mode == Mode::Transactions) {
             let near = f64::from(axes.column());
             let held =
                 self.map.count_before(left + span + near) - self.map.count_before(left - near);
@@ -2100,6 +2100,13 @@ mod tests {
         frame(&context, &mut shown, Vec::new());
         assert_eq!(shown.lay, Lay::still(Axes::Blocks));
         assert_eq!(shown.fold_level(1280.0), None);
+
+        // So narrow that unlocked it would be rings, but not while locked.
+        assert_eq!(shown.fold_level(40.0), None);
+        // The addresses mode has no lock: it folds as if there were none.
+        shown.mode = Mode::Addresses;
+        assert!(shown.fold_level(40.0).is_some());
+        shown.mode = Mode::Transactions;
 
         shown.lock = None;
         frame(&context, &mut shown, Vec::new());
