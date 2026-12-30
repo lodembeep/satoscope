@@ -15,8 +15,8 @@ use std::fmt::Write as _;
 use std::io::Write as _;
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
 /// The exit status of a process stopped on purpose. `lib.rs` has the same.
 const STOPPED: c_int = 86;
@@ -63,6 +63,15 @@ struct Plan {
 
 static CHANGES: AtomicU64 = AtomicU64::new(0);
 
+/// Held while a line of the log is written, and by the stop: the kernel cuts
+/// a write short where another thread ends the process, which left half a
+/// line.
+static NOTING: Mutex<()> = Mutex::new(());
+
+fn noting() -> MutexGuard<'static, ()> {
+    NOTING.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 fn plan() -> Option<&'static Plan> {
     static PLAN: OnceLock<Option<Plan>> = OnceLock::new();
 
@@ -103,9 +112,15 @@ unsafe fn watched_path(path: *const c_char) -> Option<(&'static Plan, PathBuf)> 
 }
 
 impl Plan {
-    /// Adds a line to the log. The log is outside the folder, so writing it
-    /// is passed through.
+    /// Adds a line to the log.
     fn note(&self, line: &str) {
+        let _noting = noting();
+        self.append(line);
+    }
+
+    /// Writes a line of the log, under [`noting`]. The log is outside the
+    /// folder, so writing it is passed through.
+    fn append(&self, line: &str) {
         let log = std::fs::OpenOptions::new()
             .append(true)
             .create(true)
@@ -125,7 +140,9 @@ impl Plan {
     fn count(&self, what: &str) -> bool {
         let change = CHANGES.fetch_add(1, Ordering::SeqCst) + 1;
         if self.stop_before != 0 && change >= self.stop_before {
-            self.note(&format!("stopped\t{what}"));
+            // Held to the end, so that no other line is being written.
+            let _noting = noting();
+            self.append(&format!("stopped\t{what}"));
             // SAFETY: `_exit` takes any status and does not return.
             unsafe { _exit(STOPPED) }
         }
