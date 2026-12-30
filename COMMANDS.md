@@ -243,7 +243,8 @@ tree in place of the map: where its money came from to the left, where it went t
 the right, a step for each transaction. The biggest coin goes straight on and
 smaller ones branch off, each with its amount and how long it waited. Four or
 more payments in a straight chain fold into one, which a click unfolds. A tree
-stops at 500 transactions and says how many more there are. Click a transaction
+stops at 500 transactions, and marks each one it cuts at with "+N more before"
+or "+N more after", for the coins not followed. Click a transaction
 in it for its own tree, drag to move, and press Esc or the map button to go back.
 
 The map reaches the last block of the index. It reads dots and lines only for
