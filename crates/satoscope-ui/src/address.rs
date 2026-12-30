@@ -121,6 +121,8 @@ pub struct Addresses {
     /// The written addresses that came, by id: `None` for one with no written
     /// form.
     texts: HashMap<u32, Option<String>>,
+    /// Why they are not coming, if something is in the way.
+    pub(crate) trouble: Option<&'static str>,
     /// The ids on screen that had no text at the last look.
     wanted: Vec<u32>,
 }
@@ -135,15 +137,21 @@ pub(crate) fn amount(satoshis: u64) -> String {
     format!("{}.{:04} BTC", grouped(parts / 10_000), parts % 10_000)
 }
 
-/// What an address is called: its written form once it came.
-fn name(texts: &HashMap<u32, Option<String>>, id: u32) -> String {
+/// What stands for something a peer has yet to give.
+fn missing(trouble: Option<&'static str>) -> &'static str {
+    trouble.unwrap_or("fetching...")
+}
+
+/// What an address is called: its written form once it came, and until then
+/// its id and why.
+fn name(texts: &HashMap<u32, Option<String>>, id: u32, trouble: Option<&'static str>) -> String {
     match texts.get(&id) {
         Some(Some(text)) => match (text.get(..10), text.get(text.len().saturating_sub(4)..)) {
             (Some(start), Some(end)) if text.len() > 20 => format!("{start}...{end}"),
             _ => text.clone(),
         },
         Some(None) => "public key, no address".to_string(),
-        None => format!("id {id}"),
+        None => format!("id {id}: {}", missing(trouble)),
     }
 }
 
@@ -190,7 +198,7 @@ impl Addresses {
 
     /// What an address is called.
     pub(crate) fn name(&self, id: u32) -> String {
-        name(&self.texts, id)
+        name(&self.texts, id, self.trouble)
     }
 
     /// The id of the searched address, once it was found.
@@ -591,7 +599,7 @@ fn list<'a>(
                 paint(
                     ui,
                     rect,
-                    &name(&addresses.texts, side.id),
+                    &name(&addresses.texts, side.id, addresses.trouble),
                     &under,
                     &amount(side.amount),
                     colour,
@@ -612,7 +620,7 @@ fn id_and_total(ui: &mut egui::Ui, addresses: &Addresses, at: At) {
     ui.horizontal(|ui| {
         let txid = addresses.txid.as_ref().filter(|(of, _)| *of == at);
         let Some((_, txid)) = txid else {
-            ui.weak("tx id: reading...");
+            ui.weak(format!("tx id: {}", missing(addresses.trouble)));
             return;
         };
         let start = txid.get(..10).unwrap_or(txid);
@@ -811,12 +819,13 @@ mod tests {
     #[test]
     fn an_address_is_its_id_until_the_text_comes() {
         let mut texts = HashMap::new();
-        assert_eq!(name(&texts, 7), "id 7");
+        assert_eq!(name(&texts, 7, None), "id 7: fetching...");
+        assert_eq!(name(&texts, 7, Some("no peer yet")), "id 7: no peer yet");
 
         texts.insert(7, Some("1BoatSLRHtKNngkdXEeobR76b53LETtpyT".to_string()));
-        assert_eq!(name(&texts, 7), "1BoatSLRHt...tpyT");
+        assert_eq!(name(&texts, 7, None), "1BoatSLRHt...tpyT");
         texts.insert(7, None);
-        assert_eq!(name(&texts, 7), "public key, no address");
+        assert_eq!(name(&texts, 7, None), "public key, no address");
     }
 
     #[test]

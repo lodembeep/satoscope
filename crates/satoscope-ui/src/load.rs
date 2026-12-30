@@ -220,6 +220,9 @@ pub enum Update {
     /// The id of the transaction `at`, as a public peer's block has it, in
     /// the hex it is written in.
     Txid { at: At, txid: String },
+    /// Why written addresses and transaction ids are not coming, or `None`
+    /// once they do again.
+    TextTrouble(Option<&'static str>),
     /// The addresses of each transaction of `blocks`, asked with
     /// [`Loader::ask_flows`], in chain order.
     Flows { blocks: Range<u32>, txs: Vec<Flow> },

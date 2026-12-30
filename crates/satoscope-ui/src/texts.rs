@@ -5,13 +5,15 @@
 //! has a thread of its own, and neither the loading nor the window waits for
 //! it.
 
+use std::collections::HashSet;
+use std::iter;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, PoisonError};
 use std::thread;
 use std::time::Duration;
 
-use bitcoin::hashes::Hash;
-use bitcoin::{Address, BlockHash, Network};
+use bitcoin::hashes::{Hash, sha256};
+use bitcoin::{Address, BlockHash, Network, ScriptBuf};
 use codec::primitives::{AddrId, Height, TxIndex};
 use engine::Reader;
 use ingest::block_source::BlockAccess;
@@ -77,26 +79,45 @@ impl Texts {
         thread::Builder::new()
             .name("addresses".to_owned())
             .spawn(move || {
+                let mut trouble = None;
                 let mut fetch = Fetch {
                     reader,
                     cache: BlockCache::new(usize::try_from(cache_bytes).unwrap_or(usize::MAX)),
                     peers: None,
                 };
                 run(&asked, retry, |want| {
-                    let update = match want {
-                        Want::Id(id) => Update::Text {
-                            id,
-                            text: fetch.text(&mut source, id).ok()?,
-                        },
-                        Want::Tx(at) => Update::Txid {
-                            at,
-                            txid: fetch.txid(&mut source, at).ok()?,
-                        },
+                    let found = match want {
+                        Want::Id(id) => fetch
+                            .text(&mut source, id)
+                            .map(|text| (vec![Update::Text { id, text }], HashSet::<u32>::new())),
+                        Want::Tx(at) => fetch.tx(&mut source, at).map(|(txid, outputs)| {
+                            let ids = outputs.iter().map(|&(id, _)| id).collect();
+                            let texts = outputs.into_iter();
+                            let texts = texts.map(|(id, text)| Update::Text { id, text });
+
+                            (
+                                iter::once(Update::Txid { at, txid }).chain(texts).collect(),
+                                ids,
+                            )
+                        }),
                     };
-                    let told = updates.send(update);
+                    // Why something is missing is told when it changes.
+                    let now = found.as_ref().err().map(|&Later(why)| why);
+                    let mut told = Ok(());
+                    if now != trouble {
+                        trouble = now;
+                        told = updates.send(Update::TextTrouble(now));
+                    }
+                    let Ok((found, ids)) = found else {
+                        wake();
+                        return None;
+                    };
+                    for update in found {
+                        told = told.and(updates.send(update));
+                    }
                     wake();
 
-                    told.ok()
+                    told.ok().map(|()| ids)
                 });
             })
             .expect("a thread for the addresses");
@@ -134,8 +155,13 @@ fn take(wanted: &mut Vec<Want>, asked: Asked) {
 }
 
 /// Tries each thing asked with `tell`, which is `None` for one to try again
-/// after `retry`, until nothing can ask any more.
-fn run(asked: &Receiver<Asked>, retry: Duration, mut tell: impl FnMut(Want) -> Option<()>) {
+/// after `retry`, until nothing can ask any more. It gives the ids whose
+/// addresses it told on the way, which need not be fetched any more.
+fn run(
+    asked: &Receiver<Asked>,
+    retry: Duration,
+    mut tell: impl FnMut(Want) -> Option<HashSet<u32>>,
+) {
     let mut wanted: Vec<Want> = Vec::new();
     loop {
         let newer = if wanted.is_empty() {
@@ -165,16 +191,26 @@ fn run(asked: &Receiver<Asked>, retry: Duration, mut tell: impl FnMut(Want) -> O
             }
             let want = wanted[next];
             next += 1;
-            if tell(want).is_none() {
-                failed.push(want);
+            match tell(want) {
+                Some(ids) if !ids.is_empty() => {
+                    let missing = |want: &Want| !matches!(want, Want::Id(id) if ids.contains(id));
+                    failed.retain(missing);
+                    let rest = wanted.split_off(next);
+                    wanted.extend(rest.into_iter().filter(missing));
+                }
+                Some(_) => {}
+                None => failed.push(want),
             }
         }
         wanted = failed;
     }
 }
 
-/// An address that cannot be had now.
-struct Later;
+/// Why something cannot be had now, in a few words.
+struct Later(&'static str);
+
+const NO_INDEX: Later = Later("the index cannot be read");
+const NO_PEER: Later = Later("no peer yet");
 
 /// What an address is fetched with.
 struct Fetch<S> {
@@ -189,7 +225,7 @@ impl<S: BlockAccess> Fetch<S> {
     fn reader(&self) -> Result<Arc<Reader>, Later> {
         let reader = self.reader.lock().unwrap_or_else(PoisonError::into_inner);
 
-        reader.clone().ok_or(Later)
+        reader.clone().ok_or(NO_INDEX)
     }
 
     /// Has the block at `height` held. The reader is let go before the peer
@@ -199,14 +235,19 @@ impl<S: BlockAccess> Fetch<S> {
         source: &mut impl FnMut() -> Option<S>,
         height: Height,
     ) -> Result<(), Later> {
-        let record = self.reader()?.block(height).ok().flatten().ok_or(Later)?;
+        let record = self
+            .reader()?
+            .block(height)
+            .ok()
+            .flatten()
+            .ok_or(NO_INDEX)?;
         if self.peers.is_none() {
             self.peers = source();
         }
-        let peers = self.peers.as_mut().ok_or(Later)?;
+        let peers = self.peers.as_mut().ok_or(NO_PEER)?;
         let hash = BlockHash::from_byte_array(record.hash);
 
-        self.cache.fetch(peers, hash).map_err(|_| Later)
+        self.cache.fetch(peers, hash).map_err(|_| NO_PEER)
     }
 
     /// The written form of the address `id`, `None` for a script that has
@@ -219,33 +260,52 @@ impl<S: BlockAccess> Fetch<S> {
         // It is read in the block that paid it first.
         let first = {
             let reader = self.reader()?;
-            let mut history = reader.history_iter(AddrId(id)).map_err(|_| Later)?;
-            history.next().ok_or(Later)?.map_err(|_| Later)?.0
+            let mut history = reader.history_iter(AddrId(id)).map_err(|_| NO_INDEX)?;
+            history.next().ok_or(NO_INDEX)?.map_err(|_| NO_INDEX)?.0
         };
         self.fetch(source, first.height)?;
         let reader = self.reader()?;
-        let peers = self.peers.as_mut().ok_or(Later)?;
+        let peers = self.peers.as_mut().ok_or(NO_PEER)?;
         // Checked against the index by its hash, so never a wrong one.
         let script = self.cache.script_of(&reader, peers, AddrId(id));
-        let script = script.ok().flatten().ok_or(Later)?;
+        let script = script.ok().flatten().ok_or(NO_PEER)?;
 
-        Ok(Address::from_script(&script, Network::Bitcoin)
-            .ok()
-            .map(|address| address.to_string()))
+        Ok(written(&script))
     }
 
-    /// The id of the transaction `at`.
-    fn txid(&mut self, source: &mut impl FnMut() -> Option<S>, at: At) -> Result<String, Later> {
+    /// The id of the transaction `at`, and the written forms of the addresses
+    /// it pays: its block has them all.
+    #[allow(clippy::type_complexity)]
+    fn tx(
+        &mut self,
+        source: &mut impl FnMut() -> Option<S>,
+        at: At,
+    ) -> Result<(String, Vec<(u32, Option<String>)>), Later> {
         self.fetch(source, Height(at.0))?;
         let reader = self.reader()?;
-        let peers = self.peers.as_mut().ok_or(Later)?;
+        let peers = self.peers.as_mut().ok_or(NO_PEER)?;
         let details = self
             .cache
             .tx_details(&reader, peers, Height(at.0), TxIndex(at.1));
-        let details = details.ok().flatten().ok_or(Later)?;
+        let details = details.ok().flatten().ok_or(NO_PEER)?;
+        let mut outputs = Vec::new();
+        for output in &details.outputs {
+            // Looked up by its hash, so it is the index's own address.
+            let hash = sha256::Hash::hash(output.script.as_bytes()).to_byte_array();
+            if let Some(id) = reader.addr_id(&hash).map_err(|_| NO_INDEX)? {
+                outputs.push((id.0, written(&output.script)));
+            }
+        }
 
-        Ok(details.txid.to_string())
+        Ok((details.txid.to_string(), outputs))
     }
+}
+
+/// The written form of `script`, if it has one.
+fn written(script: &ScriptBuf) -> Option<String> {
+    Address::from_script(script, Network::Bitcoin)
+        .ok()
+        .map(|address| address.to_string())
 }
 
 #[cfg(test)]
@@ -254,10 +314,9 @@ mod tests {
 
     use bitcoin::absolute::LockTime;
     use bitcoin::block::{Header, Version};
-    use bitcoin::hashes::sha256;
     use bitcoin::{
-        Amount, Block, CompactTarget, PubkeyHash, PublicKey, ScriptBuf, Transaction, TxIn,
-        TxMerkleNode, TxOut, transaction,
+        Amount, Block, CompactTarget, PubkeyHash, PublicKey, Transaction, TxIn, TxMerkleNode,
+        TxOut, transaction,
     };
     use codec::records::links::{LinksEntry, LinksValue};
     use engine::Engine;
@@ -368,19 +427,41 @@ mod tests {
         );
         // There is no address 9.
         texts.ask(vec![0, 1, 9]);
-        // Nothing is told while there is no reader.
-        assert!(updates.recv_timeout(retry * 3).is_err());
+        let next = || updates.recv_timeout(Duration::from_secs(30)).unwrap();
+        let trouble = |why| Update::TextTrouble(why);
+        // While there is no reader, only why is told.
+        assert_eq!(next(), trouble(Some("the index cannot be read")));
         *reader.lock().unwrap() = Some(Arc::new(Reader::open(dir.path(), RAM).unwrap()));
 
-        let next = || updates.recv_timeout(Duration::from_secs(30)).unwrap();
-        // The first one failed, and comes after the second.
-        assert_eq!(next(), Update::Text { id: 1, text: None });
-        let written = Address::from_script(&hashed, Network::Bitcoin).unwrap();
-        let text = Some(written.to_string());
-        assert_eq!(next(), Update::Text { id: 0, text });
+        let text = Address::from_script(&hashed, Network::Bitcoin).unwrap();
+        let text = Some(text.to_string());
+        // The peer fails once. Every change of why is told before what came.
+        let mut told = Vec::new();
+        while told.len() < 2 {
+            match next() {
+                Update::TextTrouble(_) => {}
+                update => told.push(update),
+            }
+        }
+        assert!(told.contains(&Update::Text { id: 1, text: None }));
+        assert!(told.contains(&Update::Text {
+            id: 0,
+            text: text.clone()
+        }));
 
+        // A transaction brings the addresses it pays with its id.
         texts.ask_txid((0, 0));
         let txid = paying(&scripts).txdata[0].compute_txid().to_string();
-        assert_eq!(next(), Update::Txid { at: (0, 0), txid });
+        let told: Vec<_> = std::iter::from_fn(|| updates.recv_timeout(retry * 10).ok())
+            .filter(|update| !matches!(update, Update::TextTrouble(_)))
+            .collect();
+        assert_eq!(
+            told,
+            vec![
+                Update::Txid { at: (0, 0), txid },
+                Update::Text { id: 0, text },
+                Update::Text { id: 1, text: None },
+            ]
+        );
     }
 }

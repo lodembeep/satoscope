@@ -403,6 +403,8 @@ pub fn run(source: Source) -> anyhow::Result<()> {
                     let _ = wake.send_event(Wake::New);
                 };
                 texts = Some(Texts::spawn(started.reader(), for_texts, seeds, send, wake));
+            } else {
+                shown.addresses.trouble = Some("no peers on this network");
             }
             loader = Some(started);
             match sync {

@@ -326,6 +326,7 @@ impl Shown {
             }
             Update::Text { id, text } => self.addresses.take_text(id, text),
             Update::Txid { at, txid } => self.addresses.take_txid(at, txid),
+            Update::TextTrouble(why) => self.addresses.trouble = why,
         }
 
         false
