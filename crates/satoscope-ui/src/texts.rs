@@ -3,7 +3,7 @@
 //! peer, as `satoscope query --details` does. A peer may be slow: this has a
 //! thread of its own, and neither the loading nor the window waits for it.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::thread;
 use std::time::Duration;
@@ -65,6 +65,7 @@ impl Texts {
                     reader: None,
                     cache: BlockCache::new(usize::try_from(half).unwrap_or(usize::MAX)),
                     peers: None,
+                    told: false,
                 };
                 run(&asked, retry, |id| {
                     let text = fetch.text(&mut source, id).ok()?;
@@ -137,6 +138,8 @@ struct Fetch<S> {
     reader: Option<Reader>,
     cache: BlockCache,
     peers: Option<S>,
+    /// Whether it was said that the index does not open.
+    told: bool,
 }
 
 impl<S: BlockAccess> Fetch<S> {
@@ -154,7 +157,14 @@ impl<S: BlockAccess> Fetch<S> {
         });
         let reader = match reader {
             Some(reader) => reader,
-            None => open(&self.folder, self.ram_bytes).ok_or(Later)?,
+            // The loader has said what is wrong with the folder. This one
+            // has less memory, so it may fail where the loader does not.
+            None => Reader::open(&self.folder, self.ram_bytes).map_err(|error| {
+                if !std::mem::replace(&mut self.told, true) {
+                    eprintln!("the written addresses cannot be read: {error}");
+                }
+                Later
+            })?,
         };
         let reader = self.reader.insert(reader);
         let peers = match &mut self.peers {
@@ -169,11 +179,6 @@ impl<S: BlockAccess> Fetch<S> {
             .ok()
             .map(|address| address.to_string()))
     }
-}
-
-fn open(folder: &Path, ram_bytes: u64) -> Option<Reader> {
-    // What is wrong with the folder is for the loader to say.
-    Reader::open(folder, ram_bytes).ok()
 }
 
 #[cfg(test)]
