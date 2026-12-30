@@ -1,5 +1,7 @@
 //! The window: winit's events, and the surface drawn into.
 
+use bitcoin::Network;
+use ingest::single_fetch::PeerBlocks;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -20,6 +22,7 @@ use crate::draw::{Painter, lay_out};
 use crate::load::{Loader, Update};
 use crate::status::Status;
 use crate::syncer::{Plan, Syncer};
+use crate::texts::Texts;
 use crate::ui::Shown;
 
 /// The window and what draws into it.
@@ -148,6 +151,8 @@ impl Open {
 }
 
 struct App {
+    /// What fetches the written addresses, on mainnet.
+    texts: Option<Texts>,
     /// What reads the index, if there is one.
     loader: Option<Loader>,
     display: OwnedDisplayHandle,
@@ -285,11 +290,27 @@ impl ApplicationHandler<Wake> for App {
                     if let Some(at) = self.shown.ask_path.take() {
                         loader.ask_path(at);
                     }
+                    if let Some(at) = self.shown.ask_card.take() {
+                        loader.ask_card(at);
+                    }
+                    if let Some(text) = self.shown.ask_search.take() {
+                        loader.ask_search(text);
+                    }
+                }
+                if let (Some(ids), Some(texts)) = (self.shown.ask_texts.take(), &self.texts) {
+                    texts.ask(ids);
                 }
             }
             _ => {}
         }
     }
+}
+
+/// The public peers to fetch addresses from: `None` if no seed answered.
+fn seeds() -> Option<PeerBlocks> {
+    let peers = ingest::peers::from_dns_seeds();
+
+    (!peers.is_empty()).then(|| PeerBlocks::new(peers, Network::Bitcoin.magic()))
 }
 
 /// What to show: an index, or why none can be.
@@ -338,6 +359,7 @@ pub fn run(source: Source) -> anyhow::Result<()> {
         .context("no screen to open a window on")?;
     let (send, updates) = mpsc::channel();
     let (mut shown, mut loader, mut plan) = (Shown::new(0), None, None);
+    let mut texts = None;
     match source {
         Source::Missing(why) => shown.waiting = Some(why),
         Source::Index {
@@ -345,10 +367,31 @@ pub fn run(source: Source) -> anyhow::Result<()> {
             ram_bytes,
             sync,
         } => {
-            // Half for the reader of the index, half for the map.
-            shown = Shown::new(ram_bytes / 2);
+            // An eighth for the written addresses, the rest in halves for
+            // the reader of the index and the map.
+            let for_texts = ram_bytes / 8;
+            let half = (ram_bytes - for_texts) / 2;
+            shown = Shown::new(half);
+            // Only mainnet has seeds to ask.
+            let mainnet = sync
+                .as_ref()
+                .map_or(true, |plan| plan.args.network == Network::Bitcoin);
+            if mainnet {
+                let wake = event_loop.create_proxy();
+                let wake = move || {
+                    let _ = wake.send_event(Wake::New);
+                };
+                let updates = send.clone();
+                texts = Some(Texts::spawn(
+                    folder.clone(),
+                    for_texts,
+                    seeds,
+                    updates,
+                    wake,
+                ));
+            }
             let wake = event_loop.create_proxy();
-            loader = Some(Loader::spawn(folder, ram_bytes / 2, send, move || {
+            loader = Some(Loader::spawn(folder, half, send, move || {
                 // It fails once the window is closed.
                 let _ = wake.send_event(Wake::New);
             }));
@@ -370,6 +413,7 @@ pub fn run(source: Source) -> anyhow::Result<()> {
         proxy: event_loop.create_proxy(),
         plan,
         loader,
+        texts,
         sync: None,
         closing: false,
         open: None,

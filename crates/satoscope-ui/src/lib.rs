@@ -1,5 +1,6 @@
 //! The map in a window: what `satoscope-ui` draws and how it is driven.
 
+pub mod address;
 mod app;
 pub mod axis;
 pub mod camera;
@@ -13,6 +14,7 @@ pub mod map;
 pub mod saved;
 pub mod status;
 pub mod syncer;
+pub mod texts;
 pub mod ui;
 
 pub use app::{Source, run};

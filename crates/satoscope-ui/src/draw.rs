@@ -147,7 +147,13 @@ impl Painter {
                 (left - spare..=left + span + spare).contains(&time)
                     && (top - tall..=top + part + tall).contains(&f64::from(dot.height))
             };
-            lines::of(shown.map.coins(), on_screen, &shown.lit, laid.scale)
+            lines::of(
+                shown.map.coins(),
+                on_screen,
+                &shown.lit,
+                &shown.gold,
+                laid.scale,
+            )
         };
         self.lines.take(device, queue, &coins);
 

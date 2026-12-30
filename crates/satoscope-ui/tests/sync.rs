@@ -116,7 +116,10 @@ fn loaded(folder: &Path, least: usize) -> usize {
             | Update::Outgoing { .. }
             | Update::Path { .. }
             | Update::Restored(_)
-            | Update::Mark { .. } => {}
+            | Update::Mark { .. }
+            | Update::Card(_)
+            | Update::Search { .. }
+            | Update::Text { .. } => {}
         }
     }
 

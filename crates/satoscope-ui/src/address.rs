@@ -1,0 +1,611 @@
+//! The addresses on the map: the panel of a pinned dot, and the search.
+
+use std::collections::{HashMap, HashSet};
+
+use egui::{Align2, Color32, FontId, Id, Key, Rect, Sense, pos2, vec2};
+
+use crate::axis::date;
+use crate::camera::Camera;
+use crate::coins::At;
+use crate::fold::{Fold, grouped};
+use crate::lines::{self, Gold};
+use crate::load::{self, Card, Side};
+use crate::map::{Dot, Map};
+use crate::ui::Shown;
+
+/// The colour of a searched address.
+pub(crate) const GOLD: Color32 = Color32::from_rgb(255, 196, 92);
+
+/// How wide the panel is, in points, in a window wide enough for it.
+const PANEL: f32 = 360.0;
+
+/// How tall one row of the panel is, in points.
+const ROW: f32 = 36.0;
+
+/// How thick the thread of a searched address is, in points.
+const THREAD: f32 = 1.8;
+
+/// A searched address as the map shows it.
+#[derive(Debug)]
+struct Trail {
+    id: u32,
+    /// In satoshis.
+    balance: u64,
+    /// Its transactions, in chain order.
+    txs: Vec<At>,
+    /// Where each of them stands, in the same order.
+    dots: Vec<Dot>,
+}
+
+/// What a search came to.
+#[derive(Debug)]
+enum Answer {
+    /// There is no such address.
+    Unknown,
+    Trail(Trail),
+}
+
+/// What was last searched for.
+#[derive(Debug)]
+struct Search {
+    /// What was asked: an address, or `id 1234`.
+    asked: String,
+    /// True until the last ask of it is answered.
+    waiting: bool,
+    /// The answer, once one came.
+    answer: Option<Answer>,
+}
+
+/// What the window knows of addresses.
+#[derive(Debug, Default)]
+pub struct Addresses {
+    /// What is written in the search box.
+    typed: String,
+    search: Option<Search>,
+    /// The transaction whose addresses the panel is of.
+    card_of: Option<At>,
+    /// They, once they came.
+    card: Option<Card>,
+    /// True until the last ask for them is answered.
+    card_waiting: bool,
+    /// The written addresses that came, by id: `None` for one with no written
+    /// form.
+    texts: HashMap<u32, Option<String>>,
+    /// The ids on screen that had no text at the last look.
+    wanted: Vec<u32>,
+}
+
+/// An amount with four decimals, or all eight for one that would show as none.
+fn amount(satoshis: u64) -> String {
+    if (1..10_000).contains(&satoshis) {
+        return format!("0.{satoshis:08} BTC");
+    }
+    let parts = satoshis.saturating_add(5_000) / 10_000;
+
+    format!("{}.{:04} BTC", grouped(parts / 10_000), parts % 10_000)
+}
+
+/// What an address is called: its written form once it came.
+fn name(texts: &HashMap<u32, Option<String>>, id: u32) -> String {
+    match texts.get(&id) {
+        Some(Some(text)) => match (text.get(..10), text.get(text.len().saturating_sub(4)..)) {
+            (Some(start), Some(end)) if text.len() > 20 => format!("{start}...{end}"),
+            _ => text.clone(),
+        },
+        Some(None) => "public key, no address".to_string(),
+        None => format!("id {id}"),
+    }
+}
+
+/// When a dot is, in seconds.
+fn when(dot: Dot) -> f64 {
+    f64::from(dot.time) + f64::from(dot.offset)
+}
+
+/// The places in `dots`, which are in time order, of those between two times,
+/// with one more on each side so that the thread runs on past the view.
+fn between(dots: &[Dot], from: f64, to: f64) -> std::ops::Range<usize> {
+    let start = dots.partition_point(|&dot| when(dot) < from);
+    let end = dots.partition_point(|&dot| when(dot) <= to);
+
+    start.saturating_sub(1)..(end + 1).min(dots.len())
+}
+
+/// The time of the nearest dot before the middle of the view, or after it.
+fn next(dots: &[Dot], middle: f64, later: bool) -> Option<f64> {
+    let at = if later {
+        dots.partition_point(|&dot| when(dot) <= middle + 1e-3)
+    } else {
+        dots.partition_point(|&dot| when(dot) < middle - 1e-3)
+            .checked_sub(1)?
+    };
+
+    dots.get(at).map(|&dot| when(dot))
+}
+
+impl Addresses {
+    /// Starts a search for `asked`, shown in the box as `typed`.
+    fn start(&mut self, asked: String, typed: String) -> String {
+        self.typed = typed;
+        self.search = Some(Search {
+            asked: asked.clone(),
+            waiting: true,
+            answer: None,
+        });
+
+        asked
+    }
+
+    fn trail(&self) -> Option<&Trail> {
+        match self.search.as_ref()?.answer.as_ref()? {
+            Answer::Trail(trail) => Some(trail),
+            Answer::Unknown => None,
+        }
+    }
+
+    /// Takes in the answer to a search. A first answer with none of its
+    /// transactions in view moves the view to them all.
+    pub(crate) fn found(
+        &mut self,
+        map: &Map,
+        camera: Option<&mut Camera>,
+        text: &str,
+        found: Option<load::Found>,
+    ) {
+        // One that was typed over is not wanted any more.
+        let Some(search) = self.search.as_mut().filter(|search| search.asked == text) else {
+            return;
+        };
+        let first = search.answer.is_none();
+        let trail = found.map(|found| {
+            let (txs, dots) = found
+                .txs
+                .iter()
+                .filter_map(|&at| Some((at, map.dot(at.0, at.1)?)))
+                .unzip();
+
+            Trail {
+                id: found.id,
+                balance: found.balance,
+                txs,
+                dots,
+            }
+        });
+        if first
+            && let Some(trail) = &trail
+            && let Some(camera) = camera
+            && let (Some(&start), Some(&end)) = (trail.dots.first(), trail.dots.last())
+        {
+            let (left, span) = camera.times();
+            let seen = trail
+                .dots
+                .iter()
+                .any(|&dot| (left..=left + span).contains(&when(dot)));
+            if !seen {
+                // An hour at the least, around one alone.
+                let spare = ((when(end) - when(start)) * 0.05).max(1_800.0);
+                camera.show(when(start) - spare, when(end) + spare);
+            }
+        }
+        search.waiting = false;
+        search.answer = Some(trail.map_or(Answer::Unknown, Answer::Trail));
+    }
+
+    /// Takes in the addresses of a transaction.
+    pub(crate) fn take_card(&mut self, card: Card) {
+        if self.card_of == Some(card.at) {
+            self.card = Some(card);
+            self.card_waiting = false;
+        }
+    }
+
+    /// Takes in the written form of an address.
+    pub(crate) fn take_text(&mut self, id: u32, text: Option<String>) {
+        self.texts.insert(id, text);
+    }
+
+    /// True if the searched address has a transaction in the blocks of the
+    /// fold.
+    pub(crate) fn holds(&self, fold: &Fold) -> bool {
+        self.trail().is_some_and(|trail| {
+            let at = trail.txs.partition_point(|at| at.0 < fold.first);
+            trail.txs.get(at).is_some_and(|at| at.0 <= fold.last)
+        })
+    }
+
+    /// Where the transactions of the searched address stand, in time order.
+    pub(crate) fn dots(&self) -> &[Dot] {
+        self.trail().map_or(&[], |trail| &trail.dots)
+    }
+
+    /// The dots of the searched address between two times, and one more on
+    /// each side.
+    pub(crate) fn dots_between(&self, from: f64, to: f64) -> &[Dot] {
+        let dots = self.dots();
+
+        &dots[between(dots, from, to)]
+    }
+
+    /// True if any of them is from one time up to another.
+    pub(crate) fn any_between(&self, from: f64, to: f64) -> bool {
+        let dots = self.dots();
+        let at = dots.partition_point(|&dot| when(dot) < from);
+
+        dots.get(at).is_some_and(|&dot| when(dot) < to)
+    }
+
+    /// The addresses have to be read again, as the chain changed: the search
+    /// to ask for, if there is one.
+    pub(crate) fn reset(&mut self) -> Option<String> {
+        self.card_of = None;
+        self.card = None;
+        self.card_waiting = false;
+        self.texts.clear();
+        self.wanted.clear();
+        let search = self.search.as_mut()?;
+        search.waiting = true;
+        search.answer = None;
+
+        Some(search.asked.clone())
+    }
+}
+
+impl Shown {
+    /// Asks again for what may have changed with new blocks: the balance and
+    /// the transactions of the searched address, and who spent what the
+    /// pinned one paid.
+    pub(crate) fn look_up_again(&mut self) {
+        if let Some(search) = &mut self.addresses.search
+            && !search.waiting
+        {
+            search.waiting = true;
+            self.ask_search = Some(search.asked.clone());
+        }
+        if self.addresses.card.is_some() && !self.addresses.card_waiting {
+            self.addresses.card_waiting = true;
+            self.ask_card = self.addresses.card_of;
+        }
+    }
+
+    /// Asks for the addresses of the pinned dot when it is another one.
+    pub(crate) fn look_up_pin(&mut self) {
+        let at = self.pin.as_ref().map(|pin| (pin.block, pin.tx));
+        if at != self.addresses.card_of {
+            self.addresses.card_of = at;
+            self.addresses.card = None;
+            self.addresses.card_waiting = at.is_some();
+            self.ask_card = at;
+        }
+    }
+}
+
+/// The search box and what it found. True while the box has the keyboard.
+pub(crate) fn search_bar(ui: &mut egui::Ui, shown: &mut Shown) -> bool {
+    let addresses = &mut shown.addresses;
+    let written = ui.add(
+        egui::TextEdit::singleline(&mut addresses.typed)
+            .id(Id::unique("search"))
+            .hint_text("search an address...")
+            .desired_width(280.0),
+    );
+    let text = addresses.typed.trim().to_string();
+    if written.lost_focus() && ui.input(|input| input.key_pressed(Key::Enter)) && !text.is_empty() {
+        shown.ask_search = Some(addresses.start(text.clone(), text));
+    }
+    let typing = written.has_focus() || written.lost_focus();
+    if !addresses.typed.is_empty() && ui.button("x").clicked() {
+        addresses.typed.clear();
+        addresses.search = None;
+        shown.ask_search = None;
+    }
+    let Some(search) = &addresses.search else {
+        return typing;
+    };
+    let Some(answer) = &search.answer else {
+        ui.weak("searching...");
+        return typing;
+    };
+    let Answer::Trail(trail) = answer else {
+        ui.weak("no such address");
+        return typing;
+    };
+    let count = trail.txs.len() as u64;
+    let plural = if count == 1 { "" } else { "s" };
+    ui.colored_label(GOLD, format!("{} tx{plural}", grouped(count)));
+    ui.weak(format!("balance {}", amount(trail.balance)));
+    let Some(camera) = &mut shown.camera else {
+        return typing;
+    };
+    for (label, later) in [("< earlier", false), ("later >", true)] {
+        let (left, span) = camera.times();
+        let time = next(&trail.dots, left + span / 2.0, later);
+        let button = egui::Button::new(label).frame(false);
+        if ui.add_enabled(time.is_some(), button).clicked()
+            && let Some(time) = time
+        {
+            camera.go_to(time);
+        }
+    }
+
+    typing
+}
+
+/// One row of the panel.
+#[derive(Clone, Copy)]
+enum Row<'a> {
+    Title(&'static str),
+    /// An address the coins came from.
+    From(&'a Side),
+    /// An address they went to.
+    To(&'a Side),
+    /// Nothing was spent: the coins are new.
+    Mined,
+}
+
+fn rows(card: &Card) -> Vec<Row<'_>> {
+    let mut rows = vec![Row::Title("came from")];
+    if card.inputs.is_empty() {
+        rows.push(Row::Mined);
+    }
+    rows.extend(card.inputs.iter().map(Row::From));
+    rows.push(Row::Title("went to"));
+    rows.extend(card.outputs.iter().map(Row::To));
+
+    rows
+}
+
+/// The lines between the pinned dot and those its address row is about.
+fn ties(map: &Map, at: Dot, row: Row) -> Vec<Gold> {
+    let (side, from_them) = match row {
+        Row::From(side) => (side, true),
+        Row::To(side) => (side, false),
+        Row::Title(_) | Row::Mined => return Vec::new(),
+    };
+
+    side.ties
+        .iter()
+        .filter_map(|&(block, tx)| map.dot(block, tx))
+        .map(|other| {
+            let (from, to) = if from_them { (other, at) } else { (at, other) };
+            Gold {
+                from,
+                to,
+                width: lines::width(side.amount),
+            }
+        })
+        .collect()
+}
+
+/// What a row of the panel says, as painted.
+fn paint(ui: &egui::Ui, rect: Rect, title: &str, under: &str, value: &str, colour: Color32) {
+    let painter = ui.painter();
+    let mono = FontId::monospace(13.0);
+    painter.text(
+        pos2(rect.min.x + 6.0, rect.min.y + 3.0),
+        Align2::LEFT_TOP,
+        title,
+        mono.clone(),
+        colour,
+    );
+    painter.text(
+        pos2(rect.max.x - 6.0, rect.min.y + 3.0),
+        Align2::RIGHT_TOP,
+        value,
+        mono,
+        colour,
+    );
+    painter.text(
+        pos2(rect.min.x + 6.0, rect.max.y - 3.0),
+        Align2::LEFT_BOTTOM,
+        under,
+        FontId::proportional(11.0),
+        Color32::from_gray(140),
+    );
+}
+
+/// The rows of the card that are on screen. Returns the one pointed at, the
+/// id of the one clicked, and the ids on screen.
+fn list<'a>(
+    ui: &mut egui::Ui,
+    addresses: &Addresses,
+    card: &'a Card,
+) -> (Option<Row<'a>>, Option<u32>, Vec<u32>) {
+    let rows = rows(card);
+    let from: HashSet<u32> = card.inputs.iter().map(|side| side.id).collect();
+    let searched = addresses.trail().map(|trail| trail.id);
+    let (mut pointed, mut clicked, mut seen) = (None, None, Vec::new());
+
+    // Room is left under the rows for the hint.
+    egui::ScrollArea::vertical()
+        .max_height(ui.available_height() - 24.0)
+        .auto_shrink(false)
+        .show_rows(ui, ROW, rows.len(), |ui, range| {
+            for (index, &row) in rows.iter().enumerate().take(range.end).skip(range.start) {
+                let (rect, _) =
+                    ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::hover());
+                let side = match row {
+                    Row::Title(title) => {
+                        ui.painter().text(
+                            pos2(rect.min.x + 6.0, rect.max.y - 4.0),
+                            Align2::LEFT_BOTTOM,
+                            title,
+                            FontId::proportional(12.0),
+                            Color32::from_gray(140),
+                        );
+                        continue;
+                    }
+                    Row::Mined => {
+                        paint(
+                            ui,
+                            rect,
+                            "new coins",
+                            "mined in this block",
+                            "",
+                            Color32::GRAY,
+                        );
+                        continue;
+                    }
+                    Row::From(side) | Row::To(side) => side,
+                };
+                seen.push(side.id);
+                let response = ui.interact(rect, Id::unique(("row", index)), Sense::click());
+                let gold = searched == Some(side.id);
+                if gold {
+                    ui.painter()
+                        .rect_filled(rect, 4.0, GOLD.gamma_multiply(0.16));
+                }
+                if response.hovered() {
+                    ui.painter()
+                        .rect_filled(rect, 4.0, Color32::from_white_alpha(14));
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    pointed = Some(row);
+                }
+                if response.clicked() {
+                    clicked = Some(side.id);
+                }
+                let under = if matches!(row, Row::To(_)) && from.contains(&side.id) {
+                    "change: back to an address it came from".to_string()
+                } else {
+                    let plural = if side.txs == 1 { "" } else { "s" };
+                    format!("{} transaction{plural}", grouped(side.txs))
+                };
+                let colour = if gold { GOLD } else { Color32::from_gray(230) };
+                paint(
+                    ui,
+                    rect,
+                    &name(&addresses.texts, side.id),
+                    &under,
+                    &amount(side.amount),
+                    colour,
+                );
+            }
+        });
+
+    (pointed, clicked, seen)
+}
+
+/// The panel of the pinned dot, over the right side of the map at `area`, and
+/// the gold lines: the thread of the searched address as far as it is on
+/// screen, and the ties of the row pointed at. `folded` when the map shows
+/// rings.
+pub(crate) fn over(ui: &egui::Ui, shown: &mut Shown, area: Rect, folded: bool) {
+    let mut gold = Vec::new();
+    if !folded && let Some(camera) = &shown.camera {
+        let (left, span) = camera.times();
+        let dots = shown.addresses.dots_between(left, left + span);
+        gold.extend(dots.windows(2).map(|pair| Gold {
+            from: pair[0],
+            to: pair[1],
+            width: THREAD,
+        }));
+    }
+
+    let mut wanted = Vec::new();
+    if let Some(pin) = &shown.pin {
+        let width = PANEL.min(area.width() / 2.0);
+        let corner = pos2(area.max.x - width, area.min.y);
+        let mut clicked = None;
+        let addresses = &shown.addresses;
+        egui::Area::new(Id::unique("card"))
+            .fixed_pos(corner)
+            .fade_in(false)
+            .show(ui.ctx(), |ui| {
+                let frame = egui::Frame::new()
+                    .fill(Color32::from_rgb(27, 29, 35))
+                    .inner_margin(12);
+                frame.show(ui, |ui| {
+                    let inside = vec2(width - 24.0, area.height() - 24.0);
+                    ui.set_min_size(inside);
+                    ui.set_max_size(inside);
+                    let when = date(i64::from(pin.dot().time)).replace(" UTC", "");
+                    ui.heading(egui::RichText::new(when).color(Color32::from_gray(235)));
+                    ui.weak(format!(
+                        "block {}, transaction {}",
+                        grouped(u64::from(pin.block)),
+                        pin.tx
+                    ));
+                    ui.add_space(8.0);
+                    let Some(card) = &addresses.card else {
+                        ui.weak("reading...");
+                        return;
+                    };
+                    let (pointed, row, seen) = list(ui, addresses, card);
+                    ui.weak("point at a row: its line lights. click: search it");
+                    if let Some(pointed) = pointed {
+                        gold.extend(ties(&shown.map, pin.dot(), pointed));
+                    }
+                    clicked = row;
+                    wanted = seen;
+                });
+            });
+        if let Some(id) = clicked {
+            let asked = format!("id {id}");
+            let typed = match shown.addresses.texts.get(&id) {
+                Some(Some(text)) => text.clone(),
+                _ => asked.clone(),
+            };
+            shown.ask_search = Some(shown.addresses.start(asked, typed));
+        }
+    }
+
+    // The loader is told which texts to fetch, when that changes.
+    wanted.retain(|id| !shown.addresses.texts.contains_key(id));
+    wanted.sort_unstable();
+    wanted.dedup();
+    if wanted != shown.addresses.wanted {
+        shown.addresses.wanted.clone_from(&wanted);
+        shown.ask_texts = Some(wanted);
+    }
+    shown.gold = gold;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dot(time: u32) -> Dot {
+        Dot {
+            time,
+            offset: 0.0,
+            height: 0.5,
+        }
+    }
+
+    #[test]
+    fn amounts_are_written_with_four_decimals_and_dust_in_full() {
+        assert_eq!(amount(0), "0.0000 BTC");
+        assert_eq!(amount(546), "0.00000546 BTC");
+        assert_eq!(amount(231_000_000), "2.3100 BTC");
+        assert_eq!(amount(123_456_789_000_000), "1,234,567.8900 BTC");
+    }
+
+    #[test]
+    fn an_address_is_its_id_until_the_text_comes() {
+        let mut texts = HashMap::new();
+        assert_eq!(name(&texts, 7), "id 7");
+
+        texts.insert(7, Some("1BoatSLRHtKNngkdXEeobR76b53LETtpyT".to_string()));
+        assert_eq!(name(&texts, 7), "1BoatSLRHt...tpyT");
+        texts.insert(7, None);
+        assert_eq!(name(&texts, 7), "public key, no address");
+    }
+
+    #[test]
+    fn the_thread_runs_one_past_each_side_of_the_view() {
+        let dots = [dot(10), dot(20), dot(30), dot(40), dot(50)];
+
+        assert_eq!(between(&dots, 25.0, 35.0), 1..4);
+        assert_eq!(between(&dots, 0.0, 100.0), 0..5);
+        assert_eq!(between(&dots, 60.0, 70.0), 4..5);
+    }
+
+    #[test]
+    fn earlier_and_later_step_from_the_middle() {
+        let dots = [dot(10), dot(20), dot(30)];
+
+        assert_eq!(next(&dots, 20.0, false), Some(10.0));
+        assert_eq!(next(&dots, 20.0, true), Some(30.0));
+        assert_eq!(next(&dots, 10.0, false), None);
+        assert_eq!(next(&dots, 30.0, true), None);
+    }
+}

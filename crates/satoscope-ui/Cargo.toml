@@ -9,6 +9,7 @@ license.workspace = true
 
 [dependencies]
 anyhow = "1.0.105"
+bitcoin = "0.32.103"
 bytemuck = { version = "1", features = ["derive"] }
 clap = { version = "4.6.10", features = ["derive"] }
 codec = { path = "../codec" }
@@ -19,12 +20,13 @@ engine = { path = "../engine" }
 ingest = { path = "../ingest" }
 logs = { path = "../logs" }
 pollster = "0.4"
+query = { path = "../query" }
 tokio = { version = "1.55.0", features = ["rt-multi-thread", "sync"] }
 wgpu = "30"
 winit = "0.30.13"
 
 [dev-dependencies]
 # The tests write the index they read.
-bitcoin = "0.32.103"
 tempfile = "3"
+thiserror = "2"
 testkit = { path = "../testkit" }

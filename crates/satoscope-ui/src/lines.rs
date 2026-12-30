@@ -13,6 +13,17 @@ const FADED: [u8; 4] = [122, 196, 242, 18];
 const PASSING_FADED: [u8; 4] = [122, 196, 242, 5];
 /// A line on the way of the dot pointed at.
 const LIT: [u8; 4] = [235, 247, 255, 235];
+/// A line of a searched address, or of the address row pointed at.
+const GOLDEN: [u8; 4] = [255, 196, 92, 235];
+
+/// A line drawn in gold, between two dots.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Gold {
+    pub from: Dot,
+    pub to: Dot,
+    /// In points.
+    pub width: f32,
+}
 
 /// How thick the line of `amount` satoshis is, in points: a point, and more
 /// with each ten times the money, up to four.
@@ -27,14 +38,20 @@ pub fn width(amount: u64) -> f32 {
 /// first and faint, then those with a dot on screen, then the `lit` ones,
 /// bright. The others fade while there are any lit.
 #[must_use]
-pub fn of(coins: &[Coin], on_screen: impl Fn(&Dot) -> bool, lit: &[Coin], scale: f32) -> Vec<Line> {
+pub fn of(
+    coins: &[Coin],
+    on_screen: impl Fn(&Dot) -> bool,
+    lit: &[Coin],
+    gold: &[Gold],
+    scale: f32,
+) -> Vec<Line> {
     let line = |coin: &Coin, colour| Line {
         from: coin.from,
         to: coin.to,
         width: width(coin.amount) * scale,
         colour,
     };
-    let (passing, rest) = if lit.is_empty() {
+    let (passing, rest) = if lit.is_empty() && gold.is_empty() {
         (PASSING, REST)
     } else {
         (PASSING_FADED, FADED)
@@ -47,6 +64,12 @@ pub fn of(coins: &[Coin], on_screen: impl Fn(&Dot) -> bool, lit: &[Coin], scale:
         .map(|coin| line(coin, passing))
         .chain(coins.iter().filter(seen).map(|coin| line(coin, rest)))
         .chain(lit.iter().map(|coin| line(coin, LIT)))
+        .chain(gold.iter().map(|gold| Line {
+            from: gold.from,
+            to: gold.to,
+            width: gold.width * scale,
+            colour: GOLDEN,
+        }))
         .collect()
 }
 
@@ -215,12 +238,12 @@ mod tests {
     fn a_coin_that_only_passes_is_faint_and_drawn_under_the_others() {
         let coins = [coin(1, 2), coin(2, 3)];
 
-        let lines = of(&coins, |dot| dot.time == 3, &[], 1.0);
+        let lines = of(&coins, |dot| dot.time == 3, &[], &[], 1.0);
 
         assert_eq!(ends(&lines), [(1, 2, false), (2, 3, false)]);
         assert_eq!((lines[0].colour, lines[1].colour), (PASSING, REST));
         // The other way about, the order turns with them.
-        let lines = of(&coins, |dot| dot.time == 1, &[], 1.0);
+        let lines = of(&coins, |dot| dot.time == 1, &[], &[], 1.0);
         assert_eq!(ends(&lines), [(2, 3, false), (1, 2, false)]);
     }
 
@@ -228,10 +251,25 @@ mod tests {
     fn lit_coins_are_drawn_last_and_the_others_faded() {
         let coins = [coin(1, 2), coin(2, 3)];
 
-        let lines = of(&coins, |dot| dot.time == 1, &[coin(7, 9)], 1.0);
+        let lines = of(&coins, |dot| dot.time == 1, &[coin(7, 9)], &[], 1.0);
 
         assert_eq!(ends(&lines), [(2, 3, false), (1, 2, false), (7, 9, true)]);
         assert_eq!((lines[0].colour, lines[1].colour), (PASSING_FADED, FADED));
+    }
+
+    #[test]
+    fn gold_lines_are_drawn_last_and_fade_the_others() {
+        let gold = Gold {
+            from: coin(4, 5).from,
+            to: coin(4, 5).to,
+            width: 2.0,
+        };
+
+        let lines = of(&[coin(1, 2)], |_| true, &[], &[gold], 2.0);
+
+        assert_eq!(lines[0].colour, FADED);
+        assert_eq!(lines[1].colour, GOLDEN);
+        assert!((lines[1].width - 4.0).abs() < 1e-6);
     }
 
     #[test]

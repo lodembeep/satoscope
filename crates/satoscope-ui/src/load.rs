@@ -10,6 +10,11 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use bitcoin::Address;
+use bitcoin::address::NetworkUnchecked;
+use bitcoin::hashes::{Hash, sha256};
+use codec::primitives::AddrId;
+use codec::records::links::LinksEntry;
 use engine::{Height, Reader, TxIndex};
 use logs::LogError;
 
@@ -65,6 +70,8 @@ impl Marks {
 enum Ask {
     Scope(Range<u32>),
     Path(At),
+    Card(At),
+    Search(String),
     Save(Vec<u8>),
 }
 
@@ -89,6 +96,40 @@ pub struct Spend {
     pub spender: At,
     /// Their value, in satoshis.
     pub amount: u64,
+}
+
+/// An address on one side of a transaction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Side {
+    /// Its id in the index.
+    pub id: u32,
+    /// What it spent or got there, in satoshis.
+    pub amount: u64,
+    /// How many transactions its thread has.
+    pub txs: u64,
+    /// On the input side, the transactions that made the coins spent here;
+    /// on the output side, those that spend what it got here. In chain order,
+    /// each once.
+    pub ties: Vec<At>,
+}
+
+/// The addresses of one transaction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Card {
+    pub at: At,
+    pub inputs: Vec<Side>,
+    pub outputs: Vec<Side>,
+}
+
+/// An address searched for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Found {
+    /// Its id in the index.
+    pub id: u32,
+    /// In satoshis.
+    pub balance: u64,
+    /// Its transactions among the blocks sent, in chain order.
+    pub txs: Vec<At>,
 }
 
 /// What the map needs of one block.
@@ -139,6 +180,14 @@ pub enum Update {
     /// `hash`: give [`Map::save`](crate::map::Map::save) of it to
     /// [`Loader::save`].
     Mark { hash: [u8; 32] },
+    /// The addresses of the transaction asked with [`Loader::ask_card`].
+    Card(Card),
+    /// What `text`, asked with [`Loader::ask_search`], stands for: `None` if
+    /// it is no address or id that the index has.
+    Search { text: String, found: Option<Found> },
+    /// The written address of `id`, as a public peer's block has it: `None`
+    /// for one with no written form, such as a bare public key.
+    Text { id: u32, text: Option<String> },
     /// The chain changed below what was sent (a reorg): forget all of it, as
     /// it comes again.
     Reset,
@@ -192,6 +241,8 @@ impl Loader {
             scope: None,
             outgoing: None,
             path: None,
+            card: None,
+            search: None,
             marks,
             saved: 0,
             copy: None,
@@ -228,6 +279,18 @@ impl Loader {
     /// an [`Update::Mark`], as the saved copy.
     pub fn save(&self, bytes: Vec<u8>) {
         self.send(Ask::Save(bytes));
+    }
+
+    /// Asks for the addresses of the transaction: they come as an
+    /// [`Update::Card`]. Only the newest ask is answered.
+    pub fn ask_card(&self, at: At) {
+        self.send(Ask::Card(at));
+    }
+
+    /// Asks for the address that `text` names, an address or `id 1234`: it
+    /// comes as an [`Update::Search`]. Only the newest ask is answered.
+    pub fn ask_search(&self, text: String) {
+        self.send(Ask::Search(text));
     }
 
     fn send(&self, ask: Ask) {
@@ -272,6 +335,9 @@ struct Follow<W> {
     outgoing: Option<Range<u32>>,
     /// The newest path asked and not yet sent.
     path: Option<At>,
+    /// The newest card and search asked and not yet sent.
+    card: Option<At>,
+    search: Option<String>,
     marks: Marks,
     /// The blocks the last copy marked or read back holds.
     saved: u32,
@@ -325,6 +391,8 @@ impl<W: Fn()> Follow<W> {
                 self.outgoing = None;
             }
             Ask::Path(at) => self.path = Some(at),
+            Ask::Card(at) => self.card = Some(at),
+            Ask::Search(text) => self.search = Some(text),
             Ask::Save(bytes) => self.copy = Some(bytes),
         }
     }
@@ -351,6 +419,14 @@ impl<W: Fn()> Follow<W> {
                 let coins = path(reader, at, PATH_TXS, sent)?;
                 self.send(Update::Path { at, coins })?;
                 self.path = None;
+            } else if let Some(at) = self.card {
+                let card = card(reader, at, sent)?;
+                self.send(Update::Card(card))?;
+                self.card = None;
+            } else if let Some(text) = self.search.clone() {
+                let found = search(reader, &text, sent)?;
+                self.send(Update::Search { text, found })?;
+                self.search = None;
             } else if let Some(blocks) = self.scope.clone().filter(|blocks| blocks.end <= sent) {
                 let coins = blocks
                     .clone()
@@ -422,6 +498,8 @@ impl<W: Fn()> Follow<W> {
                 self.scope = None;
                 self.outgoing = None;
                 self.path = None;
+                self.card = None;
+                self.search = None;
                 self.saved = 0;
                 self.copy = None;
             }
@@ -659,6 +737,97 @@ fn path(reader: &Reader, at: At, most: usize, end: u32) -> Result<Vec<Spend>, en
     Ok(path)
 }
 
+/// How many transactions the thread of an address has.
+fn thread_len(reader: &Reader, addr_id: AddrId) -> Result<u64, engine::Error> {
+    let mut count = 0;
+    for row in reader.history_iter(addr_id)? {
+        row?;
+        count += 1;
+    }
+
+    Ok(count)
+}
+
+/// The addresses of the transaction `at`, which spends and pays nothing if it
+/// is not in the blocks below `end`.
+fn card(reader: &Reader, at: At, end: u32) -> Result<Card, engine::Error> {
+    let mut card = Card {
+        at,
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+    };
+    let (height, tx) = (Height(at.0), TxIndex(at.1));
+    let Some(links) = reader.links(height, tx)?.filter(|_| at.0 < end) else {
+        return Ok(card);
+    };
+    let sources = reader.sources_each([(height, tx)], |sources| sources)?;
+    let sources = sources.into_iter().flatten().next();
+    let sources = sources.ok_or(LogError::Reorged)?;
+    let side = |entry: &LinksEntry, mut ties: Vec<At>| {
+        ties.sort_unstable();
+        ties.dedup();
+
+        Ok::<_, engine::Error>(Side {
+            id: entry.addr_id.0,
+            amount: entry.amount,
+            txs: thread_len(reader, entry.addr_id)?,
+            ties,
+        })
+    };
+    for entry in &links.inputs {
+        let ties = sources
+            .iter()
+            .filter(|source| source.addr_id == entry.addr_id)
+            .map(|source| (source.made.height.0, source.made.tx_index.0))
+            .collect();
+        card.inputs.push(side(entry, ties)?);
+    }
+    for entry in &links.outputs {
+        let ties = reader
+            .spends(entry.addr_id, height, tx)?
+            .into_iter()
+            .map(|(_, by)| (by.height.0, by.tx_index.0))
+            .filter(|&(height, _)| height < end)
+            .collect();
+        card.outputs.push(side(entry, ties)?);
+    }
+
+    Ok(card)
+}
+
+/// The address that `text` names, an address or its id with or without `id `
+/// before it, and its transactions in the blocks below `end`.
+fn search(reader: &Reader, text: &str, end: u32) -> Result<Option<Found>, engine::Error> {
+    let text = text.trim();
+    let number = text.strip_prefix("id ").unwrap_or(text).trim();
+    let addr_id = if let Ok(id) = number.parse() {
+        (id < reader.next_addr_id()?.0).then_some(AddrId(id))
+    } else if let Ok(address) = text.parse::<Address<NetworkUnchecked>>() {
+        // The index has no network of its own: the script says it all.
+        let script = address.assume_checked().script_pubkey();
+        reader.addr_id(&sha256::Hash::hash(script.as_bytes()).to_byte_array())?
+    } else {
+        None
+    };
+    let Some(addr_id) = addr_id else {
+        return Ok(None);
+    };
+    let mut txs = Vec::new();
+    for row in reader.history_iter(addr_id)? {
+        let (key, _) = row?;
+        if key.height.0 >= end {
+            break;
+        }
+        txs.push((key.height.0, key.tx_index.0));
+    }
+
+    Ok(Some(Found {
+        id: addr_id.0,
+        balance: reader.balance(addr_id)?,
+        txs,
+    }))
+}
+
 /// The coins the transactions of the block at `height` spend.
 fn block_coins(reader: &Reader, height: u32) -> Result<Vec<Coin>, engine::Error> {
     let links = reader.links_block(Height(height))?;
@@ -743,8 +912,9 @@ mod tests {
     use crate::map::Map;
     use std::sync::mpsc::Receiver;
 
+    use bitcoin::{Network, PubkeyHash};
     use codec::primitives::AddrId;
-    use codec::records::links::{LinksEntry, LinksKey, LinksValue};
+    use codec::records::links::{LinksKey, LinksValue};
     use engine::Engine;
 
     use super::*;
@@ -1018,6 +1188,7 @@ mod tests {
         let (send, updates) = mpsc::channel();
         let _loader = Loader::spawn(dir.path().into(), RAM, send, || {});
 
+        // The first batch ends where a copy of the map is to be saved.
         let Update::Blocks(first) = next(&updates) else {
             panic!("no blocks");
         };
@@ -1251,6 +1422,120 @@ mod tests {
         // The mark after it is two blocks further on.
         answered();
         assert_eq!(saved::read(dir.path()).map(|saved| saved.blocks()), Some(2));
+    }
+
+    /// An address as typed, and the hash of its script.
+    fn address(byte: u8) -> (String, [u8; 32]) {
+        let address = Address::p2pkh(PubkeyHash::from_byte_array([byte; 20]), Network::Bitcoin);
+        let hash = sha256::Hash::hash(address.script_pubkey().as_bytes());
+
+        (address.to_string(), hash.to_byte_array())
+    }
+
+    #[test]
+    fn it_tells_the_addresses_of_a_transaction_and_finds_one_searched() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut engine = Engine::open(dir.path(), RAM).unwrap();
+        let (typed, _) = address(0);
+        let side = |entries: &[(u32, u64)]| {
+            let entry = |&(id, amount)| LinksEntry {
+                addr_id: AddrId(id),
+                amount,
+            };
+            entries.iter().map(entry).collect::<Vec<_>>()
+        };
+        let links = |inputs: &[(u32, u64)], outputs: &[(u32, u64)]| LinksValue {
+            inputs: side(inputs),
+            outputs: side(outputs),
+        };
+        let of = |id, (key, mut coin): Held| {
+            coin.addr_id = AddrId(id);
+            (key, coin)
+        };
+        let mut append = |links: &[LinksValue], new: &[u8], created: &[Held], spent: &[&[Held]]| {
+            let new: Vec<_> = new.iter().map(|&byte| address(byte).1).collect();
+            let sources: Vec<Vec<engine::Source>> = spent
+                .iter()
+                .map(|coins| coins.iter().map(|&(_, coin)| coin.into()).collect())
+                .collect();
+            let height = engine.tip().unwrap().map_or(0, |tip| tip.0 + 1);
+            engine
+                .append(engine::Block {
+                    hash: [u8::try_from(height + 1).unwrap(); 32],
+                    header_time: 1_000 + height,
+                    bits: 0,
+                    links,
+                    new_addresses: &new,
+                    created,
+                    spent: &spent.concat(),
+                    sources: &sources,
+                })
+                .unwrap();
+            engine.save().unwrap();
+        };
+        // Addresses 0 and 1 are paid, then spend together: to 2, and change to 0.
+        let (first, second) = (of(0, held(0, 0, 0, 50)), of(1, held(0, 0, 1, 30)));
+        append(
+            &[links(&[], &[(0, 50), (1, 30)])],
+            &[0, 1],
+            &[first, second],
+            &[&[]],
+        );
+        let third = of(2, held(1, 1, 0, 70));
+        append(
+            &[
+                links(&[], &[(3, 5)]),
+                links(&[(0, 50), (1, 30)], &[(2, 70), (0, 10)]),
+            ],
+            &[3, 2],
+            &[third],
+            &[&[], &[first, second]],
+        );
+        append(
+            &[links(&[], &[(3, 5)]), links(&[(2, 70)], &[(1, 60)])],
+            &[],
+            &[],
+            &[&[], &[third]],
+        );
+
+        let (send, updates) = mpsc::channel();
+        let loader = Loader::spawn(dir.path().into(), RAM, send, || {});
+        blocks(&updates, 3);
+
+        loader.ask_card((1, 1));
+        let side = |id, amount, txs, ties: &[At]| Side {
+            id,
+            amount,
+            txs,
+            ties: ties.to_vec(),
+        };
+        assert_eq!(
+            next(&updates),
+            Update::Card(Card {
+                at: (1, 1),
+                inputs: vec![side(0, 50, 2, &[(0, 0)]), side(1, 30, 3, &[(0, 0)])],
+                outputs: vec![side(2, 70, 2, &[(2, 1)]), side(0, 10, 2, &[])],
+            })
+        );
+
+        let found = |id, balance, txs: &[At]| {
+            Some(Found {
+                id,
+                balance,
+                txs: txs.to_vec(),
+            })
+        };
+        for (text, found) in [
+            (typed.as_str(), found(0, 10, &[(0, 0), (1, 1)])),
+            (" id 1 ", found(1, 60, &[(0, 0), (1, 1), (2, 1)])),
+            ("2", found(2, 0, &[(1, 1), (2, 1)])),
+            ("id 99", None),
+            ("not an address", None),
+        ] {
+            loader.ask_search(text.to_owned());
+            let text = text.to_owned();
+            assert_eq!(next(&updates), Update::Search { text, found });
+        }
     }
 
     #[test]
