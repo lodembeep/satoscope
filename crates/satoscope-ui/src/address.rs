@@ -585,10 +585,42 @@ fn list<'a>(
                     &amount(side.amount),
                     colour,
                 );
+                if response.contains_pointer()
+                    && let Some(Some(text)) = addresses.texts.get(&side.id)
+                {
+                    copy_button(ui, rect, Id::unique(("copy", index)), text);
+                }
             }
         });
 
     (pointed, clicked, seen)
+}
+
+/// The button at the bottom right of a row that copies `text` in full. It
+/// reads "copied" once it did.
+fn copy_button(ui: &egui::Ui, row: Rect, id: Id, text: &str) {
+    let spot = Rect::from_min_max(pos2(row.max.x - 56.0, row.max.y - 17.0), row.max);
+    let response = ui
+        .interact(spot, id, Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    let last = Id::unique("copied");
+    if response.clicked() {
+        ui.ctx().copy_text(text.to_string());
+        ui.data_mut(|data| data.insert_temp(last, text.to_string()));
+    }
+    let done = ui.data(|data| data.get_temp::<String>(last)).as_deref() == Some(text);
+    let colour = if response.hovered() {
+        Color32::WHITE
+    } else {
+        Color32::from_gray(180)
+    };
+    ui.painter().text(
+        pos2(row.max.x - 6.0, row.max.y - 3.0),
+        Align2::RIGHT_BOTTOM,
+        if done { "copied" } else { "copy" },
+        FontId::proportional(11.0),
+        colour,
+    );
 }
 
 /// The panel of the pinned dot, over the right side of the map at `area`, and

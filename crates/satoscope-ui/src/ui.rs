@@ -1761,6 +1761,53 @@ mod tests {
     }
 
     #[test]
+    fn a_row_pointed_at_copies_its_address_in_full() {
+        let text = "1BoatSLRHtKNngkdXEeobR76b53LETtpyT";
+        let (mut shown, context) = close();
+        let at = on_screen(&mut shown, &context, 1);
+        click_at(&mut shown, &context, at);
+        shown.take(Update::Card(card()));
+        shown.take(Update::Text {
+            id: 1,
+            text: Some(text.to_string()),
+        });
+        frame(&context, &mut shown, Vec::new());
+        frame(&context, &mut shown, Vec::new());
+
+        let first = row(&context, 1);
+        frame(&context, &mut shown, vec![egui::Event::PointerMoved(first)]);
+        let button = context
+            .read_response(egui::Id::unique(("copy", 1_usize)))
+            .expect("the button shows")
+            .rect
+            .center();
+        click_at_and_copied(&mut shown, &context, button, text);
+        // The row under the button was not clicked.
+        assert_eq!(shown.ask_search, None);
+    }
+
+    /// Clicks at `pos`, after which `text` is copied.
+    fn click_at_and_copied(shown: &mut Shown, context: &egui::Context, pos: Pos2, text: &str) {
+        frame(context, shown, vec![egui::Event::PointerMoved(pos)]);
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(context, shown, vec![button(true)]);
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0))),
+            events: vec![button(false)],
+            ..Default::default()
+        };
+        let (mut laid, output) = lay_out(context, input, shown);
+        laid.textures.clear();
+        let copy = egui::OutputCommand::CopyText(text.to_string());
+        assert_eq!(output.commands, [copy]);
+    }
+
+    #[test]
     fn a_row_pointed_at_is_tied_in_gold_and_a_click_searches_it() {
         let (mut shown, context) = close();
         let at = on_screen(&mut shown, &context, 1);
