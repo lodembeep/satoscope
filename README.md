@@ -263,6 +263,16 @@ against the index. That peer learns which blocks you look at. Until the address
 arrives, and on other chains, its id is shown. An eighth of the window's memory
 is kept for this.
 
+The switch on top changes between Transactions and Addresses, and keeps the time
+in view and the pinned dot. In Addresses, each address in view has a row, and its
+stream is thicker the more it holds. A transaction is a bar that joins the rows:
+a hollow end is paid from, a full end is paid to, and a small loop means that
+money came back to the same address. The searched address comes first, then those
+of the pinned transaction, then those that moved the most. Drag up or down for
+more rows, click a name to search it, and click a bar to pin its transaction.
+Zoomed out to where dots fold into rings, only the searched and pinned addresses
+have rows.
+
 The map reaches the last block of the index. It reads dots and lines only for
 what is in view, so they can take a moment to show. If the arcs of hours and
 days do not fit in the window's memory, the oldest are left out and the top bar

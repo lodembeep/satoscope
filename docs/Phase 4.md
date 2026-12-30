@@ -4,9 +4,10 @@
 
 Phase 4 draws the index as a 2D map of the whole chain. It is milestone M5, the
 first map, in eight steps (section 8). This records what was approved on
-2026-12-29. What is built is in `CHANGELOG.md`: so far steps 1 to 4 and 8, and of step 5 the
+2026-12-29. What is built is in `CHANGELOG.md`: so far steps 1 to 4, 6 and 8, and of step 5 the
 details and the search: a window that syncs and draws the transactions and their
-coins in time, folded when zoomed out, with zoom, a timeline and addresses.
+coins in time, folded when zoomed out, or a row for each address, with zoom and a
+timeline.
 
 The map has to work at any height: no block count is a limit to build for.
 100,000 blocks are 216,577 transactions (measured).
@@ -106,16 +107,15 @@ Approved on 2026-12-29, after trying steps 3 and 4, and built:
 - The top left says where the view is, such as "All > 2012 > Jul > 5 Jul", a
   click on a part goes there, and Esc goes one step out once any pin is let go.
 
-Approved the same day, addresses, in this order. The first two are built:
+Approved the same day, addresses, built in this order:
 
 - A pinned dot lists its addresses and amounts in the details. A row lights the
   lines to the dots its coins came from or went to, and a click on it searches
   the address.
 - A search takes an address or its id, and marks its transactions on the map and
   the timeline.
-
-The third, the addresses mode with one stream for each address, thicker when it
-holds more, is not built yet.
+- The addresses mode, with one stream for each address, thicker when it holds
+  more.
 
 The index has only the hash of each script, so a written address is read from
 the block that first paid it, fetched from a public peer of the DNS seeds and
@@ -167,6 +167,9 @@ Built as proposed, each easy to change, and not yet confirmed:
 - the window takes a quarter of the memory entered, an eighth of it for the
   written addresses,
 - the look of the rings, and the zoom levels at which they change,
+- the rows of the addresses mode: the searched address, then those of the pinned
+  transaction, then those that moved most in view, all of them, and only the
+  first two kinds when zoomed out to rings,
 - one arc per ring at rest, and the 500 transactions a lit way goes through,
 - a scope of about 15,000 transactions at most, with as many blocks again on each
   side of the view as fit in that,

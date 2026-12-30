@@ -33,6 +33,11 @@ later number, such as `0.4.1`, fixes a finished one.
   timeline. The written address is read from a block fetched from a public peer,
   on mainnet only; until then the id is shown. That peer learns which blocks are
   looked at. An eighth of the window's memory is kept for it.
+- The addresses mode, by a switch on top: a row through time for each address in
+  view, thicker when it holds more, and a bar for each transaction that joins
+  the rows it spends from and pays. A click on a name searches the address, and
+  one on a bar pins the transaction. The time in view and the pin stay when the
+  mode changes.
 - The map reaches the last block of the index, whatever its height. For the whole
   chain it keeps only each block's time and size and the totals of the periods.
   Dots and coins are read for one scope, the blocks in view and some around
