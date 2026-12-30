@@ -250,6 +250,19 @@ Click a dot to pin it: its ways stay lit while you drag and zoom. Pointing at
 another dot then only tells about it, clicking another moves the pin, and Esc or
 a click on empty space lets go.
 
+A pinned dot also lists its addresses on the right: where its coins came from
+and where they went, each with its amount and its number of transactions. Point
+at a row to light its lines, and click it to search that address. The box at the
+top searches an address, or an id as `id 1234`: it shows the number of
+transactions and the balance, marks them in gold on the map and the timeline,
+and steps to the earlier or later ones.
+
+The index keeps only hashes of addresses, so on mainnet the written address is
+read from the block that first paid it, fetched from a public peer and checked
+against the index. That peer learns which blocks you look at. Until the address
+arrives, and on other chains, its id is shown. An eighth of the window's memory
+is kept for this.
+
 The map reaches the last block of the index. It reads dots and lines only for
 what is in view, so they can take a moment to show. If the arcs of hours and
 days do not fit in the window's memory, the oldest are left out and the top bar

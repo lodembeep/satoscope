@@ -4,9 +4,9 @@
 
 Phase 4 draws the index as a 2D map of the whole chain. It is milestone M5, the
 first map, in eight steps (section 8). This records what was approved on
-2026-12-29. What is built is in `CHANGELOG.md`: so far steps 1 to 4 and 8, a window that
-syncs and draws the transactions and their coins in time, folded when zoomed
-out, with zoom and a timeline.
+2026-12-29. What is built is in `CHANGELOG.md`: so far steps 1 to 4 and 8, and of step 5 the
+details and the search: a window that syncs and draws the transactions and their
+coins in time, folded when zoomed out, with zoom, a timeline and addresses.
 
 The map has to work at any height: no block count is a limit to build for.
 100,000 blocks are 216,577 transactions (measured).
@@ -81,12 +81,11 @@ beside the window and dropped when the view leaves. Coins spent after the scope
 arrive after its dots, and the way of a clicked dot is looked up through the whole chain.
 The totals are saved between launches (section 8).
 
-So far a click on a dot only pins it, and keeps its ways lit while the view
-moves. In step 5 a click on a dot opens its branches as a git view, with long
-straight chains folded and "+N more" where a limit stops a branch. This needs a walk that
-starts from a transaction: `query::walk` starts from an address or a group
-only. The index has no txids or address text, so these are fetched from a
-public peer on demand.
+So far a click on a dot pins it, keeps its ways lit while the view moves, and
+lists its addresses (section 6). The rest of step 5 is the branches: a click on
+a dot opens them as a git view, with long straight chains folded and "+N more"
+where a limit stops a branch. This needs a walk that starts from a transaction:
+`query::walk` starts from an address or a group only.
 
 ## 6. The screen
 
@@ -107,11 +106,22 @@ Approved on 2026-12-29, after trying steps 3 and 4, and built:
 - The top left says where the view is, such as "All > 2012 > Jul > 5 Jul", a
   click on a part goes there, and Esc goes one step out once any pin is let go.
 
-Approved the same day and not yet built, addresses, in this order: a pinned dot
-lists its addresses and amounts in the details; a search for an address lights
-its transactions on the map and the timeline; then the addresses mode, one
-stream for each address, thicker when it holds more. The written addresses come
-from a peer, so the index does not change.
+Approved the same day, addresses, in this order. The first two are built:
+
+- A pinned dot lists its addresses and amounts in the details. A row lights the
+  lines to the dots its coins came from or went to, and a click on it searches
+  the address.
+- A search takes an address or its id, and marks its transactions on the map and
+  the timeline.
+
+The third, the addresses mode with one stream for each address, thicker when it
+holds more, is not built yet.
+
+The index has only the hash of each script, so a written address is read from
+the block that first paid it, fetched from a public peer of the DNS seeds and
+checked against the index, on a thread of its own and on mainnet only. The peer
+learns which blocks are looked at. Until then the id is shown. The index does
+not change.
 
 ## 7. Reading the index
 
@@ -154,7 +164,8 @@ Built as proposed, each easy to change, and not yet confirmed:
 - the sync runs in the same process as the window,
 - under the window the sync saves on a full batch, as `satoscope sync` does,
   and also once 5 seconds have passed since the last save,
-- the window takes a quarter of the memory entered,
+- the window takes a quarter of the memory entered, an eighth of it for the
+  written addresses,
 - the look of the rings, and the zoom levels at which they change,
 - one arc per ring at rest, and the 500 transactions a lit way goes through,
 - a scope of about 15,000 transactions at most, with as many blocks again on each

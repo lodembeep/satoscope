@@ -27,6 +27,12 @@ later number, such as `0.4.1`, fixes a finished one.
 - A click on a dot pins it, with a gold ring: its ways stay lit while the view
   moves. A click on another dot moves the pin, and Esc or a click on empty space
   lets go.
+- A pinned dot lists its addresses in a panel: what it spent from and paid to,
+  with amounts and each address's number of transactions. A search takes an
+  address or its id and marks its transactions in gold on the map and the
+  timeline. The written address is read from a block fetched from a public peer,
+  on mainnet only; until then the id is shown. That peer learns which blocks are
+  looked at. An eighth of the window's memory is kept for it.
 - The map reaches the last block of the index, whatever its height. For the whole
   chain it keeps only each block's time and size and the totals of the periods.
   Dots and coins are read for one scope, the blocks in view and some around
