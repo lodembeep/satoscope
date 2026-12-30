@@ -30,6 +30,8 @@ later number, such as `0.4.1`, fixes a finished one.
 - A click on a dot pins it, with a gold ring: its ways stay lit while the view
   moves. A click on another dot moves the pin, and Esc or a click on empty space
   lets go.
+- A pinned dot shows its transaction id, read from a public peer's block, and
+  what it pays in all.
 - A pinned dot lists its addresses in a panel: what it spent from and paid to,
   with amounts and each address's number of transactions. A search takes an
   address or its id and marks its transactions in gold on the map and the
@@ -54,8 +56,9 @@ later number, such as `0.4.1`, fixes a finished one.
   for while zooming.
 - In a money tree, a click on an address lights its way: the transactions it is
   in and its coins between them.
-- Text pastes into the search box, and a button on an address of the panel copies
-  it in full.
+- Text pastes into the search box. The panel copies the block number,
+  transaction id, total, amounts and addresses, and a click on an amount in a
+  money tree copies it.
 - The map reaches the last block of the index, whatever its height. For the whole
   chain it keeps only each block's time and size and the totals of the periods.
   Dots and coins are read for one scope, the blocks in view and some around

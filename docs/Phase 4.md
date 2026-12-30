@@ -4,8 +4,7 @@
 
 Phase 4 draws the index as a 2D map of the whole chain. It is milestone M5, the
 first map, in eight steps (section 8). This records what was approved on
-2026-12-29. What is built is in `CHANGELOG.md`: so far steps 1 to 4 and 6 to 8, and step 5 but for the transaction id and total
-amount of a pinned dot: a window that syncs and draws the transactions and their
+2026-12-29. What is built is in `CHANGELOG.md`: so far all eight steps: a window that syncs and draws the transactions and their
 coins in time, folded when zoomed out, or a row for each address, with zoom and a
 timeline.
 
@@ -132,6 +131,9 @@ Approved the same day, addresses, built in this order:
 - The addresses mode, with one stream for each address, thicker when it holds
   more.
 
+A pinned dot also shows its transaction id, read the same way from its block,
+and the total it pays, `OP_RETURN` excluded.
+
 The index has only the hash of each script, so a written address is read from
 the block that first paid it, fetched from a public peer of the DNS seeds and
 checked against the index, on a thread of its own and on mainnet only. The peer
@@ -210,6 +212,5 @@ chains with the fake peer, on a shared machine:
 So it costs about 8% where the processor sets the pace, and nothing seen where
 the peer does. No pauses were seen.
 
-Still to build from step 5: the transaction id and the total amount of a pinned
-dot. Sizing the dots of the addresses mode by link count, with its switch, was
+Sizing the dots of the addresses mode by link count, with its switch, was
 dropped (2026-12-30).

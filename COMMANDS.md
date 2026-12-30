@@ -223,19 +223,19 @@ Click a dot to pin it: its ways stay lit while you drag and zoom. Pointing at
 another dot then only tells about it, clicking another moves the pin, and Esc or
 a click on empty space lets go.
 
-A pinned dot also lists its addresses on the right: where its coins came from
-and where they went, each with its amount and its number of transactions. Point
+A pinned dot also shows its transaction id and what it pays in all, and lists its
+addresses on the right: where its coins came from and where they went, each with its amount and its number of transactions. Point
 at a row to light its lines, and click it to search that address. The box at the
 top searches an address, or an id as `id 1234`: it shows the number of
 transactions and the balance, marks them in gold on the map and the timeline,
 and steps to the earlier or later ones. A very busy address arrives in pieces, so
 its count grows for a while, and the x button stops it.
 
-The index keeps only hashes of addresses, so on mainnet the written address is
-read from the block that first paid it, fetched from a public peer and checked
-against the index. That peer learns which blocks you look at. Until the address
-arrives, and on other chains, its id is shown. An eighth of the window's memory
-is kept for this.
+The index keeps only hashes of addresses and no transaction ids, so on mainnet
+both are read from blocks fetched from a public peer: an address from the block
+that first paid it, checked against the index. That peer learns which blocks you
+look at. Until an address arrives, and on other chains, its id is shown. An
+eighth of the window's memory is kept for this.
 
 The switch on top changes between Transactions and Addresses, and keeps the time
 in view and the pinned dot. In Addresses, each address in view has a row, and its
@@ -261,8 +261,9 @@ In a tree, clicking an address in the panel lights its way instead of searching
 it: the transactions that pay it or spend what it has, and the coins between
 them. Click it again or press Esc to let go.
 
-Pointing at an address in the panel shows a button that copies it in full, and
-you can paste into the search box.
+The panel copies the block number, the transaction id, the total, and the amount
+and address of a row you point at. A click on an amount in a money tree copies
+it, and you can paste into the search box.
 
 While the window is still reading, it says so at the top of the map: a bar while
 it reads the chain at the start or the balances in Addresses, and a line while a
