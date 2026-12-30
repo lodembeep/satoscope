@@ -226,8 +226,11 @@ satoscope-ui [--folder <dir>] [--memory <GB>]
 
 It opens a window, starts the sync with the settings of the config file, as
 `satoscope sync` does, and shows the transactions placed in time. The map grows
-as blocks arrive: while they come in, the sync saves at least every 5 seconds. A line above the timeline says what the sync is doing. Closing the
-window or Ctrl+C saves first.
+as blocks arrive: while they come in, the sync saves at least every 5 seconds.
+A line above the timeline says what the sync is doing. A newer save is read
+beside the one on screen. If the two do not fit in the window's memory
+together, new blocks are not shown and the window says so: restart it, with
+more memory if need be. Closing the window or Ctrl+C saves first.
 
 - The window takes a quarter of the memory entered and the sync the rest, so a
   sync needs at least 2 GB.

@@ -150,7 +150,8 @@ takes in new saves. Neither one waits for the other.
 It needs no schema change and no new sync. The `Reader` got three additions for
 it: `links_block`, all the links of a block, and `newer` with `read_filters`, so
 that a newer save is read in the background while the map still answers from the
-one it has.
+one it has. Where the two do not fit in the window's memory together, new blocks
+are not shown and the window says so, until there is room or it is restarted.
 
 The totals of the periods are built block by block, only adding, so that a saved
 map only has to add the newer blocks. The one thing the window writes in the
