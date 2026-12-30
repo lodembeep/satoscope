@@ -228,7 +228,8 @@ days do not fit in the window's memory, the oldest are left out and the top bar
 says so.
 
 The top left says where the view is: click a part of it to go there. Esc lets go
-of a pin, and with none goes one step out.
+of a pin, and with none goes one step out. While you type in the search box, Esc
+leaves the map as it is.
 
 The window keeps a copy of its view of the whole chain in a file `map` in the
 index folder, so the next launch reads only the newer blocks. You can delete it:
