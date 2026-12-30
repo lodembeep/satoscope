@@ -261,7 +261,8 @@ and where they went, each with its amount and its number of transactions. Point
 at a row to light its lines, and click it to search that address. The box at the
 top searches an address, or an id as `id 1234`: it shows the number of
 transactions and the balance, marks them in gold on the map and the timeline,
-and steps to the earlier or later ones.
+and steps to the earlier or later ones. A very busy address arrives in pieces, so
+its count grows for a while, and the x button stops it.
 
 The index keeps only hashes of addresses, so on mainnet the written address is
 read from the block that first paid it, fetched from a public peer and checked

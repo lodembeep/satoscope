@@ -33,7 +33,7 @@ later number, such as `0.4.1`, fixes a finished one.
 - A pinned dot lists its addresses in a panel: what it spent from and paid to,
   with amounts and each address's number of transactions. A search takes an
   address or its id and marks its transactions in gold on the map and the
-  timeline. The written address is read from a block fetched from a public peer,
+  timeline. A very busy address arrives in pieces and can be stopped. The written address is read from a block fetched from a public peer,
   on mainnet only; until then the id is shown. That peer learns which blocks are
   looked at. An eighth of the window's memory is kept for it.
 - The addresses mode, by a switch on top: a row through time for each address in
