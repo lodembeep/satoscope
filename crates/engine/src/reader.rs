@@ -140,6 +140,50 @@ impl Reader {
         }
     }
 
+    /// The folder as saved since this reader, as one of its own, or `None` if
+    /// nothing was saved. This one goes on answering while the other is
+    /// read, which is what [`Reader::refresh`] cannot offer. It opens only
+    /// the files this one does not have open.
+    ///
+    /// The two fit in the RAM together. The new one has no filter for its
+    /// new files until [`Reader::read_filters`], which is for once this one
+    /// is gone.
+    ///
+    /// # Errors
+    ///
+    /// As [`Reader::refresh`]. [`sorted::Error::Share`] and [`Error::Ram`]
+    /// mean that the two do not fit together. This reader goes on either way.
+    pub fn newer(&self) -> Result<Option<Self>, Error> {
+        if self.logs.is_latest()? {
+            return Ok(None);
+        }
+        let mut loaded = Self::at(&self.dir, self.ram_bytes, Some(self));
+        if matches!(
+            loaded,
+            Err(Error::Tables(sorted::Error::Share { .. }) | Error::Ram(_))
+        ) {
+            self.drop_filters()?;
+            loaded = Self::at(&self.dir, self.ram_bytes, Some(self));
+        }
+        if loaded.is_err() {
+            // Its filters come back, if they were dropped.
+            self.share_out()?;
+        }
+
+        loaded.map(Some)
+    }
+
+    /// Gives the tables the filters that what the RAM has left holds, after
+    /// [`Reader::newer`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a filter cannot be read. Answers are right
+    /// without it, only slower.
+    pub fn read_filters(&self) -> Result<(), Error> {
+        self.share_out()
+    }
+
     fn at(dir: &Path, ram_bytes: u64, old: Option<&Self>) -> Result<Self, Error> {
         for _ in 0..TRIES {
             match Self::load(dir, ram_bytes, old) {
@@ -841,6 +885,53 @@ mod tests {
             + reader.tables.spends_view().index_bytes()
             + reader.coins.index_bytes()
             + reader.balances.index_bytes()
+    }
+
+    #[test]
+    fn a_newer_reader_is_read_while_the_old_one_answers() {
+        fn shared<T: Send + Sync>() {}
+        shared::<Reader>();
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut engine = Engine::open(dir.path(), 1 << 30).unwrap();
+        for _ in 0..150 {
+            append(&mut engine, true);
+        }
+        engine.save().unwrap();
+        let old = Reader::open(dir.path(), 1 << 30).unwrap();
+        assert!(old.newer().unwrap().is_none(), "nothing was saved");
+
+        for _ in 0..10 {
+            append(&mut engine, true);
+        }
+        engine.save().unwrap();
+        let new = old.newer().unwrap().unwrap();
+        assert_eq!(old.tip().unwrap(), Some(Height(149)));
+        assert_eq!(new.tip().unwrap(), Some(Height(159)));
+        assert!(old.block(Height(149)).unwrap().is_some());
+        drop(old);
+        new.read_filters().unwrap();
+        assert!(new.held_bytes() <= 1 << 30);
+        assert!(new.newer().unwrap().is_none());
+
+        // With no room beside the old one, the old one goes on.
+        let least = indexes(&new) + new.newest_bytes;
+        let tight = Reader::open(dir.path(), least + least / 4).unwrap();
+        for _ in 0..10 {
+            append(&mut engine, true);
+        }
+        engine.save().unwrap();
+        let refused = tight.newer();
+        assert!(
+            matches!(
+                refused,
+                Err(Error::Tables(sorted::Error::Share { .. }) | Error::Ram(_))
+            ),
+            "{:?}",
+            refused.map(|reader| reader.is_some())
+        );
+        assert_eq!(tight.tip().unwrap(), Some(Height(159)));
+        assert!(tight.block(Height(159)).unwrap().is_some());
     }
 
     #[test]

@@ -106,6 +106,9 @@ pub struct Snapshot {
     /// The list, to see whether the logs were cut since. The writer's own
     /// view has none.
     pub(crate) watch: Option<Arc<Path>>,
+
+    /// The bytes of that list, to see whether there is a newer one.
+    pub(crate) listed: Option<Arc<[u8]>>,
 }
 
 impl Snapshot {
@@ -133,6 +136,7 @@ impl Snapshot {
                 Ok(mut snapshot) => {
                     if cuts_now(&path)? == snapshot.cuts {
                         snapshot.watch = Some(path);
+                        snapshot.listed = Some(bytes.into());
                         return Ok(snapshot);
                     }
                 }
@@ -147,6 +151,19 @@ impl Snapshot {
         }
 
         Err(LogError::ListChanged)
+    }
+
+    /// Whether nothing was committed since this was taken. It only reads the
+    /// list. The writer's own view says it is.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the list cannot be read.
+    pub fn is_latest(&self) -> Result<bool, LogError> {
+        match (&self.watch, &self.listed) {
+            (Some(path), Some(listed)) => Ok(*read_list(path)? == **listed),
+            _ => Ok(true),
+        }
     }
 
     /// Looks whether the logs were cut since this was taken, for an answer
@@ -848,6 +865,7 @@ pub(crate) fn load(
         miners: Arc::default(),
         cuts: list.cuts,
         watch: None,
+        listed: None,
     };
 
     check_lengths(&logs)?;
