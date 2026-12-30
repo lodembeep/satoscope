@@ -54,7 +54,7 @@ The folder holds the logs, which say what is valid, and the tables:
   lock                  held by the one writer
   map                   the map's copy of the chain's totals, not the engine's:
                         written by satoscope-ui (docs/Phase 4.md, section 8)
-  map.new               the next copy, only while it is being written
+  map.new.<process>     the next copy, only while it is being written
   blocks.log            76 bytes per block, at height * 76
   links.log             one frame per block, back to back
   sources.log           the same, with the coins each transaction spends
