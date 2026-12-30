@@ -4,6 +4,7 @@
 //! the window asks for: the coins of the blocks in view, its scope.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::fmt;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
@@ -248,14 +249,28 @@ type Reread = Result<Option<Reader>, engine::Error>;
 pub type SharedReader = Arc<Mutex<Option<Arc<Reader>>>>;
 
 /// The thread that reads the index. Dropping it stops the thread.
-#[derive(Debug)]
 pub struct Loader {
     /// What is asked for. Dropped to stop: the thread waits on the other end.
     asks: Option<Sender<Ask>>,
     thread: Option<JoinHandle<()>>,
+    reader: SharedReader,
+}
+
+impl fmt::Debug for Loader {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // The reader has nothing to say.
+        f.debug_struct("Loader").finish_non_exhaustive()
+    }
 }
 
 impl Loader {
+    /// The reader this answers with, for who else reads the index: one
+    /// reader holds its indexes and newest blocks once.
+    #[must_use]
+    pub fn reader(&self) -> SharedReader {
+        Arc::clone(&self.reader)
+    }
+
     /// Starts to read the index in `folder`, keeping what the reader holds
     /// within `ram_bytes`. `wake` is called after each update is sent.
     ///
@@ -284,6 +299,7 @@ impl Loader {
         marks: Marks,
     ) -> Self {
         let (asks, asked) = mpsc::channel();
+        let reader = SharedReader::default();
         let mut follow = Follow {
             folder,
             ram_bytes,
@@ -303,11 +319,12 @@ impl Loader {
             copy: None,
             tip: 0,
             reader: None,
-            shared: SharedReader::default(),
+            shared: Arc::clone(&reader),
             reread: None,
             read_next: Instant::now(),
             before: Weak::new(),
             stale: false,
+            unfiltered: false,
             sent: None,
             waiting: None,
         };
@@ -319,6 +336,7 @@ impl Loader {
         Self {
             asks: Some(asks),
             thread: Some(thread),
+            reader,
         }
     }
 
@@ -463,6 +481,8 @@ struct Follow<W> {
     /// Whether the newest save does not fit beside the reader, so what is
     /// shown is older.
     stale: bool,
+    /// Whether the reader still has to read its filters.
+    unfiltered: bool,
     sent: Option<Sent>,
     /// Why nothing can be read, as last sent.
     waiting: Option<String>,
@@ -618,6 +638,11 @@ impl<W: Fn()> Follow<W> {
     /// Takes in what was saved since the last look, and sends what is new.
     fn look(&mut self) -> Result<(), Stopped> {
         self.take_reread()?;
+        self.read_filters();
+        // A reader that was given up may still be held: never a third.
+        if self.reader.is_none() && self.before.strong_count() > 0 {
+            return Ok(());
+        }
         let reader = match self.reader.take() {
             Some(reader) => {
                 self.start_reread(&reader);
@@ -663,7 +688,9 @@ impl<W: Fn()> Follow<W> {
         let started = thread::Builder::new()
             .name("reread".to_owned())
             .spawn(move || {
-                let _ = made.send(old.newer());
+                let newer = old.newer();
+                drop(old);
+                let _ = made.send(newer);
             });
         if started.is_ok() {
             self.reread = Some((coming, Instant::now()));
@@ -691,10 +718,8 @@ impl<W: Fn()> Follow<W> {
                 self.before = self.reader.as_ref().map_or_else(Weak::new, Arc::downgrade);
                 self.share(Some(&newer));
                 self.reader = Some(Arc::clone(&newer));
-                // Once the old one is gone. Answers are right without them.
-                if let Err(error) = newer.read_filters() {
-                    eprintln!("some of the index is read more slowly: {error}");
-                }
+                self.unfiltered = true;
+                self.read_filters();
                 self.stale = false;
 
                 Ok(true)
@@ -713,10 +738,25 @@ impl<W: Fn()> Follow<W> {
             }
             // It is opened again, and says what is wrong if it cannot be.
             Some(Err(_)) | None => {
+                self.before = self.reader.as_ref().map_or_else(Weak::new, Arc::downgrade);
                 self.share(None);
                 self.reader = None;
 
                 Ok(true)
+            }
+        }
+    }
+
+    /// Reads the filters of a newer reader, once the one before it is gone
+    /// and they fit. Answers are right without them.
+    fn read_filters(&mut self) {
+        if !self.unfiltered || self.before.strong_count() > 0 {
+            return;
+        }
+        if let Some(reader) = &self.reader {
+            self.unfiltered = false;
+            if let Err(error) = reader.read_filters() {
+                eprintln!("some of the index is read more slowly: {error}");
             }
         }
     }

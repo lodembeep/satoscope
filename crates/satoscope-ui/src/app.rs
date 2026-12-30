@@ -382,11 +382,17 @@ pub fn run(source: Source) -> anyhow::Result<()> {
             ram_bytes,
             sync,
         } => {
-            // An eighth for the written addresses, the rest in halves for
-            // the reader of the index and the map.
-            let for_texts = ram_bytes / 8;
-            let half = (ram_bytes - for_texts) / 2;
+            // A sixteenth for the blocks the written addresses are read in,
+            // the rest in the reader of the index, which serves both, and
+            // the map.
+            let for_texts = ram_bytes / 16;
+            let half = ram_bytes / 2 - for_texts;
             shown = Shown::new(half);
+            let wake = event_loop.create_proxy();
+            let started = Loader::spawn(folder, ram_bytes / 2, send.clone(), move || {
+                // It fails once the window is closed.
+                let _ = wake.send_event(Wake::New);
+            });
             // Only mainnet has seeds to ask.
             let mainnet = sync
                 .as_ref()
@@ -396,20 +402,9 @@ pub fn run(source: Source) -> anyhow::Result<()> {
                 let wake = move || {
                     let _ = wake.send_event(Wake::New);
                 };
-                let updates = send.clone();
-                texts = Some(Texts::spawn(
-                    folder.clone(),
-                    for_texts,
-                    seeds,
-                    updates,
-                    wake,
-                ));
+                texts = Some(Texts::spawn(started.reader(), for_texts, seeds, send, wake));
             }
-            let wake = event_loop.create_proxy();
-            loader = Some(Loader::spawn(folder, half, send, move || {
-                // It fails once the window is closed.
-                let _ = wake.send_event(Wake::New);
-            }));
+            loader = Some(started);
             match sync {
                 Ok(sync) => {
                     let status = Status::new(sync.args.last_height);

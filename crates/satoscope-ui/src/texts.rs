@@ -5,19 +5,20 @@
 //! has a thread of its own, and neither the loading nor the window waits for
 //! it.
 
-use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
+use std::sync::{Arc, PoisonError};
 use std::thread;
 use std::time::Duration;
 
-use bitcoin::{Address, Network};
+use bitcoin::hashes::Hash;
+use bitcoin::{Address, BlockHash, Network};
 use codec::primitives::{AddrId, Height, TxIndex};
 use engine::Reader;
 use ingest::block_source::BlockAccess;
 use query::details::BlockCache;
 
 use crate::coins::At;
-use crate::load::Update;
+use crate::load::{SharedReader, Update};
 
 /// How long after a failure the addresses that are still wanted are tried
 /// again.
@@ -45,27 +46,28 @@ pub struct Texts {
 }
 
 impl Texts {
-    /// Starts the thread, for the index in `folder`, keeping what it holds
-    /// within `ram_bytes`. `source` gives the peers to fetch from, or `None`
-    /// while there are none, and is not called before something is asked.
-    /// `wake` is called after each [`Update::Text`] is sent.
+    /// Starts the thread. It looks the index up with `reader`, which is the
+    /// loader's, and keeps at most `cache_bytes` of fetched blocks. `source`
+    /// gives the peers to fetch from, or `None` while there are none, and is
+    /// not called before something is asked. `wake` is called after each
+    /// [`Update::Text`] is sent.
     ///
     /// # Panics
     ///
     /// Panics if the system cannot start a thread.
     pub fn spawn<S: BlockAccess>(
-        folder: PathBuf,
-        ram_bytes: u64,
+        reader: SharedReader,
+        cache_bytes: u64,
         source: impl FnMut() -> Option<S> + Send + 'static,
         updates: Sender<Update>,
         wake: impl Fn() + Send + 'static,
     ) -> Self {
-        Self::retrying(folder, ram_bytes, source, updates, wake, RETRY)
+        Self::retrying(reader, cache_bytes, source, updates, wake, RETRY)
     }
 
     fn retrying<S: BlockAccess>(
-        folder: PathBuf,
-        ram_bytes: u64,
+        reader: SharedReader,
+        cache_bytes: u64,
         mut source: impl FnMut() -> Option<S> + Send + 'static,
         updates: Sender<Update>,
         wake: impl Fn() + Send + 'static,
@@ -75,15 +77,10 @@ impl Texts {
         thread::Builder::new()
             .name("addresses".to_owned())
             .spawn(move || {
-                // Half for the reader of the index, half for the blocks.
-                let half = ram_bytes / 2;
                 let mut fetch = Fetch {
-                    folder,
-                    ram_bytes: half,
-                    reader: None,
-                    cache: BlockCache::new(usize::try_from(half).unwrap_or(usize::MAX)),
+                    reader,
+                    cache: BlockCache::new(usize::try_from(cache_bytes).unwrap_or(usize::MAX)),
                     peers: None,
-                    told: false,
                 };
                 run(&asked, retry, |want| {
                     let update = match want {
@@ -181,44 +178,35 @@ struct Later;
 
 /// What an address is fetched with.
 struct Fetch<S> {
-    folder: PathBuf,
-    ram_bytes: u64,
-    /// Opened on the first ask.
-    reader: Option<Reader>,
+    reader: SharedReader,
     cache: BlockCache,
     peers: Option<S>,
-    /// Whether it was said that the index does not open.
-    told: bool,
 }
 
 impl<S: BlockAccess> Fetch<S> {
-    /// The reader of the index, the blocks held and the peers.
-    fn open(
+    /// The reader the loader answers with, `Later` while it has none, and
+    /// the loader says why.
+    fn reader(&self) -> Result<Arc<Reader>, Later> {
+        let reader = self.reader.lock().unwrap_or_else(PoisonError::into_inner);
+
+        reader.clone().ok_or(Later)
+    }
+
+    /// Has the block at `height` held. The reader is let go before the peer
+    /// is asked, so that a slow peer never keeps a save from being taken in.
+    fn fetch(
         &mut self,
         source: &mut impl FnMut() -> Option<S>,
-    ) -> Result<(&Reader, &BlockCache, &mut S), Later> {
-        // A reader that cannot take in the new save is opened again.
-        let reader = self.reader.take().and_then(|mut reader| {
-            reader.refresh().ok()?;
-            Some(reader)
-        });
-        let reader = match reader {
-            Some(reader) => reader,
-            // The loader has said what is wrong with the folder. This one
-            // has less memory, so it may fail where the loader does not.
-            None => Reader::open(&self.folder, self.ram_bytes).map_err(|error| {
-                if !std::mem::replace(&mut self.told, true) {
-                    eprintln!("the written addresses cannot be read: {error}");
-                }
-                Later
-            })?,
-        };
-        let reader = self.reader.insert(reader);
+        height: Height,
+    ) -> Result<(), Later> {
+        let record = self.reader()?.block(height).ok().flatten().ok_or(Later)?;
         if self.peers.is_none() {
             self.peers = source();
         }
         let peers = self.peers.as_mut().ok_or(Later)?;
-        Ok((reader, &self.cache, peers))
+        let hash = BlockHash::from_byte_array(record.hash);
+
+        self.cache.fetch(peers, hash).map_err(|_| Later)
     }
 
     /// The written form of the address `id`, `None` for a script that has
@@ -228,9 +216,17 @@ impl<S: BlockAccess> Fetch<S> {
         source: &mut impl FnMut() -> Option<S>,
         id: u32,
     ) -> Result<Option<String>, Later> {
-        let (reader, cache, peers) = self.open(source)?;
+        // It is read in the block that paid it first.
+        let first = {
+            let reader = self.reader()?;
+            let mut history = reader.history_iter(AddrId(id)).map_err(|_| Later)?;
+            history.next().ok_or(Later)?.map_err(|_| Later)?.0
+        };
+        self.fetch(source, first.height)?;
+        let reader = self.reader()?;
+        let peers = self.peers.as_mut().ok_or(Later)?;
         // Checked against the index by its hash, so never a wrong one.
-        let script = cache.script_of(reader, peers, AddrId(id));
+        let script = self.cache.script_of(&reader, peers, AddrId(id));
         let script = script.ok().flatten().ok_or(Later)?;
 
         Ok(Address::from_script(&script, Network::Bitcoin)
@@ -240,8 +236,12 @@ impl<S: BlockAccess> Fetch<S> {
 
     /// The id of the transaction `at`.
     fn txid(&mut self, source: &mut impl FnMut() -> Option<S>, at: At) -> Result<String, Later> {
-        let (reader, cache, peers) = self.open(source)?;
-        let details = cache.tx_details(reader, peers, Height(at.0), TxIndex(at.1));
+        self.fetch(source, Height(at.0))?;
+        let reader = self.reader()?;
+        let peers = self.peers.as_mut().ok_or(Later)?;
+        let details = self
+            .cache
+            .tx_details(&reader, peers, Height(at.0), TxIndex(at.1));
         let details = details.ok().flatten().ok_or(Later)?;
 
         Ok(details.txid.to_string())
@@ -254,10 +254,10 @@ mod tests {
 
     use bitcoin::absolute::LockTime;
     use bitcoin::block::{Header, Version};
-    use bitcoin::hashes::{Hash, sha256};
+    use bitcoin::hashes::sha256;
     use bitcoin::{
-        Amount, Block, BlockHash, CompactTarget, PubkeyHash, PublicKey, ScriptBuf, Transaction,
-        TxIn, TxMerkleNode, TxOut, transaction,
+        Amount, Block, CompactTarget, PubkeyHash, PublicKey, ScriptBuf, Transaction, TxIn,
+        TxMerkleNode, TxOut, transaction,
     };
     use codec::records::links::{LinksEntry, LinksValue};
     use engine::Engine;
@@ -356,8 +356,10 @@ mod tests {
         let mut peer = Some(Peer { blocks, fails: 1 });
         let (send, updates) = mpsc::channel();
         let retry = Duration::from_millis(20);
+        // As the loader has it, once it has opened the index.
+        let reader = SharedReader::default();
         let texts = Texts::retrying(
-            dir.path().into(),
+            Arc::clone(&reader),
             RAM,
             move || peer.take(),
             send,
@@ -366,6 +368,9 @@ mod tests {
         );
         // There is no address 9.
         texts.ask(vec![0, 1, 9]);
+        // Nothing is told while there is no reader.
+        assert!(updates.recv_timeout(retry * 3).is_err());
+        *reader.lock().unwrap() = Some(Arc::new(Reader::open(dir.path(), RAM).unwrap()));
 
         let next = || updates.recv_timeout(Duration::from_secs(30)).unwrap();
         // The first one failed, and comes after the second.
