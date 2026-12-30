@@ -288,6 +288,7 @@ more payments in a straight chain fold into one, which a click unfolds. A tree
 stops at 500 transactions, and marks each one it cuts at with "+N more before"
 or "+N more after", for the coins not followed. Click a transaction
 in it for its own tree, drag to move, and press Esc or the map button to go back.
+A search, the top left or the timeline also closes it.
 
 The map reaches the last block of the index. It reads dots and lines only for
 what is in view, so they can take a moment to show. If the arcs of hours and

@@ -39,14 +39,17 @@ Transactions mode is built first.
 
 ## 4. Where things are
 
-- **x is time**, from the block headers (`blocks`), never earlier than the
-  block before.
-- **Single dots** stand on two time axes that follow the zoom. From 2 days in
-  view a column is a day and up is the time of day; from 3 hours a column is an
-  hour and up is the minute; closer, each block stands at its time and up is the
-  place in it, the first one lowest. Within a day or an hour, the transactions of
-  a block are spread across the column in block order, so a line never runs to an
-  earlier column. The dots slide when the axes change.
+- **x is time**, from the block headers (`blocks`).
+- **Single dots** stand on two time axes that follow the zoom, by the clock of
+  their block's header as it is. From 2 days in view a column is a day and up is
+  the time of day; from 3 hours a column is an hour and up is the minute; closer,
+  each block stands at its time and up is the place in it, the first one lowest.
+  Within a day or an hour, the transactions of a block are spread across the
+  column in block order. A header's clock can be earlier than that of the block
+  before, so a line can run a little to the left. The dots slide when the axes
+  change.
+- The rings, the timeline and the rows of the addresses mode go by a time that
+  is never earlier than the block before.
 - Labels go from years to months, days and hours as the view zooms in. Quiet
   stretches stay true to time. Pointing shows the date and the block number.
 - The same data gives the same picture. Git lanes are used only once a dot is
