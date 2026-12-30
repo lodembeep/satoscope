@@ -2,7 +2,7 @@
 
 Bitcoin indexer and map, in Rust. The program, `satoscope`, reads blocks from
 public peers over raw P2P, indexes which addresses each transaction links and
-with what amounts, and looks an address up. The map, `satoscope-ui`, is being built.
+with what amounts, and looks an address up. The map is `satoscope-ui`, a program of its own.
 
 ## Hard rules
 
@@ -37,8 +37,7 @@ A document that breaks a hard rule is fixed in the same change.
 
 ## Where things stand
 
-- M4 is finished and on `main` (`0.4.1`, tag `v0.4.1`).
-- M5, the first map, is being built on `m5` (`0.5.0-dev`), as decided in
+- M5, the first map (`0.5.0`, pull request #77), is finished, as decided in
   `docs/Phase 4.md`. What is built is in `CHANGELOG.md`.
 - 100,000 synced blocks are enough (2026-12-22), with no full syncs before the
   Mx milestone (2026-12-24). It is no limit to build for: the map works at any

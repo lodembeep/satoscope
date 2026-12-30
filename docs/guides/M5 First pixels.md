@@ -38,7 +38,7 @@ The GPU guides (M5 to M7) are written from design, not from tested code. Adjust 
 **Steps**
 
 1. A loader thread owns the `Reader`, reads block by block and sends the dots over a channel.
-2. Turn each transaction into a `#[repr(C)]` instance. x is its block's time, never earlier than the block before; y is a hash of its place.
+2. Turn each transaction into a `#[repr(C)]` instance. x is its block's time, never earlier than the block before; y is a hash of its place (later replaced by the two time axes of `docs/Phase 4.md`, section 4).
 3. Append to the vertex buffer. Keep the dots already there.
 4. Draw with instancing: 4 corners per dot, rounded off in the fragment shader.
 
@@ -71,7 +71,7 @@ The GPU guides (M5 to M7) are written from design, not from tested code. Adjust 
 
 ## #50 Click a dot
 
-Picking works with an id buffer, see the `#50` section of `M7 Click to trace.md`.
+Picking is the nearest dot to the mouse, worked out on the processor (`Map::at`). The id buffer in the `#50` section of `M7 Click to trace.md` was not needed.
 
 ---
 
@@ -81,14 +81,14 @@ Picking works with an id buffer, see the `#50` section of `M7 Click to trace.md`
 
 **Steps** (addresses mode)
 
-1. Upload tx count and link count per dot, as `f32`.
-2. A uniform says which one to use. The shader computes the size: `log2(1 + value)`, scaled between a min and a max.
-3. Use the miner bit (#26) to pick the colour.
-4. An egui toggle changes the uniform only.
+1. Upload the tx count per dot, as `f32`.
+2. Make the size grow with `log2(1 + value)`, between a min and a max.
+3. Colour a dot by whether it was paid newly mined coins.
+
+Sizing by link count, with its switch, was dropped (2026-12-30).
 
 **Traps**
 
-- Do the log in the shader. Then switching is instant, with no new upload.
 - Keep a minimum size of about 2 pixels, or small dots flicker.
 - Draw big ones first, or they hide everything.
 

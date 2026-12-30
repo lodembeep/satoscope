@@ -4,9 +4,9 @@
 
 Phase 4 draws the index as a 2D map of the whole chain. It is milestone M5, the
 first map, in eight steps (section 8). This records what was approved on
-2026-12-29. What is built is in `CHANGELOG.md`: so far all eight steps: a window that syncs and draws the transactions and their
-coins in time, folded when zoomed out, or a row for each address, with zoom and a
-timeline.
+2026-12-29. All eight steps are built (`0.5.0`): a window that syncs and draws the
+transactions and their coins in time, folded when zoomed out, or a row for each
+address, with zoom and a timeline. What each one does is in `CHANGELOG.md`.
 
 The map has to work at any height: no block count is a limit to build for.
 100,000 blocks are 216,577 transactions (measured).

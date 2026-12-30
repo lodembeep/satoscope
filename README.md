@@ -1,6 +1,7 @@
 # satoscope
 
-A Bitcoin indexer in Rust, on the way to being a map of how addresses connect.
+A Bitcoin indexer in Rust, with a first map of how money moves between
+addresses.
 It reads blocks from public Bitcoin peers.
 
 **You do not need a Bitcoin node, and nothing here asks you to run one.**
@@ -19,14 +20,17 @@ It reads blocks from public Bitcoin peers.
 - Looks an address up: its transactions, who may have fed it and whom it may
   have fed.
 - You set how much memory it may use, from 1 GB up.
-- `satoscope-ui`, a second program, syncs in a window and shows the
-  transactions placed in time as the blocks arrive, with the coins between
-  them, folded into rings when zoomed out. It is the start of the map.
+- `satoscope-ui`, a second program, is the map. It syncs in a window and draws
+  the transactions placed in time as the blocks arrive, with the coins between
+  them, folded into rings when zoomed out. A dot can be pinned to see its
+  addresses and follow its money through a tree, an address can be searched,
+  and a second mode shows a row for each address (see "Open the map").
 
 ## What does not work yet
 
-- A click on the map zooms into a ring or pins a dot: it does not open a
-  transaction yet. Coinbases and unspent coins are not marked (`docs/Phase 4.md`).
+- The map is rough where it is busy: zoomed in on a busy hour the lines cover
+  each other, and most dots are drawn at the smallest size. With a long chain
+  the first blocks take some seconds to show.
 - The whole chain has not been synced. The target so far is the first 100,000
   blocks.
 - Proof of work and merkle roots are not checked. This is a known gap, left on

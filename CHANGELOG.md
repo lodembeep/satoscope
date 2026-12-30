@@ -4,7 +4,7 @@ One section per milestone, newest first. Version `0.<milestone>.0`
 is a finished milestone, `-dev` marks a build of one still being made, and a
 later number, such as `0.4.1`, fixes a finished one.
 
-## 0.5.0-dev: M5, first pixels (being built)
+## 0.5.0: M5, first pixels (2026-12-30)
 
 ### Added
 
@@ -35,10 +35,11 @@ later number, such as `0.4.1`, fixes a finished one.
 - A pinned dot lists its addresses in a panel: what it spent from and paid to,
   with amounts and each address's number of transactions. A search takes an
   address or its id and marks its transactions in gold on the map and the
-  timeline. A very busy address arrives in pieces and can be stopped. The written address is read from a block fetched from a public peer,
-  on mainnet only; until then the id is shown, and why. The block of the pinned
-  dot gives all the addresses it pays at once. That peer learns which blocks are
-  looked at. A sixteenth of the window's memory is kept for it.
+  timeline. A very busy address arrives in pieces and can be stopped. The
+  written address is read from a block fetched from a public peer, on mainnet
+  only; until then the id is shown, and why. The block of the pinned dot gives
+  all the addresses it pays at once. That peer learns which blocks are looked
+  at. A sixteenth of the window's memory is kept for it.
 - The addresses mode, by a switch on top: a row through time for each address in
   view, thicker when it holds more, and a bar for each transaction that joins
   the rows it spends from and pays. A click on a name searches the address, and
@@ -71,6 +72,17 @@ later number, such as `0.4.1`, fixes a finished one.
 - The map is saved in a file `map` in the index folder, all but the newest 100
   blocks, so a relaunch reads only the newer ones. It is only a copy: if it does
   not match the index, the map is read from the index as before.
+
+### Data formats
+
+| Format                  | Version |
+|-------------------------|---------|
+| Index schema            | 5       |
+| CoinJoin rule           | 1       |
+| Engine list             | 3       |
+| Engine sorted files     | 1       |
+| Engine sorted sections  | 1       |
+| Map's saved copy        | 2       |
 
 ## 0.4.1: a fix after M4 (2026-12-29)
 
