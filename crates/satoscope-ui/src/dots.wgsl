@@ -8,6 +8,10 @@ struct View {
     pixels_per_height: f32,
     radius: f32,
     size: vec2<f32>,
+    // The seconds of a column on the way from and to, and the part done.
+    column_from: u32,
+    column_to: u32,
+    done: f32,
 }
 
 @group(0) @binding(0) var<uniform> view: View;
@@ -17,18 +21,38 @@ struct Out {
     @location(0) from_middle: vec2<f32>,
 }
 
+// Where a dot stands with columns of `column` seconds: seconds from the left
+// edge, and the height. As `Axes::spot` in `axes.rs`.
+fn spot(time: u32, order: f32, column: u32) -> vec2<f32> {
+    var start = time;
+    var within = 0.0;
+    var rise = max(order, 0.0);
+    if column > 0u {
+        let into = time % column;
+        start = time - into;
+        let spread = select(order, 0.5, order < 0.0);
+        within = f32(column) * (0.5 + 0.8 * (spread - 0.5));
+        rise = f32(into) / f32(column);
+    }
+    // Whole seconds are subtracted as integers: a float cannot hold them.
+    let seconds = f32(bitcast<i32>(start - view.left)) + within - view.left_rest;
+    return vec2<f32>(seconds, 0.95 - 0.9 * rise);
+}
+
 @vertex
 fn vertex(
     @builtin(vertex_index) corner: u32,
     @location(0) time: u32,
-    @location(1) offset: f32,
-    @location(2) height: f32,
+    @location(2) order: f32,
 ) -> Out {
-    // Whole seconds are subtracted as integers: a float cannot hold them.
-    let seconds = f32(bitcast<i32>(time - view.left)) + offset - view.left_rest;
+    let dot = mix(
+        spot(time, order, view.column_from),
+        spot(time, order, view.column_to),
+        view.done,
+    );
     let middle = vec2<f32>(
-        seconds * view.pixels_per_second,
-        (height - view.top) * view.pixels_per_height,
+        dot.x * view.pixels_per_second,
+        (dot.y - view.top) * view.pixels_per_height,
     );
     let from_middle = vec2<f32>(f32(corner & 1u), f32(corner >> 1u)) * 2.0 - 1.0;
     let pixel = middle + from_middle * view.radius;

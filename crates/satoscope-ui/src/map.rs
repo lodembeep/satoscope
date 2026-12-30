@@ -6,23 +6,27 @@
 
 use std::ops::Range;
 
+use crate::axes::Lay;
 use crate::coins::{Coin, Coins};
 use crate::fold::Folds;
 use crate::load::{self, Block, Spend};
 use crate::saved::{self, Kept, Saved};
 
-/// One transaction on the map, as the graphics card reads it.
+/// One transaction on the map, as the graphics card reads it. Where it stands
+/// on screen is worked out from this: see [`crate::axes`].
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct Dot {
     /// The time of its block, in Unix seconds.
     pub time: u32,
-    /// Where it stands before that time, in seconds, zero or less: the
-    /// transactions of a block sit side by side, in block order, over the time
-    /// since the block before.
+    /// When it is told apart from the others of its block, in seconds before
+    /// that time, zero or less: they are side by side, in block order, over the
+    /// time since the block before. The thread, the timeline and the rows of
+    /// the addresses go by this.
     pub offset: f32,
-    /// How far down the map, from 0 to 1.
-    pub height: f32,
+    /// Its place in its block, from 0 for the first to 1 for the last, and
+    /// below 0 for the only one.
+    pub order: f32,
 }
 
 /// The most transactions of a scope, unless the blocks in view alone hold
@@ -81,18 +85,6 @@ pub struct Map {
     room: u64,
 }
 
-/// The same for a transaction at every launch: a hash of where it is.
-#[allow(clippy::cast_precision_loss)]
-fn spread(height: u32, tx: u32) -> f32 {
-    let mut x = (u64::from(height) << 32 | u64::from(tx)).wrapping_add(0x9e37_79b9_7f4a_7c15);
-    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    x ^= x >> 31;
-
-    // 24 bits: what a float holds exactly, so the result stays under 1.
-    (x >> 40) as f32 / (1u32 << 24) as f32
-}
-
 /// The coins spent in the block at `height`: all that one transaction spends
 /// of another's is one.
 fn spends(height: u32, coins: &[load::Coin]) -> Vec<Spend> {
@@ -118,11 +110,15 @@ fn spends(height: u32, coins: &[load::Coin]) -> Vec<Spend> {
 
 /// Where transaction `tx` of the block at `height` stands.
 #[allow(clippy::cast_precision_loss)]
-fn place(height: u32, span: Span, tx: u32) -> Dot {
+fn place(span: Span, tx: u32) -> Dot {
     Dot {
         time: span.time,
         offset: -(span.gap as f32) * (span.txs - 1 - tx) as f32 / span.txs as f32,
-        height: spread(height, tx),
+        order: if span.txs < 2 {
+            -1.0
+        } else {
+            tx as f32 / (span.txs - 1) as f32
+        },
     }
 }
 
@@ -306,7 +302,7 @@ impl Map {
     pub fn dot(&self, block: u32, tx: u32) -> Option<Dot> {
         let span = *self.spans.get(block as usize)?;
 
-        (tx < span.txs).then(|| place(block, span, tx))
+        (tx < span.txs).then(|| place(span, tx))
     }
 
     /// The heights of the blocks that may have a dot between two times.
@@ -375,7 +371,7 @@ impl Map {
         let mut held = Coins::default();
         for (height, coins) in blocks.clone().zip(coins) {
             let span = self.spans[height as usize];
-            dots.extend((0..span.txs).map(|tx| place(height, span, tx)));
+            dots.extend((0..span.txs).map(|tx| place(span, tx)));
             for spend in spends(height, coins) {
                 if let Some(coin) = self.coin(spend) {
                     held.add(coin);
@@ -494,19 +490,21 @@ impl Map {
         start..start + count
     }
 
-    /// The dot nearest to a time and height, among those within `reach`: so
-    /// many seconds across and so much of the height down.
+    /// The dot nearest to a time and height as `lay` places them, among those
+    /// within `reach`: so many seconds across and so much of the height down.
     #[must_use]
-    pub fn at(&self, time: f64, height: f64, reach: (f64, f64)) -> Option<Found> {
-        let (blocks, mut start) = self.shown(time - reach.0, time + reach.0)?;
+    pub fn at(&self, time: f64, height: f64, reach: (f64, f64), lay: Lay) -> Option<Found> {
+        let spare = reach.0 + lay.reach();
+        let (blocks, mut start) = self.shown(time - spare, time + spare)?;
         let mut best: Option<(f64, Found)> = None;
         for block in blocks {
             let span = self.spans[block as usize];
             let dots = self.dots().get(start..start + span.txs as usize)?;
             start += span.txs as usize;
             for (tx, &dot) in (0..).zip(dots) {
-                let across = (f64::from(dot.time) + f64::from(dot.offset) - time) / reach.0;
-                let down = (f64::from(dot.height) - height) / reach.1;
+                let spot = lay.spot(dot);
+                let across = (spot.0 - time) / reach.0;
+                let down = (f64::from(spot.1) - height) / reach.1;
                 let far = across * across + down * down;
                 if far <= 1.0 && best.is_none_or(|(nearest, _)| far < nearest) {
                     let found = Found {
@@ -787,7 +785,10 @@ mod tests {
         let map = scoped(&[block(0, 1000, 0, 1), block(1, 1600, 600, 2)], 0..2);
         let dot = map.dots()[1];
 
-        let found = map.at(1301.0, f64::from(dot.height), (5.0, 0.01));
+        // Each block stands at its time, its first transaction lowest.
+        let lay = Lay::default();
+        let height = f64::from(lay.spot(dot).1);
+        let found = map.at(1600.0, height, (5.0, 0.01), lay);
 
         assert_eq!(
             found,
@@ -798,6 +799,6 @@ mod tests {
                 dot,
             })
         );
-        assert_eq!(map.at(1450.0, f64::from(dot.height), (5.0, 0.01)), None);
+        assert_eq!(map.at(1450.0, height, (5.0, 0.01), lay), None);
     }
 }

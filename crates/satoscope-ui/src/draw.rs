@@ -127,15 +127,21 @@ impl Painter {
                 pixels_per_height: (f64::from(height) / part) as f32,
                 radius: RADIUS * laid.scale,
                 size: [width as f32, height as f32],
+                column_from: shown.lay.from.column(),
+                column_to: shown.lay.to.column(),
+                done: shown.lay.done,
+                unused: 0.0,
             },
         );
         // A dot just outside still shows in part.
         let spare = span / f64::from(width) * f64::from(RADIUS * laid.scale);
+        // A column may hold a dot far from its own time.
+        let near = spare + shown.lay.reach();
         // Folded into rings, no transaction shows by itself.
         let range = if shown.fold_level(f64::from(laid.map.width())).is_some() {
             0..0
         } else {
-            shown.map.visible(left - spare, left + span + spare)
+            shown.map.visible(left - near, left + span + near)
         };
         // The coins of the transactions that show by themselves, and the lit
         // ones, which stay when the view is folded or far from their dots.
@@ -143,9 +149,9 @@ impl Painter {
             // A scope takes in whole blocks: not all their dots are on screen.
             let tall = part / f64::from(height) * f64::from(RADIUS * laid.scale);
             let on_screen = |dot: &Dot| {
-                let time = f64::from(dot.time) + f64::from(dot.offset);
+                let (time, height) = shown.lay.spot(*dot);
                 (left - spare..=left + span + spare).contains(&time)
-                    && (top - tall..=top + part + tall).contains(&f64::from(dot.height))
+                    && (top - tall..=top + part + tall).contains(&f64::from(height))
             };
             lines::of(
                 shown.map.coins(),

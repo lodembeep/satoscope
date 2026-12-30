@@ -13,8 +13,6 @@ const DAY: i64 = 24 * HOUR;
 
 /// The least a period is wide on screen, in points, to be the one shown.
 const LEAST_WIDTH: f64 = 24.0;
-/// The most time in view that may show single transactions, in seconds.
-const DOTS_SPAN: f64 = 6.0 * 3_600.0;
 /// The most single transactions in view.
 const MOST_DOTS: usize = 5_000;
 
@@ -65,7 +63,9 @@ impl Level {
     /// hold `count` transactions, or `None` to show them one by one.
     #[must_use]
     pub fn of(span: f64, width: f64, count: usize) -> Option<Self> {
-        if span <= DOTS_SPAN && count <= MOST_DOTS {
+        let day = Self::Day.nominal() / span * width;
+        // A column of the widest view of dots is a day.
+        if day >= LEAST_WIDTH && count <= MOST_DOTS {
             return None;
         }
         let fits = |level: &Self| level.nominal() / span * width >= LEAST_WIDTH;
@@ -513,12 +513,11 @@ mod tests {
 
     #[test]
     fn single_dots_need_a_short_and_quiet_view() {
-        assert_eq!(Level::of(DOTS_SPAN, 1280.0, MOST_DOTS), None);
-        assert_eq!(
-            Level::of(DOTS_SPAN, 1280.0, MOST_DOTS + 1),
-            Some(Level::Hour)
-        );
-        assert_eq!(Level::of(DOTS_SPAN + 1.0, 1280.0, 1), Some(Level::Hour));
+        // As long as a day is wide enough to be a column.
+        let most = 86_400.0 * 1280.0 / LEAST_WIDTH;
+        assert_eq!(Level::of(most, 1280.0, MOST_DOTS), None);
+        assert_eq!(Level::of(most, 1280.0, MOST_DOTS + 1), Some(Level::Day));
+        assert_eq!(Level::of(most * 2.0, 1280.0, 1), Some(Level::Week));
     }
 
     #[test]

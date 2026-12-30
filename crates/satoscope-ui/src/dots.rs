@@ -20,6 +20,12 @@ pub struct View {
     pub radius: f32,
     /// The map's size in pixels.
     pub size: [f32; 2],
+    /// The seconds of a column on the way from and on the way to, and how much
+    /// of the way is done: see [`crate::axes::Lay`].
+    pub column_from: u32,
+    pub column_to: u32,
+    pub done: f32,
+    pub unused: f32,
 }
 
 /// The most dots: what fits in the largest buffer every card must take,

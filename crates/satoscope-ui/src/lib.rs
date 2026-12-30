@@ -2,6 +2,7 @@
 
 pub mod address;
 mod app;
+pub mod axes;
 pub mod axis;
 pub mod camera;
 pub mod coins;

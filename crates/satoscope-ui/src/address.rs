@@ -528,7 +528,10 @@ pub(crate) fn over(
     let mut gold = Vec::new();
     if !folded && let Some(camera) = &shown.camera {
         let (left, span) = camera.times();
-        let dots = shown.addresses.dots_between(left, left + span);
+        let near = shown.lay.reach();
+        let dots = shown
+            .addresses
+            .dots_between(left - near, left + span + near);
         gold.extend(dots.windows(2).map(|pair| Gold {
             from: pair[0],
             to: pair[1],
@@ -600,7 +603,7 @@ mod tests {
         Dot {
             time,
             offset: 0.0,
-            height: 0.5,
+            order: 0.5,
         }
     }
 

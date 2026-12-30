@@ -125,7 +125,7 @@ mod tests {
         Dot {
             time: n,
             offset: 0.0,
-            height: 0.0,
+            order: 0.0,
         }
     }
 

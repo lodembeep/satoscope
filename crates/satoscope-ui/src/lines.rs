@@ -214,7 +214,7 @@ mod tests {
         let dot = |time| Dot {
             time,
             offset: 0.0,
-            height: 0.0,
+            order: 0.0,
         };
 
         Coin {

@@ -6,6 +6,7 @@ use egui::epaint::CubicBezierShape;
 use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, pos2, vec2};
 
 use crate::address::{self, Addresses, GOLD};
+use crate::axes::{Axes, Lay};
 use crate::axis::{civil, date, days, ticks};
 use crate::camera::{Camera, Size};
 use crate::coins::{At, Coin};
@@ -24,6 +25,10 @@ const TIMELINE_HEIGHT: f32 = 40.0;
 
 /// The width of one bar of the timeline, in points.
 const BAR: f32 = 2.0;
+
+/// How long the dots take to slide from one pair of axes to another, in
+/// seconds.
+const SLIDE: f64 = 0.3;
 
 /// How far from a dot the mouse still points at it, in points.
 const REACH: f64 = 5.0;
@@ -136,6 +141,10 @@ pub struct Shown {
     pub ask_texts: Option<Vec<u32>>,
     /// What is known of addresses.
     pub addresses: Addresses,
+    /// How the dots are laid out this frame.
+    pub lay: Lay,
+    /// When the last slide of the dots began, while single dots show.
+    slid: Option<f64>,
     /// Which of the two modes is on.
     pub mode: Mode,
     /// What the addresses mode holds.
@@ -172,6 +181,8 @@ impl Shown {
             ask_search: None,
             ask_texts: None,
             addresses: Addresses::default(),
+            lay: Lay::default(),
+            slid: None,
             mode: Mode::default(),
             streams: Streams::default(),
             ask_flows: None,
@@ -271,6 +282,32 @@ impl Shown {
         }
 
         false
+    }
+
+    /// Lays the dots out by `axes` at the time `now`: they slide there from
+    /// the axes before. True while they are on the way.
+    #[allow(clippy::cast_possible_truncation)]
+    fn slide(&mut self, axes: Axes, now: f64) -> bool {
+        let since = match self.slid {
+            // None showed before: they stand there at once.
+            None => {
+                self.lay = Lay::still(axes);
+                now - SLIDE
+            }
+            Some(_) if axes != self.lay.to => {
+                self.lay = Lay {
+                    from: self.lay.to,
+                    to: axes,
+                    done: 0.0,
+                };
+                now
+            }
+            Some(since) => since,
+        };
+        self.slid = Some(since);
+        self.lay.done = ((now - since) / SLIDE).clamp(0.0, 1.0) as f32;
+
+        self.lay.done < 1.0
     }
 
     /// Adds what the map now holds to the way of the pin.
@@ -646,14 +683,14 @@ fn about(level: Level, fold: &Fold) -> String {
 
 /// Where a dot is on screen.
 #[allow(clippy::cast_possible_truncation)]
-fn place(camera: &Camera, area: Rect, dot: Dot) -> Pos2 {
+fn place(camera: &Camera, area: Rect, lay: Lay, dot: Dot) -> Pos2 {
     let size = size(area);
-    let time = f64::from(dot.time) + f64::from(dot.offset);
+    let (time, height) = lay.spot(dot);
 
     area.min
         + vec2(
             camera.x(time, size) as f32,
-            camera.y(f64::from(dot.height), size) as f32,
+            camera.y(f64::from(height), size) as f32,
         )
 }
 
@@ -664,7 +701,7 @@ fn mark(painter: &egui::Painter, centre: Pos2, colour: Color32) {
 }
 
 /// The dot under the mouse, when transactions show one by one.
-fn dot_at(map: &Map, camera: &Camera, area: Rect, mouse: Pos2) -> Option<Found> {
+fn dot_at(map: &Map, camera: &Camera, area: Rect, lay: Lay, mouse: Pos2) -> Option<Found> {
     let size = size(area);
     let at = mouse - area.min;
     let reach = (
@@ -676,6 +713,7 @@ fn dot_at(map: &Map, camera: &Camera, area: Rect, mouse: Pos2) -> Option<Found> 
         camera.time_at(f64::from(at.x), size),
         camera.height_at(f64::from(at.y), size),
         reach,
+        lay,
     )
 }
 
@@ -694,7 +732,7 @@ fn click(shown: &mut Shown, area: Rect, mouse: Pos2) {
             shown.pin = None;
         }
     } else {
-        match dot_at(&shown.map, camera, area, mouse) {
+        match dot_at(&shown.map, camera, area, shown.lay, mouse) {
             // Clicked again, it keeps what it has seen.
             Some(found) if shown.pin.as_ref().is_some_and(|pin| pin.is(found)) => {}
             found => {
@@ -718,7 +756,7 @@ fn point(
 ) -> Option<String> {
     let found = response
         .hover_pos()
-        .and_then(|mouse| dot_at(&shown.map, camera, area, mouse));
+        .and_then(|mouse| dot_at(&shown.map, camera, area, shown.lay, mouse));
     // While one is pinned, the one pointed at is only told of.
     if let Some(found) = found
         && shown.pin.is_none()
@@ -731,14 +769,14 @@ fn point(
     let white = Color32::from_rgb(235, 247, 255);
     for coin in &shown.lit {
         for dot in [coin.from, coin.to] {
-            painter.circle_filled(place(camera, area, dot), 2.5, white);
+            painter.circle_filled(place(camera, area, shown.lay, dot), 2.5, white);
         }
     }
     let found = found?;
     if !response.dragged() {
         response.ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    mark(painter, place(camera, area, found.dot), white);
+    mark(painter, place(camera, area, shown.lay, found.dot), white);
     let click = if shown.pin.as_ref().is_some_and(|pin| pin.is(found)) {
         "pinned: Esc or a click on empty space lets go"
     } else {
@@ -751,6 +789,53 @@ fn point(
         found.block,
         found.tx
     ))
+}
+
+/// What up stands for: a faint line at each named height, and at the top
+/// what across and up are.
+#[allow(clippy::cast_possible_truncation)]
+fn heights(painter: &egui::Painter, camera: &Camera, area: Rect, axes: Axes) {
+    let size = size(area);
+    let small = FontId::proportional(12.0);
+    for (height, name) in axes.marks() {
+        let y = area.min.y + camera.y(f64::from(height), size) as f32;
+        painter.hline(
+            area.x_range(),
+            y,
+            Stroke::new(1.0, Color32::from_white_alpha(12)),
+        );
+        painter.text(
+            pos2(area.min.x + 4.0, y - 2.0),
+            Align2::LEFT_BOTTOM,
+            name,
+            small.clone(),
+            Color32::GRAY,
+        );
+    }
+    painter.text(
+        pos2(area.min.x + 4.0, area.min.y + 4.0),
+        Align2::LEFT_TOP,
+        axes.told(),
+        small,
+        Color32::GRAY,
+    );
+}
+
+/// Holds the dots and coins of the view while they show, folded by no
+/// `level`, and lays them out.
+fn hold(ui: &egui::Ui, shown: &mut Shown, level: Option<Level>, (left, span): (f64, f64)) {
+    if level.is_some() {
+        shown.map.drop_scope();
+        shown.slid = None;
+        return;
+    }
+    if shown.slide(Axes::of(span), ui.input(|input| input.time)) {
+        ui.ctx().request_repaint();
+    }
+    let near = shown.lay.reach();
+    if let Some(blocks) = shown.map.wants(left - near, left + span + near) {
+        shown.ask = Some(blocks);
+    }
 }
 
 /// The map itself: drag, wheel, time labels, the rings and what is pointed at.
@@ -797,13 +882,11 @@ fn map(ui: &mut egui::Ui, shown: &mut Shown, typing: bool) -> Rect {
         return area;
     };
     let (left, span) = camera.times();
-    // Dots and coins are held only while they show.
-    if level.is_some() {
-        shown.map.drop_scope();
-    } else if let Some(blocks) = shown.map.wants(left, left + span) {
-        shown.ask = Some(blocks);
-    }
+    hold(ui, shown, level, (left, span));
     let painter = ui.painter_at(area);
+    if level.is_none() {
+        heights(&painter, &camera, area, shown.lay.to);
+    }
     for tick in ticks(left, span, size.width, LABEL_GAP) {
         let x = area.min.x + camera.x(tick.time as f64, size) as f32;
         painter.vline(
@@ -848,13 +931,17 @@ fn map(ui: &mut egui::Ui, shown: &mut Shown, typing: bool) -> Rect {
 
         hovered.map(|ring| about(level, &ring.fold))
     } else {
-        for &dot in shown.addresses.dots_between(left, left + span) {
-            painter.circle_filled(place(&camera, area, dot), 3.5, GOLD);
+        let near = shown.lay.reach();
+        for &dot in shown
+            .addresses
+            .dots_between(left - near, left + span + near)
+        {
+            painter.circle_filled(place(&camera, area, shown.lay, dot), 3.5, GOLD);
         }
         point(&painter, &response, shown, &camera, area)
     };
     if let Some(pin) = &shown.pin {
-        mark(&painter, place(&camera, area, pin.dot), PINNED);
+        mark(&painter, place(&camera, area, shown.lay, pin.dot), PINNED);
     }
     if let Some(text) = pointed {
         response.on_hover_text_at_pointer(text);
@@ -1134,7 +1221,11 @@ mod tests {
         camera.show(from, to);
 
         assert_eq!(camera.times(), (from, to - from));
-        assert_eq!(shown.fold_level(1280.0), Some(Level::Day));
+        // A column a day is wide enough, and a transaction a day quiet enough.
+        assert_eq!(shown.fold_level(1280.0), None);
+        let camera = shown.camera.as_mut().unwrap();
+        camera.show(from, from + 100.0 * 86_400.0);
+        assert_eq!(shown.fold_level(1280.0), Some(Level::Week));
         shown.camera.as_mut().unwrap().show(from, from + 3_600.0);
         assert_eq!(shown.fold_level(1280.0), None);
     }
@@ -1314,7 +1405,7 @@ mod tests {
         let (area, _) = frame(context, shown, Vec::new());
         let dot = shown.map.dot(height, 0).unwrap();
 
-        place(&shown.camera.unwrap(), area, dot)
+        place(&shown.camera.unwrap(), area, shown.lay, dot)
     }
 
     fn click_at(shown: &mut Shown, context: &egui::Context, pos: Pos2) {
@@ -1731,5 +1822,28 @@ mod tests {
         click_at(&mut shown, &context, area.min + vec2(x, 86.0));
         assert_eq!(pinned(&shown), Some(1));
         assert_eq!(shown.ask_path, Some((1, 0)));
+    }
+
+    #[test]
+    fn the_dots_slide_when_the_zoom_changes_the_axes() {
+        // A transaction every ten minutes, for two days.
+        let mut shown = Shown::new(ROOM);
+        shown.take(Update::Blocks(chain(300)));
+        shown.camera.as_mut().unwrap().show(1_000.0, 4_600.0);
+        let context = egui::Context::default();
+        frame(&context, &mut shown, Vec::new());
+        frame(&context, &mut shown, Vec::new());
+        assert_eq!(shown.lay, Lay::still(Axes::Blocks));
+
+        // A day across: a column is an hour.
+        shown.camera.as_mut().unwrap().show(1_000.0, 87_400.0);
+        frame(&context, &mut shown, Vec::new());
+        assert_eq!((shown.lay.from, shown.lay.to), (Axes::Blocks, Axes::Hours));
+        assert!(shown.lay.done < 1.0);
+
+        for _ in 0..30 {
+            frame(&context, &mut shown, Vec::new());
+        }
+        assert!((shown.lay.done - 1.0).abs() < 1e-6);
     }
 }
