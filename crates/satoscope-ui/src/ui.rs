@@ -148,6 +148,8 @@ pub struct Shown {
     /// The ids whose written addresses the loader is to fetch, in place of
     /// those asked before.
     pub ask_texts: Option<Vec<u32>>,
+    /// The transaction whose id is wanted.
+    pub ask_txid: Option<At>,
     /// What is known of addresses.
     pub addresses: Addresses,
     /// How the dots are laid out this frame.
@@ -196,6 +198,7 @@ impl Shown {
             ask_search: None,
             ask_newer: None,
             ask_texts: None,
+            ask_txid: None,
             addresses: Addresses::default(),
             lay: Lay::default(),
             slid: None,
@@ -250,6 +253,7 @@ impl Shown {
                 self.gold.clear();
                 self.ask_card = None;
                 self.ask_texts = None;
+                self.ask_txid = None;
                 self.ask_search = self.addresses.reset();
                 self.ask_newer = None;
                 self.streams = Streams::default();
@@ -321,6 +325,7 @@ impl Shown {
                     .add(&self.map, self.camera.as_mut(), &text, piece);
             }
             Update::Text { id, text } => self.addresses.take_text(id, text),
+            Update::Txid { at, txid } => self.addresses.take_txid(at, txid),
         }
 
         false
@@ -1782,8 +1787,37 @@ mod tests {
             .rect
             .center();
         click_at_and_copied(&mut shown, &context, button, text);
-        // The row under the button was not clicked.
+        frame(&context, &mut shown, vec![egui::Event::PointerMoved(first)]);
+        let button = context
+            .read_response(egui::Id::unique(("amount", 1_usize)))
+            .expect("the button shows")
+            .rect
+            .center();
+        click_at_and_copied(&mut shown, &context, button, "5.00000000");
+        // The row under the words was not clicked.
         assert_eq!(shown.ask_search, None);
+    }
+
+    /// Where `text` is written.
+    fn written(context: &egui::Context, shown: &mut Shown, text: &str) -> Pos2 {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0))),
+            ..Default::default()
+        };
+        let mut out = context.run_ui(input, |ui| {
+            panels(ui, shown);
+        });
+        out.textures_delta.clear();
+
+        out.shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(shape) if shape.galley.text() == text => {
+                    Some(shape.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .expect("it is written")
     }
 
     /// Clicks at `pos`, after which `text` is copied.
@@ -2107,6 +2141,10 @@ mod tests {
         frame(&context, &mut shown, Vec::new());
         // The map is not drawn under it.
         assert_eq!(shown.map.dots().len(), 0);
+
+        // A click on an amount of the tree copies it.
+        let amount = written(&context, &mut shown, "0.00000100 BTC");
+        click_at_and_copied(&mut shown, &context, amount, "0.00000100");
 
         // A click on an address lights its way, and does not search it.
         shown.take(Update::Card(card()));

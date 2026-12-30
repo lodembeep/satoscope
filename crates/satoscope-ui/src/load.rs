@@ -215,6 +215,9 @@ pub enum Update {
     /// The written address of `id`, as a public peer's block has it: `None`
     /// for one with no written form, such as a bare public key.
     Text { id: u32, text: Option<String> },
+    /// The id of the transaction `at`, as a public peer's block has it, in
+    /// the hex it is written in.
+    Txid { at: At, txid: String },
     /// The addresses of each transaction of `blocks`, asked with
     /// [`Loader::ask_flows`], in chain order.
     Flows { blocks: Range<u32>, txs: Vec<Flow> },

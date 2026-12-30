@@ -312,6 +312,9 @@ impl ApplicationHandler<Wake> for App {
                 if let (Some(ids), Some(texts)) = (self.shown.ask_texts.take(), &self.texts) {
                     texts.ask(ids);
                 }
+                if let (Some(at), Some(texts)) = (self.shown.ask_txid.take(), &self.texts) {
+                    texts.ask_txid(at);
+                }
             }
             _ => {}
         }

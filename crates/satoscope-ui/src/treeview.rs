@@ -3,6 +3,7 @@
 //! The biggest coin goes straight on and smaller ones branch off. Long straight
 //! chains fold into one, which a click unfolds.
 
+use std::cell::RefCell;
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 
@@ -378,6 +379,8 @@ struct Draw<'a> {
     shown: &'a Shown,
     /// Where step 0, row 0 stands.
     middle: Pos2,
+    /// Where each amount was written, and the satoshis: a click copies it.
+    amounts: RefCell<Vec<(Rect, u64)>>,
 }
 
 impl Draw<'_> {
@@ -402,6 +405,29 @@ impl Draw<'_> {
             Color32::TRANSPARENT,
             Stroke::new(width, colour),
         ));
+    }
+
+    /// Copies the amount that is clicked, and says that a click does.
+    fn copy(&self, ui: &egui::Ui, response: &egui::Response) {
+        let Some(mouse) = response.hover_pos() else {
+            return;
+        };
+        let amounts = self.amounts.borrow();
+        let Some(&(rect, satoshis)) = amounts.iter().find(|(rect, _)| rect.contains(mouse)) else {
+            return;
+        };
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        let text = address::exact(satoshis);
+        // Where the last one was copied from, which reads "copied".
+        let last = egui::Id::unique("tree amount");
+        if response.clicked() {
+            ui.ctx().copy_text(text.clone());
+            ui.data_mut(|data| data.insert_temp(last, (rect.min.x, rect.min.y)));
+        }
+        let done = ui.data(|data| data.get_temp::<(f32, f32)>(last));
+        let done = done == Some((rect.min.x, rect.min.y));
+        let hint = if done { "copied" } else { "click to copy" };
+        response.clone().on_hover_text_at_pointer(hint);
     }
 
     /// Everything of a tree: coins first, those of the lit `way` last of
@@ -429,9 +455,21 @@ impl Draw<'_> {
         }
     }
 
-    fn text(&self, at: Pos2, align: Align2, text: impl ToString, size: f32, colour: Color32) {
+    fn text(
+        &self,
+        at: Pos2,
+        align: Align2,
+        text: impl ToString,
+        size: f32,
+        colour: Color32,
+    ) -> Rect {
         self.painter
-            .text(at, align, text, FontId::proportional(size), colour);
+            .text(at, align, text, FontId::proportional(size), colour)
+    }
+
+    /// Notes that the amount `satoshis` is written at `rect`.
+    fn amount(&self, rect: Rect, satoshis: u64) {
+        self.amounts.borrow_mut().push((rect, satoshis));
     }
 
     /// The line of a coin, with its amount and how long it waited.
@@ -457,13 +495,14 @@ impl Draw<'_> {
         } else {
             pos2(a.x + (b.x - a.x).min(STEP) * 0.3, a.y)
         };
-        self.text(
+        let written = self.text(
             near - vec2(0.0, 8.0),
             Align2::CENTER_BOTTOM,
             address::amount(amount),
             12.0,
             mark(Color32::from_gray(225), on),
         );
+        self.amount(written, amount);
         self.text(
             near + vec2(0.0, 8.0),
             Align2::CENTER_TOP,
@@ -485,7 +524,8 @@ impl Draw<'_> {
             self.curve(at, end, thickness(unit.unspent), faint);
             self.painter.circle(end, 5.0, BACK, Stroke::new(2.0, node));
             let text = format!("{} not spent", address::amount(unit.unspent));
-            self.text(end + vec2(10.0, 0.0), Align2::LEFT_CENTER, text, 12.0, grey);
+            let written = self.text(end + vec2(10.0, 0.0), Align2::LEFT_CENTER, text, 12.0, grey);
+            self.amount(written, unit.unspent);
         }
         if unit.elsewhere > 0 && unit.step > 0 {
             let start = at + vec2(-56.0, 30.0);
@@ -494,7 +534,8 @@ impl Draw<'_> {
             self.painter
                 .circle_filled(start, 3.0, mark(COIN.gamma_multiply(0.7), on));
             let text = format!("{} from elsewhere", address::amount(unit.elsewhere));
-            self.text(start + vec2(0.0, 6.0), Align2::CENTER_TOP, text, 11.0, grey);
+            let written = self.text(start + vec2(0.0, 6.0), Align2::CENTER_TOP, text, 11.0, grey);
+            self.amount(written, unit.elsewhere);
         }
         let below = at + vec2(0.0, 14.0);
         if unit.more_back > 0 {
@@ -526,13 +567,14 @@ impl Draw<'_> {
             let paid = format!("{} paid out", address::amount(unit.paid_out));
             let over = gap(self.time(unit.last) - self.time(unit.at));
             let grey = mark(Color32::from_gray(150), on.filter(|&on| !on));
-            self.text(
+            let written = self.text(
                 at - vec2(0.0, PILL.y + 4.0),
                 Align2::CENTER_BOTTOM,
                 paid,
                 11.0,
                 grey,
             );
+            self.amount(written, unit.paid_out);
             let text = format!("over {over}, click to unfold");
             self.text(
                 at + vec2(0.0, PILL.y + 4.0),
@@ -614,6 +656,7 @@ pub(crate) fn show(ui: &mut egui::Ui, shown: &mut Shown, typing: bool) -> Rect {
     let layout = view.tree.as_ref().map(|tree| layout(tree, &view.unfolded));
     let level = layout.as_ref().map_or(0.0, middle_row);
     let draw = Draw {
+        amounts: RefCell::default(),
         painter: ui.painter_at(room),
         shown,
         middle: room.center() - vec2(0.0, level * ROW) + view.pan,
@@ -630,6 +673,9 @@ pub(crate) fn show(ui: &mut egui::Ui, shown: &mut Shown, typing: bool) -> Rect {
             pointed,
             traced.map(|(id, tree)| tree.way(id)),
         );
+        if pointed.is_none() {
+            draw.copy(ui, &response);
+        }
         if let Some(index) = pointed {
             let unit = &layout.units[index];
             if !response.dragged() {

@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use egui::{Align2, Color32, FontId, Id, Key, Rect, Sense, pos2, vec2};
+use egui::{Align2, Color32, FontId, Id, Key, Pos2, Rect, Sense, pos2, vec2};
 
 use crate::axis::date;
 use crate::camera::Camera;
@@ -116,6 +116,8 @@ pub struct Addresses {
     card: Option<Card>,
     /// True until the last ask for them is answered.
     card_waiting: bool,
+    /// The id of a pinned transaction, once it came.
+    txid: Option<(At, String)>,
     /// The written addresses that came, by id: `None` for one with no written
     /// form.
     texts: HashMap<u32, Option<String>>,
@@ -278,6 +280,13 @@ impl Addresses {
         self.texts.insert(id, text);
     }
 
+    /// Takes in a transaction id: only the pinned one is shown.
+    pub(crate) fn take_txid(&mut self, at: At, txid: String) {
+        if self.card_of == Some(at) {
+            self.txid = Some((at, txid));
+        }
+    }
+
     /// True if the searched address has a transaction in the blocks of the
     /// fold.
     pub(crate) fn holds(&self, fold: &Fold) -> bool {
@@ -314,6 +323,7 @@ impl Addresses {
         self.card_of = None;
         self.card = None;
         self.card_waiting = false;
+        self.txid = None;
         self.texts.clear();
         self.wanted.clear();
         let search = self.search.as_mut()?;
@@ -371,6 +381,7 @@ impl Shown {
             self.addresses.card = None;
             self.addresses.card_waiting = at.is_some();
             self.ask_card = at;
+            self.ask_txid = at;
         }
     }
 }
@@ -585,10 +596,9 @@ fn list<'a>(
                     &amount(side.amount),
                     colour,
                 );
-                if response.contains_pointer()
-                    && let Some(Some(text)) = addresses.texts.get(&side.id)
-                {
-                    copy_button(ui, rect, Id::unique(("copy", index)), text);
+                if response.contains_pointer() {
+                    let text = addresses.texts.get(&side.id).and_then(Option::as_deref);
+                    copy_words(ui, rect, index, side.amount, text);
                 }
             }
         });
@@ -596,31 +606,87 @@ fn list<'a>(
     (pointed, clicked, seen)
 }
 
-/// The button at the bottom right of a row that copies `text` in full. It
-/// reads "copied" once it did.
-fn copy_button(ui: &egui::Ui, row: Rect, id: Id, text: &str) {
-    let spot = Rect::from_min_max(pos2(row.max.x - 56.0, row.max.y - 17.0), row.max);
-    let response = ui
-        .interact(spot, id, Sense::click())
-        .on_hover_cursor(egui::CursorIcon::PointingHand);
+/// The id of the pinned transaction, with a button that copies it, and what
+/// it pays in all, `OP_RETURN` excluded.
+fn id_and_total(ui: &mut egui::Ui, addresses: &Addresses, at: At) {
+    ui.horizontal(|ui| {
+        let txid = addresses.txid.as_ref().filter(|(of, _)| *of == at);
+        let Some((_, txid)) = txid else {
+            ui.weak("tx id: reading...");
+            return;
+        };
+        let start = txid.get(..10).unwrap_or(txid);
+        let end = txid.get(txid.len().saturating_sub(10)..).unwrap_or("");
+        ui.weak("tx id");
+        ui.monospace(format!("{start}...{end}"));
+        if ui.small_button("copy").clicked() {
+            ui.ctx().copy_text(txid.clone());
+        }
+    });
+    if let Some(card) = addresses.card.as_ref().filter(|card| card.at == at) {
+        let total = card
+            .outputs
+            .iter()
+            .fold(0u64, |sum, side| sum.saturating_add(side.amount));
+        ui.horizontal(|ui| {
+            ui.label(format!("total {}", amount(total)));
+            if ui.small_button("copy").clicked() {
+                ui.ctx().copy_text(exact(total));
+            }
+        });
+    }
+}
+
+/// An amount as it is copied: all eight decimals, and nothing else.
+pub(crate) fn exact(satoshis: u64) -> String {
+    format!("{}.{:08}", satoshis / 100_000_000, satoshis % 100_000_000)
+}
+
+/// The words at the bottom right of a row pointed at, which copy its amount
+/// and, once it came, its address in full.
+fn copy_words(ui: &egui::Ui, row: Rect, index: usize, satoshis: u64, address: Option<&str>) {
+    let mut right = pos2(row.max.x - 6.0, row.max.y - 3.0);
+    let id = Id::unique(("amount", index));
+    right.x = copy_word(ui, right, id, "amount", &exact(satoshis)) - 8.0;
+    if let Some(text) = address {
+        let id = Id::unique(("copy", index));
+        right.x = copy_word(ui, right, id, "address", text) - 8.0;
+    }
+    ui.painter().text(
+        right,
+        Align2::RIGHT_BOTTOM,
+        "copy:",
+        FontId::proportional(11.0),
+        Color32::from_gray(140),
+    );
+}
+
+/// A word that ends at `corner` and copies `text` when clicked. It reads
+/// "copied" once it did. Returns where it starts.
+fn copy_word(ui: &egui::Ui, corner: Pos2, id: Id, word: &str, text: &str) -> f32 {
     let last = Id::unique("copied");
+    let done = ui.data(|data| data.get_temp::<(Id, String)>(last)) == Some((id, text.to_string()));
+    let word = if done { "copied" } else { word };
+    let font = FontId::proportional(11.0);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(word.to_string(), font, Color32::PLACEHOLDER);
+    let spot = Align2::RIGHT_BOTTOM.anchor_size(corner, galley.size());
+    let response = ui
+        .interact(spot.expand(3.0), id, Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
     if response.clicked() {
         ui.ctx().copy_text(text.to_string());
-        ui.data_mut(|data| data.insert_temp(last, text.to_string()));
+        ui.data_mut(|data| data.insert_temp(last, (id, text.to_string())));
     }
-    let done = ui.data(|data| data.get_temp::<String>(last)).as_deref() == Some(text);
     let colour = if response.hovered() {
         Color32::WHITE
     } else {
-        Color32::from_gray(180)
+        Color32::from_gray(190)
     };
-    ui.painter().text(
-        pos2(row.max.x - 6.0, row.max.y - 3.0),
-        Align2::RIGHT_BOTTOM,
-        if done { "copied" } else { "copy" },
-        FontId::proportional(11.0),
-        colour,
-    );
+    ui.painter().galley(spot.min, galley, colour);
+
+    spot.min.x
 }
 
 /// The panel of the pinned dot, over the right side of the map at `area`, and
@@ -667,11 +733,17 @@ pub(crate) fn over(
                     ui.set_max_size(inside);
                     let when = date(i64::from(pin.dot().clock)).replace(" UTC", "");
                     ui.heading(egui::RichText::new(when).color(Color32::from_gray(235)));
-                    ui.weak(format!(
-                        "block {}, transaction {}",
-                        grouped(u64::from(pin.block)),
-                        pin.tx
-                    ));
+                    ui.horizontal(|ui| {
+                        ui.weak(format!(
+                            "block {}, transaction {}",
+                            grouped(u64::from(pin.block)),
+                            pin.tx
+                        ));
+                        if ui.small_button("copy block").clicked() {
+                            ui.ctx().copy_text(pin.block.to_string());
+                        }
+                    });
+                    id_and_total(ui, addresses, (pin.block, pin.tx));
                     ui.add_space(8.0);
                     let Some(card) = &addresses.card else {
                         ui.weak("reading...");

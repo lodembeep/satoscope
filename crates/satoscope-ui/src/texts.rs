@@ -1,7 +1,9 @@
-//! The written addresses. The index holds only the hash of each script, so
-//! an address is read in the block that paid it first, fetched from a public
-//! peer, as `satoscope query --details` does. A peer may be slow: this has a
-//! thread of its own, and neither the loading nor the window waits for it.
+//! The written addresses and transaction ids. The index holds only the hash
+//! of each script, so an address is read in the block that paid it first,
+//! fetched from a public peer, as `satoscope query --details` does, and a
+//! transaction id in the block of its transaction. A peer may be slow: this
+//! has a thread of its own, and neither the loading nor the window waits for
+//! it.
 
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
@@ -9,21 +11,37 @@ use std::thread;
 use std::time::Duration;
 
 use bitcoin::{Address, Network};
-use codec::primitives::AddrId;
+use codec::primitives::{AddrId, Height, TxIndex};
 use engine::Reader;
 use ingest::block_source::BlockAccess;
 use query::details::BlockCache;
 
+use crate::coins::At;
 use crate::load::Update;
 
 /// How long after a failure the addresses that are still wanted are tried
 /// again.
 const RETRY: Duration = Duration::from_secs(10);
 
+/// What the window asks of the thread.
+enum Asked {
+    /// The written addresses of these ids.
+    Ids(Vec<u32>),
+    /// The id of a transaction.
+    Tx(At),
+}
+
+/// One thing to fetch.
+#[derive(Debug, Clone, Copy)]
+enum Want {
+    Id(u32),
+    Tx(At),
+}
+
 /// The thread that fetches the written addresses, as long as this is held.
 #[derive(Debug)]
 pub struct Texts {
-    asks: Sender<Vec<u32>>,
+    asks: Sender<Asked>,
 }
 
 impl Texts {
@@ -67,9 +85,18 @@ impl Texts {
                     peers: None,
                     told: false,
                 };
-                run(&asked, retry, |id| {
-                    let text = fetch.text(&mut source, id).ok()?;
-                    let told = updates.send(Update::Text { id, text });
+                run(&asked, retry, |want| {
+                    let update = match want {
+                        Want::Id(id) => Update::Text {
+                            id,
+                            text: fetch.text(&mut source, id).ok()?,
+                        },
+                        Want::Tx(at) => Update::Txid {
+                            at,
+                            txid: fetch.txid(&mut source, at).ok()?,
+                        },
+                    };
+                    let told = updates.send(update);
                     wake();
 
                     told.ok()
@@ -85,14 +112,34 @@ impl Texts {
     /// it, and is asked for again until then.
     pub fn ask(&self, ids: Vec<u32>) {
         // The thread ends only once this is dropped.
-        let _ = self.asks.send(ids);
+        let _ = self.asks.send(Asked::Ids(ids));
+    }
+
+    /// Asks for the id of the transaction `at`, in place of the one asked
+    /// before: it comes as an [`Update::Txid`], before any address.
+    pub fn ask_txid(&self, at: At) {
+        let _ = self.asks.send(Asked::Tx(at));
     }
 }
 
-/// Tries each id asked with `tell`, which is `None` for one to try again
+/// Puts what was asked in place of what was asked before of its kind.
+fn take(wanted: &mut Vec<Want>, asked: Asked) {
+    match asked {
+        Asked::Ids(ids) => {
+            wanted.retain(|want| matches!(want, Want::Tx(_)));
+            wanted.extend(ids.into_iter().map(Want::Id));
+        }
+        Asked::Tx(at) => {
+            wanted.retain(|want| matches!(want, Want::Id(_)));
+            wanted.insert(0, Want::Tx(at));
+        }
+    }
+}
+
+/// Tries each thing asked with `tell`, which is `None` for one to try again
 /// after `retry`, until nothing can ask any more.
-fn run(asked: &Receiver<Vec<u32>>, retry: Duration, mut tell: impl FnMut(u32) -> Option<()>) {
-    let mut wanted: Vec<u32> = Vec::new();
+fn run(asked: &Receiver<Asked>, retry: Duration, mut tell: impl FnMut(Want) -> Option<()>) {
+    let mut wanted: Vec<Want> = Vec::new();
     loop {
         let newer = if wanted.is_empty() {
             asked.recv().map_err(|_| RecvTimeoutError::Disconnected)
@@ -100,7 +147,7 @@ fn run(asked: &Receiver<Vec<u32>>, retry: Duration, mut tell: impl FnMut(u32) ->
             asked.recv_timeout(retry)
         };
         match newer {
-            Ok(ids) => wanted = ids,
+            Ok(newer) => take(&mut wanted, newer),
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return,
         }
@@ -108,19 +155,21 @@ fn run(asked: &Receiver<Vec<u32>>, retry: Duration, mut tell: impl FnMut(u32) ->
         let mut failed = Vec::new();
         while next < wanted.len() {
             match asked.try_recv() {
-                Ok(ids) => {
-                    wanted = ids;
+                Ok(newer) => {
+                    // What was told goes, the rest is still to be tried.
+                    failed.extend(wanted.drain(next..));
+                    wanted = std::mem::take(&mut failed);
+                    take(&mut wanted, newer);
                     next = 0;
-                    failed.clear();
                     continue;
                 }
                 Err(TryRecvError::Empty) => {}
                 Err(TryRecvError::Disconnected) => return,
             }
-            let id = wanted[next];
+            let want = wanted[next];
             next += 1;
-            if tell(id).is_none() {
-                failed.push(id);
+            if tell(want).is_none() {
+                failed.push(want);
             }
         }
         wanted = failed;
@@ -143,13 +192,11 @@ struct Fetch<S> {
 }
 
 impl<S: BlockAccess> Fetch<S> {
-    /// The written form of the address `id`, `None` for a script that has
-    /// none.
-    fn text(
+    /// The reader of the index, the blocks held and the peers.
+    fn open(
         &mut self,
         source: &mut impl FnMut() -> Option<S>,
-        id: u32,
-    ) -> Result<Option<String>, Later> {
+    ) -> Result<(&Reader, &BlockCache, &mut S), Later> {
         // A reader that cannot take in the new save is opened again.
         let reader = self.reader.take().and_then(|mut reader| {
             reader.refresh().ok()?;
@@ -167,17 +214,37 @@ impl<S: BlockAccess> Fetch<S> {
             })?,
         };
         let reader = self.reader.insert(reader);
-        let peers = match &mut self.peers {
-            Some(peers) => peers,
-            None => self.peers.insert(source().ok_or(Later)?),
-        };
+        if self.peers.is_none() {
+            self.peers = source();
+        }
+        let peers = self.peers.as_mut().ok_or(Later)?;
+        Ok((reader, &self.cache, peers))
+    }
+
+    /// The written form of the address `id`, `None` for a script that has
+    /// none.
+    fn text(
+        &mut self,
+        source: &mut impl FnMut() -> Option<S>,
+        id: u32,
+    ) -> Result<Option<String>, Later> {
+        let (reader, cache, peers) = self.open(source)?;
         // Checked against the index by its hash, so never a wrong one.
-        let script = self.cache.script_of(reader, peers, AddrId(id));
+        let script = cache.script_of(reader, peers, AddrId(id));
         let script = script.ok().flatten().ok_or(Later)?;
 
         Ok(Address::from_script(&script, Network::Bitcoin)
             .ok()
             .map(|address| address.to_string()))
+    }
+
+    /// The id of the transaction `at`.
+    fn txid(&mut self, source: &mut impl FnMut() -> Option<S>, at: At) -> Result<String, Later> {
+        let (reader, cache, peers) = self.open(source)?;
+        let details = cache.tx_details(reader, peers, Height(at.0), TxIndex(at.1));
+        let details = details.ok().flatten().ok_or(Later)?;
+
+        Ok(details.txid.to_string())
     }
 }
 
@@ -306,5 +373,9 @@ mod tests {
         let written = Address::from_script(&hashed, Network::Bitcoin).unwrap();
         let text = Some(written.to_string());
         assert_eq!(next(), Update::Text { id: 0, text });
+
+        texts.ask_txid((0, 0));
+        let txid = paying(&scripts).txdata[0].compute_txid().to_string();
+        assert_eq!(next(), Update::Txid { at: (0, 0), txid });
     }
 }

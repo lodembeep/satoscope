@@ -121,6 +121,7 @@ fn loaded(folder: &Path, least: usize) -> usize {
             | Update::Card(_)
             | Update::Search { .. }
             | Update::Text { .. }
+            | Update::Txid { .. }
             | Update::Flows { .. }
             | Update::History { .. }
             | Update::Tree(_)
