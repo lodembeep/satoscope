@@ -36,7 +36,8 @@ later number, such as `0.4.1`, fixes a finished one.
   with amounts and each address's number of transactions. A search takes an
   address or its id and marks its transactions in gold on the map and the
   timeline. A very busy address arrives in pieces and can be stopped. The written address is read from a block fetched from a public peer,
-  on mainnet only; until then the id is shown. That peer learns which blocks are
+  on mainnet only; until then the id is shown, and why. The block of the pinned
+  dot gives all the addresses it pays at once. That peer learns which blocks are
   looked at. A sixteenth of the window's memory is kept for it.
 - The addresses mode, by a switch on top: a row through time for each address in
   view, thicker when it holds more, and a bar for each transaction that joins

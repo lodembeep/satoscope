@@ -137,8 +137,9 @@ and the total it pays, `OP_RETURN` excluded.
 The index has only the hash of each script, so a written address is read from
 the block that first paid it, fetched from a public peer of the DNS seeds and
 checked against the index, on a thread of its own and on mainnet only. The peer
-learns which blocks are looked at. Until then the id is shown. The index does
-not change.
+learns which blocks are looked at. Until then the id is shown,
+and why. The block of the pinned transaction gives every address it pays at
+once. The index does not change.
 
 ## 7. Reading the index
 

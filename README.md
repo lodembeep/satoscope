@@ -275,7 +275,8 @@ its count grows for a while, and the x button stops it.
 The index keeps only hashes of addresses and no transaction ids, so on mainnet
 both are read from blocks fetched from a public peer: an address from the block
 that first paid it, checked against the index. That peer learns which blocks you
-look at. Until an address arrives, and on other chains, its id is shown. A
+look at. Until an address arrives its id is shown, with why: still fetching, or
+what is in the way. On other chains nothing is fetched. A
 sixteenth of the window's memory is kept for this.
 
 The switch on top changes between Transactions and Addresses, and keeps the time
