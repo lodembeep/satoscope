@@ -678,6 +678,8 @@ mod tests {
             time,
             offset: 0.0,
             order: 0.5,
+            big: 1.0,
+            mined: 0,
         }
     }
 

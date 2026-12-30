@@ -276,8 +276,12 @@ impl Shown {
             Update::Flows { blocks, txs } => self.streams.take_flows(blocks, txs),
             Update::History { id, steps } => self.streams.take_history(id, steps),
             Update::Tree(tree) => self.tree_came(tree),
-            Update::Scope { blocks, coins } => {
-                self.map.set_scope(blocks, &coins);
+            Update::Scope {
+                blocks,
+                coins,
+                outs,
+            } => {
+                self.map.set_scope(blocks, &coins, &outs);
                 self.look();
             }
             Update::Outgoing { blocks, coins } => {
@@ -1121,9 +1125,14 @@ mod tests {
                 .iter()
                 .map(|block| block.coins.clone())
                 .collect();
+            let outs = blocks[asked.start as usize..asked.end as usize]
+                .iter()
+                .map(|block| vec![0; block.txs as usize])
+                .collect();
             shown.take(Update::Scope {
                 blocks: asked,
                 coins,
+                outs,
             });
         }
     }
@@ -1569,6 +1578,10 @@ mod tests {
         shown.take(Update::Scope {
             blocks: 0..2,
             coins: chain(2).into_iter().map(|block| block.coins).collect(),
+            outs: chain(2)
+                .iter()
+                .map(|block| vec![0; block.txs as usize])
+                .collect(),
         });
         frame(&context, &mut shown, Vec::new());
         assert_eq!(shown.lit.len(), 3);

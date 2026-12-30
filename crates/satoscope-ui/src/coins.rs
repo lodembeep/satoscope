@@ -127,6 +127,8 @@ mod tests {
             time: n,
             offset: 0.0,
             order: 0.0,
+            big: 1.0,
+            mined: 0,
         }
     }
 

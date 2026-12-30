@@ -19,6 +19,7 @@ struct View {
 struct Out {
     @builtin(position) position: vec4<f32>,
     @location(0) from_middle: vec2<f32>,
+    @location(1) @interpolate(flat) mined: u32,
 }
 
 // Where a dot stands with columns of `column` seconds: seconds from the left
@@ -44,6 +45,8 @@ fn vertex(
     @builtin(vertex_index) corner: u32,
     @location(0) clock: u32,
     @location(2) order: f32,
+    @location(4) big: f32,
+    @location(5) mined: u32,
 ) -> Out {
     let dot = mix(
         spot(clock, order, view.column_from),
@@ -55,7 +58,7 @@ fn vertex(
         (dot.y - view.top) * view.pixels_per_height,
     );
     let from_middle = vec2<f32>(f32(corner & 1u), f32(corner >> 1u)) * 2.0 - 1.0;
-    let pixel = middle + from_middle * view.radius;
+    let pixel = middle + from_middle * view.radius * big;
     var out: Out;
     out.position = vec4<f32>(
         pixel.x / view.size.x * 2.0 - 1.0,
@@ -64,11 +67,14 @@ fn vertex(
         1.0,
     );
     out.from_middle = from_middle;
+    out.mined = mined;
     return out;
 }
 
 @fragment
 fn fragment(in: Out) -> @location(0) vec4<f32> {
     let cover = 1.0 - smoothstep(0.6, 1.0, length(in.from_middle));
-    return vec4<f32>(0.48, 0.77, 0.95, cover * 0.85);
+    // Newly mined coins are green, as `MINED` in `address.rs`.
+    let colour = select(vec3<f32>(0.48, 0.77, 0.95), vec3<f32>(0.55, 0.84, 0.59), in.mined != 0u);
+    return vec4<f32>(colour, cover * 0.85);
 }

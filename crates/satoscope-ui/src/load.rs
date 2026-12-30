@@ -14,7 +14,7 @@ use bitcoin::Address;
 use bitcoin::address::NetworkUnchecked;
 use bitcoin::hashes::{Hash, sha256};
 use codec::primitives::AddrId;
-use codec::records::links::LinksEntry;
+use codec::records::links::{LinksEntry, LinksValue};
 use codec::records::threads::{ThreadsKey, ThreadsValue};
 use engine::{Height, Reader, TxIndex};
 use logs::LogError;
@@ -174,10 +174,12 @@ pub enum Update {
     /// [`Update::Waiting`], with no blocks if there are no new ones.
     Blocks(Vec<Block>),
     /// The coins spent in the blocks asked with [`Loader::ask`], one list for
-    /// each block.
+    /// each block, and what each of their transactions pays, `OP_RETURN`
+    /// excluded, in block order.
     Scope {
         blocks: Range<u32>,
         coins: Vec<Vec<Coin>>,
+        outs: Vec<Vec<u64>>,
     },
     /// The coins that `blocks` of the scope made and that are spent after the
     /// scope. They follow it, a few blocks at a time and in order.
@@ -526,13 +528,14 @@ impl<W: Fn()> Follow<W> {
                 self.send(Update::Card(card))?;
                 self.card = None;
             } else if let Some(blocks) = self.scope.clone().filter(|blocks| blocks.end <= sent) {
-                let coins = blocks
+                let (coins, outs) = blocks
                     .clone()
                     .map(|height| block_coins(reader, height))
-                    .collect::<Result<_, _>>()?;
+                    .collect::<Result<(Vec<_>, Vec<_>), _>>()?;
                 self.send(Update::Scope {
                     blocks: blocks.clone(),
                     coins,
+                    outs,
                 })?;
                 self.scope = None;
                 self.outgoing = Some(blocks);
@@ -1112,15 +1115,23 @@ fn history(reader: &Reader, addr_id: AddrId, end: u32) -> Result<Vec<(At, u64)>,
 }
 
 /// The coins the transactions of the block at `height` spend.
-fn block_coins(reader: &Reader, height: u32) -> Result<Vec<Coin>, engine::Error> {
+fn block_coins(reader: &Reader, height: u32) -> Result<(Vec<Coin>, Vec<u64>), engine::Error> {
     let links = reader.links_block(Height(height))?;
     let links = links.ok_or(LogError::Reorged)?;
+    let txs = u32::try_from(links.len()).unwrap_or(u32::MAX);
 
-    coins_of(
-        reader,
-        height,
-        u32::try_from(links.len()).unwrap_or(u32::MAX),
-    )
+    Ok((coins_of(reader, height, txs)?, outs_of(&links)))
+}
+
+/// What each transaction of a block pays, `OP_RETURN` excluded.
+fn outs_of(links: &[LinksValue]) -> Vec<u64> {
+    links
+        .iter()
+        .map(|tx| {
+            let amounts = tx.outputs.iter().map(|output| output.amount);
+            amounts.fold(0, u64::saturating_add)
+        })
+        .collect()
 }
 
 /// The coins spent by the `txs` transactions of the block at `height`.
@@ -1169,10 +1180,7 @@ fn read(
             clock: record.header_time,
             gap: before.map_or(0, |before| time - before.time),
             txs,
-            out: links
-                .iter()
-                .flat_map(|tx| &tx.outputs)
-                .fold(0, |sum, output| sum.saturating_add(output.amount)),
+            out: outs_of(&links).into_iter().fold(0, u64::saturating_add),
             coins: coins_of(reader, height, txs)?,
         });
         before = Some(Sent {
@@ -1528,6 +1536,7 @@ mod tests {
             Update::Scope {
                 blocks: 1..3,
                 coins: vec![vec![coin], Vec::new()],
+                outs: vec![vec![0, 50], vec![0]],
             }
         );
         let none = Update::Outgoing {
@@ -1543,6 +1552,7 @@ mod tests {
             Update::Scope {
                 blocks: 0..1,
                 coins: vec![Vec::new()],
+                outs: vec![vec![50]],
             }
         );
     }

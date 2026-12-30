@@ -66,9 +66,23 @@ fn answer(shown: &mut Shown, blocks: &[Block]) {
             .iter()
             .map(|block| block.coins.clone())
             .collect();
+        // What each pays: what it spends, and the mined coins.
+        let outs = blocks[asked.start as usize..asked.end as usize]
+            .iter()
+            .map(|block| {
+                let spent = |tx| block.coins.iter().filter(move |coin| coin.tx == tx);
+                (0..block.txs)
+                    .map(|tx| match tx {
+                        0 => 5_000_000_000,
+                        _ => spent(tx).map(|coin| coin.amount).sum(),
+                    })
+                    .collect()
+            })
+            .collect();
         shown.take(Update::Scope {
             blocks: asked,
             coins,
+            outs,
         });
     }
 }

@@ -4,7 +4,7 @@ use egui_wgpu::{Renderer, RendererOptions, ScreenDescriptor};
 
 use crate::dots::{Dots, View};
 use crate::lines::{self, Lines};
-use crate::map::Dot;
+use crate::map::{Dot, MOST_BIG};
 use crate::ui::{self, Shown};
 
 /// Half a dot, in points.
@@ -134,7 +134,7 @@ impl Painter {
             },
         );
         // A dot just outside still shows in part.
-        let spare = span / f64::from(width) * f64::from(RADIUS * laid.scale);
+        let spare = span / f64::from(width) * f64::from(RADIUS * MOST_BIG * laid.scale);
         // A column may hold a dot far from its own time.
         let near = spare + shown.lay.reach();
         // Folded into rings, no transaction shows by itself.
@@ -147,7 +147,7 @@ impl Painter {
         // ones, which stay when the view is folded or far from their dots.
         let coins = {
             // A scope takes in whole blocks: not all their dots are on screen.
-            let tall = part / f64::from(height) * f64::from(RADIUS * laid.scale);
+            let tall = part / f64::from(height) * f64::from(RADIUS * MOST_BIG * laid.scale);
             let on_screen = |dot: &Dot| {
                 let (time, height) = shown.lay.spot(*dot);
                 (left - spare..=left + span + spare).contains(&time)

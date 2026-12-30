@@ -31,6 +31,23 @@ pub struct Dot {
     /// The time of its block on the map, in Unix seconds: it never runs
     /// backwards.
     pub time: u32,
+    /// How many times the smallest dot it is drawn: see [`big`].
+    pub big: f32,
+    /// 1 for the transaction that mines new coins, 0 for any other.
+    pub mined: u32,
+}
+
+/// The most times the smallest dot that any dot is drawn.
+pub const MOST_BIG: f32 = 2.5;
+
+/// How big the dot of a transaction that moves `satoshis` is, in smallest
+/// dots: one, and more with each ten times the money.
+#[must_use]
+#[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+pub fn big(satoshis: u64) -> f32 {
+    let bitcoins = satoshis as f64 / 1e8;
+
+    ((1.0 + 0.4 * (1.0 + bitcoins).log10()) as f32).min(MOST_BIG)
 }
 
 /// The most seconds a header's clock is taken to stand before the time of a
@@ -123,6 +140,10 @@ fn place(span: Span, tx: u32) -> Dot {
     Dot {
         clock: span.clock,
         time: span.time,
+        // What it moves is only known in a scope.
+        big: 1.0,
+        // The first of its block.
+        mined: u32::from(tx == 0),
         offset: -(span.gap as f32) * (span.txs - 1 - tx) as f32 / span.txs as f32,
         order: if span.txs < 2 {
             -1.0
@@ -382,19 +403,23 @@ impl Map {
 
     /// Takes in the coins spent in `blocks`, one list for each, and holds
     /// their dots in place of the scope before.
-    pub fn set_scope(&mut self, blocks: Range<u32>, coins: &[Vec<load::Coin>]) {
+    pub fn set_scope(&mut self, blocks: Range<u32>, coins: &[Vec<load::Coin>], outs: &[Vec<u64>]) {
         if self.asked.as_ref() == Some(&blocks) {
             self.asked = None;
         }
         // Asked before a reorg emptied the map.
-        if blocks.end as usize > self.spans.len() || coins.len() != blocks.len() {
+        let each = [coins.len(), outs.len()];
+        if blocks.end as usize > self.spans.len() || each != [blocks.len(); 2] {
             return;
         }
         let mut dots = Vec::new();
         let mut held = Coins::default();
-        for (height, coins) in blocks.clone().zip(coins) {
+        for ((height, coins), outs) in blocks.clone().zip(coins).zip(outs) {
             let span = self.spans[height as usize];
-            dots.extend((0..span.txs).map(|tx| place(span, tx)));
+            dots.extend((0..span.txs).map(|tx| Dot {
+                big: big(outs.get(tx as usize).copied().unwrap_or(0)),
+                ..place(span, tx)
+            }));
             for spend in spends(height, coins) {
                 if let Some(coin) = self.coin(spend) {
                     held.add(coin);
@@ -577,7 +602,11 @@ mod tests {
             .iter()
             .map(|block| block.coins.clone())
             .collect();
-        map.set_scope(held, &coins);
+        let outs: Vec<_> = blocks[held.start as usize..held.end as usize]
+            .iter()
+            .map(|block| vec![0; block.txs as usize])
+            .collect();
+        map.set_scope(held, &coins, &outs);
 
         map
     }
@@ -629,7 +658,7 @@ mod tests {
         // Blocks 4 and 5 may show: two more on each side.
         assert_eq!(map.wants(4500.0, 5500.0), Some(2..8));
         assert_eq!(map.wants(4500.0, 5500.0), None);
-        map.set_scope(2..8, &vec![Vec::new(); 6]);
+        map.set_scope(2..8, &vec![Vec::new(); 6], &vec![Vec::new(); 6]);
         assert_eq!(map.scope_id(), 1);
         assert_eq!(map.dots().len(), 12);
         assert_eq!(map.wants(3500.0, 7500.0), None);
@@ -643,7 +672,7 @@ mod tests {
         assert_eq!((map.dots().len(), map.scope_id()), (0, 2));
         assert_eq!(map.wants(0.0, 500.0), Some(0..2));
         // An answer from before a reorg, to a shorter map.
-        map.set_scope(8..12, &vec![Vec::new(); 4]);
+        map.set_scope(8..12, &vec![Vec::new(); 4], &vec![Vec::new(); 4]);
         assert_eq!(map.dots(), []);
     }
 
@@ -845,5 +874,21 @@ mod tests {
         }
         // A view that ends before the first one's time still takes it in.
         assert_eq!(map.blocks_in(400.0, 600.0), 0..2);
+    }
+
+    #[test]
+    fn a_dot_is_bigger_the_more_its_transaction_moves() {
+        assert!((big(0) - 1.0).abs() < 1e-6);
+        assert!(big(100_000_000) > big(0) && big(5_000_000_000) > big(100_000_000));
+        assert!((big(u64::MAX) - MOST_BIG).abs() < 1e-6);
+
+        let mut map = scoped(&[block(0, 1_000, 0, 2)], 0..1);
+        map.set_scope(0..1, &[Vec::new()], &[vec![5_000_000_000, 0]]);
+        let looks: Vec<(u32, bool)> = map
+            .dots()
+            .iter()
+            .map(|dot| (dot.mined, dot.big > 1.0))
+            .collect();
+        assert_eq!(looks, [(1, true), (0, false)]);
     }
 }

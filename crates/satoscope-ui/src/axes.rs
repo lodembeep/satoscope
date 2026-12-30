@@ -157,6 +157,8 @@ mod tests {
             time: TIME,
             offset: 0.0,
             order,
+            big: 1.0,
+            mined: 0,
         }
     }
 

@@ -63,10 +63,10 @@ fn vertex(
     @builtin(vertex_index) index: u32,
     @location(0) from_clock: u32,
     @location(2) from_order: f32,
-    @location(4) to_clock: u32,
-    @location(6) to_order: f32,
-    @location(8) width: f32,
-    @location(9) colour: vec4<f32>,
+    @location(6) to_clock: u32,
+    @location(8) to_order: f32,
+    @location(12) width: f32,
+    @location(13) colour: vec4<f32>,
 ) -> Out {
     var a = place(from_clock, from_order);
     var b = place(to_clock, to_order);
