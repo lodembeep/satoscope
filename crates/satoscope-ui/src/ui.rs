@@ -145,18 +145,26 @@ pub(crate) struct Bare {
 }
 
 impl Bare {
-    /// Has the places of the blocks of `need`: those that follow are added,
-    /// and all is made anew where it is not there, or holds more behind than
-    /// is needed.
+    /// Has the places of the blocks of `need`, [`dots::MOST`] of them at the
+    /// most: see [`Bare::cover_within`].
     fn cover(&mut self, map: &Map, need: Range<u32>) {
+        self.cover_within(map, need, dots::MOST as u64);
+    }
+
+    /// Has the places of the blocks of `need`: those that follow are added,
+    /// and all is made anew where it is not there, holds more behind than is
+    /// needed, or would hold more than `most` dots. None where `need` alone
+    /// has more.
+    fn cover_within(&mut self, map: &Map, need: Range<u32>, most: u64) {
         let anew = need.start < self.blocks.start
             || need.start > self.blocks.end
             || self.blocks.end as usize > map.blocks()
             || map.txs_before(need.start) - map.txs_before(self.blocks.start)
-                > map.txs_before(need.end) - map.txs_before(need.start);
+                > map.txs_before(need.end) - map.txs_before(need.start)
+            || map.txs_before(need.end.max(self.blocks.end)) - map.txs_before(self.blocks.start)
+                > most;
         // As many as the card is sure to hold.
-        let held = map.txs_before(need.end) - map.txs_before(need.start);
-        if held > dots::MOST as u64 {
+        if map.txs_before(need.end) - map.txs_before(need.start) > most {
             self.clear();
             return;
         }
@@ -3386,6 +3394,26 @@ mod tests {
         frame_at(&context, &mut shown, 5.3, Vec::new());
         assert!(!shown.playing());
         assert!(shown.fold_level(1280.0).is_some());
+    }
+
+    #[test]
+    fn bare_dots_never_pass_the_most() {
+        let mut shown = Shown::new(ROOM);
+        shown.take(Update::Blocks(chain(30)));
+        let map = &shown.map;
+        let txs = |blocks: Range<u32>| map.txs_before(blocks.end) - map.txs_before(blocks.start);
+        let most = txs(10..20).max(txs(14..24));
+        assert!(txs(10..24) > most);
+
+        let mut bare = Bare::default();
+        bare.cover_within(map, 10..20, most);
+        assert_eq!(bare.dots.len() as u64, txs(10..20));
+        // Moved on, those behind go rather than pass the most.
+        bare.cover_within(map, 14..24, most);
+        assert_eq!(bare.blocks, 14..24);
+        // A view that alone has more gets none.
+        bare.cover_within(map, 0..30, most);
+        assert_eq!(bare.dots.len(), 0);
     }
 
     #[test]
