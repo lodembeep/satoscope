@@ -442,7 +442,9 @@ impl Map {
         }
         let has = |held: &Range<u32>| covers(held, &need);
         let coming = self.pending_ahead().or(self.asked.as_ref());
-        if coming.is_some_and(has) {
+        // What is on its way is let come while the view still starts in it:
+        // asked again for each new block, a fast play would never get one.
+        if coming.is_some_and(|coming| coming.contains(&need.start)) {
             return None;
         }
         let held = self
@@ -856,6 +858,22 @@ mod tests {
         assert_eq!(map.scope.as_ref().unwrap().blocks, next);
         assert_ne!(map.scope_id, id);
         assert!(map.ready(9_000.0, 10_800.0));
+    }
+
+    #[test]
+    fn a_fast_play_lets_the_scope_on_its_way_come() {
+        let blocks: Vec<_> = (0..40)
+            .map(|height| block(height, 600 * (height + 1), 600, 1_000))
+            .collect();
+        let mut map = Map::new(ROOM);
+        map.add(&blocks);
+
+        let first = map.play_ahead(600.0, 2_400.0).unwrap();
+        // The view runs on, past what was asked, before any of it has come.
+        assert_eq!(map.play_ahead(8_400.0, 10_200.0), None);
+        give(&mut map, first.clone(), first.end);
+        assert_eq!(map.scope.as_ref().unwrap().blocks, first);
+        assert!(map.play_ahead(8_400.0, 10_200.0).is_some());
     }
 
     #[test]
