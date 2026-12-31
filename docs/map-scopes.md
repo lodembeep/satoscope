@@ -88,8 +88,9 @@ While any view is still being read, its transactions show as bare dots.
 
 ## Lines only
 
-The settings can hide the dots, or the coin lines and with them the ring arcs.
-With dots hidden the lines stand alone, and a dot can still be pointed at and clicked where it would be.
+The settings can hide the dots, or the coin lines and with them the ring arcs,
+except those of a ring pointed at. With dots hidden the lines stand alone, and
+a dot can still be pointed at and clicked where it would be.
 
 ## Over any scope
 

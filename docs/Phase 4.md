@@ -136,7 +136,8 @@ window is as it was left.
 
 The settings panel (#93) switches coin lines, dots, dot sizes by amount, the
 warp at opening and the warp after some minutes without input. A change acts at
-once, also in a warp, and moves no view. A followed path shows with lines or
+once, also in a warp, and moves no view. Lines off also hides the arcs between
+rings, except those of the ring pointed at. A followed path shows with lines or
 dots off, and a hidden dot can still be pointed at and clicked. The switches
 are kept in a file of the window's own, `window.toml`, beside the config file,
 which the panel does not write.
