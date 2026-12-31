@@ -92,6 +92,10 @@ impl Cache {
     /// Takes in blocks that came after those read: what they spend of a kept
     /// block is added to it.
     pub(crate) fn add(&mut self, blocks: &[Block]) {
+        // The first read of a chain finds nothing kept.
+        if self.held.is_empty() {
+            return;
+        }
         for block in blocks {
             let mut new: HashMap<u32, Vec<Spend>> = HashMap::new();
             for coin in &block.coins {

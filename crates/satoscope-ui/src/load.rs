@@ -696,7 +696,8 @@ impl<W: Fn()> Follow<W> {
             .clone()
             .find(|height| !read(height))
             .unwrap_or(rest.end);
-        if end == rest.start {
+        // A scope of no blocks has nothing to read, and is answered.
+        if end == rest.start && end < rest.end {
             let lacking = self.cache.lacks(rest.clone(), true);
             let lacking = self.some_of(reader, &lacking)?;
             let found = in_parallel(&lacking, |heights| read_later(reader, heights, sent))?;
@@ -2118,6 +2119,21 @@ mod tests {
         spending(&mut engine, 0, 2_200, &[&[], &[30]], &[], &[&[], &[second]]);
         blocks(&updates, 1);
         later(vec![hop((1, 1), 50), hop((2, 1), 30)]);
+
+        // A scope of no blocks is answered, and new blocks still come.
+        loader.ask(0..0);
+        let Update::Scope { .. } = next(&updates) else {
+            panic!("no scope");
+        };
+        assert_eq!(
+            next(&updates),
+            Update::Outgoing {
+                blocks: 0..0,
+                coins: Vec::new(),
+            }
+        );
+        spending(&mut engine, 0, 2_800, &[&[]], &[], &[&[]]);
+        blocks(&updates, 1);
     }
 
     #[test]
