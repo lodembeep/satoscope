@@ -702,8 +702,10 @@ fn play_on(ui: &egui::Ui, shown: &mut Shown) {
     let (left, span) = play.held();
     // It waits for the dots to be read, and skips nothing.
     let near = Lay::still(Axes::Days).reach();
+    let ready = map.ready(left - near, left + span + near);
+    play.rings &= play.full || !ready;
     let mut done = false;
-    if play.rings || play.zooming() || map.ready(left - near, left + span + near) {
+    if play.full || play.zooming() || ready {
         done = play.step(dt, shown.speed, last.clock.into(), |from, to| {
             map.count_before(to) - map.count_before(from)
         });
@@ -1233,10 +1235,10 @@ fn lock_button(ui: &mut egui::Ui, shown: &mut Shown) {
 /// `level`, and lays them out.
 /// As [`hold`] for a play: the dots stay in the columns of days, and what
 /// comes next is read before the play gets there.
-fn hold_ahead(shown: &mut Shown, level: Option<Level>, play: Play) {
+fn hold_ahead(shown: &mut Shown, play: Play) {
     shown.lay = Lay::still(Axes::Days);
     shown.slid = None;
-    if level.is_some() {
+    if play.full {
         shown.map.drop_scope();
         return;
     }
@@ -1249,7 +1251,7 @@ fn hold_ahead(shown: &mut Shown, level: Option<Level>, play: Play) {
 
 fn hold(ui: &egui::Ui, shown: &mut Shown, level: Option<Level>, (left, span): (f64, f64)) {
     if let Some(play) = shown.play {
-        hold_ahead(shown, level, play);
+        hold_ahead(shown, play);
         return;
     }
     let axes = shown.locked_axes().unwrap_or(Axes::of(span));
@@ -3077,5 +3079,38 @@ mod tests {
         let after = newest(&shown);
         assert_eq!(before.start, after.start);
         assert!(before.txs < after.txs && after.txs < 144_000);
+    }
+
+    #[test]
+    fn rings_stay_until_the_dots_are_read_again() {
+        // Two days of 1,000 transactions every ten minutes, then ten thin
+        // weeks.
+        let blocks: Vec<Block> = (0..10_000)
+            .map(|height| Block {
+                txs: if height < 288 { 1_000 } else { 1 },
+                coins: Vec::new(),
+                ..spender(height)
+            })
+            .collect();
+        let (mut shown, context) = opened(blocks.clone());
+        let mut time = 0.0;
+        while !shown.play.unwrap().full || shown.play.unwrap().zooming() {
+            time += 0.1;
+            answer_whole(&mut shown, &blocks);
+            frame_at(&context, &mut shown, time, Vec::new());
+        }
+        while shown.play.unwrap().full {
+            time += 0.1;
+            assert!(time < 60.0);
+            frame_at(&context, &mut shown, time, Vec::new());
+        }
+        // The dots are asked for and have not come.
+        frame_at(&context, &mut shown, time + 0.1, Vec::new());
+        assert_eq!(shown.fold_level(1280.0), Some(Level::Day));
+        assert!(shown.ask.is_some());
+
+        answer_whole(&mut shown, &blocks);
+        frame_at(&context, &mut shown, time + 0.2, Vec::new());
+        assert_eq!(shown.fold_level(1280.0), None);
     }
 }

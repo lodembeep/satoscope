@@ -67,7 +67,10 @@ impl Speed {
 pub(crate) struct Play {
     /// The chain is drawn up to this time.
     pub(crate) at: f64,
-    /// Rings stand in place of dots, the days being too full for them.
+    /// The days are too full for dots.
+    pub(crate) full: bool,
+    /// Rings stand in place of dots: where the days are full, and after that
+    /// until the dots are read.
     pub(crate) rings: bool,
     /// The time across the view.
     span: f64,
@@ -83,6 +86,7 @@ impl Play {
     pub(crate) fn new(first: f64, (left, span): (f64, f64)) -> Self {
         Self {
             at: first,
+            full: false,
             rings: false,
             span: WIDEST,
             from: (left + span / 2.0, span),
@@ -130,10 +134,11 @@ impl Play {
     /// ahead of the head counts too: its dots are read as well.
     fn fit(&mut self, part: f64, count: impl Fn(f64, f64) -> u64) {
         let held = |span: f64| count(self.at - HEAD * span, self.at + (1.0 - HEAD) * span);
-        let most = if self.rings { THINNED } else { FULL };
-        self.rings = held(NARROWEST) > most;
+        let most = if self.full { THINNED } else { FULL };
+        self.full = held(NARROWEST) > most;
+        self.rings |= self.full;
         let mut target = WIDEST;
-        if !self.rings && held(WIDEST) > FULL {
+        if !self.full && held(WIDEST) > FULL {
             let (mut low, mut high) = (NARROWEST, WIDEST);
             for _ in 0..20 {
                 let wide = f64::midpoint(low, high);
@@ -236,13 +241,15 @@ mod tests {
         for _ in 0..100 {
             play.step(0.1, Speed::default(), 1e12, steady(10_000.0));
         }
-        assert!(play.rings);
+        assert!(play.full && play.rings);
         assert!((play.view().1 - WIDEST).abs() < 0.1 * DAY);
         // A little thinner does not flicker back.
         play.step(0.1, Speed::default(), 1e12, steady(3_000.0));
-        assert!(play.rings);
+        assert!(play.full);
+        // Thin enough, it asks for dots, and the rings stay until they are
+        // read.
         play.step(0.1, Speed::default(), 1e12, steady(2_000.0));
-        assert!(!play.rings);
+        assert!(!play.full && play.rings);
     }
 
     #[test]
