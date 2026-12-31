@@ -376,7 +376,8 @@ or OpenGL driver.
   transactions are in view. Across and up follow the zoom: from two days in view,
   the day and the time of day; from three hours, the hour and the minute; closer,
   the block and the place in it. The top of the map says which. On these axes a
-  block stands at least 30 seconds after the block before, so none runs back.
+  block stands at least 30 seconds after the block before. Within a column of a
+  day or an hour a line can still run a little to the left.
 - The lock scale button keeps the scope while you zoom: dots stay dots on the
   same two axes, and rings stay rings of the same period. Locked, the view goes
   no further out than it can draw, and the map says so: as many dots as the

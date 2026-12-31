@@ -16,7 +16,7 @@ later number, such as `0.4.1`, fixes a finished one.
   instead, and only Esc lets the path go. It stops at 500 transactions, and says
   how many at least are left out.
 - On the time axes of the dots a block stands at least 30 seconds after the
-  block before, so none runs back or covers another.
+  block before, so blocks stand in chain order.
 - The lock scale button holds the scope while zooming: dots stay dots on the
   same axes, and rings stay rings of the same period, no further out than can
   be drawn.

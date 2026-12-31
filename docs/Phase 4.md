@@ -43,12 +43,12 @@ Transactions mode is built first.
 - **x is time**, from the block headers (`blocks`).
 - **Single dots** stand on two time axes that follow the zoom, by the clock of
   their block's header, but never less than 30 seconds after the block before,
-  so none runs back or covers another. Pointing tells the header's own time.
+  so blocks stand in chain order. Pointing tells the header's own time.
   From 2 days in view a column is a day and up is the time of day; from 3 hours a
   column is an hour and up is the minute; closer, each block stands at its time
   and up is the place in it, the first one lowest. Within a day or an hour, the
-  transactions of a block are spread across the column in block order. The dots
-  slide when the axes change.
+  transactions of a block are spread across the column in block order, so a line
+  can run a little to the left there. The dots slide when the axes change.
 - The rings, the timeline and the rows of the addresses mode go by a time that
   is never earlier than the block before.
 - A lock keeps the scope while zooming, in the transactions mode (#80): the axes
