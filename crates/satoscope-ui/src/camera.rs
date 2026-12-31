@@ -151,12 +151,11 @@ impl Camera {
         self.hold(was);
     }
 
-    /// Takes back a zoom up and down, as rings stand on the middle line.
+    /// Takes back a zoom or a drag up or down, as rings stand on the middle
+    /// line and that is to stay in view.
     pub fn whole_height(&mut self) {
-        if self.height < MARGIN {
-            self.height = MARGIN;
-            self.middle = 0.5;
-        }
+        self.height = MARGIN;
+        self.middle = 0.5;
     }
 
     /// Shows exactly the time from `from` to `to`, even where that reaches past
@@ -293,6 +292,11 @@ mod tests {
 
         camera.zoom(1.0, 4.0, 500.0, 0.0, SIZE);
         camera.zoom(1.0, 1e-3, 500.0, 0.0, SIZE);
+        assert_eq!(camera.heights(), Camera::new(FIRST, LAST).heights());
+
+        // A drag alone, at the whole height.
+        camera.pan(0.0, 200.0, SIZE);
+        camera.whole_height();
         assert_eq!(camera.heights(), Camera::new(FIRST, LAST).heights());
     }
 

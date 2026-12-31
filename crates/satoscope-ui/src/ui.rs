@@ -902,12 +902,18 @@ fn heights(painter: &egui::Painter, camera: &Camera, area: Rect, axes: Axes, loc
             Stroke::new(1.0, Color32::from_white_alpha(12)),
         );
         // Not over what is written along the top and the bottom.
-        if !(area.min.y + 32.0..=area.max.y - 18.0).contains(&y) {
+        if !(area.min.y + 16.0..=area.max.y - 18.0).contains(&y) {
             continue;
         }
+        // Under its line near the top, over it elsewhere.
+        let (beside, align) = if y < area.min.y + 34.0 {
+            (y + 2.0, Align2::LEFT_TOP)
+        } else {
+            (y - 2.0, Align2::LEFT_BOTTOM)
+        };
         painter.text(
-            pos2(area.min.x + 4.0, y - 2.0),
-            Align2::LEFT_BOTTOM,
+            pos2(area.min.x + 4.0, beside),
+            align,
             name,
             small.clone(),
             Color32::GRAY,
@@ -1646,6 +1652,12 @@ mod tests {
         shown.camera.as_mut().unwrap().show(0.0, 10_000_000.0);
         frame(&context, &mut shown, Vec::new());
         assert!(shown.fold_level(1280.0).is_some());
+        assert_eq!(shown.camera.unwrap().heights(), whole);
+
+        // A drag up does not take the rings' line out of the middle.
+        let size = size(AREA);
+        shown.camera.as_mut().unwrap().pan(0.0, -300.0, size);
+        frame(&context, &mut shown, Vec::new());
         assert_eq!(shown.camera.unwrap().heights(), whole);
 
         // Among rings, Ctrl and the wheel leave the height alone.
