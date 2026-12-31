@@ -131,6 +131,70 @@ impl Pin {
     }
 }
 
+/// The places of the dots a play shows, read or not: see [`Map::places`]. So
+/// a play waits for nothing.
+#[derive(Debug, Default)]
+pub(crate) struct Bare {
+    /// The blocks they are of.
+    blocks: Range<u32>,
+    pub(crate) dots: Vec<Dot>,
+    /// Changes whenever they are made anew and not only added to.
+    pub(crate) id: u64,
+}
+
+impl Bare {
+    /// Has the places of the blocks of `need`: those that follow are added,
+    /// and all is made anew where it is not there, or holds more behind than
+    /// is needed.
+    fn cover(&mut self, map: &Map, need: Range<u32>) {
+        let anew = need.start < self.blocks.start
+            || need.start > self.blocks.end
+            || self.blocks.end as usize > map.blocks()
+            || map.txs_before(need.start) - map.txs_before(self.blocks.start)
+                > map.txs_before(need.end) - map.txs_before(need.start);
+        if anew {
+            self.dots.clear();
+            self.blocks = need.start..need.start;
+            self.id += 1;
+        }
+        if need.end > self.blocks.end {
+            map.places(self.blocks.end..need.end, &mut self.dots);
+            self.blocks.end = need.end;
+        }
+    }
+
+    /// Which of [`Bare::dots`] to draw for the blocks of `need`: all but those
+    /// of `read`, whose dots are drawn as read, with their sizes.
+    pub(crate) fn around(
+        &self,
+        map: &Map,
+        need: Range<u32>,
+        read: Range<u32>,
+    ) -> [Range<usize>; 2] {
+        let start = need.start.clamp(self.blocks.start, self.blocks.end);
+        let end = need.end.clamp(start, self.blocks.end);
+        let from = read.start.clamp(start, end);
+        let to = read.end.clamp(from, end);
+        let first = map.txs_before(self.blocks.start);
+        let at = |block: u32| {
+            usize::try_from(map.txs_before(block) - first)
+                .map_or(self.dots.len(), |at| at.min(self.dots.len()))
+        };
+
+        [at(start)..at(from), at(to)..at(end)]
+    }
+
+    /// Lets them go.
+    fn clear(&mut self) {
+        if !self.dots.is_empty() || !self.blocks.is_empty() {
+            *self = Self {
+                id: self.id + 1,
+                ..Self::default()
+            };
+        }
+    }
+}
+
 /// What a dot or a row stands for.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Mode {
@@ -171,6 +235,8 @@ pub struct Shown {
     stopped: Option<(f64, f64)>,
     /// The play under way, if one is.
     play: Option<Play>,
+    /// The places of its dots.
+    pub(crate) bare: Bare,
     /// What to come back to, while a play that started by itself has the
     /// window.
     away: Option<Away>,
@@ -255,6 +321,7 @@ impl Shown {
             folded: None,
             stopped: None,
             play: None,
+            bare: Bare::default(),
             away: None,
             speed: Speed::default(),
             screensaver: false,
@@ -450,6 +517,11 @@ impl Shown {
         }
     }
 
+    /// Whether a play is under way.
+    pub(crate) fn playing(&self) -> bool {
+        self.play.is_some()
+    }
+
     /// The time the chain is drawn up to: all of it, outside a play.
     pub(crate) fn until(&self) -> f64 {
         self.play.map_or(f64::INFINITY, |play| play.at)
@@ -550,9 +622,9 @@ impl Shown {
     #[must_use]
     pub fn fold_level(&self, width: f64) -> Option<Level> {
         let (left, span) = self.camera.as_ref()?.times();
-        // A play shows dots, and rings of days where those are too many.
-        if let Some(play) = &self.play {
-            return play.rings.then_some(Level::Day);
+        // A play is in dots from its first frame to its last.
+        if self.play.is_some() {
+            return None;
         }
         // Locked, the view stays in its scope. The addresses mode has no lock.
         match self.lock.filter(|_| self.mode == Mode::Transactions) {
@@ -582,6 +654,10 @@ impl Shown {
             status.push_str(". Arcs of hours and days before ");
             status.push_str(&date(before));
             status.push_str(" do not fit in memory and are left out");
+        }
+        if self.play.is_some_and(|play| play.full) {
+            // Short: the buttons are beside it.
+            status.push_str(". No lines here");
         }
         if let Some(pin) = self.pin.as_ref().filter(|pin| pin.left_out > 0) {
             // Writing to a String cannot fail.
@@ -761,17 +837,10 @@ fn play_on(ui: &egui::Ui, shown: &mut Shown) {
         return;
     };
     let map = &shown.map;
-    let (left, span) = play.held();
-    // It waits for the dots to be read, and skips nothing.
-    let near = Lay::still(Axes::Days).reach();
-    let ready = map.ready(left - near, left + span + near);
-    play.rings &= play.full || !ready;
-    let mut done = false;
-    if play.full || play.zooming() || ready {
-        done = play.step(dt, shown.speed, last.clock.into(), |from, to| {
-            map.count_before(to) - map.count_before(from)
-        });
-    }
+    // It waits for nothing: what is not read yet shows bare.
+    let done = play.step(dt, shown.speed, last.clock.into(), |from, to| {
+        map.count_before(to) - map.count_before(from)
+    });
     let (left, span) = play.view();
     if let Some(camera) = &mut shown.camera {
         camera.show(left, left + span);
@@ -907,10 +976,10 @@ fn ring_of(map: &Map, camera: &Camera, level: Level, area: Rect, fold: Fold) -> 
     }
 }
 
-/// The rings in view of a chain drawn up to `until`, each with what has come
-/// of it. Their size depends on the zoom alone, not on where the view stands.
+/// The rings in view. Their size depends on the zoom alone, not on where the
+/// view stands.
 #[allow(clippy::cast_precision_loss)]
-fn rings(map: &Map, camera: &Camera, level: Level, area: Rect, until: f64) -> Vec<Ring> {
+fn rings(map: &Map, camera: &Camera, level: Level, area: Rect) -> Vec<Ring> {
     let (left, span) = camera.times();
     // A ring just outside still shows in part.
     let spare = span / size(area).width * MOST_RING;
@@ -918,14 +987,7 @@ fn rings(map: &Map, camera: &Camera, level: Level, area: Rect, until: f64) -> Ve
     map.folds()
         .between(level, left - spare, left + span + spare)
         .iter()
-        .filter(|fold| fold.start as f64 <= until)
-        .map(|&fold| {
-            let mut fold = fold;
-            if until < fold.end as f64 {
-                fold.txs = map.count_before(until + 1.0) - map.count_before(fold.start as f64);
-            }
-            ring_of(map, camera, level, area, fold)
-        })
+        .map(|&fold| ring_of(map, camera, level, area, fold))
         .collect()
 }
 
@@ -1122,10 +1184,7 @@ fn click(shown: &mut Shown, area: Rect, mouse: Pos2) {
         return;
     };
     if let Some(level) = level {
-        if let Some(ring) = ring_at(
-            &rings(&shown.map, camera, level, area, f64::INFINITY),
-            mouse,
-        ) {
+        if let Some(ring) = ring_at(&rings(&shown.map, camera, level, area), mouse) {
             camera.show(ring.fold.start as f64, ring.fold.end as f64);
         }
         return;
@@ -1310,12 +1369,18 @@ fn lock_button(ui: &mut egui::Ui, shown: &mut Shown) {
 fn hold_ahead(shown: &mut Shown, play: Play) {
     shown.lay = Lay::still(Axes::Days);
     shown.slid = None;
+    let (left, span) = play.held();
+    // A little more than the view: a dot just outside shows in part.
+    let near = shown.lay.reach() + span / 100.0;
+    let need = shown.map.blocks_in(left - near, left + span + near);
+    shown.bare.cover(&shown.map, need.clone());
     if play.full {
-        shown.map.drop_scope();
+        // Too much to read. What was read goes once the view has left it.
+        if shown.map.held().end <= need.start {
+            shown.map.drop_scope();
+        }
         return;
     }
-    let (left, span) = play.held();
-    let near = shown.lay.reach();
     if let Some(blocks) = shown.map.play_ahead(left - near, left + span + near) {
         shown.ask = Some(blocks);
     }
@@ -1326,6 +1391,7 @@ fn hold(ui: &egui::Ui, shown: &mut Shown, level: Option<Level>, (left, span): (f
         hold_ahead(shown, play);
         return;
     }
+    shown.bare.clear();
     let axes = shown.locked_axes().unwrap_or(Axes::of(span));
     if level.is_some() {
         shown.map.drop_scope();
@@ -1511,19 +1577,13 @@ fn over_rings(
 ) -> Option<String> {
     let size = size(area);
     let span = camera.times().1;
-    let rings = rings(&shown.map, camera, level, area, shown.until());
+    let rings = rings(&shown.map, camera, level, area);
     let hovered = response
         .hover_pos()
-        .filter(|_| shown.play.is_none())
         .and_then(|mouse| ring_at(&rings, mouse));
     let line = area.min.y + camera.y(0.5, size) as f32;
     let labelled = level.nominal() / span * size.width >= LABELLED;
-    let (mut faint, mut lit) = arcs(shown.map.folds(), level, &rings, hovered);
-    let until = shown.until();
-    #[allow(clippy::cast_precision_loss)]
-    for links in [&mut faint, &mut lit] {
-        links.retain(|link| link.to as f64 <= until);
-    }
+    let (faint, lit) = arcs(shown.map.folds(), level, &rings, hovered);
     // Fainter still while others are lit.
     let alpha = if lit.is_empty() { 70 } else { 30 };
     let colour = Color32::from_rgba_unmultiplied(122, 196, 242, alpha);
@@ -1533,7 +1593,7 @@ fn over_rings(
     draw_rings(painter, &rings, line, labelled, hovered);
     // The rings that hold the searched address.
     for ring in &rings {
-        if shown.play.is_none() && shown.addresses.holds(&ring.fold) {
+        if shown.addresses.holds(&ring.fold) {
             painter.circle_stroke(ring.centre, ring.radius + 2.0, Stroke::new(2.0, GOLD));
         }
     }
@@ -1763,7 +1823,7 @@ mod tests {
         assert_eq!(shown.fold_level(1280.0), Some(Level::Month));
 
         let camera = shown.camera.unwrap();
-        let rings = rings(&shown.map, &camera, Level::Month, AREA, f64::INFINITY);
+        let rings = rings(&shown.map, &camera, Level::Month, AREA);
 
         // 3 January 2009 to 1 January 2011 touches 25 months.
         assert_eq!(rings.len(), 25);
@@ -1776,9 +1836,9 @@ mod tests {
     fn a_rings_size_stays_as_the_view_moves() {
         let shown = years();
         let mut camera = shown.camera.unwrap();
-        let before = rings(&shown.map, &camera, Level::Month, AREA, f64::INFINITY);
+        let before = rings(&shown.map, &camera, Level::Month, AREA);
         camera.pan(300.0, 0.0, size(AREA));
-        let after = rings(&shown.map, &camera, Level::Month, AREA, f64::INFINITY);
+        let after = rings(&shown.map, &camera, Level::Month, AREA);
 
         let same = after
             .iter()
@@ -1842,7 +1902,7 @@ mod tests {
     fn a_ring_shows_its_period_then_single_dots() {
         let mut shown = years();
         let camera = shown.camera.as_mut().unwrap();
-        let month = rings(&shown.map, camera, Level::Month, AREA, f64::INFINITY)[5];
+        let month = rings(&shown.map, camera, Level::Month, AREA)[5];
         assert_eq!(ring_at(&[month], month.centre).unwrap().fold, month.fold);
         assert!(ring_at(&[month], month.centre + vec2(30.0, 0.0)).is_none());
 
@@ -1905,7 +1965,7 @@ mod tests {
     fn a_ring_has_the_area_of_its_count() {
         let shown = years();
         let camera = shown.camera.unwrap();
-        let rings = rings(&shown.map, &camera, Level::Month, AREA, f64::INFINITY);
+        let rings = rings(&shown.map, &camera, Level::Month, AREA);
         let busiest = *rings.iter().max_by_key(|ring| ring.fold.txs).unwrap();
         let month = rings[5];
         let area = f64::from(month.radius / busiest.radius).powi(2);
@@ -1922,7 +1982,7 @@ mod tests {
         frame(&context, &mut shown, Vec::new());
         let (area, _) = frame(&context, &mut shown, Vec::new());
         let camera = shown.camera.unwrap();
-        let ring = rings(&shown.map, &camera, Level::Month, area, f64::INFINITY)[5];
+        let ring = rings(&shown.map, &camera, Level::Month, area)[5];
         let button = |pressed| egui::Event::PointerButton {
             pos: ring.centre,
             button: egui::PointerButton::Primary,
@@ -1989,7 +2049,7 @@ mod tests {
     fn a_ring_shows_its_biggest_link_and_all_of_them_when_pointed_at() {
         let shown = paid();
         let camera = shown.camera.unwrap();
-        let rings = rings(&shown.map, &camera, Level::Month, AREA, f64::INFINITY);
+        let rings = rings(&shown.map, &camera, Level::Month, AREA);
         assert_eq!(rings.len(), 3);
 
         let (faint, lit) = arcs(shown.map.folds(), Level::Month, &rings, None);
@@ -3044,19 +3104,20 @@ mod tests {
     }
 
     #[test]
-    fn at_opening_the_map_draws_itself_from_the_first_block_and_skips_nothing() {
+    fn at_opening_the_map_draws_itself_from_the_first_block_and_waits_for_nothing() {
         // Three weeks of blocks.
         let blocks = chain(3_000);
         let (mut shown, context) = opened(blocks.clone());
         assert!((shown.until() - 1_000.0).abs() < 1.0);
 
-        // It zooms in, and then waits for the dots.
+        // It zooms in, and then goes on though nothing is read.
         let mut time = 0.0;
         for _ in 0..30 {
             time += 0.1;
             frame_at(&context, &mut shown, time, Vec::new());
         }
-        assert!((shown.until() - 1_000.0).abs() < 1.0);
+        assert!(shown.until() > 1_000.0 + 86_400.0);
+        assert!(shown.map.dots().is_empty() && !shown.bare.dots.is_empty());
 
         let mut drawn = shown.until();
         while shown.play.is_some() {
@@ -3145,7 +3206,7 @@ mod tests {
     }
 
     #[test]
-    fn days_too_full_for_dots_are_rings_that_grow() {
+    fn days_too_full_to_read_are_still_dots() {
         // Thirty days of 1,000 transactions every ten minutes.
         let blocks = (0..4_320)
             .map(|height| Block {
@@ -3159,53 +3220,52 @@ mod tests {
         for _ in 0..40 {
             time += 0.1;
             frame_at(&context, &mut shown, time, Vec::new());
+            assert_eq!(shown.fold_level(1280.0), None);
         }
-        assert_eq!(shown.fold_level(1280.0), Some(Level::Day));
+        assert!(shown.play.unwrap().full);
         assert!(shown.ask.is_none());
-
-        let camera = shown.camera.unwrap();
-        let newest = |shown: &Shown| {
-            let rings = rings(&shown.map, &camera, Level::Day, AREA, shown.until());
-            rings.last().unwrap().fold
-        };
-        let before = newest(&shown);
-        time += 0.1;
-        frame_at(&context, &mut shown, time, Vec::new());
-        let after = newest(&shown);
-        assert_eq!(before.start, after.start);
-        assert!(before.txs < after.txs && after.txs < 144_000);
+        assert!(shown.status().ends_with("No lines here"));
+        // Every transaction of the view has its dot, and more.
+        let (left, span) = shown.camera.unwrap().times();
+        let need = shown.map.blocks_in(left, left + span);
+        let [before, after] = shown.bare.around(&shown.map, need.clone(), 0..0);
+        let count = shown.map.txs_before(need.end) - shown.map.txs_before(need.start);
+        assert_eq!((before.len() + after.len()) as u64, count);
+        assert!(count > SCOPE_TXS);
     }
 
     #[test]
-    fn rings_stay_until_the_dots_are_read_again() {
-        // Two days of 1,000 transactions every ten minutes, then ten thin
-        // weeks.
-        let blocks: Vec<Block> = (0..10_000)
-            .map(|height| Block {
-                txs: if height < 288 { 1_000 } else { 1 },
-                coins: Vec::new(),
-                ..spender(height)
-            })
-            .collect();
-        let (mut shown, context) = opened(blocks.clone());
-        let mut time = 0.0;
-        while !shown.play.unwrap().full || shown.play.unwrap().zooming() {
-            time += 0.1;
-            answer_whole(&mut shown, &blocks);
-            frame_at(&context, &mut shown, time, Vec::new());
-        }
-        while shown.play.unwrap().full {
-            time += 0.1;
-            assert!(time < 60.0);
-            frame_at(&context, &mut shown, time, Vec::new());
-        }
-        // The dots are asked for and have not come.
-        frame_at(&context, &mut shown, time + 0.1, Vec::new());
-        assert_eq!(shown.fold_level(1280.0), Some(Level::Day));
-        assert!(shown.ask.is_some());
+    fn a_dot_that_is_read_is_not_drawn_bare_too() {
+        let blocks = chain(100);
+        let mut shown = Shown::new(ROOM);
+        shown.take(Update::Blocks(blocks));
+        shown.bare.cover(&shown.map, 10..60);
 
-        answer_whole(&mut shown, &blocks);
-        frame_at(&context, &mut shown, time + 0.2, Vec::new());
-        assert_eq!(shown.fold_level(1280.0), None);
+        let each = |block: u32| {
+            let from = shown.map.txs_before(10);
+            usize::try_from(shown.map.txs_before(block) - from).unwrap()
+        };
+        assert_eq!(shown.bare.dots.len(), each(60));
+        assert_eq!(
+            shown.bare.around(&shown.map, 20..50, 30..40),
+            [each(20)..each(30), each(40)..each(50)]
+        );
+        // Read all over, or not at all.
+        assert_eq!(
+            shown.bare.around(&shown.map, 20..50, 0..100),
+            [each(20)..each(20), each(50)..each(50)]
+        );
+        assert_eq!(
+            shown.bare.around(&shown.map, 20..50, 0..0),
+            [each(20)..each(20), each(20)..each(50)]
+        );
+
+        // What follows is added, what is far behind is let go.
+        let id = shown.bare.id;
+        shown.bare.cover(&shown.map, 20..80);
+        assert_eq!((shown.bare.id, shown.bare.dots.len()), (id, each(80)));
+        shown.bare.cover(&shown.map, 70..90);
+        assert_ne!(shown.bare.id, id);
+        assert_eq!(shown.bare.dots.len(), each(90) - each(70));
     }
 }

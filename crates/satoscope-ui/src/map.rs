@@ -653,6 +653,34 @@ impl Map {
         self.scope_id
     }
 
+    /// Puts after `dots` those of every transaction of `blocks`, from what is
+    /// in RAM alone: nothing is read for them, so they have their places and
+    /// not their sizes.
+    pub fn places(&self, blocks: Range<u32>, dots: &mut Vec<Dot>) {
+        for height in blocks {
+            let Some(&span) = self.spans.get(height as usize) else {
+                return;
+            };
+            dots.extend((0..span.txs).map(|tx| place(span, tx)));
+        }
+    }
+
+    /// How many transactions come before a block: all of them past the last.
+    #[must_use]
+    pub fn txs_before(&self, block: u32) -> u64 {
+        self.spans
+            .get(block as usize)
+            .map_or_else(|| self.txs(), |span| span.before)
+    }
+
+    /// The heights of the blocks whose dots [`Map::dots`] holds.
+    #[must_use]
+    pub fn held(&self) -> Range<u32> {
+        self.scope
+            .as_ref()
+            .map_or(0..0, |scope| scope.blocks.clone())
+    }
+
     /// The dots of the scope, in chain order.
     #[must_use]
     pub fn dots(&self) -> &[Dot] {

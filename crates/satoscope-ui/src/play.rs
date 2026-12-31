@@ -24,10 +24,10 @@ const WIDEST: f64 = 14.0 * DAY;
 const NARROWEST: f64 = 2.0 * DAY;
 /// Where the newest stands across the view.
 const HEAD: f64 = 0.8;
-/// The most transactions of a view of dots: with more in even the narrowest,
-/// it is rings.
+/// The most transactions of a view whose dots are read, with their sizes and
+/// coin lines: with more in even the narrowest, they show bare.
 const FULL: u64 = 5_000;
-/// And how few bring the dots back.
+/// And how few bring the reading back.
 const THINNED: u64 = 4_000;
 /// The seconds the zoom in takes at the start.
 const ZOOM: f64 = 1.5;
@@ -67,11 +67,9 @@ impl Speed {
 pub(crate) struct Play {
     /// The chain is drawn up to this time.
     pub(crate) at: f64,
-    /// The days are too full for dots.
+    /// The days are too full to be read: dots show bare, with no size and no
+    /// coin line.
     pub(crate) full: bool,
-    /// Rings stand in place of dots: where the days are full, and after that
-    /// until the dots are read.
-    pub(crate) rings: bool,
     /// The time across the view.
     span: f64,
     /// The view it zooms in from, its middle and the time across, and how much
@@ -87,7 +85,6 @@ impl Play {
         Self {
             at: first,
             full: false,
-            rings: false,
             span: WIDEST,
             from: (left + span / 2.0, span),
             zoomed: 0.0,
@@ -130,14 +127,13 @@ impl Play {
     }
 
     /// Takes the view `part` of the way, in ratio, to the widest that holds
-    /// few enough transactions for dots, or to rings where none does. What is
-    /// ahead of the head counts too: its dots are read as well.
+    /// few enough transactions to be read, or to the narrowest where none
+    /// does. What is ahead of the head counts too: its dots are read as well.
     fn fit(&mut self, part: f64, count: impl Fn(f64, f64) -> u64) {
         let held = |span: f64| count(self.at - HEAD * span, self.at + (1.0 - HEAD) * span);
         let most = if self.full { THINNED } else { FULL };
         self.full = held(NARROWEST) > most;
-        self.rings |= self.full;
-        let mut target = WIDEST;
+        let mut target = if self.full { NARROWEST } else { WIDEST };
         if !self.full && held(WIDEST) > FULL {
             let (mut low, mut high) = (NARROWEST, WIDEST);
             for _ in 0..20 {
@@ -229,27 +225,43 @@ mod tests {
     }
 
     #[test]
-    fn busier_days_narrow_the_view_and_then_turn_it_to_rings() {
+    fn busier_days_narrow_the_view_and_then_show_bare_dots() {
         let mut play = under_way(1_000.0 * DAY);
         for _ in 0..100 {
             play.step(0.1, Speed::default(), 1e12, steady(1_000.0));
         }
-        assert!(!play.rings);
+        assert!(!play.full);
         // 5,000 of them in the view.
         assert!((play.view().1 - 5.0 * DAY).abs() < 0.1 * DAY);
 
         for _ in 0..100 {
             play.step(0.1, Speed::default(), 1e12, steady(10_000.0));
         }
-        assert!(play.full && play.rings);
-        assert!((play.view().1 - WIDEST).abs() < 0.1 * DAY);
+        assert!(play.full);
+        // It stays at its narrowest: columns of days go no further.
+        assert!((play.view().1 - NARROWEST).abs() < 0.1 * DAY);
         // A little thinner does not flicker back.
         play.step(0.1, Speed::default(), 1e12, steady(3_000.0));
         assert!(play.full);
-        // Thin enough, it asks for dots, and the rings stay until they are
-        // read.
-        play.step(0.1, Speed::default(), 1e12, steady(2_000.0));
-        assert!(!play.full && play.rings);
+        // Thin enough, they are read again.
+        play.step(0.1, Speed::default(), 1e12, steady(1_900.0));
+        assert!(!play.full);
+    }
+
+    #[test]
+    fn its_width_never_jumps() {
+        let mut play = under_way(1_000.0 * DAY);
+        let mut span = play.view().1;
+        // Far more in a day than any view can read, all at once.
+        for per_day in [100.0, 1_000_000.0, 100.0] {
+            for _ in 0..100 {
+                play.step(1.0 / 60.0, Speed::default(), 1e12, steady(per_day));
+                let now = play.view().1;
+                assert!(now / span < 1.2 && span / now < 1.2);
+                assert!(now >= NARROWEST - 1.0);
+                span = now;
+            }
+        }
     }
 
     #[test]

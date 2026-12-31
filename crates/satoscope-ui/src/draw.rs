@@ -54,9 +54,23 @@ pub fn lay_out(
     (laid, out.platform_output)
 }
 
+/// What of the map to draw.
+struct Drawn {
+    /// Where, in pixels: left, top, width and height.
+    viewport: [u32; 4],
+    /// The dots of the scope.
+    dots: std::ops::Range<usize>,
+    /// The dots of a play that are not read.
+    bare: [std::ops::Range<usize>; 2],
+}
+
 /// Draws frames on one device.
 pub struct Painter {
     dots: Dots,
+    /// The places of the dots of a play, read or not.
+    bare: Dots,
+    /// Which of them the card has.
+    bare_id: u64,
     lines: Lines,
     egui: Renderer,
     /// The map's scope whose dots the card has.
@@ -72,6 +86,8 @@ impl Painter {
 
         Self {
             dots,
+            bare: Dots::new(device, format),
+            bare_id: 0,
             lines,
             scope: 0,
             egui: Renderer::new(device, format, RendererOptions::default()),
@@ -81,6 +97,7 @@ impl Painter {
     /// Forgets the dots sent to the card.
     pub fn forget(&mut self) {
         self.dots.forget();
+        self.bare.forget();
     }
 
     /// Sets the card up to draw the map of `shown` where `laid` has it.
@@ -97,7 +114,7 @@ impl Painter {
         size: [u32; 2],
         laid: &Laid,
         shown: &Shown,
-    ) -> Option<([u32; 4], std::ops::Range<usize>)> {
+    ) -> Option<Drawn> {
         let camera = shown.camera.as_ref()?;
         let pixel = |points: f32, most: u32| (points * laid.scale).round().clamp(0.0, most as f32);
         let x = pixel(laid.map.min.x, size[0]) as u32;
@@ -115,23 +132,21 @@ impl Painter {
             self.dots.forget();
         }
         self.dots.take(device, queue, shown.map.dots());
-        self.dots.look(
-            queue,
-            &View {
-                left: left as u32,
-                left_rest: left.fract() as f32,
-                pixels_per_second: (f64::from(width) / span) as f32,
-                top: top as f32,
-                pixels_per_height: (f64::from(height) / part) as f32,
-                radius: RADIUS * laid.scale,
-                size: [width as f32, height as f32],
-                column_from: shown.lay.from.column(),
-                column_to: shown.lay.to.column(),
-                done: shown.lay.done,
-                // All of it, outside a play.
-                until: shown.until() as u32,
-            },
-        );
+        let seen = View {
+            left: left as u32,
+            left_rest: left.fract() as f32,
+            pixels_per_second: (f64::from(width) / span) as f32,
+            top: top as f32,
+            pixels_per_height: (f64::from(height) / part) as f32,
+            radius: RADIUS * laid.scale,
+            size: [width as f32, height as f32],
+            column_from: shown.lay.from.column(),
+            column_to: shown.lay.to.column(),
+            done: shown.lay.done,
+            // All of it, outside a play.
+            until: shown.until() as u32,
+        };
+        self.dots.look(queue, &seen);
         // A dot just outside still shows in part.
         let spare = span / f64::from(width) * f64::from(RADIUS * MOST_BIG * laid.scale);
         // A column may hold a dot far from its own time.
@@ -141,6 +156,19 @@ impl Painter {
             0..0
         } else {
             shown.map.visible(left - near, left + span + near)
+        };
+        // In a play, the places of those not read show too.
+        let bare = if shown.playing() {
+            if shown.bare.id != self.bare_id {
+                self.bare_id = shown.bare.id;
+                self.bare.forget();
+            }
+            self.bare.take(device, queue, &shown.bare.dots);
+            self.bare.look(queue, &seen);
+            let need = shown.map.blocks_in(left - near, left + span + near);
+            shown.bare.around(&shown.map, need, shown.map.held())
+        } else {
+            [0..0, 0..0]
         };
         // The coins of the transactions that show by themselves, and the lit
         // ones, which stay when the view is folded or far from their dots.
@@ -162,7 +190,11 @@ impl Painter {
         };
         self.lines.take(device, queue, &coins);
 
-        Some(([x, y, width, height], range))
+        Some(Drawn {
+            viewport: [x, y, width, height],
+            dots: range,
+            bare,
+        })
     }
 
     /// Draws `laid` and the map into `view`, which is `size` pixels. Every frame laid out
@@ -210,12 +242,20 @@ impl Painter {
                     ..Default::default()
                 })
                 .forget_lifetime();
-            if let Some(([x, y, width, height], range)) = map {
+            if let Some(Drawn {
+                viewport: [x, y, width, height],
+                dots,
+                bare,
+            }) = map
+            {
                 let [x, y, w, h] = [x, y, width, height].map(|side| side as f32);
                 pass.set_viewport(x, y, w, h, 0.0, 1.0);
                 pass.set_scissor_rect(x as u32, y as u32, width, height);
                 self.lines.draw(&mut pass);
-                self.dots.draw(&mut pass, range);
+                for range in bare {
+                    self.bare.draw(&mut pass, range);
+                }
+                self.dots.draw(&mut pass, dots);
                 pass.set_viewport(0.0, 0.0, size[0] as f32, size[1] as f32, 0.0, 1.0);
                 pass.set_scissor_rect(0, 0, size[0], size[1]);
             }
