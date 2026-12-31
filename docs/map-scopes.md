@@ -8,16 +8,16 @@ Where a zoom is given in time, it is for a map 1,200 points wide.
 
 ## Rings
 
-Shown when a day is narrower than 24 points (past about 7 weeks in view) or more
-than 5,000 transactions are in view. A ring stands for the shortest period that
-is at least 24 points wide.
+Shown when a day is narrower than 24 points (past about 7 weeks in view), or the
+view holds more dots than your machine can show, which is rare. A ring stands for
+the shortest period that is at least 24 points wide.
 
 | Ring | In view, about |
 |---|---|
 | month | more than a year (the map opens here, on the whole chain) |
 | week | 7 weeks to a year |
-| day | 2 days to 7 weeks |
-| hour | less than 2 days |
+| day | 2 days to 7 weeks, only when the dots are too many |
+| hour | less than 2 days, only when the dots are too many |
 
 - **Across:** time. All rings stand on one middle line, so up means nothing.
 - **A ring:** one period. Its area follows its number of transactions, against
@@ -33,8 +33,8 @@ is at least 24 points wide.
 
 ## Dots
 
-Shown when a day is at least 24 points wide and at most 5,000 transactions are
-in view. In all three, a dot is a transaction and a line is a coin, from the
+Shown when a day is at least 24 points wide and your machine can show as many
+dots as are in view. In all three, a dot is a transaction and a line is a coin, from the
 transaction that made it to the one that spends it. A dot is bigger the more its
 transaction pays, newly mined coins are green, and a line is thicker for more
 money. Past 3,000 lines on screen each is fainter, and a line with both ends off
@@ -67,9 +67,10 @@ screen is very faint. Unspent coins are not marked.
 
 ## Busy views and the barcode
 
-A view with too many transactions to read in full, where the map stays in dots:
-a warp through busy times and the picture it leaves, and a locked view that is
-too full. Dots show first. Then, block by block, their sizes and the biggest
+A view of dots with more transactions than the map reads in full. That is about
+half as many as the coin lines a frame draws (50,000 at first, fewer with little
+memory), and 5,000 in 2 days for a warp and the picture it leaves. Dots show
+first. Then, block by block, their sizes and the biggest
 coin lines of each block arrive.
 
 - **Across and up:** as above. In day columns each block is one row of dots, so

@@ -68,16 +68,18 @@ The scopes of the map, one by one, are in `docs/map-scopes.md`.
 
 Zoomed out, dots that are close in time fold into one, by month, week, day or
 hour. A folded dot shows its count, dates, blocks and amount, and the lines
-between folded dots merge into thicker ones. At most about 5,000 dots are on
-screen. Folds are worked out as the map loads. Folding by straight chains or by
+between folded dots merge into thicker ones. How many dots are on screen follows
+the machine. Folds are worked out as the map loads. Folding by straight chains or by
 address group can come later.
 
 Step 3 built the folding by time: one ring per period on one middle line,
 its area following its number of transactions, against the busiest period of the
 same length in the whole chain, and never under 6 points wide (#90). The period (month, week, day or hour, by UTC) follows the zoom,
 pointing at a ring tells its dates, count, blocks and output total (change
-included), and a click zooms to it. Single dots show while a day is at least 24 points wide and at
-most 5,000 transactions are in view. Summing each block's outputs added
+included), and a click zooms to it. Single dots show while a day is at least 24
+points wide, as many as the card holds and a quarter of the map's memory. A view
+with more than the map reads in full, about half as many transactions as a frame
+draws coin lines, shows its dots with only the biggest lines. Summing each block's outputs added
 about 1% to loading at most (measured). A dot's size follows what its transaction pays: the smallest up to 0.001 BTC,
 half a smallest dot more with each ten times the money, and four times the
 smallest from 1,000 BTC (#84).
@@ -214,8 +216,8 @@ Built as proposed, and decided on 2026-12-31. M6 changes the look of the rings
 - the sync runs in the same process as the window,
 - under the window the sync saves on a full batch, as `satoscope sync` does,
   and also once 5 seconds have passed since the last save,
-- the window takes a quarter of the memory entered, a sixteenth of it for the
-  written addresses and an eighth for the blocks it has read, kept to be read
+- beside a sync the window takes a quarter of the memory entered, and all of it
+  with no sync, a sixteenth of its share for the written addresses and an eighth for the blocks it has read, kept to be read
   again,
 - the zoom levels at which the rings change,
 - the spans at which the time axes of the dots change (2 days and 3 hours),
@@ -227,8 +229,9 @@ Built as proposed, and decided on 2026-12-31. M6 changes the look of the rings
   transaction, then those that moved most in view, all of them, and only the
   first two kinds when zoomed out to rings,
 - one arc per ring at rest, and the 500 transactions a lit way goes through,
-- a scope of about 15,000 transactions at most, with as many blocks again on each
-  side of the view as fit in that,
+- a scope as big as the machine allows (a quarter of the map's memory holds two,
+  and it has no more coins than a frame draws lines of), with as many blocks
+  again on each side of the view as fit in that,
 - leaving out the oldest arcs of hours and days when they do not fit in memory,
 - writing the saved copy again once it can hold 1,000 blocks more, or a tenth
   more.
@@ -246,8 +249,9 @@ So it costs about 8% where the processor sets the pace, and nothing seen where
 the peer does. No pauses were seen.
 
 Decided on 2026-12-31: what is drawn gets no fixed limits. It follows the memory
-entered and the graphics card. Built so far for the coin lines of busy views.
-The other counts above that hold the map back are still to go.
+entered and the graphics card. Built for the dots, what is read in full and the
+coin lines. A warp still counts a view past 5,000 transactions in 2 days as
+busy.
 
 Sizing the dots of the addresses mode by link count, with its switch, was
 dropped (2026-12-30).

@@ -37,6 +37,9 @@ later number, such as `0.4.1`, fixes a finished one.
 
 ### Changed
 
+- How many dots show follows the memory entered and the speed of the frames.
+  Rings come only where a day gets too narrow, no longer past 5,000
+  transactions. With no sync to run, the window takes all the memory entered.
 - A ring's area follows its number of transactions, against the busiest period
   of the same length in the whole chain.
 - Past 3,000 lines on screen each is that much fainter, so busy hours don't

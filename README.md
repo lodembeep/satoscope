@@ -349,7 +349,7 @@ window or Ctrl+C saves first. On Linux it needs a graphics card with a Vulkan
 or OpenGL driver.
 
 - The window takes a quarter of the memory entered and the sync the rest, so a
-  sync needs at least 2 GB.
+  sync needs at least 2 GB. With no sync to run, the window takes all of it.
 - Without `last_height`, the window shows the map and does not sync.
 - If something else is syncing the folder, the window says so and shows the map.
 - While blocks come in, the sync saves at least every 5 seconds. If two saves do
@@ -411,13 +411,14 @@ kept in `window.toml`, beside the config file, which the panel leaves alone.
   whose area follows how many there are, against the busiest period of that
   length in the whole chain. Point at it for its dates, count, blocks and output
   total (change included), and click it to zoom to it.
-- Single dots show while a day is wide enough to be a column and at most 5,000
-  transactions are in view. Across and up follow the zoom: from two days in view,
-  the day and the time of day; from three hours, the hour and the minute; closer,
-  the block and the place in it. The top of the map says which. On these axes a
-  block stands at least 30 seconds after the block before. Within a column of a
-  day or an hour a line can still run a little to the left. Until a view is
-  read, its transactions show as bare dots.
+- Single dots show while a day is wide enough to be a column, as many as your
+  machine can show. A view with more than it reads in full draws only the
+  biggest coin lines and says how many. Across and up follow the zoom: from two
+  days in view, the day and the time of day; from three hours, the hour and the
+  minute; closer, the block and the place in it. The top of the map says which.
+  On these axes a block stands at least 30 seconds after the block before.
+  Within a column of a day or an hour a line can still run a little to the
+  left. Until a view is read, its transactions show as bare dots.
 - The lock scale button keeps the scope while you zoom: dots stay dots on the
   same two axes, and rings stay rings of the same period. Locked, the view goes
   no further out than it can draw, and the map says so: as many dots as the
