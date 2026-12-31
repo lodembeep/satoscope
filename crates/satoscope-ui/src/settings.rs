@@ -10,7 +10,7 @@ use std::path::Path;
 /// The file's name, in the folder of the config file.
 pub const NAME: &str = "window.toml";
 
-/// The minutes without input that can be asked for before a play.
+/// The minutes without input that can be asked for before a warp.
 pub(crate) const IDLE_MINUTES: RangeInclusive<u32> = 1..=120;
 
 /// What can be switched in the window.
@@ -24,9 +24,9 @@ pub struct Settings {
     pub dots: bool,
     /// A dot's size shows what its transaction pays.
     pub sizes: bool,
-    pub play_at_opening: bool,
-    pub play_when_idle: bool,
-    /// The minutes without input before that play.
+    pub warp_at_opening: bool,
+    pub warp_when_idle: bool,
+    /// The minutes without input before that warp.
     pub idle_minutes: u32,
 }
 
@@ -36,8 +36,8 @@ impl Default for Settings {
             lines: true,
             dots: true,
             sizes: true,
-            play_at_opening: true,
-            play_when_idle: true,
+            warp_at_opening: true,
+            warp_when_idle: true,
             idle_minutes: 5,
         }
     }
@@ -59,8 +59,8 @@ impl Settings {
                 "coin_lines" => &mut settings.lines,
                 "dots" => &mut settings.dots,
                 "dot_sizes" => &mut settings.sizes,
-                "play_at_opening" => &mut settings.play_at_opening,
-                "play_when_idle" => &mut settings.play_when_idle,
+                "warp_at_opening" => &mut settings.warp_at_opening,
+                "warp_when_idle" => &mut settings.warp_when_idle,
                 "idle_minutes" => {
                     if let Ok(minutes) = value.parse::<u32>() {
                         settings.idle_minutes =
@@ -84,8 +84,8 @@ impl Settings {
             ("coin_lines", self.lines),
             ("dots", self.dots),
             ("dot_sizes", self.sizes),
-            ("play_at_opening", self.play_at_opening),
-            ("play_when_idle", self.play_when_idle),
+            ("warp_at_opening", self.warp_at_opening),
+            ("warp_when_idle", self.warp_when_idle),
         ] {
             // Writing to a String cannot fail.
             let _ = writeln!(text, "{name} = {on}");
@@ -121,8 +121,8 @@ mod tests {
             lines: false,
             dots: false,
             sizes: false,
-            play_at_opening: false,
-            play_when_idle: false,
+            warp_at_opening: false,
+            warp_when_idle: false,
             idle_minutes: 17,
         };
         settings.write(&path).unwrap();

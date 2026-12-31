@@ -67,7 +67,7 @@ const APART: u32 = 30;
 /// more.
 pub(crate) const SCOPE_TXS: u64 = 15_000;
 /// The bytes set aside for a scope: its dots, and some three coins each.
-/// Playing holds two, the one shown and the next.
+/// Warping holds two, the one shown and the next.
 const SCOPE_BYTES: u64 = 16 << 20;
 
 /// What is kept of a block.
@@ -441,7 +441,7 @@ impl Map {
     /// with those in view. Their scope is built beside the one held and takes
     /// its place once it is whole. Call it on every frame, and move the view
     /// on only where [`Map::ready`].
-    pub fn play_ahead(&mut self, from: f64, to: f64) -> Option<Range<u32>> {
+    pub fn warp_ahead(&mut self, from: f64, to: f64) -> Option<Range<u32>> {
         let need = self.blocks_in(from, to);
         if need.is_empty() {
             return None;
@@ -449,7 +449,7 @@ impl Map {
         let has = |held: &Range<u32>| covers(held, &need);
         let coming = self.pending_ahead().or(self.asked.as_ref());
         // What is on its way is let come while the view still starts in it:
-        // asked again for each new block, a fast play would never get one.
+        // asked again for each new block, a fast warp would never get one.
         if coming.is_some_and(|coming| coming.contains(&need.start)) {
             return None;
         }
@@ -834,7 +834,7 @@ mod tests {
     }
 
     #[test]
-    fn playing_loads_ahead_and_swaps_only_a_whole_scope() {
+    fn warping_loads_ahead_and_swaps_only_a_whole_scope() {
         // 40 blocks of 1,000 transactions, ten minutes apart: a scope holds 15.
         let blocks: Vec<_> = (0..40)
             .map(|height| block(height, 600 * (height + 1), 600, 1_000))
@@ -844,23 +844,23 @@ mod tests {
         let view = |map: &Map, at: f64| map.blocks_in(at, at + 1_800.0);
 
         // Nothing is held: the view waits until the first scope is whole.
-        let first = map.play_ahead(600.0, 2_400.0).unwrap();
+        let first = map.warp_ahead(600.0, 2_400.0).unwrap();
         assert_eq!(first, 0..15);
-        assert_eq!(map.play_ahead(600.0, 2_400.0), None);
+        assert_eq!(map.warp_ahead(600.0, 2_400.0), None);
         give(&mut map, first.clone(), 7);
         assert!(!map.ready(600.0, 2_400.0));
         map.add_outgoing(7..15, &[]);
         assert!(map.ready(600.0, 2_400.0));
-        assert_eq!(map.play_ahead(600.0, 2_400.0), None);
+        assert_eq!(map.warp_ahead(600.0, 2_400.0), None);
 
         // Less than a view of blocks is left ahead: the next are asked for.
         let at = 6_600.0;
-        let next = map.play_ahead(at, at + 1_800.0).unwrap();
+        let next = map.warp_ahead(at, at + 1_800.0).unwrap();
         assert_eq!(next.start, view(&map, at).start);
         assert!(next.end > first.end);
         let id = map.scope_id;
         give(&mut map, next.clone(), next.start + 1);
-        assert_eq!(map.play_ahead(at, at + 1_800.0), None);
+        assert_eq!(map.warp_ahead(at, at + 1_800.0), None);
         assert_eq!(map.scope.as_ref().unwrap().blocks, first);
         assert_eq!(map.scope_id, id);
         // Past what is held, the view waits.
@@ -874,19 +874,19 @@ mod tests {
     }
 
     #[test]
-    fn a_fast_play_lets_the_scope_on_its_way_come() {
+    fn a_fast_warp_lets_the_scope_on_its_way_come() {
         let blocks: Vec<_> = (0..40)
             .map(|height| block(height, 600 * (height + 1), 600, 1_000))
             .collect();
         let mut map = Map::new(ROOM);
         map.add(&blocks);
 
-        let first = map.play_ahead(600.0, 2_400.0).unwrap();
+        let first = map.warp_ahead(600.0, 2_400.0).unwrap();
         // The view runs on, past what was asked, before any of it has come.
-        assert_eq!(map.play_ahead(8_400.0, 10_200.0), None);
+        assert_eq!(map.warp_ahead(8_400.0, 10_200.0), None);
         give(&mut map, first.clone(), first.end);
         assert_eq!(map.scope.as_ref().unwrap().blocks, first);
-        assert!(map.play_ahead(8_400.0, 10_200.0).is_some());
+        assert!(map.warp_ahead(8_400.0, 10_200.0).is_some());
     }
 
     #[test]
@@ -897,7 +897,7 @@ mod tests {
         let mut map = Map::new(ROOM);
         map.add(&blocks);
         give(&mut map, 0..15, 15);
-        let next = map.play_ahead(6_600.0, 8_400.0).unwrap();
+        let next = map.warp_ahead(6_600.0, 8_400.0).unwrap();
 
         // Back where the held scope has the view: what comes late is not used.
         assert_eq!(map.wants(600.0, 2_400.0), None);
@@ -915,7 +915,7 @@ mod tests {
         map.add(&blocks);
         // The coins of blocks 7 to 14 are still to come.
         give(&mut map, 0..15, 7);
-        assert!(map.play_ahead(12_000.0, 13_800.0).is_some());
+        assert!(map.warp_ahead(12_000.0, 13_800.0).is_some());
 
         // Back before it came: the rest of the held scope is lost.
         let again = map.wants(600.0, 2_400.0).unwrap();

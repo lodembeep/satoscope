@@ -60,14 +60,14 @@ struct Drawn {
     viewport: [u32; 4],
     /// The dots of the scope.
     dots: std::ops::Range<usize>,
-    /// The dots of a play that are not read.
+    /// The dots of a warp that are not read.
     bare: [std::ops::Range<usize>; 2],
 }
 
 /// Draws frames on one device.
 pub struct Painter {
     dots: Dots,
-    /// The places of the dots of a play, read or not.
+    /// The places of the dots of a warp, read or not.
     bare: Dots,
     /// Which of them the card has.
     bare_id: u64,
@@ -144,7 +144,7 @@ impl Painter {
             column_from: shown.lay.from.column(),
             column_to: shown.lay.to.column(),
             done: shown.lay.done,
-            // All of it, outside a play.
+            // All of it, outside a warp.
             until: shown.until() as u32,
             flat: u32::from(!shown.settings.sizes),
             pad: 0,

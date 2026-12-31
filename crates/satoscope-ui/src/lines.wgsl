@@ -12,7 +12,7 @@ struct View {
     column_from: u32,
     column_to: u32,
     done: f32,
-    // The chain is drawn up to here, in Unix seconds: all of it but in a play.
+    // The chain is drawn up to here, in Unix seconds: all of it but in a warp.
     until: u32,
 }
 
@@ -90,7 +90,7 @@ fn vertex(
     if solid == 0.0 {
         solid = select(look.passing, look.rest, shows(a) || shows(b));
     }
-    // In a play a line grows from its maker, to reach the spender at the
+    // In a warp a line grows from its maker, to reach the spender at the
     // spender's time.
     let growing = view.until < to_clock;
     var drawn = 1.0;

@@ -16,7 +16,6 @@ pub mod lines;
 pub mod load;
 pub mod loading;
 pub mod map;
-mod play;
 pub mod rows;
 pub mod saved;
 mod settings;
@@ -27,6 +26,7 @@ pub mod texts;
 pub mod tree;
 pub mod treeview;
 pub mod ui;
+mod warp;
 
 pub use app::{Source, run};
 pub use settings::{NAME as SETTINGS_NAME, Settings};

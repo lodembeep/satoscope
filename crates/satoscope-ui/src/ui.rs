@@ -20,11 +20,11 @@ use crate::load::PATH_TXS;
 use crate::load::Update;
 use crate::loading;
 use crate::map::{Dot, Found, Map, RADIUS, REACH, SCOPE_TXS};
-use crate::play::{FULL, Play, Speed};
 use crate::settings::{IDLE_MINUTES, Settings};
 use crate::streams::{self, Streams};
 use crate::syncer::Shared;
 use crate::treeview::{self, TreeView};
+use crate::warp::{FULL, Speed, Warp};
 
 /// The nearest two time labels stand, in points.
 pub(crate) const LABEL_GAP: f64 = 90.0;
@@ -57,7 +57,7 @@ const MOST_RINGS: f64 = 1_500.0;
 /// What the middle of the map says with all that draws transactions off.
 const NOTHING_SHOWS: &str = "dots and coin lines are off: see settings";
 
-/// The window as it was before a play that started by itself.
+/// The window as it was before a warp that started by itself.
 #[derive(Debug)]
 struct Away {
     camera: Camera,
@@ -136,7 +136,7 @@ impl Pin {
 }
 
 /// The places of the dots of a view, read or not: see [`Map::places`]. So
-/// dots show without waiting, in a play and out of one.
+/// dots show without waiting, in a warp and out of one.
 #[derive(Debug, Default)]
 pub(crate) struct Bare {
     /// The blocks they are of.
@@ -218,7 +218,7 @@ impl Bare {
     }
 }
 
-/// What a play showed when it ended, held on screen until the view is zoomed
+/// What a warp showed when it ended, held on screen until the view is zoomed
 /// or changed: ending one changes nothing to look at.
 #[derive(Debug, Clone, Copy)]
 struct Kept {
@@ -269,30 +269,30 @@ pub struct Shown {
     /// The times the view was stopped at, where the locked scope goes no
     /// further out.
     stopped: Option<(f64, f64)>,
-    /// The play under way, if one is.
-    play: Option<Play>,
+    /// The warp under way, if one is.
+    warp: Option<Warp>,
     /// The places of its dots.
     pub(crate) bare: Bare,
     /// What is left of it on screen once it has ended.
     kept: Option<Kept>,
-    /// What to come back to, while a play that started by itself has the
+    /// What to come back to, while a warp that started by itself has the
     /// window.
     away: Option<Away>,
-    /// How fast a play goes, kept from one to the next.
+    /// How fast a warp goes, kept from one to the next.
     speed: Speed,
-    /// Whether a play starts by itself: at opening, and when no input came for
+    /// Whether a warp starts by itself: at opening, and when no input came for
     /// a while.
     pub screensaver: bool,
-    /// Set once the play of this opening has started, or input came first.
+    /// Set once the warp of this opening has started, or input came first.
     opened: bool,
     /// When input last came and when the frame before was drawn, in seconds of
     /// the window's clock.
     touched: Option<f64>,
     drawn_at: f64,
-    /// Set from the input that stops a play until it is over, so that it does
+    /// Set from the input that stops a warp until it is over, so that it does
     /// nothing else.
     swallow: bool,
-    /// Where the play buttons are.
+    /// Where the warp buttons are.
     controls: Rect,
     /// What is switched in the settings panel.
     pub settings: Settings,
@@ -372,7 +372,7 @@ impl Shown {
             lock: None,
             folded: None,
             stopped: None,
-            play: None,
+            warp: None,
             bare: Bare::default(),
             kept: None,
             away: None,
@@ -589,23 +589,23 @@ impl Shown {
         self.mode == Mode::Transactions && self.tree.is_none() && !self.bare.dots.is_empty()
     }
 
-    /// Whether the dots are a play's: one under way, or what one left.
-    fn playing(&self) -> bool {
-        self.play.is_some() || self.kept.is_some()
+    /// Whether the dots are a warp's: one under way, or what one left.
+    fn warping(&self) -> bool {
+        self.warp.is_some() || self.kept.is_some()
     }
 
-    /// Ends the play where it stands, and keeps what it shows.
-    fn stop_play(&mut self) {
-        if let (Some(play), Some(camera)) = (self.play.take(), self.camera) {
+    /// Ends the warp where it stands, and keeps what it shows.
+    fn stop_warp(&mut self) {
+        if let (Some(warp), Some(camera)) = (self.warp.take(), self.camera) {
             self.kept = Some(Kept {
                 view: camera.times(),
-                until: play.at,
-                full: play.full,
+                until: warp.at,
+                full: warp.full,
             });
         }
     }
 
-    /// Lets go of what a play left once the view is another one. Moved
+    /// Lets go of what a warp left once the view is another one. Moved
     /// across, it stays in dots and all the chain is drawn.
     fn let_go(&mut self) {
         let (Some(kept), Some(camera)) = (&mut self.kept, self.camera) else {
@@ -622,15 +622,15 @@ impl Shown {
         }
     }
 
-    /// The time the chain is drawn up to: all of it, outside a play.
+    /// The time the chain is drawn up to: all of it, outside a warp.
     pub(crate) fn until(&self) -> f64 {
-        self.play
-            .map(|play| play.at)
+        self.warp
+            .map(|warp| warp.at)
             .or(self.kept.map(|kept| kept.until))
             .unwrap_or(f64::INFINITY)
     }
 
-    /// A play that started by itself ends at the first touch, of the mouse or
+    /// A warp that started by itself ends at the first touch, of the mouse or
     /// a key, and the window is as it was left. The touch does nothing else.
     pub(crate) fn come_back(&mut self, input: &mut egui::RawInput) {
         use egui::Event;
@@ -652,7 +652,7 @@ impl Shown {
         let Some(away) = self.away.take() else {
             return;
         };
-        self.play = None;
+        self.warp = None;
         self.kept = away.kept;
         self.mode = away.mode;
         self.tree = away.tree;
@@ -669,7 +669,7 @@ impl Shown {
             .retain(|event| matches!(event, Event::PointerMoved(_) | Event::PointerGone));
     }
 
-    /// Starts a play by itself, keeping what the window showed.
+    /// Starts a warp by itself, keeping what the window showed.
     fn start_away(&mut self) {
         if let (None, Some(camera)) = (&self.away, self.camera) {
             self.away = Some(Away {
@@ -679,12 +679,12 @@ impl Shown {
                 tree: self.tree.take(),
             });
         }
-        self.start_play(None);
+        self.start_warp(None);
     }
 
-    /// Starts a play at the time `from`, what came before it drawn already,
+    /// Starts a warp at the time `from`, what came before it drawn already,
     /// or at block 0 without one.
-    fn start_play(&mut self, from: Option<f64>) {
+    fn start_warp(&mut self, from: Option<f64>) {
         let (Some(camera), Some((first, last))) = (self.camera, self.map.times()) else {
             return;
         };
@@ -694,7 +694,7 @@ impl Shown {
         self.tree = None;
         self.kept = None;
         self.gold.clear();
-        self.play = Some(Play::new(start, camera.times()));
+        self.warp = Some(Warp::new(start, camera.times()));
     }
 
     /// Takes the switches from the file at `path`, and keeps them there.
@@ -703,18 +703,18 @@ impl Shown {
         self.settings_file = Some(path);
     }
 
-    /// The play button: what a play left goes on from its newest point, and
-    /// any other view plays from its left edge.
-    fn play_from_here(&mut self) {
+    /// The warp button: what a warp left goes on from its newest point, and
+    /// any other view warps from its left edge.
+    fn warp_from_here(&mut self) {
         let (Some(camera), Some((_, last))) = (self.camera, self.map.times()) else {
             return;
         };
         let view = camera.times();
         // Moved across since, or all drawn, it has nowhere to go on from.
         let left = self.kept.filter(|kept| kept.until < f64::from(last));
-        self.start_play(Some(left.map_or(view.0, |kept| kept.until)));
+        self.start_warp(Some(left.map_or(view.0, |kept| kept.until)));
         if let Some(kept) = left {
-            self.play = Some(Play::resume(kept.until, view, kept.full));
+            self.warp = Some(Warp::resume(kept.until, view, kept.full));
         }
     }
 
@@ -735,8 +735,8 @@ impl Shown {
     /// that would be read for its dots, or its rings are few enough. Always so
     /// when nothing is locked.
     fn fits(&self, (left, span): (f64, f64)) -> bool {
-        // A play has a view of its own, and what it left stays until zoomed.
-        if self.playing() {
+        // A warp has a view of its own, and what it left stays until zoomed.
+        if self.warping() {
             return true;
         }
         let axes = match self.lock.filter(|_| self.mode == Mode::Transactions) {
@@ -757,8 +757,8 @@ impl Shown {
     #[must_use]
     pub fn fold_level(&self, width: f64) -> Option<Level> {
         let (left, span) = self.camera.as_ref()?.times();
-        // A play is in dots from its first frame on, and so is what it left.
-        if self.playing() {
+        // A warp is in dots from its first frame on, and so is what it left.
+        if self.warping() {
             return None;
         }
         // Locked, the view stays in its scope. The addresses mode has no lock.
@@ -920,9 +920,9 @@ fn trail(ui: &mut egui::Ui, shown: &mut Shown) {
     }
 }
 
-/// What the input of a frame and its time do to the play: stop it, start it,
+/// What the input of a frame and its time do to the warp: stop it, start it,
 /// or move it on.
-fn play_on(ui: &egui::Ui, shown: &mut Shown) {
+fn warp_on(ui: &egui::Ui, shown: &mut Shown) {
     // Escape closes the settings, and does nothing else then.
     if shown.settings_open
         && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
@@ -956,28 +956,28 @@ fn play_on(ui: &egui::Ui, shown: &mut Shown) {
     }
     shown.opened |= press.is_some() || wheel;
     shown.swallow &= held;
-    // The settings are used without stopping a play.
+    // The settings are used without stopping a warp.
     let on_settings = |at: Pos2| {
         shown.settings_button.contains(at)
             || (shown.settings_open && shown.settings_panel.contains(at))
     };
     let outside = press.is_some_and(|press| !shown.controls.contains(press) && !on_settings(press));
     let wheel_on_map = wheel && !pointer.is_some_and(on_settings);
-    if shown.play.is_some() && (outside || wheel_on_map || escape) {
-        shown.stop_play();
+    if shown.warp.is_some() && (outside || wheel_on_map || escape) {
+        shown.stop_warp();
         shown.swallow = true;
     }
 
     let blocks = shown.map.blocks();
     let read = shown.reading.is_none_or(|total| blocks >= total as usize);
-    if shown.screensaver && shown.play.is_none() && blocks > 0 && read {
+    if shown.screensaver && shown.warp.is_none() && blocks > 0 && read {
         let idle = f64::from(shown.settings.idle_minutes) * 60.0;
         let left = idle - (now - touched);
         let first = !shown.opened;
         shown.opened = true;
-        if first && shown.settings.play_at_opening {
-            shown.start_play(None);
-        } else if shown.settings.play_when_idle {
+        if first && shown.settings.warp_at_opening {
+            shown.start_warp(None);
+        } else if shown.settings.warp_when_idle {
             if left <= 0.0 && !any && !first {
                 shown.start_away();
             } else {
@@ -993,39 +993,39 @@ fn play_on(ui: &egui::Ui, shown: &mut Shown) {
     let last = u32::try_from(blocks)
         .ok()
         .and_then(|blocks| shown.map.dot(blocks.checked_sub(1)?, 0));
-    let (Some(play), Some(last)) = (&mut shown.play, last) else {
-        shown.play = None;
+    let (Some(warp), Some(last)) = (&mut shown.warp, last) else {
+        shown.warp = None;
         return;
     };
     let map = &shown.map;
     // It waits for nothing: what is not read yet shows bare.
-    let done = play.step(dt, shown.speed, last.clock.into(), |from, to| {
+    let done = warp.step(dt, shown.speed, last.clock.into(), |from, to| {
         map.count_before(to) - map.count_before(from)
     });
-    let (left, span) = play.view();
+    let (left, span) = warp.view();
     if let Some(camera) = &mut shown.camera {
         camera.show(left, left + span);
         camera.whole_height();
     }
     if done {
         // All is drawn: it stays, for as long again before another.
-        shown.stop_play();
+        shown.stop_warp();
         shown.touched = Some(now);
     }
     ui.ctx().request_repaint();
 }
 
-/// Play, or stop and the speed.
-fn play_buttons(ui: &mut egui::Ui, shown: &mut Shown) {
+/// Warp, or stop and the speed.
+fn warp_buttons(ui: &mut egui::Ui, shown: &mut Shown) {
     let buttons = ui.horizontal(|ui| {
-        if shown.play.is_none() {
-            if ui.button("play").clicked() {
-                shown.play_from_here();
+        if shown.warp.is_none() {
+            if ui.button("warp").clicked() {
+                shown.warp_from_here();
             }
             return;
         }
         if ui.button("stop").clicked() {
-            shown.stop_play();
+            shown.stop_warp();
         }
         if ui.button("slower").clicked() {
             shown.speed.slower();
@@ -1040,7 +1040,7 @@ fn play_buttons(ui: &mut egui::Ui, shown: &mut Shown) {
 
 /// The panels of one frame. Returns where the map goes, in points.
 pub fn panels(ui: &mut egui::Ui, shown: &mut Shown) -> Rect {
-    play_on(ui, shown);
+    warp_on(ui, shown);
     let mut typing = false;
     egui::Panel::top("top").show(ui, |ui| {
         ui.horizontal(|ui| {
@@ -1061,7 +1061,7 @@ pub fn panels(ui: &mut egui::Ui, shown: &mut Shown) -> Rect {
             if shown.mode == Mode::Transactions {
                 lock_button(ui, shown);
             }
-            play_buttons(ui, shown);
+            warp_buttons(ui, shown);
             ui.separator();
             trail(ui, shown);
             let right = egui::Layout::right_to_left(egui::Align::Center);
@@ -1105,8 +1105,8 @@ pub fn panels(ui: &mut egui::Ui, shown: &mut Shown) -> Rect {
                 }
             };
             loading::over(ui, shown, area, &rows);
-            // A play draws the chain alone.
-            if shown.play.is_none() {
+            // A warp draws the chain alone.
+            if shown.warp.is_none() {
                 address::over(ui, shown, area, folded, rows);
             }
             settings_panel(ui, shown, area);
@@ -1438,7 +1438,7 @@ fn scale(
     level: Option<Level>,
 ) {
     let view = camera.times();
-    let locked = shown.lock.is_some() && shown.play.is_none();
+    let locked = shown.lock.is_some() && shown.warp.is_none();
     if let Some(level) = level {
         if locked {
             let ring = match level {
@@ -1537,13 +1537,13 @@ fn settings_panel(ui: &egui::Ui, shown: &mut Shown, area: Rect) {
                 ui.add_enabled_ui(settings.dots, |ui| {
                     ui.checkbox(&mut settings.sizes, "dot sizes by amount");
                 });
-                ui.checkbox(&mut settings.play_at_opening, "play at opening");
+                ui.checkbox(&mut settings.warp_at_opening, "warp at opening");
                 ui.horizontal(|ui| {
-                    ui.checkbox(&mut settings.play_when_idle, "play when left alone for");
+                    ui.checkbox(&mut settings.warp_when_idle, "warp when left alone for");
                     let minutes = egui::DragValue::new(&mut settings.idle_minutes)
                         .range(IDLE_MINUTES)
                         .suffix(" min");
-                    ui.add_enabled(settings.play_when_idle, minutes);
+                    ui.add_enabled(settings.warp_when_idle, minutes);
                 });
                 if let Some(error) = &shown.settings_error {
                     ui.label(format!("not kept: {error}"));
@@ -1577,7 +1577,7 @@ fn lock_button(ui: &mut egui::Ui, shown: &mut Shown) {
 
 /// Holds the dots and coins of the view while they show, folded by no
 /// `level`, and lays them out.
-/// As [`hold`] for a play and what it left: the dots stay in the columns of
+/// As [`hold`] for a warp and what it left: the dots stay in the columns of
 /// days, each with its place from the first frame, and what is read gives
 /// them their sizes and coin lines. A `full` view is too much to read.
 fn hold_bare(shown: &mut Shown, (left, span): (f64, f64), full: bool) {
@@ -1596,9 +1596,9 @@ fn hold_bare(shown: &mut Shown, (left, span): (f64, f64), full: bool) {
         hold_busy(shown, need);
         return;
     }
-    // A play reads ahead of itself.
-    let asked = if shown.play.is_some() {
-        shown.map.play_ahead(from, to)
+    // A warp reads ahead of itself.
+    let asked = if shown.warp.is_some() {
+        shown.map.warp_ahead(from, to)
     } else {
         shown.map.wants(from, to)
     };
@@ -1624,8 +1624,8 @@ fn hold(ui: &egui::Ui, shown: &mut Shown, level: Option<Level>, view: (f64, f64)
     hold_view(ui, shown, level, view);
     if !shown.busy {
         shown.map.busy_clear();
-    } else if shown.play.is_some() {
-        // The frames of a play follow one another: their time tells how many
+    } else if shown.warp.is_some() {
+        // The frames of a warp follow one another: their time tells how many
         // lines the card keeps up with.
         let took = ui.input(|input| input.unstable_dt);
         shown
@@ -1635,8 +1635,8 @@ fn hold(ui: &egui::Ui, shown: &mut Shown, level: Option<Level>, view: (f64, f64)
 }
 
 fn hold_view(ui: &egui::Ui, shown: &mut Shown, level: Option<Level>, (left, span): (f64, f64)) {
-    if let Some(play) = shown.play {
-        hold_bare(shown, play.held(), play.full);
+    if let Some(warp) = shown.warp {
+        hold_bare(shown, warp.held(), warp.full);
         return;
     }
     if let Some(kept) = shown.kept {
@@ -1748,9 +1748,9 @@ fn map(ui: &mut egui::Ui, shown: &mut Shown, typing: bool) -> Rect {
     steer(ui, shown, &response, area);
     // Before anything is drawn, so that the frame shows where a click leads.
     let clicked = response.clicked().then(|| response.interact_pointer_pos());
-    let playing = shown.play.is_some();
+    let warping = shown.warp.is_some();
     if let Some(mouse) = clicked.flatten()
-        && !playing
+        && !warping
         && !shown.swallow
     {
         click(shown, area, mouse);
@@ -1767,8 +1767,8 @@ fn map(ui: &mut egui::Ui, shown: &mut Shown, typing: bool) -> Rect {
     let level = shown.fold_level(size.width);
     shown.folded = level;
     shown.lit.clear();
-    // What is followed comes back when the play is over.
-    if let Some(pin) = shown.pin.as_ref().filter(|_| shown.play.is_none()) {
+    // What is followed comes back when the warp is over.
+    if let Some(pin) = shown.pin.as_ref().filter(|_| shown.warp.is_none()) {
         shown.lit.clone_from(&pin.coins);
     }
     // By whatever way the view came to rings, their line is in it.
@@ -1807,7 +1807,7 @@ fn map(ui: &mut egui::Ui, shown: &mut Shown, typing: bool) -> Rect {
 
     let pointed = if let Some(level) = level {
         over_rings(&painter, &response, shown, &camera, area, level)
-    } else if shown.play.is_some() {
+    } else if shown.warp.is_some() {
         None
     } else {
         let near = shown.lay.reach();
@@ -1828,7 +1828,7 @@ fn map(ui: &mut egui::Ui, shown: &mut Shown, typing: bool) -> Rect {
             Color32::from_gray(150),
         );
     }
-    if shown.play.is_none() {
+    if shown.warp.is_none() {
         mark_path(&painter, shown, &camera, area);
     }
     if let Some(text) = pointed {
@@ -3376,7 +3376,7 @@ mod tests {
         }
     }
 
-    /// An opened window that plays by itself, with `blocks` read.
+    /// An opened window that warps by itself, with `blocks` read.
     fn opened(blocks: Vec<Block>) -> (Shown, egui::Context) {
         let mut shown = Shown::new(ROOM);
         shown.screensaver = true;
@@ -3404,12 +3404,12 @@ mod tests {
         assert!(shown.map.dots().is_empty() && !shown.bare.dots.is_empty());
 
         let mut drawn = shown.until();
-        while shown.play.is_some() {
+        while shown.warp.is_some() {
             time += 0.1;
             assert!(time < 60.0);
             answer_whole(&mut shown, &blocks);
             frame_at(&context, &mut shown, time, Vec::new());
-            if shown.play.is_some() {
+            if shown.warp.is_some() {
                 // A tenth of a second is a tenth of a day at most.
                 assert!(shown.until() >= drawn && shown.until() - drawn < 8_641.0);
                 drawn = shown.until();
@@ -3420,26 +3420,26 @@ mod tests {
     }
 
     #[test]
-    fn a_click_stops_a_play_and_does_nothing_else() {
+    fn a_click_stops_a_warp_and_does_nothing_else() {
         let mut shown = Shown::new(ROOM);
         shown.take(Update::Blocks(chain(3)));
         let context = egui::Context::default();
         frame(&context, &mut shown, Vec::new());
         frame(&context, &mut shown, Vec::new());
-        assert!(shown.play.is_none());
+        assert!(shown.warp.is_none());
 
         let button = shown.controls.center();
         click_at(&mut shown, &context, button);
-        assert!(shown.play.is_some());
+        assert!(shown.warp.is_some());
 
         click_at(&mut shown, &context, pos2(600.0, 300.0));
-        assert!(shown.play.is_none());
+        assert!(shown.warp.is_none());
         assert!(shown.pin.is_none());
         assert!(shown.kept.is_some());
     }
 
     #[test]
-    fn the_play_button_starts_at_the_left_edge_of_the_view() {
+    fn the_warp_button_starts_at_the_left_edge_of_the_view() {
         let mut shown = Shown::new(ROOM);
         shown.take(Update::Blocks(chain(3_000)));
         let context = egui::Context::default();
@@ -3462,51 +3462,51 @@ mod tests {
     }
 
     #[test]
-    fn play_again_goes_on_from_where_it_stopped() {
+    fn warp_again_goes_on_from_where_it_stopped() {
         let mut shown = Shown::new(ROOM);
         shown.take(Update::Blocks(chain(3_000)));
         let context = egui::Context::default();
         let mut time = 0.0;
         frame_at(&context, &mut shown, time, Vec::new());
-        shown.start_play(None);
+        shown.start_warp(None);
         for _ in 0..60 {
             time += 0.1;
             frame_at(&context, &mut shown, time, Vec::new());
         }
 
-        // The stop button, the first of those shown while it plays.
+        // The stop button, the first of those shown while it warps.
         let stop = shown.controls.left_center() + vec2(8.0, 0.0);
         click_at(&mut shown, &context, stop);
-        assert!(shown.play.is_none());
+        assert!(shown.warp.is_none());
         let kept = shown.kept.unwrap();
 
         // The buttons are laid out anew.
         frame(&context, &mut shown, Vec::new());
         let button = shown.controls.center();
         click_at(&mut shown, &context, button);
-        let play = shown.play.unwrap();
-        assert!((play.at - kept.until).abs() < 1.0);
-        assert!(!play.zooming());
+        let warp = shown.warp.unwrap();
+        assert!((warp.at - kept.until).abs() < 1.0);
+        assert!(!warp.zooming());
         let (left, span) = shown.camera.unwrap().times();
         assert!((left - kept.view.0).abs() < kept.view.1 * 1e-3);
         assert!((span - kept.view.1).abs() < kept.view.1 * 1e-3);
     }
 
     #[test]
-    fn five_minutes_without_input_start_a_play() {
+    fn five_minutes_without_input_start_a_warp() {
         let (mut shown, context) = opened(chain(3));
-        assert!(shown.play.is_some());
+        assert!(shown.warp.is_some());
         frame_at(&context, &mut shown, 1.0, vec![key(egui::Key::Escape)]);
-        assert!(shown.play.is_none());
+        assert!(shown.warp.is_none());
 
         frame_at(&context, &mut shown, 250.0, Vec::new());
-        assert!(shown.play.is_none());
+        assert!(shown.warp.is_none());
         frame_at(&context, &mut shown, 302.0, Vec::new());
-        assert!(shown.play.is_some());
+        assert!(shown.warp.is_some());
     }
 
     #[test]
-    fn a_touch_after_an_idle_play_brings_the_window_back() {
+    fn a_touch_after_an_idle_warp_brings_the_window_back() {
         let (mut shown, context) = opened(chain(3));
         frame_at(&context, &mut shown, 1.0, vec![key(egui::Key::Escape)]);
         shown.camera.as_mut().unwrap().show(400.0, 2_800.0);
@@ -3515,7 +3515,7 @@ mod tests {
         let left = shown.camera.unwrap().times();
 
         frame_at(&context, &mut shown, 303.0, Vec::new());
-        assert!(shown.play.is_some());
+        assert!(shown.warp.is_some());
         assert_eq!(shown.mode, Mode::Transactions);
         frame_at(&context, &mut shown, 305.0, Vec::new());
         assert_ne!(shown.camera.unwrap().times(), left);
@@ -3523,24 +3523,24 @@ mod tests {
         // The mouse only has to move.
         let moved = egui::Event::PointerMoved(pos2(600.0, 300.0));
         frame_at(&context, &mut shown, 306.0, vec![moved]);
-        assert!(shown.play.is_none());
+        assert!(shown.warp.is_none());
         assert_eq!(shown.mode, Mode::Addresses);
         assert_eq!(shown.camera.unwrap().times(), left);
     }
 
     #[test]
-    fn a_play_waits_for_the_whole_chain() {
+    fn a_warp_waits_for_the_whole_chain() {
         let mut shown = Shown::new(ROOM);
         shown.screensaver = true;
         shown.take(Update::Reading { total: 10 });
         shown.take(Update::Blocks(chain(3)));
         let context = egui::Context::default();
         frame_at(&context, &mut shown, 0.0, Vec::new());
-        assert!(shown.play.is_none());
+        assert!(shown.warp.is_none());
 
         shown.take(Update::Blocks(chain(10).split_off(3)));
         frame_at(&context, &mut shown, 0.1, Vec::new());
-        assert!(shown.play.is_some());
+        assert!(shown.warp.is_some());
     }
 
     #[test]
@@ -3560,7 +3560,7 @@ mod tests {
             frame_at(&context, &mut shown, time, Vec::new());
             assert_eq!(shown.fold_level(1280.0), None);
         }
-        assert!(shown.play.unwrap().full);
+        assert!(shown.warp.unwrap().full);
         assert!(shown.ask.is_none());
         // Its sizes and biggest lines are read instead.
         assert!(shown.busy && shown.ask_busy.is_some());
@@ -3587,7 +3587,7 @@ mod tests {
     }
 
     #[test]
-    fn a_stopped_play_stays_as_it_was_until_the_view_is_zoomed() {
+    fn a_stopped_warp_stays_as_it_was_until_the_view_is_zoomed() {
         // Thirty days of 1,000 transactions every ten minutes.
         let blocks = (0..4_320)
             .map(|height| Block {
@@ -3606,7 +3606,7 @@ mod tests {
 
         frame_at(&context, &mut shown, 5.0, vec![key(egui::Key::Escape)]);
         frame_at(&context, &mut shown, 5.1, Vec::new());
-        assert!(shown.play.is_none() && shown.playing());
+        assert!(shown.warp.is_none() && shown.warping());
         assert_eq!(shown.camera.unwrap().times(), view);
         assert!((shown.until() - until).abs() < 1.0);
         assert_eq!(shown.fold_level(1280.0), None);
@@ -3616,14 +3616,14 @@ mod tests {
         let camera = shown.camera.as_mut().unwrap();
         camera.show(view.0 - 3_600.0, view.0 - 3_600.0 + view.1);
         frame_at(&context, &mut shown, 5.2, Vec::new());
-        assert!(shown.playing() && shown.until().is_infinite());
+        assert!(shown.warping() && shown.until().is_infinite());
         assert_eq!(shown.fold_level(1280.0), None);
 
         // Zoomed, the map is as ever.
         let camera = shown.camera.as_mut().unwrap();
         camera.show(view.0, view.0 + view.1 * 2.0);
         frame_at(&context, &mut shown, 5.3, Vec::new());
-        assert!(!shown.playing());
+        assert!(!shown.warping());
         assert!(shown.fold_level(1280.0).is_some());
     }
 
@@ -3659,24 +3659,24 @@ mod tests {
     }
 
     #[test]
-    fn the_settings_are_used_without_stopping_a_play() {
+    fn the_settings_are_used_without_stopping_a_warp() {
         let mut shown = Shown::new(ROOM);
         shown.take(Update::Blocks(chain(3_000)));
         let context = egui::Context::default();
         frame(&context, &mut shown, Vec::new());
-        shown.start_play(None);
+        shown.start_warp(None);
 
         let panel = open_settings(&mut shown, &context);
         // The first row is the coin lines.
         click_at(&mut shown, &context, panel.left_top() + vec2(14.0, 14.0));
         assert!(!shown.settings.lines);
-        assert!(shown.play.is_some());
+        assert!(shown.warp.is_some());
 
-        // Escape closes them, and a second one stops the play.
+        // Escape closes them, and a second one stops the warp.
         frame(&context, &mut shown, vec![key(egui::Key::Escape)]);
-        assert!(!shown.settings_open && shown.play.is_some());
+        assert!(!shown.settings_open && shown.warp.is_some());
         frame(&context, &mut shown, vec![key(egui::Key::Escape)]);
-        assert!(shown.play.is_none());
+        assert!(shown.warp.is_none());
     }
 
     #[test]
@@ -3697,28 +3697,28 @@ mod tests {
     }
 
     #[test]
-    fn a_play_by_itself_is_as_the_settings_say() {
+    fn a_warp_by_itself_is_as_the_settings_say() {
         let mut shown = Shown::new(ROOM);
         shown.screensaver = true;
-        shown.settings.play_at_opening = false;
+        shown.settings.warp_at_opening = false;
         shown.settings.idle_minutes = 2;
         shown.take(Update::Blocks(chain(3)));
         let context = egui::Context::default();
         frame_at(&context, &mut shown, 0.0, Vec::new());
         frame_at(&context, &mut shown, 100.0, Vec::new());
-        assert!(shown.play.is_none());
+        assert!(shown.warp.is_none());
         frame_at(&context, &mut shown, 121.0, Vec::new());
-        assert!(shown.play.is_some());
+        assert!(shown.warp.is_some());
 
         let mut shown = Shown::new(ROOM);
         shown.screensaver = true;
-        shown.settings.play_at_opening = false;
-        shown.settings.play_when_idle = false;
+        shown.settings.warp_at_opening = false;
+        shown.settings.warp_when_idle = false;
         shown.take(Update::Blocks(chain(3)));
         let context = egui::Context::default();
         frame_at(&context, &mut shown, 0.0, Vec::new());
         frame_at(&context, &mut shown, 100_000.0, Vec::new());
-        assert!(shown.play.is_none());
+        assert!(shown.warp.is_none());
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! The play mode: the map draws itself from block 0 in chain order, like a
+//! The warp mode: the map draws itself from block 0 in chain order, like a
 //! video. How far it has come, how fast it goes and what the view takes in.
 //! No graphics card here.
 
@@ -32,7 +32,7 @@ const THINNED: u64 = 4_000;
 /// The seconds the zoom in takes at the start.
 const ZOOM: f64 = 1.5;
 
-/// The speed, which stays from one play to the next.
+/// The speed, which stays from one warp to the next.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Speed(usize);
 
@@ -62,9 +62,9 @@ impl Speed {
     }
 }
 
-/// A play under way.
+/// A warp under way.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) struct Play {
+pub(crate) struct Warp {
     /// The chain is drawn up to this time.
     pub(crate) at: f64,
     /// The days are too full to be read: dots show bare, with no size and no
@@ -78,8 +78,8 @@ pub(crate) struct Play {
     zoomed: f64,
 }
 
-impl Play {
-    /// A play that draws from the time `start` on, begun from a view of
+impl Warp {
+    /// A warp that draws from the time `start` on, begun from a view of
     /// `left` and `span`.
     pub(crate) fn new(start: f64, (left, span): (f64, f64)) -> Self {
         Self {
@@ -91,19 +91,19 @@ impl Play {
         }
     }
 
-    /// A play that goes on from `at`, on the view of `left` and `span` that
+    /// A warp that goes on from `at`, on the view of `left` and `span` that
     /// one left: nothing moves before it does. A view that does not have it
-    /// where a play does, stopped while zooming in, is zoomed in from.
+    /// where a warp does, stopped while zooming in, is zoomed in from.
     pub(crate) fn resume(at: f64, (left, span): (f64, f64), full: bool) -> Self {
-        let mut play = Self {
+        let mut warp = Self {
             full,
             ..Self::new(at, (left, span))
         };
         if (left + HEAD * span - at).abs() < span * 1e-3 {
-            play.span = span;
-            play.zoomed = 1.0;
+            warp.span = span;
+            warp.zoomed = 1.0;
         }
-        play
+        warp
     }
 
     /// The left edge of the view and the time across.
@@ -196,31 +196,31 @@ mod tests {
         move |from, to| ((to - from) / DAY * per_day) as u64
     }
 
-    /// A play zoomed in, at the time `at`.
-    fn under_way(at: f64) -> Play {
-        let mut play = Play::new(at, (0.0, 100.0 * DAY));
-        while play.zoomed < 1.0 {
-            play.step(0.1, Speed::default(), 1e12, steady(1.0));
+    /// A warp zoomed in, at the time `at`.
+    fn under_way(at: f64) -> Warp {
+        let mut warp = Warp::new(at, (0.0, 100.0 * DAY));
+        while warp.zoomed < 1.0 {
+            warp.step(0.1, Speed::default(), 1e12, steady(1.0));
         }
-        play
+        warp
     }
 
     #[test]
     fn it_zooms_in_and_then_goes_a_day_a_second() {
-        let mut play = Play::new(1_000.0 * DAY, (0.0, 100.0 * DAY));
-        assert_eq!(play.view(), (0.0, 100.0 * DAY));
+        let mut warp = Warp::new(1_000.0 * DAY, (0.0, 100.0 * DAY));
+        assert_eq!(warp.view(), (0.0, 100.0 * DAY));
         for _ in 0..16 {
-            assert!(!play.step(0.1, Speed::default(), 1e12, steady(1.0)));
+            assert!(!warp.step(0.1, Speed::default(), 1e12, steady(1.0)));
         }
-        assert!((play.at - 1_000.0 * DAY).abs() < 1.0);
-        let (left, span) = play.view();
+        assert!((warp.at - 1_000.0 * DAY).abs() < 1.0);
+        let (left, span) = warp.view();
         assert!((span - WIDEST).abs() < 1.0);
-        assert!((left - (play.at - HEAD * WIDEST)).abs() < 1.0);
+        assert!((left - (warp.at - HEAD * WIDEST)).abs() < 1.0);
 
         for _ in 0..10 {
-            play.step(0.1, Speed::default(), 1e12, steady(1.0));
+            warp.step(0.1, Speed::default(), 1e12, steady(1.0));
         }
-        assert!((play.at - 1_001.0 * DAY).abs() < 1.0);
+        assert!((warp.at - 1_001.0 * DAY).abs() < 1.0);
     }
 
     #[test]
@@ -241,37 +241,37 @@ mod tests {
 
     #[test]
     fn busier_days_narrow_the_view_and_then_show_bare_dots() {
-        let mut play = under_way(1_000.0 * DAY);
+        let mut warp = under_way(1_000.0 * DAY);
         for _ in 0..100 {
-            play.step(0.1, Speed::default(), 1e12, steady(1_000.0));
+            warp.step(0.1, Speed::default(), 1e12, steady(1_000.0));
         }
-        assert!(!play.full);
+        assert!(!warp.full);
         // 5,000 of them in the view.
-        assert!((play.view().1 - 5.0 * DAY).abs() < 0.1 * DAY);
+        assert!((warp.view().1 - 5.0 * DAY).abs() < 0.1 * DAY);
 
         for _ in 0..100 {
-            play.step(0.1, Speed::default(), 1e12, steady(10_000.0));
+            warp.step(0.1, Speed::default(), 1e12, steady(10_000.0));
         }
-        assert!(play.full);
+        assert!(warp.full);
         // It stays at its narrowest: columns of days go no further.
-        assert!((play.view().1 - NARROWEST).abs() < 0.1 * DAY);
+        assert!((warp.view().1 - NARROWEST).abs() < 0.1 * DAY);
         // A little thinner does not flicker back.
-        play.step(0.1, Speed::default(), 1e12, steady(3_000.0));
-        assert!(play.full);
+        warp.step(0.1, Speed::default(), 1e12, steady(3_000.0));
+        assert!(warp.full);
         // Thin enough, they are read again.
-        play.step(0.1, Speed::default(), 1e12, steady(1_900.0));
-        assert!(!play.full);
+        warp.step(0.1, Speed::default(), 1e12, steady(1_900.0));
+        assert!(!warp.full);
     }
 
     #[test]
     fn its_width_never_jumps() {
-        let mut play = under_way(1_000.0 * DAY);
-        let mut span = play.view().1;
+        let mut warp = under_way(1_000.0 * DAY);
+        let mut span = warp.view().1;
         // Far more in a day than any view can read, all at once.
         for per_day in [100.0, 1_000_000.0, 100.0] {
             for _ in 0..100 {
-                play.step(1.0 / 60.0, Speed::default(), 1e12, steady(per_day));
-                let now = play.view().1;
+                warp.step(1.0 / 60.0, Speed::default(), 1e12, steady(per_day));
+                let now = warp.view().1;
                 assert!(now / span < 1.2 && span / now < 1.2);
                 assert!(now >= NARROWEST - 1.0);
                 span = now;
@@ -281,11 +281,11 @@ mod tests {
 
     #[test]
     fn it_ends_at_the_last_block() {
-        let mut play = under_way(10.0 * DAY);
-        let last = play.at + 0.25 * DAY;
-        assert!(!play.step(0.1, Speed::default(), last, steady(1.0)));
-        assert!(!play.step(0.1, Speed::default(), last, steady(1.0)));
-        assert!(play.step(0.1, Speed::default(), last, steady(1.0)));
-        assert!((play.at - last).abs() < 1e-6);
+        let mut warp = under_way(10.0 * DAY);
+        let last = warp.at + 0.25 * DAY;
+        assert!(!warp.step(0.1, Speed::default(), last, steady(1.0)));
+        assert!(!warp.step(0.1, Speed::default(), last, steady(1.0)));
+        assert!(warp.step(0.1, Speed::default(), last, steady(1.0)));
+        assert!((warp.at - last).abs() < 1e-6);
     }
 }
