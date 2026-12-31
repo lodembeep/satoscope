@@ -771,8 +771,17 @@ impl Map {
 
     /// The dot nearest to a time and height as `lay` places them, among those
     /// within `reach`: so many seconds across and so much of the height down.
+    /// `sized`: dots are as big as their amounts, and a big one is reached
+    /// anywhere on it.
     #[must_use]
-    pub fn at(&self, time: f64, height: f64, reach: (f64, f64), lay: Lay) -> Option<Found> {
+    pub fn at(
+        &self,
+        time: f64,
+        height: f64,
+        reach: (f64, f64),
+        lay: Lay,
+        sized: bool,
+    ) -> Option<Found> {
         // How many times the reach the biggest dot takes.
         let widest = f64::from(MOST_BIG * RADIUS) / REACH;
         let spare = reach.0 * widest + lay.reach();
@@ -787,7 +796,8 @@ impl Map {
                 let across = (spot.0 - time) / reach.0;
                 let down = (f64::from(spot.1) - height) / reach.1;
                 let far = across * across + down * down;
-                let own = (f64::from(dot.big * RADIUS) / REACH).max(1.0);
+                let big = if sized { dot.big } else { 1.0 };
+                let own = (f64::from(big * RADIUS) / REACH).max(1.0);
                 if far <= own * own && best.is_none_or(|(nearest, _)| far < nearest) {
                     let found = Found {
                         block,
@@ -1176,7 +1186,7 @@ mod tests {
         // Each block stands at its time, its first transaction lowest.
         let lay = Lay::default();
         let height = f64::from(lay.spot(dot).1);
-        let found = map.at(1600.0, height, (5.0, 0.01), lay);
+        let found = map.at(1600.0, height, (5.0, 0.01), lay, true);
 
         assert_eq!(
             found,
@@ -1187,7 +1197,7 @@ mod tests {
                 dot,
             })
         );
-        assert_eq!(map.at(1450.0, height, (5.0, 0.01), lay), None);
+        assert_eq!(map.at(1450.0, height, (5.0, 0.01), lay, true), None);
     }
 
     #[test]
@@ -1221,7 +1231,7 @@ mod tests {
                 // Each is pointed at where it stands.
                 for (tx, &dot) in (0..).zip(pair) {
                     let (time, up) = lay.spot(dot);
-                    let found = map.at(time, f64::from(up), (5.0, 0.000_1), lay);
+                    let found = map.at(time, f64::from(up), (5.0, 0.000_1), lay, true);
                     let found = found.map(|found| (found.block, found.tx));
                     assert_eq!(found, Some((height, tx)), "{axes:?}");
                 }
@@ -1243,11 +1253,16 @@ mod tests {
         let lay = Lay::still(Axes::Blocks);
         let (time, height) = lay.spot(map.dots()[0]);
         // A second is a point across, and the whole height 100 points.
-        let at = |points: f64| map.at(time + points, height.into(), (REACH, REACH / 100.0), lay);
+        let at = |points: f64, sized| {
+            let reach = (REACH, REACH / 100.0);
+            map.at(time + points, height.into(), reach, lay, sized)
+        };
 
         // Its radius is 8 points, past the reach of a small one.
-        assert!(at(7.0).is_some());
-        assert!(at(9.0).is_none());
+        assert!(at(7.0, true).is_some());
+        assert!(at(9.0, true).is_none());
+        // With all dots one size, it is reached as a small one.
+        assert!(at(7.0, false).is_none());
     }
 
     #[test]

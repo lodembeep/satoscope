@@ -723,6 +723,11 @@ impl Shown {
         self.settings.lines || (self.settings.dots && self.settings.sizes)
     }
 
+    /// The size a dot `big` times the smallest is drawn at.
+    fn seen_big(&self, big: f32) -> f32 {
+        if self.settings.sizes { big } else { 1.0 }
+    }
+
     /// The axes the dots are locked on, if they are.
     fn locked_axes(&self) -> Option<Axes> {
         match self.lock {
@@ -1329,7 +1334,7 @@ fn mark(painter: &egui::Painter, centre: Pos2, big: f32, colour: Color32) {
 }
 
 /// The dot under the mouse, when transactions show one by one.
-fn dot_at(map: &Map, camera: &Camera, area: Rect, lay: Lay, mouse: Pos2) -> Option<Found> {
+fn dot_at(shown: &Shown, camera: &Camera, area: Rect, mouse: Pos2) -> Option<Found> {
     let size = size(area);
     let at = mouse - area.min;
     let reach = (
@@ -1337,11 +1342,12 @@ fn dot_at(map: &Map, camera: &Camera, area: Rect, lay: Lay, mouse: Pos2) -> Opti
         REACH / size.height * camera.heights().1,
     );
 
-    map.at(
+    shown.map.at(
         camera.time_at(f64::from(at.x), size),
         camera.height_at(f64::from(at.y), size),
         reach,
-        lay,
+        shown.lay,
+        shown.settings.sizes,
     )
 }
 
@@ -1360,7 +1366,8 @@ fn click(shown: &mut Shown, area: Rect, mouse: Pos2) {
         }
         return;
     }
-    let Some(found) = dot_at(&shown.map, camera, area, shown.lay, mouse) else {
+    let camera = *camera;
+    let Some(found) = dot_at(shown, &camera, area, mouse) else {
         return;
     };
     let at = (found.block, found.tx);
@@ -1390,7 +1397,7 @@ fn point(
 ) -> Option<String> {
     let found = response
         .hover_pos()
-        .and_then(|mouse| dot_at(&shown.map, camera, area, shown.lay, mouse));
+        .and_then(|mouse| dot_at(shown, camera, area, mouse));
     // While one is pinned, the one pointed at is only told of.
     if let Some(found) = found
         && shown.pin.is_none()
@@ -1413,7 +1420,7 @@ fn point(
     mark(
         painter,
         place(camera, area, shown.lay, found.dot),
-        found.dot.big,
+        shown.seen_big(found.dot.big),
         white,
     );
     let at = (found.block, found.tx);
@@ -1865,7 +1872,10 @@ fn over_rings(
     // Fainter still while others are lit.
     let alpha = if lit.is_empty() { 70 } else { 30 };
     let colour = Color32::from_rgba_unmultiplied(122, 196, 242, alpha);
-    draw_arcs(painter, &shown.map, camera, level, area, &faint, colour);
+    // With coin lines off, only those of the ring pointed at show.
+    if shown.settings.lines {
+        draw_arcs(painter, &shown.map, camera, level, area, &faint, colour);
+    }
     let colour = Color32::from_rgba_unmultiplied(235, 247, 255, 190);
     draw_arcs(painter, &shown.map, camera, level, area, &lit, colour);
     draw_rings(painter, &rings, line, labelled, hovered);
@@ -1917,12 +1927,16 @@ fn mark_path(painter: &egui::Painter, shown: &Shown, camera: &Camera, area: Rect
     } else {
         if at != root.0 {
             let ring = Stroke::new(1.5, Color32::from_rgb(235, 247, 255));
-            painter.circle_stroke(place(camera, area, shown.lay, dot), around(dot.big), ring);
+            painter.circle_stroke(
+                place(camera, area, shown.lay, dot),
+                around(shown.seen_big(dot.big)),
+                ring,
+            );
         }
         mark(
             painter,
             place(camera, area, shown.lay, pin.dot),
-            pin.dot.big,
+            shown.seen_big(pin.dot.big),
             PINNED,
         );
     }
