@@ -10,6 +10,7 @@ pub mod dots;
 pub mod draw;
 pub mod fold;
 mod follow;
+mod kept;
 pub mod lines;
 pub mod load;
 pub mod loading;

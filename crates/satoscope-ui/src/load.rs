@@ -22,6 +22,7 @@ use engine::{Height, Reader, TxIndex};
 use logs::LogError;
 
 use crate::coins::At;
+use crate::kept::{Cache, Kept};
 use crate::rows::Flow;
 use crate::saved::{self, Saved};
 use crate::tree::{Node, Tree};
@@ -42,6 +43,13 @@ const OUTGOING_TXS: usize = 2_000;
 pub(crate) const PATH_TXS: usize = 500;
 /// The most transactions of a searched address sent at once.
 const PIECE: usize = 50_000;
+
+/// The most threads that read a scope at once.
+const READERS: usize = 8;
+/// The transactions read ahead of the newest scope while nothing is asked.
+const AHEAD_TXS: u64 = 4 * crate::map::SCOPE_TXS;
+/// A scope that took longer than this to read is told of.
+const SLOW: Duration = Duration::from_millis(500);
 
 /// The newest blocks a saved copy leaves out, as a reorg can change them.
 const UNSAVED: u32 = 100;
@@ -317,6 +325,9 @@ impl Loader {
             asked,
             scope: None,
             outgoing: None,
+            cache: Cache::new(ram_bytes / 4),
+            ahead: None,
+            timed: None,
             path: None,
             tree: None,
             card: None,
@@ -461,6 +472,13 @@ struct Follow<W> {
     scope: Option<Range<u32>>,
     /// The blocks of the scope sent last whose outgoing coins are to come.
     outgoing: Option<Range<u32>>,
+    /// What has been read of blocks: by default a quarter of what the reader
+    /// may take.
+    cache: Cache,
+    /// What to read before it is asked, and since when the newest scope is
+    /// being read, with how many of its blocks were kept.
+    ahead: Option<Ahead>,
+    timed: Option<(Instant, usize, usize)>,
     /// The newest path asked and not yet sent.
     path: Option<At>,
     tree: Option<At>,
@@ -544,6 +562,7 @@ impl<W: Fn()> Follow<W> {
             Ask::Scope(blocks) => {
                 self.scope = Some(blocks);
                 self.outgoing = None;
+                self.ahead = None;
             }
             Ask::Path(at) => self.path = Some(at),
             Ask::Tree(at) => self.tree = Some(at),
@@ -605,17 +624,7 @@ impl<W: Fn()> Follow<W> {
                 self.send(Update::Card(card))?;
                 self.card = None;
             } else if let Some(blocks) = self.scope.clone().filter(|blocks| blocks.end <= sent) {
-                let (coins, outs) = blocks
-                    .clone()
-                    .map(|height| block_coins(reader, height))
-                    .collect::<Result<(Vec<_>, Vec<_>), _>>()?;
-                self.send(Update::Scope {
-                    blocks: blocks.clone(),
-                    coins,
-                    outs,
-                })?;
-                self.scope = None;
-                self.outgoing = Some(blocks);
+                self.scope_of(reader, blocks)?;
             } else if let Some(blocks) = self.flows.clone().filter(|blocks| blocks.end <= sent) {
                 let txs = flows(reader, blocks.clone())?;
                 self.send(Update::Flows { blocks, txs })?;
@@ -625,9 +634,7 @@ impl<W: Fn()> Follow<W> {
                 self.send(Update::History { id, steps })?;
                 self.history.pop_front();
             } else if let Some(rest) = self.outgoing.clone().filter(|rest| rest.end <= sent) {
-                let (blocks, coins) = outgoing(reader, rest.clone(), sent)?;
-                self.outgoing = (blocks.end < rest.end).then_some(blocks.end..rest.end);
-                self.send(Update::Outgoing { blocks, coins })?;
+                self.later_of(reader, rest, sent)?;
             } else if let Some(search) = self.search.clone() {
                 // Last, so that the view does not wait for a long history.
                 let found = piece(reader, &mut walk, &search, PIECE, sent)?;
@@ -644,10 +651,149 @@ impl<W: Fn()> Follow<W> {
                     walk = None;
                 }
                 self.search = next;
-            } else {
+            } else if !self.read_ahead(reader, sent)? {
                 return Ok(());
             }
         }
+    }
+
+    /// Sends the scope of `blocks`, reading those not kept.
+    fn scope_of(&mut self, reader: &Reader, blocks: Range<u32>) -> Result<(), Failed> {
+        let started = Instant::now();
+        let lacking = self.cache.lacks(blocks.clone(), false);
+        let had = blocks.len() - lacking.len();
+        for (height, kept) in in_parallel(&lacking, |heights| read_kept(reader, heights))? {
+            self.cache.put(height, kept, &blocks);
+        }
+        let mut coins = Vec::with_capacity(blocks.len());
+        let mut outs = Vec::with_capacity(blocks.len());
+        for height in blocks.clone() {
+            let kept = self
+                .cache
+                .get(height)
+                .ok_or(engine::Error::from(LogError::Reorged))?;
+            coins.push(kept.coins.clone());
+            outs.push(kept.outs.clone());
+        }
+        self.send(Update::Scope {
+            blocks: blocks.clone(),
+            coins,
+            outs,
+        })?;
+        self.timed = Some((started, had, blocks.len()));
+        self.scope = None;
+        self.outgoing = Some(blocks);
+
+        Ok(())
+    }
+
+    /// Sends the next of the coins that the blocks of `rest`, the last of a
+    /// scope, made and that are spent after it, or reads some of them.
+    fn later_of(&mut self, reader: &Reader, rest: Range<u32>, sent: u32) -> Result<(), Failed> {
+        let cache = &self.cache;
+        let read = |height: &u32| cache.get(*height).is_some_and(|kept| kept.later.is_some());
+        let end = rest
+            .clone()
+            .find(|height| !read(height))
+            .unwrap_or(rest.end);
+        if end == rest.start {
+            let lacking = self.cache.lacks(rest.clone(), true);
+            let lacking = self.some_of(reader, &lacking)?;
+            let found = in_parallel(&lacking, |heights| read_later(reader, heights, sent))?;
+            for (height, later) in found {
+                // Kept, unless the scope's own reading was cut off.
+                if self.cache.get(height).is_none() {
+                    for (height, kept) in read_kept(reader, &[height])? {
+                        self.cache.put(height, kept, &rest);
+                    }
+                }
+                self.cache.set_later(height, later);
+            }
+            return Ok(());
+        }
+        let coins = (rest.start..end)
+            .filter_map(|height| self.cache.get(height)?.later.as_ref())
+            .flatten()
+            .filter(|spend| spend.spender.0 >= rest.end)
+            .copied()
+            .collect();
+        self.send(Update::Outgoing {
+            blocks: rest.start..end,
+            coins,
+        })?;
+        self.outgoing = (end < rest.end).then_some(end..rest.end);
+        if self.outgoing.is_none() {
+            if let Some((started, had, blocks)) = self.timed.take() {
+                let took = started.elapsed();
+                if took > SLOW {
+                    eprintln!(
+                        "satoscope-ui: {blocks} blocks read in {:.1} s, {had} of them from memory",
+                        took.as_secs_f64()
+                    );
+                }
+            }
+            self.ahead = Some(Ahead {
+                next: rest.end,
+                left: AHEAD_TXS,
+                bytes: 0,
+            });
+        }
+
+        Ok(())
+    }
+
+    /// The first of `heights` that hold enough transactions for every thread
+    /// to read [`OUTGOING_TXS`].
+    fn some_of(&self, reader: &Reader, heights: &[u32]) -> Result<Vec<u32>, engine::Error> {
+        let most = OUTGOING_TXS * readers();
+        let mut held = 0;
+        let mut some = Vec::new();
+        for &height in heights {
+            if held >= most {
+                break;
+            }
+            held += match self.cache.get(height) {
+                Some(kept) => kept.outs.len(),
+                None => reader
+                    .links_block(Height(height))?
+                    .map_or(0, |txs| txs.len()),
+            };
+            some.push(height);
+        }
+
+        Ok(some)
+    }
+
+    /// Reads some of the blocks after the newest scope, so that the scope that
+    /// follows finds them. False once there is no more to do.
+    fn read_ahead(&mut self, reader: &Reader, sent: u32) -> Result<bool, Failed> {
+        let Some(mut ahead) = self.ahead.take() else {
+            return Ok(false);
+        };
+        // Half the room at most, so that what is in view stays.
+        if ahead.next >= sent || ahead.left == 0 || ahead.bytes >= self.cache.room() / 2 {
+            return Ok(false);
+        }
+        let coming: Vec<u32> = (ahead.next..sent.min(ahead.next + BATCH)).collect();
+        let some = self.some_of(reader, &coming)?;
+        let Some(&last) = some.last() else {
+            return Ok(false);
+        };
+        let lacking = self.cache.lacks(ahead.next..last + 1, true);
+        let kept = in_parallel(&lacking, |heights| read_kept(reader, heights))?;
+        let later = in_parallel(&lacking, |heights| read_later(reader, heights, sent))?;
+        for (height, kept) in kept {
+            ahead.left = ahead.left.saturating_sub(kept.outs.len() as u64);
+            ahead.bytes += (kept.coins.len() * 2 * size_of::<Spend>()) as u64;
+            self.cache.put(height, kept, &(ahead.next..last + 1));
+        }
+        for (height, later) in later {
+            self.cache.set_later(height, later);
+        }
+        ahead.next = last + 1;
+        self.ahead = Some(ahead);
+
+        Ok(true)
     }
 
     /// Takes in what was saved since the last look, and sends what is new.
@@ -810,6 +956,8 @@ impl<W: Fn()> Follow<W> {
                 self.sent = None;
                 self.scope = None;
                 self.outgoing = None;
+                self.cache.clear();
+                self.ahead = None;
                 self.path = None;
                 self.card = None;
                 self.tree = None;
@@ -847,6 +995,7 @@ impl<W: Fn()> Follow<W> {
             };
             let (batch, last) = read(reader, next..end.min(next + BATCH), self.sent)?;
             next += u32::try_from(batch.len()).unwrap_or(BATCH);
+            self.cache.add(&batch);
             self.send(Update::Blocks(batch))?;
             self.sent = last;
             if !self.stale {
@@ -991,33 +1140,98 @@ macro_rules! add_spenders {
     };
 }
 
-/// The coins that the first blocks of `scope` made, [`OUTGOING_TXS`]
-/// transactions of them or so, and that are spent after it, below `end`. Also
-/// which blocks those were.
-fn outgoing(
-    reader: &Reader,
-    scope: Range<u32>,
-    end: u32,
-) -> Result<(Range<u32>, Vec<Spend>), engine::Error> {
-    let mut spenders = Vec::new();
-    let (mut next, mut held) = (scope.start, 0);
-    while next < scope.end && held < OUTGOING_TXS {
-        let links = reader.links_block(Height(next))?;
-        let links = links.ok_or(LogError::Reorged)?;
-        held += links.len();
-        for (tx, links) in (0..).zip(&links) {
-            add_spenders!(reader, (next, tx), links, end, spenders);
-        }
-        next += 1;
+/// Blocks read ahead of the newest scope.
+struct Ahead {
+    /// The first one not read.
+    next: u32,
+    /// The transactions still to read.
+    left: u64,
+    /// The bytes read ahead take, about.
+    bytes: u64,
+}
+
+/// How many threads read at once: a quarter of the cores, as the sync has
+/// work of its own.
+fn readers() -> usize {
+    let cores = thread::available_parallelism().map_or(1, std::num::NonZero::get);
+
+    (cores / 4).clamp(1, READERS)
+}
+
+/// What `work` finds of `heights`, given to it in parts, each on a thread of
+/// its own.
+fn in_parallel<T: Send>(
+    heights: &[u32],
+    work: impl Fn(&[u32]) -> Result<Vec<T>, engine::Error> + Sync,
+) -> Result<Vec<T>, engine::Error> {
+    let part = heights.len().div_ceil(readers()).max(1);
+    if heights.len() <= part {
+        return work(heights);
     }
-    spenders.retain(|&(height, _)| height >= scope.end);
+
+    thread::scope(|scope| {
+        let parts: Vec<_> = heights
+            .chunks(part)
+            .map(|heights| scope.spawn(|| work(heights)))
+            .collect();
+        let mut found = Vec::with_capacity(heights.len());
+        for part in parts {
+            let part = part
+                .join()
+                .unwrap_or_else(|why| std::panic::resume_unwind(why));
+            found.extend(part?);
+        }
+
+        Ok(found)
+    })
+}
+
+/// What the blocks at `heights` spend and pay.
+fn read_kept(reader: &Reader, heights: &[u32]) -> Result<Vec<(u32, Kept)>, engine::Error> {
+    heights
+        .iter()
+        .map(|&height| {
+            let (coins, outs) = block_coins(reader, height)?;
+            let kept = Kept {
+                coins,
+                outs,
+                later: None,
+            };
+            Ok((height, kept))
+        })
+        .collect()
+}
+
+/// For each block at `heights`, the coins it made that blocks after it and
+/// below `end` spend.
+fn read_later(
+    reader: &Reader,
+    heights: &[u32],
+    end: u32,
+) -> Result<Vec<(u32, Vec<Spend>)>, engine::Error> {
+    let mut spenders = Vec::new();
+    for &height in heights {
+        let links = reader.links_block(Height(height))?;
+        let links = links.ok_or(LogError::Reorged)?;
+        for (tx, links) in (0..).zip(&links) {
+            add_spenders!(reader, (height, tx), links, end, spenders);
+        }
+    }
     spenders.sort_unstable();
     spenders.dedup();
-    let coins = spent_by(reader, &spenders, |(height, _)| {
-        (scope.start..next).contains(&height)
-    })?;
+    let asked: HashSet<u32> = heights.iter().copied().collect();
+    let coins = spent_by(reader, &spenders, |(height, _)| asked.contains(&height))?;
+    let mut later: HashMap<u32, Vec<Spend>> = HashMap::new();
+    for spend in coins {
+        if spend.spender.0 > spend.maker.0 {
+            later.entry(spend.maker.0).or_default().push(spend);
+        }
+    }
 
-    Ok((scope.start..next, coins))
+    Ok(heights
+        .iter()
+        .map(|&height| (height, later.remove(&height).unwrap_or_default()))
+        .collect())
 }
 
 /// What a walk from a transaction finds.
@@ -1867,6 +2081,43 @@ mod tests {
                 }
             );
         }
+    }
+
+    #[test]
+    fn a_scope_asked_again_has_what_blocks_since_have_spent() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut engine = Engine::open(dir.path(), RAM).unwrap();
+        let (first, second) = (held(0, 0, 0, 50), held(0, 0, 1, 30));
+        spending(&mut engine, 0, 1_000, &[&[50, 30]], &[first, second], &[]);
+        spending(&mut engine, 0, 1_600, &[&[], &[50]], &[], &[&[], &[first]]);
+
+        let (send, updates) = mpsc::channel();
+        let loader = Loader::spawn(dir.path().into(), RAM, send, || {});
+        blocks(&updates, 2);
+        let hop = |spender, amount| Spend {
+            maker: (0, 0),
+            spender,
+            amount,
+        };
+        let later = |coins| {
+            loader.ask(0..1);
+            let Update::Scope { .. } = next(&updates) else {
+                panic!("no scope");
+            };
+            assert_eq!(
+                next(&updates),
+                Update::Outgoing {
+                    blocks: 0..1,
+                    coins,
+                }
+            );
+        };
+        later(vec![hop((1, 1), 50)]);
+        later(vec![hop((1, 1), 50)]);
+
+        spending(&mut engine, 0, 2_200, &[&[], &[30]], &[], &[&[], &[second]]);
+        blocks(&updates, 1);
+        later(vec![hop((1, 1), 50), hop((2, 1), 30)]);
     }
 
     #[test]

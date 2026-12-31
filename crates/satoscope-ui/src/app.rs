@@ -383,10 +383,11 @@ pub fn run(source: Source) -> anyhow::Result<()> {
             sync,
         } => {
             // A sixteenth for the blocks the written addresses are read in,
+            // an eighth for what the loader keeps of the blocks it read, and
             // the rest in the reader of the index, which serves both, and
             // the map.
             let for_texts = ram_bytes / 16;
-            let half = ram_bytes / 2 - for_texts;
+            let half = ram_bytes / 2 - for_texts - ram_bytes / 8;
             shown = Shown::new(half);
             shown.screensaver = true;
             let wake = event_loop.create_proxy();
