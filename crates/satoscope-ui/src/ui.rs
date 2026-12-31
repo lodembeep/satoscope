@@ -54,6 +54,9 @@ const LABELLED: f64 = 36.0;
 /// and each is drawn in every frame.
 const MOST_RINGS: f64 = 1_500.0;
 
+/// What the middle of the map says with all that draws transactions off.
+const NOTHING_SHOWS: &str = "dots and coin lines are off: see settings";
+
 /// The window as it was before a play that started by itself.
 #[derive(Debug)]
 struct Away {
@@ -1505,7 +1508,10 @@ fn settings_panel(ui: &egui::Ui, shown: &mut Shown, area: Rect) {
             egui::Frame::popup(ui.style()).show(ui, |ui| {
                 let settings = &mut shown.settings;
                 ui.checkbox(&mut settings.lines, "coin lines");
-                ui.checkbox(&mut settings.sizes, "dot sizes by amount");
+                ui.checkbox(&mut settings.dots, "dots");
+                ui.add_enabled_ui(settings.dots, |ui| {
+                    ui.checkbox(&mut settings.sizes, "dot sizes by amount");
+                });
                 ui.checkbox(&mut settings.play_at_opening, "play at opening");
                 ui.horizontal(|ui| {
                     ui.checkbox(&mut settings.play_when_idle, "play when left alone for");
@@ -1759,6 +1765,15 @@ fn map(ui: &mut egui::Ui, shown: &mut Shown, typing: bool) -> Rect {
         }
         point(&painter, &response, shown, &camera, area)
     };
+    if level.is_none() && !shown.settings.dots && !shown.settings.lines {
+        painter.text(
+            area.center(),
+            Align2::CENTER_CENTER,
+            NOTHING_SHOWS,
+            FontId::proportional(14.0),
+            Color32::from_gray(150),
+        );
+    }
     if shown.play.is_none() {
         mark_path(&painter, shown, &camera, area);
     }
@@ -2434,6 +2449,16 @@ mod tests {
 
         frame(&context, &mut shown, vec![egui::Event::PointerGone]);
         assert_eq!(shown.lit, []);
+    }
+
+    #[test]
+    fn a_hidden_dot_is_still_clicked() {
+        let (mut shown, context) = close();
+        shown.settings.dots = false;
+        let at = on_screen(&mut shown, &context, 1);
+
+        click_at(&mut shown, &context, at);
+        assert_eq!(pinned(&shown), Some(1));
     }
 
     #[test]

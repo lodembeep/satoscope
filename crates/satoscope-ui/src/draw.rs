@@ -155,13 +155,14 @@ impl Painter {
         // A column may hold a dot far from its own time.
         let near = spare + shown.lay.reach();
         // Folded into rings, no transaction shows by itself.
-        let range = if shown.fold_level(f64::from(laid.map.width())).is_some() {
+        let folded = shown.fold_level(f64::from(laid.map.width())).is_some();
+        let range = if folded || !shown.settings.dots {
             0..0
         } else {
             shown.map.visible(left - near, left + span + near)
         };
         // The places of the dots not read show too.
-        let bare = if shown.shows_bare() {
+        let bare = if shown.settings.dots && shown.shows_bare() {
             if shown.bare.id != self.bare_id {
                 self.bare_id = shown.bare.id;
                 self.bare.forget();

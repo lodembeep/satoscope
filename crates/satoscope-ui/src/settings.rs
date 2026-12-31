@@ -19,6 +19,9 @@ pub(crate) const IDLE_MINUTES: RangeInclusive<u32> = 1..=120;
 pub struct Settings {
     /// Coin lines show. A followed thread shows either way.
     pub lines: bool,
+    /// Dots show. They are pointed at and clicked either way, and a followed
+    /// path shows its points.
+    pub dots: bool,
     /// A dot's size shows what its transaction pays.
     pub sizes: bool,
     pub play_at_opening: bool,
@@ -31,6 +34,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             lines: true,
+            dots: true,
             sizes: true,
             play_at_opening: true,
             play_when_idle: true,
@@ -53,6 +57,7 @@ impl Settings {
             let value = value.trim();
             let switch = match name.trim() {
                 "coin_lines" => &mut settings.lines,
+                "dots" => &mut settings.dots,
                 "dot_sizes" => &mut settings.sizes,
                 "play_at_opening" => &mut settings.play_at_opening,
                 "play_when_idle" => &mut settings.play_when_idle,
@@ -77,6 +82,7 @@ impl Settings {
         let mut text = String::from("# Written by the settings panel of the window.\n");
         for (name, on) in [
             ("coin_lines", self.lines),
+            ("dots", self.dots),
             ("dot_sizes", self.sizes),
             ("play_at_opening", self.play_at_opening),
             ("play_when_idle", self.play_when_idle),
@@ -113,6 +119,7 @@ mod tests {
 
         let settings = Settings {
             lines: false,
+            dots: false,
             sizes: false,
             play_at_opening: false,
             play_when_idle: false,
