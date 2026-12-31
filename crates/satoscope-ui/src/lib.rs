@@ -4,6 +4,7 @@ pub mod address;
 mod app;
 pub mod axes;
 pub mod axis;
+mod budget;
 pub mod camera;
 pub mod coins;
 pub mod dots;

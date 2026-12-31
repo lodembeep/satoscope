@@ -4,6 +4,8 @@
 //! Where a transaction stands follows from its block, so a dot is worked out
 //! when it is needed. No window and no graphics card here.
 
+mod busy;
+
 use std::ops::Range;
 
 use crate::axes::Lay;
@@ -126,6 +128,8 @@ pub struct Map {
     dropped: Option<Range<u32>>,
     /// Counts the changes of the scope.
     scope_id: u64,
+    /// The sizes and lines of views too busy for a scope.
+    busy: busy::Busy,
     /// The bytes all it holds may take.
     room: u64,
 }
@@ -198,6 +202,7 @@ impl Map {
             next: None,
             dropped: None,
             scope_id: 0,
+            busy: busy::Busy::default(),
             room,
         }
     }
@@ -295,6 +300,7 @@ impl Map {
         self.spans.clear();
         self.folds.clear();
         self.drop_scope();
+        self.busy_clear();
     }
 
     /// The blocks summed by period.
@@ -663,7 +669,14 @@ impl Map {
             let Some(&span) = self.spans.get(height as usize) else {
                 return;
             };
+            let start = dots.len();
             dots.extend((0..span.txs).map(|tx| place(span, tx)));
+            // Those of a busy view have their sizes, once read.
+            if let Some(big) = self.busy_big(height) {
+                for (dot, &big) in dots[start..].iter_mut().zip(big) {
+                    dot.big = big;
+                }
+            }
         }
     }
 

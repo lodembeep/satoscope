@@ -44,6 +44,8 @@ pub(crate) const PATH_TXS: usize = 500;
 /// The most transactions of a searched address sent at once.
 const PIECE: usize = 50_000;
 
+/// The blocks of one [`Update::Busy`], so that lines show as they are read.
+const BUSY_PIECE: u32 = 16;
 /// The most threads that read a scope at once.
 const READERS: usize = 8;
 /// The transactions read ahead of the newest scope while nothing is asked.
@@ -84,6 +86,8 @@ impl Marks {
 #[derive(Debug)]
 enum Ask {
     Scope(Range<u32>),
+    /// The blocks, and how many coins of each.
+    Busy(Range<u32>, usize),
     Path(At),
     Tree(At),
     Card(At),
@@ -245,6 +249,15 @@ pub enum Update {
     History { id: u32, steps: Vec<(At, u64)> },
     /// The money tree of the transaction asked with [`Loader::ask_tree`].
     Tree(Tree),
+    /// Of the blocks from `start` on, asked with [`Loader::ask_busy`]: the
+    /// biggest coins each spends, what each of its transactions pays, and how
+    /// many coins it spends in all.
+    Busy {
+        start: u32,
+        coins: Vec<Vec<Coin>>,
+        outs: Vec<Vec<u64>>,
+        all: Vec<usize>,
+    },
     /// The chain changed below what was sent (a reorg): forget all of it, as
     /// it comes again.
     Reset,
@@ -324,6 +337,7 @@ impl Loader {
             wake,
             asked,
             scope: None,
+            busy: None,
             outgoing: None,
             cache: Cache::new(ram_bytes / 4),
             ahead: None,
@@ -406,6 +420,13 @@ impl Loader {
         self.send(Ask::Flows(blocks));
     }
 
+    /// Asks for the sizes and the `most` biggest coins of each of `blocks`,
+    /// in place of those asked before: they come as [`Update::Busy`], a few
+    /// blocks at a time.
+    pub fn ask_busy(&self, blocks: Range<u32>, most: usize) {
+        self.send(Ask::Busy(blocks, most));
+    }
+
     /// Asks for the balances over time of the addresses `ids`, in place of
     /// those asked before: each comes as an [`Update::History`].
     pub fn ask_history(&self, ids: Vec<u32>) {
@@ -470,6 +491,8 @@ struct Follow<W> {
     asked: Receiver<Ask>,
     /// The newest scope asked and not yet sent.
     scope: Option<Range<u32>>,
+    /// What is left of the busy blocks asked for.
+    busy: Option<(Range<u32>, usize)>,
     /// The blocks of the scope sent last whose outgoing coins are to come.
     outgoing: Option<Range<u32>>,
     /// What has been read of blocks: by default a quarter of what the reader
@@ -576,6 +599,10 @@ impl<W: Fn()> Follow<W> {
                     after: Some(after),
                 });
             }
+            Ask::Busy(blocks, most) => {
+                self.busy = Some((blocks, most));
+                self.ahead = None;
+            }
             Ask::Flows(blocks) => self.flows = Some(blocks),
             Ask::History(ids) => self.history = ids.into(),
             Ask::Save(bytes) => self.copy = Some(bytes),
@@ -623,6 +650,10 @@ impl<W: Fn()> Follow<W> {
                 let card = card(reader, at, sent)?;
                 self.send(Update::Card(card))?;
                 self.card = None;
+            } else if let Some((blocks, most)) =
+                self.busy.clone().filter(|(blocks, _)| blocks.end <= sent)
+            {
+                self.busy_of(reader, blocks, most)?;
             } else if let Some(blocks) = self.scope.clone().filter(|blocks| blocks.end <= sent) {
                 self.scope_of(reader, blocks)?;
             } else if let Some(blocks) = self.flows.clone().filter(|blocks| blocks.end <= sent) {
@@ -683,6 +714,41 @@ impl<W: Fn()> Follow<W> {
         self.timed = Some((started, had, blocks.len()));
         self.scope = None;
         self.outgoing = Some(blocks);
+
+        Ok(())
+    }
+
+    /// Sends the first few of the busy blocks asked for, with the `most`
+    /// biggest coins of each.
+    fn busy_of(&mut self, reader: &Reader, blocks: Range<u32>, most: usize) -> Result<(), Failed> {
+        let end = blocks.end.min(blocks.start.saturating_add(BUSY_PIECE));
+        let piece = blocks.start..end;
+        let lacking = self.cache.lacks(piece.clone(), false);
+        for (height, kept) in in_parallel(&lacking, |heights| read_kept(reader, heights))? {
+            self.cache.put(height, kept, &piece);
+        }
+        let (mut coins, mut outs, mut all) = (Vec::new(), Vec::new(), Vec::new());
+        for height in piece {
+            let kept = self
+                .cache
+                .get(height)
+                .ok_or(engine::Error::from(LogError::Reorged))?;
+            let mut of = kept.coins.clone();
+            all.push(of.len());
+            if of.len() > most {
+                of.select_nth_unstable_by_key(most, |coin| std::cmp::Reverse(coin.amount));
+                of.truncate(most);
+            }
+            coins.push(of);
+            outs.push(kept.outs.clone());
+        }
+        self.send(Update::Busy {
+            start: blocks.start,
+            coins,
+            outs,
+            all,
+        })?;
+        self.busy = (end < blocks.end).then_some((end..blocks.end, most));
 
         Ok(())
     }
@@ -956,6 +1022,7 @@ impl<W: Fn()> Follow<W> {
                 self.send(Update::Reset)?;
                 self.sent = None;
                 self.scope = None;
+                self.busy = None;
                 self.outgoing = None;
                 self.cache.clear();
                 self.ahead = None;
@@ -2140,6 +2207,30 @@ mod tests {
         );
         spending(&mut engine, 0, 2_800, &[&[]], &[], &[&[]]);
         blocks(&updates, 1);
+    }
+
+    #[test]
+    fn a_busy_view_gets_the_biggest_coins_of_each_block() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut engine = Engine::open(dir.path(), RAM).unwrap();
+        let made = [held(0, 0, 0, 50), held(0, 0, 1, 30), held(0, 0, 2, 70)];
+        spending(&mut engine, 0, 1_000, &[&[50, 30, 70]], &made, &[]);
+        spending(&mut engine, 0, 1_600, &[&[], &[]], &[], &[&made]);
+
+        let (send, updates) = mpsc::channel();
+        let loader = Loader::spawn(dir.path().into(), RAM, send, || {});
+        blocks(&updates, 2);
+        loader.ask_busy(1..2, 2);
+
+        let Update::Busy {
+            start, coins, all, ..
+        } = next(&updates)
+        else {
+            panic!("no busy blocks");
+        };
+        let mut amounts: Vec<u64> = coins[0].iter().map(|coin| coin.amount).collect();
+        amounts.sort_unstable();
+        assert_eq!((start, amounts, all), (1, vec![50, 70], vec![3]));
     }
 
     #[test]

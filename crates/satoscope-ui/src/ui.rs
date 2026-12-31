@@ -492,6 +492,12 @@ impl Shown {
                 self.map.add_outgoing(blocks, &coins);
                 self.look();
             }
+            Update::Busy {
+                start,
+                coins,
+                outs,
+                all,
+            } => self.map.set_busy(start, &coins, &outs, &all),
             Update::Path {
                 at,
                 coins,
