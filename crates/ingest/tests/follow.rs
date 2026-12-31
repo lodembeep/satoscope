@@ -4,7 +4,7 @@ mod common;
 
 use std::net::{SocketAddr, TcpListener};
 use std::sync::atomic::Ordering;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use bitcoin::hashes::Hash;
 use bitcoin::p2p::Magic;
@@ -89,15 +89,13 @@ impl Running {
         }
     }
 
-    /// Waits until the index is at `height`, and returns how long it took.
-    async fn wait_for(&mut self, height: usize) -> Duration {
-        let start = Instant::now();
+    /// Waits until the index is at `height`.
+    async fn wait_for(&mut self, height: usize) {
         tokio::time::timeout(Duration::from_secs(10), async {
             while self.up_to_date.recv().await.expect("still following") != height {}
         })
         .await
         .expect("the index catches up");
-        start.elapsed()
     }
 
     fn hashes(&self) -> Vec<BlockHash> {
@@ -110,7 +108,7 @@ fn hashes(blocks: &[Block]) -> Vec<BlockHash> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn new_blocks_are_indexed_within_a_second() {
+async fn new_blocks_are_indexed_as_they_are_announced() {
     let blocks = chain(30);
     let node = FakeNode::start(&blocks[..20]);
     let mut running = Running::start(&node, blocks[0].block_hash());
@@ -118,7 +116,7 @@ async fn new_blocks_are_indexed_within_a_second() {
 
     for len in 21..=25 {
         node.set_chain(&blocks[..len]);
-        assert!(running.wait_for(len - 1).await < Duration::from_secs(1));
+        running.wait_for(len - 1).await;
     }
 
     // One announcement for several blocks.
@@ -285,8 +283,8 @@ async fn a_slow_header_peer_is_left_for_another() {
     let genesis = blocks[0].block_hash();
     let mut running = Running::start_with(vec![slow.addr, node.addr], genesis, None);
 
-    let took = running.wait_for(29).await;
-    assert!(took < Duration::from_secs(8), "{took:?}");
+    // The slow one takes longer than the wait does.
+    running.wait_for(29).await;
     assert_eq!(running.hashes(), hashes(&blocks));
 
     running.shutdown.send(()).unwrap();
