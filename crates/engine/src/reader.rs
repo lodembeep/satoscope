@@ -689,6 +689,18 @@ impl Reader {
         Ok(self.logs.links_block(height)?)
     }
 
+    /// The coins each transaction of the block at `height` spends, or `None`
+    /// above the last block: [`Snapshot::sources_block`], which reads the
+    /// block once, where [`Reader::sources_each`] reads anew for each
+    /// transaction.
+    ///
+    /// # Errors
+    ///
+    /// As [`Reader::links_block`].
+    pub fn sources_block(&self, height: Height) -> Result<Option<Vec<Vec<Source>>>, Error> {
+        Ok(self.logs.sources_block(height)?)
+    }
+
     /// What `keep` makes of the addresses and amounts of each of `txs`, in
     /// their order, or `None` for one that is not there:
     /// [`Snapshot::links_each`], which looks for a reorg once.

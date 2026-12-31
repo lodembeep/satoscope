@@ -1094,12 +1094,21 @@ fn spent_by(
     spenders: &[At],
     keep: impl Fn(At) -> bool,
 ) -> Result<Vec<Spend>, engine::Error> {
-    let rows = reader.sources_each(
-        spenders
-            .iter()
-            .map(|&(height, tx)| (Height(height), TxIndex(tx))),
-        |sources| sources,
-    )?;
+    let mut rows = Vec::with_capacity(spenders.len());
+    for block in spenders.chunk_by(|a, b| a.0 == b.0) {
+        let height = Height(block[0].0);
+        if let [(_, tx)] = block {
+            rows.extend(reader.sources_each([(height, TxIndex(*tx))], |sources| sources)?);
+        } else {
+            let all = reader.sources_block(height)?;
+            let mut all = all.ok_or(LogError::Reorged)?;
+            rows.extend(
+                block
+                    .iter()
+                    .map(|&(_, tx)| all.get_mut(tx as usize).map(std::mem::take)),
+            );
+        }
+    }
     let mut spends = Vec::new();
     for (&spender, sources) in spenders.iter().zip(rows) {
         let mut made: Vec<_> = sources
@@ -1554,9 +1563,8 @@ fn history(reader: &Reader, addr_id: AddrId, end: u32) -> Result<Vec<(At, u64)>,
 fn block_coins(reader: &Reader, height: u32) -> Result<(Vec<Coin>, Vec<u64>), engine::Error> {
     let links = reader.links_block(Height(height))?;
     let links = links.ok_or(LogError::Reorged)?;
-    let txs = u32::try_from(links.len()).unwrap_or(u32::MAX);
 
-    Ok((coins_of(reader, height, txs)?, outs_of(&links)))
+    Ok((coins_of(reader, height)?, outs_of(&links)))
 }
 
 /// What each transaction of a block pays, `OP_RETURN` excluded.
@@ -1570,15 +1578,13 @@ fn outs_of(links: &[LinksValue]) -> Vec<u64> {
         .collect()
 }
 
-/// The coins spent by the `txs` transactions of the block at `height`.
-fn coins_of(reader: &Reader, height: u32, txs: u32) -> Result<Vec<Coin>, engine::Error> {
-    let spent = reader.sources_each(
-        (0..txs).map(|tx| (Height(height), TxIndex(tx))),
-        |sources| sources,
-    )?;
+/// The coins spent by the transactions of the block at `height`.
+fn coins_of(reader: &Reader, height: u32) -> Result<Vec<Coin>, engine::Error> {
+    // The block at once: asked for one by one, each transaction would have
+    // its chunk read and unpacked again.
+    let spent = reader.sources_block(Height(height))?;
     let mut coins = Vec::new();
-    for (tx, sources) in (0..).zip(spent) {
-        let sources = sources.ok_or(LogError::Reorged)?;
+    for (tx, sources) in (0..).zip(spent.ok_or(LogError::Reorged)?) {
         coins.extend(sources.into_iter().map(|source| Coin {
             tx,
             maker: (source.made.height.0, source.made.tx_index.0),
@@ -1617,7 +1623,7 @@ fn read(
             gap: before.map_or(0, |before| time - before.time),
             txs,
             out: outs_of(&links).into_iter().fold(0, u64::saturating_add),
-            coins: coins_of(reader, height, txs)?,
+            coins: coins_of(reader, height)?,
         });
         before = Some(Sent {
             height,
