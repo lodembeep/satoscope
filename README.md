@@ -22,15 +22,15 @@ It reads blocks from public Bitcoin peers.
 - You set how much memory it may use, from 1 GB up.
 - `satoscope-ui`, a second program, is the map. It syncs in a window and draws
   the transactions placed in time as the blocks arrive, with the coins between
-  them, folded into rings when zoomed out. A dot can be pinned to see its
-  addresses and follow its money through a tree, an address can be searched,
-  and a second mode shows a row for each address (see "Open the map").
+  them, folded into rings when zoomed out. A click on a dot follows its money
+  over the map and lists its addresses, a tree shows it step by step, an address
+  can be searched, a second mode shows a row for each address, and a warp mode
+  draws the chain from the first block (see "Open the map").
 
 ## What does not work yet
 
 - The map is rough where it is busy: zoomed in on a busy hour the lines cover
-  each other, and most dots are drawn at the smallest size. With a long chain
-  the first blocks take some seconds to show.
+  each other, and most dots are drawn at the smallest size.
 - The whole chain has not been synced. The target so far is the first 100,000
   blocks.
 - Proof of work and merkle roots are not checked. This is a known gap, left on
@@ -48,28 +48,156 @@ sync. Commits are signed with the agent's role: Mr. Meeseeks or Necron Ferengi
 for code, Aun'Vael for UI code, The Scribe for docs and Tech Priest for
 reviews. No outside person has reviewed the code.
 
-## Requirements
-
-- Rust, the current stable release, and a C compiler.
-- Linux or Windows. On Windows, Rust with the MSVC toolchain. The tests that
-  crash the engine or fill its disk only run on Linux.
-- On Linux, a hard limit on open files of 2048 or more (`ulimit -Hn`). The
-  program raises a lower soft limit, often 1024, by itself.
-- Disk space for the index: not measured yet.
-
 ## Install
 
-In the project folder:
+Satoscope is built from its source, on Linux or Windows. There is nothing to
+download ready-made yet. Start at step 1 on an empty machine.
 
+You need:
+
+- Rust 1.95 or newer (some libraries it uses ask for it). Step 2 installs the
+  current one.
+- A C compiler and linker: one library, `libsecp256k1`, is written in C and is
+  built with the programs. Only building needs it.
+- Git, to get the source.
+- For the map, a graphics card with a driver for Vulkan or OpenGL (Linux), or
+  DirectX 12 or Vulkan (Windows).
+
+The minimum machine:
+
+- 16 GB of RAM given to Satoscope (`--memory` or `memory_gb`, so the machine
+  itself needs more),
+- a dedicated graphics card. Only a GTX 1080 has been measured so far,
+- the index on an SSD.
+
+The programs still start with less, down to 1 GB for the sync and 2 GB to sync
+in the map, and the window then says above the timeline that the machine is
+below the minimum (the disk is only checked on Linux). Disk space for the index
+is not measured yet.
+
+### 1. System packages
+
+On Ubuntu or Debian:
+
+```bash
+sudo apt update
+sudo apt install build-essential git curl
+sudo apt install libx11-6 libx11-xcb1 libxcursor1 libxi6 libxkbcommon0 libxkbcommon-x11-0 libwayland-client0 libwayland-egl1 libegl1 libvulkan1 mesa-vulkan-drivers
 ```
+
+On Fedora:
+
+```bash
+sudo dnf install gcc git curl
+sudo dnf install libX11 libX11-xcb libXcursor libXi libxkbcommon libxkbcommon-x11 libwayland-client libwayland-egl libglvnd-egl vulkan-loader mesa-vulkan-drivers
+```
+
+On Arch:
+
+```bash
+sudo pacman -S --needed base-devel git curl
+sudo pacman -S --needed libx11 libxcursor libxi libxkbcommon libxkbcommon-x11 wayland libglvnd vulkan-icd-loader
+```
+
+The second line of each is for the map only, and a desktop system has most of it
+already. On Arch also install the Vulkan driver of your card: `vulkan-intel`,
+`vulkan-radeon` or `nvidia-utils`. With an NVIDIA card on the others, use
+NVIDIA's own driver.
+
+On Windows, install [Git](https://git-scm.com/download/win) and keep the driver
+of your graphics card up to date. The C compiler comes with step 2.
+
+### 2. Rust
+
+On Linux, with rustup, then open a new terminal:
+
+```bash
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+```
+
+On Windows, download and run `rustup-init.exe` from
+[rust-lang.org](https://rust-lang.org/tools/install). Accept when it offers to
+install the Visual Studio C++ build tools (by hand: the workload "Desktop
+development with C++"). Then open a new PowerShell.
+
+`rustc --version` shows 1.95 or more. If you already had an older Rust, run
+`rustup update`.
+
+### 3. The source
+
+```bash
+git clone https://github.com/lodembeep/satoscope.git
+cd satoscope
+```
+
+### 4. Build and install
+
+In the `satoscope` folder. The first build compiles many libraries, so it takes
+a while:
+
+```bash
 cargo install --locked --path crates/satoscope
 ```
 
-This builds the program `satoscope` and puts it where Cargo keeps programs
-(`~/.cargo/bin`, which rustup adds to your `PATH`). Run it again after you
-update the code. `satoscope --help` lists the commands, `satoscope <command>
---help` explains one, and `satoscope --version` prints the version and the
-commit it was built from.
+```bash
+cargo install --locked --path crates/satoscope-ui
+```
+
+The first is the program `satoscope`, the second the map `satoscope-ui`. Cargo
+puts both in `~/.cargo/bin`, which rustup adds to your `PATH`. `satoscope
+--help` lists the commands, `satoscope <command> --help` explains one.
+
+### 5. First run
+
+Check that the program answers:
+
+```bash
+satoscope --version
+```
+
+Then sync the first 10,000 blocks (next section). It finds its peers by itself
+and draws progress bars, and ends by writing the days and grouping the
+addresses. Then open what you synced:
+
+```bash
+satoscope-ui --folder ~/satoscope-index --memory 16
+```
+
+It shows the map, and says `Map only, no sync` until a last height is in the
+config file (see "The config file").
+
+On Windows, the same commands for PowerShell are in [COMMANDS.md](COMMANDS.md).
+
+### Update
+
+```bash
+git pull
+```
+
+Then step 4 again. If a new version cannot read your index, it says so, and you
+sync into a new folder.
+
+### Uninstall
+
+```bash
+cargo uninstall satoscope satoscope-ui
+```
+
+Then delete your index folder and `~/.config/satoscope`. `rustup self
+uninstall` removes Rust too, if nothing else uses it.
+
+### When something goes wrong
+
+- `satoscope` is not found: open a new terminal. `~/.cargo/bin` must be on your
+  `PATH`.
+- `linker 'cc' not found`, or `link.exe` on Windows: the C compiler of step 1 or
+  2 is missing.
+- A library asks for a newer `rustc`: run `rustup update`.
+- `the open file limit is ...`: the hard limit, `ulimit -Hn`, has to be 2048 or
+  more. The program raises a lower soft limit, often 1024, by itself.
+- The map's window does not open: install the graphics packages of step 1, and
+  update the driver.
+- No peer is found: the machine must reach the internet, and port 8333 outward.
 
 ## Sync mainnet
 
@@ -85,7 +213,7 @@ and not days. With a last height, the run stops there and does not follow
 the tip:
 
 ```
-satoscope sync --folder ~/satoscope-index --memory 8 --last-height 10000
+satoscope sync --folder ~/satoscope-index --memory 16 --last-height 10000
 ```
 
 The folder of the index is a new one, or one an earlier run made. The memory,
@@ -95,20 +223,20 @@ open files. The program raises a lower limit where the hard limit allows, and
 else stops and says to check `ulimit -Hn`. To keep a log, pipe it:
 
 ```
-satoscope sync --folder ~/satoscope-index --memory 8 --last-height 10000 2>&1 | tee run.log
+satoscope sync --folder ~/satoscope-index --memory 16 --last-height 10000 2>&1 | tee run.log
 ```
 
 The target is the first 100,000 blocks, which is enough (a full mainnet
 sync is not the goal). That is the same command with last height 100000:
 
 ```
-satoscope sync --folder ~/satoscope-index --memory 8 --last-height 100000
+satoscope sync --folder ~/satoscope-index --memory 16 --last-height 100000
 ```
 
 ### The config file
 
 Settings can be written once, in `~/.config/satoscope/satoscope.toml`,
-instead of typed. When there is none, `sync`, `regroup` and `query` make it
+instead of typed. When there is none, `sync`, `regroup`, `query` and `satoscope-ui` make it
 with the defaults and print `Made <path> with the defaults`. `folder`,
 `memory_gb` and `last_height` have no default, so they are examples behind a
 `#`: remove the `#` and set them. A file that is there is only ever read.
@@ -116,7 +244,7 @@ For instance:
 
 ```toml
 folder = "~/satoscope-index"
-memory_gb = 8
+memory_gb = 16
 last_height = 100000
 ```
 
@@ -221,121 +349,169 @@ is in `docs/Phase 3.md`.
 ## Open the map
 
 ```
-cargo install --locked --path crates/satoscope-ui
-```
-
-```
 satoscope-ui [--folder <dir>] [--memory <GB>]
 ```
 
-It opens a window, starts the sync with the settings of the config file, as
-`satoscope sync` does, and shows the transactions placed in time. The map grows
-as blocks arrive: while they come in, the sync saves at least every 5 seconds.
-A line above the timeline says what the sync is doing. A newer save is read
-beside the one on screen. If the two do not fit in the window's memory
-together, new blocks are not shown and the window says so: restart it, with
-more memory if need be. Closing the window or Ctrl+C saves first.
+Installed as in "Install". It opens a window, starts the sync with the settings of the config file, as
+`satoscope sync` does, and draws the transactions placed in time as the blocks
+arrive. A line above the timeline says what the sync is doing. Closing the
+window or Ctrl+C saves first. On Linux it needs a graphics card with a Vulkan
+or OpenGL driver.
 
 - The window takes a quarter of the memory entered and the sync the rest, so a
-  sync needs at least 2 GB.
+  sync needs at least 2 GB. With no sync to run, the window takes all of it.
 - Without `last_height`, the window shows the map and does not sync.
 - If something else is syncing the folder, the window says so and shows the map.
+- While blocks come in, the sync saves at least every 5 seconds. If two saves do
+  not fit in the window's memory together, new blocks are not shown and the
+  window says so: restart it, with more memory if need be.
+- The window says at the top of the map what it is still reading.
 
-Zoomed out, the transactions of a month, week, day or hour fold into one ring,
-and a bigger ring holds more of them. Point at a ring for its dates, count,
-blocks and output total (change included), and click it to zoom to it.
+### Move around
 
-Single dots show while a day is wide enough to be a column and at most 5,000
-transactions are in view. They stand on two time axes that follow the zoom: with
-two days or more in view, across is the day and up is the time of day; from
-three hours, across is the hour and up is the minute; closer, across is the
-block and up is the place in it. The top of the map says which, and the dots
-slide when the axes change.
+- Drag to move, turn the wheel to zoom in time, and click or drag the timeline
+  to go elsewhere.
+- While single dots show, Ctrl and the wheel zoom up and down, around the mouse.
+  Going out to rings brings the whole height back.
+- The top left says where the view is: click a part of it to go there. Esc lets
+  go of a followed path, and with none goes one step out (not while you type in
+  the search box).
 
-A dot is bigger the more its transaction pays, and the dots of newly mined
-coins are green. In Addresses, a dot by each name is bigger the more
-transactions the address has, and green if it was paid newly mined coins.
+### Warp
 
-The lock scale button, in Transactions, keeps what across and up stand for while
-you zoom. If there get to be too many transactions in view for dots, the rings
-show and the map says why.
+- Once the chain is read, the map draws itself from block 0 in chain order: the
+  dots appear at their time and the lines grow from maker to spender. It does so
+  at every opening and after 5 minutes without input (see "Settings"). The warp
+  button starts from the left edge of the view instead, with what came before
+  already drawn.
+- It goes a day a second, with buttons for slower and faster (1 hour to 64 days
+  a second) and stop. A drag, the wheel, a click or Esc also stops it and leaves
+  the view there. What it showed stays until you zoom: dragged across, it stays
+  in dots, with the whole chain drawn. Until you zoom or move, the warp button
+  goes on from where it stopped.
+- A warp that started after 5 minutes without input ends at any mouse move,
+  click, wheel or key, and gives back the window as it was left. That first
+  touch does nothing else.
+- Every transaction gets its dot: a warp never turns into rings and never stops
+  to wait. Where even 2 days hold more than 5,000 transactions, the sizes and
+  the biggest coin lines of each block arrive block by block, as many lines as
+  stay smooth, and the map says how many of them it draws. A stretch still being
+  read shows bare dots until it arrives. Quiet stretches are not skipped.
+- It runs in Transactions, with the side panel and the followed path hidden.
 
-Lines show the money. Between dots, a line goes from the transaction that made
-coins to the one that spends them. Pointing at a dot lights where its coins came
-from and went as far as what is in view goes, and a click shows all of it (500
-transactions at most). Zoomed out, each ring shows its biggest link to a later
-period as an arc, and all its links when you point at it. A thicker line or arc
-is more money. A line whose two dots are both off screen is very faint.
+### Settings
 
-Click a dot to pin it: its ways stay lit while you drag and zoom. Pointing at
-another dot then only tells about it, clicking another moves the pin, and Esc or
-a click on empty space lets go.
+The settings button at the top right opens a panel with five switches, all on at
+first:
 
-A pinned dot also shows its transaction id and what it pays in all, and lists its
-addresses on the right: where its coins came from and where they went, each with its amount and its number of transactions. Point
-at a row to light its lines, and click it to search that address. The box at the
-top searches an address, or an id as `id 1234`: it shows the number of
-transactions and the balance, marks them in gold on the map and the timeline,
-and steps to the earlier or later ones. A very busy address arrives in pieces, so
-its count grows for a while, and the x button stops it.
+- coin lines, and the arcs between rings but for those of a ring you point at (a
+  followed path shows either way),
+- dots, so you can see the lines alone (a hidden dot can still be pointed at and
+  clicked),
+- dot sizes by amount,
+- warp at opening,
+- warp when left alone, after 1 to 120 minutes (5 at first).
 
-The index keeps only hashes of addresses and no transaction ids, so on mainnet
-both are read from blocks fetched from a public peer: an address from the block
-that first paid it, checked against the index. That peer learns which blocks you
-look at. Until an address arrives its id is shown, with why: still fetching, or
-what is in the way. On other chains nothing is fetched. A
-sixteenth of the window's memory is kept for this.
+A change acts at once and doesn't move the view. Esc or the button closes the
+panel, which also shows the version and commit you are running. The choices are
+kept in `window.toml`, beside the config file, which the panel leaves alone.
+
+### Rings, dots and lines
+
+- Zoomed out, the transactions of a month, week, day or hour fold into one ring,
+  whose area follows how many there are, against the busiest period of that
+  length in the whole chain. Point at it for its dates, count, blocks and output
+  total (change included), and click it to zoom to it.
+- Single dots show while a day is wide enough to be a column, as many as your
+  machine can show. A view with more than it reads in full draws only the
+  biggest coin lines and says how many. Across and up follow the zoom: from two
+  days in view, the day and the time of day; from three hours, the hour and the
+  minute; closer, the block and the place in it. The top of the map says which.
+  On these axes a block stands at least 30 seconds after the block before.
+  Within a column of a day or an hour a line can still run a little to the
+  left. Until a view is read, its transactions show as bare dots.
+- The lock scale button keeps the scope while you zoom: dots stay dots on the
+  same two axes, and rings stay rings of the same period. Locked, the view goes
+  no further out than it can draw, and the map says so: as many dots as the
+  window holds at once, or 1,500 rings. Where even the narrowest view holds too
+  many dots, only the biggest coin lines are drawn.
+- A dot is bigger the more its transaction pays: the smallest up to 0.001 BTC,
+  half a smallest dot more with each ten times the money, and four times the
+  smallest from 1,000 BTC. Newly mined coins are
+  green. Point at it for its date and block.
+- A line goes from the transaction that made coins to the one that spends them,
+  thicker for more money, and very faint when both ends are off screen. Zoomed
+  out, a ring shows its biggest link to a later period as an arc, and all its
+  links when you point at it.
+- Past 3,000 lines on screen each gets fainter the more there are, so a busy
+  stretch doesn't close into a wall. All are still drawn.
+- With nothing followed, pointing at a dot lights where its coins came from and
+  went, as far as what is in view goes.
+
+### Follow a transaction
+
+- In Transactions, click a dot to follow it: the lines of everywhere its coins
+  came from and went are drawn bright at every zoom, through 500 transactions at
+  most, and it says how many at least are left out. Over rings the path is a
+  bead with a count for each period, and arcs to later ones.
+- Click a dot on the path to see its details, and again for its money tree. A
+  click on a dot off the path follows that one instead. Empty space keeps the
+  path.
+- Esc lets go of the point looked at first, then of the path.
+- The panel on the right shows its transaction id, what it pays in all, and the
+  addresses its coins came from and went to, each with its amount and number of
+  transactions. Point at a row to light its lines, click it to search it.
+- The panel copies the block number, the id, the total, and the amount and
+  address of the row you point at.
+
+### Search
+
+The box at the top searches an address, or an id as `id 1234`, and takes pasted
+text. It shows the number of transactions and the balance, marks them in gold on
+the map and the timeline, and steps to the earlier or later ones. A very busy
+address arrives in pieces, and the x button stops it.
+
+### Addresses
 
 The switch on top changes between Transactions and Addresses, and keeps the time
-in view and the pinned dot. In Addresses, each address in view has a row, and its
-stream is thicker the more it holds. A transaction is a bar that joins the rows:
-a hollow end is paid from, a full end is paid to, and a small loop means that
-money came back to the same address. The searched address comes first, then those
-of the pinned transaction, then those that moved the most. Drag up or down for
-more rows, click a name to search it, and click a bar to pin its transaction.
-Zoomed out to where dots fold into rings, only the searched and pinned addresses
-have rows.
+in view and the pin. In Addresses each address in view has a row, thicker the
+more it holds. A transaction is a bar that joins rows: a hollow end is paid
+from, a full end is paid to, and a small loop is money that came back. The
+searched address comes first, then those of the pinned transaction, then those
+that moved the most, and when dots fold into rings only the first two kinds.
+Drag up or down for more rows, click a name to search it, and click a bar to pin
+its transaction. A dot by each name is bigger the more transactions the address
+has, and green if it was paid newly mined coins.
 
-Click the pinned dot again, or the pinned bar in Addresses, to open its money
-tree in place of the map: where its money came from to the left, where it went to
-the right, a step for each transaction. The biggest coin goes straight on and
-smaller ones branch off, each with its amount and how long it waited. Four or
-more payments in a straight chain fold into one, which a click unfolds. A tree
-stops at 500 transactions, and then says how many more at least are left out. A
-big one opens on its own transaction: scroll to pack the rows or spread them,
-and amounts are written where there is room. Click a transaction in it for its
-own tree, drag to move, and press Esc or the map button to go back.
-A search, the top left or the timeline also closes it.
+### The money tree
 
-In a tree, clicking an address in the panel lights its way instead of searching
-it: the transactions that pay it or spend what it has, and the coins between
-them. Click it again or press Esc to let go.
+Click the followed dot or a point looked at again, or the pinned bar in
+Addresses, to see where its money came from
+(left) and where it went (right), a step for each transaction. The biggest coin
+goes straight on, each with its amount and how long it waited.
 
-The panel copies the block number, the transaction id, the total, and the amount
-and address of a row you point at. A click on an amount in a money tree copies
-it, and you can paste into the search box.
+- Four or more payments in a straight chain fold into one, which a click unfolds.
+- A tree stops at 500 transactions and says how many more at least are left out.
+- A big tree opens on its own transaction. Scroll to pack or spread the rows.
+- Click a transaction for its own tree, drag to move, and click an amount to
+  copy it.
+- Click an address in the panel to light its way through the tree. Click it
+  again or press Esc to let go.
+- Esc, the map button, a search, the top left or the timeline goes back.
 
-While the window is still reading, it says so at the top of the map: a bar while
-it reads the chain at the start or the balances in Addresses, and a line while a
-view's dots or addresses have not come.
+### What it reads and keeps
 
-The map reaches the last block of the index. It reads dots and lines only for
-what is in view, so they can take a moment to show. If the arcs of hours and
-days do not fit in the window's memory, the oldest are left out and the top bar
-says so.
+The index keeps only hashes of addresses and no transaction ids. On mainnet both
+are read from blocks fetched from a public peer, an address from the block that
+first paid it, checked against the index. That peer learns which blocks you look
+at. Until an address arrives its id is shown, with why. On other chains nothing
+is fetched. A sixteenth of the window's memory is kept for this.
 
-The top left says where the view is: click a part of it to go there. Esc lets go
-of a pin, and with none goes one step out. While you type in the search box, Esc
-leaves the map as it is.
-
-The window keeps a copy of its view of the whole chain in a file `map` in the
-index folder, so the next launch reads only the newer blocks. You can delete it:
-the map is then read from the index again.
-
-Drag to move, turn the wheel to zoom in time, point at a dot for its date and
-block, and click or drag the timeline to go elsewhere.
-
-On Linux it needs a graphics card with a Vulkan or OpenGL driver.
+The map reaches the last block of the index, and reads dots and lines only for
+what is in view. If the arcs of hours and days do not fit in the window's
+memory, the oldest are left out and the top bar says so. The window keeps a copy
+of its view of the whole chain in a file `map` in the index folder, so the next
+launch reads only the newer blocks. You can delete it.
 
 ## Inspect the index
 
@@ -367,10 +543,14 @@ cargo run -p ingest --example sniff -- <peer-ip>:8333
 
 ## Format and lint checks
 
-They need two components:
+A change is done when these pass. The tests that crash the engine or fill its
+disk only run on Linux.
 
 ```bash
 rustup component add clippy rustfmt
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
 ```
 
 ## Dev tests (regtest fixture)
@@ -430,5 +610,7 @@ After resetting the regtest chain, delete the folder first.
 ## More
 
 - [COMMANDS.md](COMMANDS.md): the commands for Windows, one by one.
+- `docs/`: how it is designed. `docs/Phase 4.md` is the map, and
+  `docs/map-scopes.md` lists its scopes.
 - [CHANGELOG.md](CHANGELOG.md): what each version added.
 - [LICENSE](LICENSE): MIT.

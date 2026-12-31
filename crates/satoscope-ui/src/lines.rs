@@ -4,17 +4,22 @@
 use crate::coins::Coin;
 use crate::map::Dot;
 
-/// A coin with a dot on screen, and one that only passes through: its dots are
-/// both elsewhere.
-const REST: [u8; 4] = [122, 196, 242, 56];
-const PASSING: [u8; 4] = [122, 196, 242, 12];
+/// The colour of a line of the scope: the card picks how solid it is.
+const COIN: [u8; 4] = [122, 196, 242, 0];
+/// How solid the line of a coin with a dot on screen is, and of one that only
+/// passes through: its dots are both elsewhere.
+const REST: u8 = 56;
+const PASSING: u8 = 12;
 /// The same while others are lit.
-const FADED: [u8; 4] = [122, 196, 242, 18];
-const PASSING_FADED: [u8; 4] = [122, 196, 242, 5];
+const FADED: u8 = 18;
+const PASSING_FADED: u8 = 5;
 /// A line on the way of the dot pointed at.
 const LIT: [u8; 4] = [235, 247, 255, 235];
 /// A line of a searched address, or of the address row pointed at.
 const GOLDEN: [u8; 4] = [255, 196, 92, 235];
+
+/// As many lines on screen as show at full strength.
+const CLEAR: usize = 3_000;
 
 /// A line drawn in gold, between two dots.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -33,37 +38,26 @@ pub fn width(amount: u64) -> f32 {
     (1.0 + 0.75 * (amount as f64 / 1e8).ln_1p() / std::f64::consts::LN_10).min(4.0) as f32
 }
 
-/// The lines of the coins, for a screen of `scale` pixels to the point.
-/// `on_screen` tells which dots are. The coins that only pass through come
-/// first and faint, then those with a dot on screen, then the `lit` ones,
-/// bright. The others fade while there are any lit.
+/// The line of a coin of the scope, for a screen of `scale` pixels to the
+/// point. Its strength is the card's to pick: see [`Look`].
 #[must_use]
-pub fn of(
-    coins: &[Coin],
-    on_screen: impl Fn(&Dot) -> bool,
-    lit: &[Coin],
-    gold: &[Gold],
-    scale: f32,
-) -> Vec<Line> {
-    let line = |coin: &Coin, colour| Line {
+pub fn line(coin: &Coin, scale: f32) -> Line {
+    Line {
         from: coin.from,
         to: coin.to,
         width: width(coin.amount) * scale,
-        colour,
-    };
-    let (passing, rest) = if lit.is_empty() && gold.is_empty() {
-        (PASSING, REST)
-    } else {
-        (PASSING_FADED, FADED)
-    };
-    let seen = |coin: &&Coin| on_screen(&coin.from) || on_screen(&coin.to);
+        colour: COIN,
+    }
+}
 
-    coins
-        .iter()
-        .filter(|coin| !seen(coin))
-        .map(|coin| line(coin, passing))
-        .chain(coins.iter().filter(seen).map(|coin| line(coin, rest)))
-        .chain(lit.iter().map(|coin| line(coin, LIT)))
+/// The `lit` lines and the `gold` ones, drawn over those of the scope.
+#[must_use]
+pub fn over(lit: &[Coin], gold: &[Gold], scale: f32) -> Vec<Line> {
+    lit.iter()
+        .map(|coin| Line {
+            colour: LIT,
+            ..line(coin, scale)
+        })
         .chain(gold.iter().map(|gold| Line {
             from: gold.from,
             to: gold.to,
@@ -71,6 +65,62 @@ pub fn of(
             colour: GOLDEN,
         }))
         .collect()
+}
+
+/// The most coins looked at to tell how many lines are on screen.
+const COUNTED: usize = 20_000;
+
+/// How the lines of the scope show.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct Look {
+    /// How solid a line is that only passes through, both its dots elsewhere.
+    passing: f32,
+    /// How solid one with a dot on screen is.
+    rest: f32,
+    /// The pieces a curve is cut into: fewer, the more lines there are.
+    pieces: f32,
+    spare: f32,
+}
+
+impl Look {
+    /// For the `coins` of a scope, of which `on_screen` tells which dots
+    /// show. The others fade while any are `over` them, and each is fainter
+    /// the more lines are on screen. None is left out. Of very many coins,
+    /// only every so many is looked at.
+    #[must_use]
+    #[allow(clippy::cast_precision_loss)]
+    pub fn of(coins: &[Coin], on_screen: impl Fn(&Dot) -> bool, over: bool) -> Self {
+        let every = coins.len().div_ceil(COUNTED).max(1);
+        let seen = coins
+            .iter()
+            .step_by(every)
+            .filter(|coin| on_screen(&coin.from) || on_screen(&coin.to))
+            .count();
+        let (passing, rest) = if over {
+            (PASSING_FADED, FADED)
+        } else {
+            (PASSING, REST)
+        };
+        let fainter = CLEAR as f32 / (seen * every).max(CLEAR) as f32;
+        let solid = |alpha: u8| (f32::from(alpha) / 255.0 * fainter).max(1.0 / 255.0);
+
+        Self {
+            passing: solid(passing),
+            rest: solid(rest),
+            pieces: pieces(coins.len()) as f32,
+            spare: 0.0,
+        }
+    }
+}
+
+/// The pieces each of `lines` curves is cut into.
+fn pieces(lines: usize) -> u32 {
+    match lines {
+        0..=100_000 => 32,
+        100_001..=400_000 => 16,
+        _ => 8,
+    }
 }
 
 /// One line, as `lines.wgsl` reads it.
@@ -87,10 +137,6 @@ pub struct Line {
     pub colour: [u8; 4],
 }
 
-/// The corners of the strip that makes one curve: two at each end of each of
-/// its 32 pieces.
-const CORNERS: u32 = 2 * (32 + 1);
-
 /// The most lines: what fits in the largest buffer every card must take,
 /// 256 MiB.
 pub const MOST: usize = (1 << 28) / size_of::<Line>();
@@ -102,10 +148,55 @@ const FIRST_ROOM: usize = 4096;
 pub struct Lines {
     pipeline: wgpu::RenderPipeline,
     bound: wgpu::BindGroup,
+    /// The lines of the scope, which stay on the card while it lasts.
+    scope: Held,
+    /// Those drawn over them, sent anew each time.
+    over: Held,
+    look: wgpu::Buffer,
+    /// The pieces of a curve, as `look` has them.
+    pieces: u32,
+    /// The scope and the scale of the lines the card has.
+    of: (u64, u32),
+}
+
+/// Lines on the card.
+struct Held {
     buffer: wgpu::Buffer,
     room: usize,
     /// How many lines the buffer holds.
-    held: usize,
+    count: usize,
+}
+
+impl Held {
+    fn new(device: &wgpu::Device) -> Self {
+        Self {
+            buffer: buffer(device, FIRST_ROOM),
+            room: FIRST_ROOM,
+            count: 0,
+        }
+    }
+
+    /// Makes room for `count` lines. True if the lines it held are gone.
+    fn fit(&mut self, device: &wgpu::Device, count: usize) -> bool {
+        if count <= self.room {
+            return false;
+        }
+        self.room = count.next_power_of_two().min(MOST);
+        self.buffer = buffer(device, self.room);
+        self.count = 0;
+
+        true
+    }
+
+    /// Sends `lines` to go after those held.
+    fn add(&mut self, queue: &wgpu::Queue, lines: &[Line]) {
+        if lines.is_empty() {
+            return;
+        }
+        let at = (self.count * size_of::<Line>()) as u64;
+        queue.write_buffer(&self.buffer, at, bytemuck::cast_slice(lines));
+        self.count += lines.len();
+    }
 }
 
 fn buffer(device: &wgpu::Device, room: usize) -> wgpu::Buffer {
@@ -160,50 +251,96 @@ impl Lines {
             multiview_mask: None,
             cache: None,
         });
+        let look = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("lines look"),
+            size: size_of::<Look>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         let bound = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("lines view"),
             layout: &pipeline.get_bind_group_layout(0),
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: view.as_entire_binding(),
-            }],
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: view.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: look.as_entire_binding(),
+                },
+            ],
         });
 
         Self {
             pipeline,
             bound,
-            buffer: buffer(device, FIRST_ROOM),
-            room: FIRST_ROOM,
-            held: 0,
+            scope: Held::new(device),
+            over: Held::new(device),
+            look,
+            pieces: 32,
+            of: (0, 0),
         }
     }
 
-    /// Takes the lines the next draw shows, in the order they are drawn. Past
-    /// [`MOST`], the rest is left out.
-    pub fn take(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, lines: &[Line]) {
-        let lines = &lines[..lines.len().min(MOST)];
-        if lines.len() > self.room {
-            self.room = lines.len().next_power_of_two().min(MOST);
-            self.buffer = buffer(device, self.room);
+    /// Takes the coins of the scope `scope`, which are only ever added to,
+    /// and the lines that go over them. Only those the card does not have are
+    /// sent. Past [`MOST`], the rest is left out.
+    #[allow(clippy::too_many_arguments)]
+    pub fn take(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scope: u64,
+        coins: &[Coin],
+        over: &[Line],
+        look: Look,
+        scale: f32,
+    ) {
+        let coins = &coins[..coins.len().min(MOST)];
+        let of = (scope, scale.to_bits());
+        if of != self.of || coins.len() < self.scope.count {
+            self.of = of;
+            self.scope.count = 0;
         }
-        if !lines.is_empty() {
-            queue.write_buffer(&self.buffer, 0, bytemuck::cast_slice(lines));
-        }
-        self.held = lines.len();
+        self.scope.fit(device, coins.len());
+        let new: Vec<Line> = coins[self.scope.count..]
+            .iter()
+            .map(|coin| line(coin, scale))
+            .collect();
+        self.scope.add(queue, &new);
+
+        let over = &over[..over.len().min(MOST)];
+        self.over.count = 0;
+        self.over.fit(device, over.len());
+        self.over.add(queue, over);
+
+        self.pieces = pieces(coins.len());
+        queue.write_buffer(&self.look, 0, bytemuck::bytes_of(&look));
+    }
+
+    /// Forgets the lines sent to the card.
+    pub fn forget(&mut self) {
+        self.scope.count = 0;
+        self.over.count = 0;
     }
 
     /// Draws the lines into a pass whose viewport is the map.
     pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {
-        let Ok(held) = u32::try_from(self.held) else {
-            return;
-        };
-        if held == 0 {
-            return;
+        for lines in [&self.scope, &self.over] {
+            let Ok(count) = u32::try_from(lines.count) else {
+                continue;
+            };
+            if count == 0 {
+                continue;
+            }
+            pass.set_pipeline(&self.pipeline);
+            pass.set_bind_group(0, &self.bound, &[]);
+            pass.set_vertex_buffer(0, lines.buffer.slice(..));
+            // The corners of the strip that makes one curve: two at each end
+            // of each of its pieces.
+            pass.draw(0..2 * (self.pieces + 1), 0..count);
         }
-        pass.set_pipeline(&self.pipeline);
-        pass.set_bind_group(0, &self.bound, &[]);
-        pass.set_vertex_buffer(0, self.buffer.slice(..));
-        pass.draw(0..CORNERS, 0..held);
     }
 }
 
@@ -230,50 +367,47 @@ mod tests {
         }
     }
 
-    /// The times at the ends of each line, and whether it is lit.
-    fn ends(lines: &[Line]) -> Vec<(u32, u32, bool)> {
-        lines
-            .iter()
-            .map(|line| (line.from.time, line.to.time, line.colour == LIT))
-            .collect()
+    fn solid(alpha: u8) -> f32 {
+        f32::from(alpha) / 255.0
     }
 
     #[test]
-    fn a_coin_that_only_passes_is_faint_and_drawn_under_the_others() {
-        let coins = [coin(1, 2), coin(2, 3)];
+    fn many_lines_are_each_fainter() {
+        let coins: Vec<Coin> = (0..6_000).map(|time| coin(time, time + 1)).collect();
 
-        let lines = of(&coins, |dot| dot.time == 3, &[], &[], 1.0);
+        let few = Look::of(&coins[..CLEAR], |_| true, false);
+        assert!((few.rest - solid(REST)).abs() < 1e-6);
 
-        assert_eq!(ends(&lines), [(1, 2, false), (2, 3, false)]);
-        assert_eq!((lines[0].colour, lines[1].colour), (PASSING, REST));
-        // The other way about, the order turns with them.
-        let lines = of(&coins, |dot| dot.time == 1, &[], &[], 1.0);
-        assert_eq!(ends(&lines), [(2, 3, false), (1, 2, false)]);
+        let many = Look::of(&coins, |_| true, true);
+        assert!((many.rest - solid(FADED) / 2.0).abs() < 1e-6);
+        // Those off screen do not count.
+        let off = Look::of(&coins, |_| false, false);
+        assert!((off.passing - solid(PASSING)).abs() < 1e-6);
     }
 
     #[test]
-    fn lit_coins_are_drawn_last_and_the_others_faded() {
-        let coins = [coin(1, 2), coin(2, 3)];
+    fn of_very_many_coins_a_part_tells_how_many_show() {
+        let coins: Vec<Coin> = (0..60_000).map(|time| coin(time, time + 1)).collect();
 
-        let lines = of(&coins, |dot| dot.time == 1, &[coin(7, 9)], &[], 1.0);
+        let look = Look::of(&coins, |dot| dot.time < 30_000, false);
 
-        assert_eq!(ends(&lines), [(2, 3, false), (1, 2, false), (7, 9, true)]);
-        assert_eq!((lines[0].colour, lines[1].colour), (PASSING_FADED, FADED));
+        assert!((look.rest - solid(REST) / 10.0).abs() < 1e-4);
     }
 
     #[test]
-    fn gold_lines_are_drawn_last_and_fade_the_others() {
+    fn lit_lines_and_then_the_gold_go_over_the_others() {
         let gold = Gold {
             from: coin(4, 5).from,
             to: coin(4, 5).to,
             width: 2.0,
         };
 
-        let lines = of(&[coin(1, 2)], |_| true, &[], &[gold], 2.0);
+        let lines = over(&[coin(7, 9)], &[gold], 2.0);
 
-        assert_eq!(lines[0].colour, FADED);
+        assert_eq!(lines[0].colour, LIT);
         assert_eq!(lines[1].colour, GOLDEN);
         assert!((lines[1].width - 4.0).abs() < 1e-6);
+        assert_eq!(line(&coin(1, 2), 1.0).colour, COIN);
     }
 
     #[test]

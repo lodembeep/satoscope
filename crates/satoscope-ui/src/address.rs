@@ -383,7 +383,7 @@ impl Shown {
 
     /// Asks for the addresses of the pinned dot when it is another one.
     pub(crate) fn look_up_pin(&mut self) {
-        let at = self.pin.as_ref().map(|pin| (pin.block, pin.tx));
+        let at = self.pin.as_ref().map(|pin| pin.seen().0);
         if at != self.addresses.card_of {
             self.addresses.card_of = at;
             self.addresses.card = None;
@@ -728,6 +728,7 @@ pub(crate) fn over(
         let corner = pos2(area.max.x - width, area.min.y);
         let mut clicked = None;
         let (addresses, tree) = (&shown.addresses, shown.tree.as_ref());
+        let (at, dot) = pin.seen();
         egui::Area::new(Id::unique("card"))
             .fixed_pos(corner)
             .fade_in(false)
@@ -739,19 +740,19 @@ pub(crate) fn over(
                     let inside = vec2(width - 24.0, area.height() - 24.0);
                     ui.set_min_size(inside);
                     ui.set_max_size(inside);
-                    let when = date(i64::from(pin.dot().clock)).replace(" UTC", "");
+                    let when = date(i64::from(shown.map.header_time(at.0))).replace(" UTC", "");
                     ui.heading(egui::RichText::new(when).color(Color32::from_gray(235)));
                     ui.horizontal(|ui| {
                         ui.weak(format!(
                             "block {}, transaction {}",
-                            grouped(u64::from(pin.block)),
-                            pin.tx
+                            grouped(u64::from(at.0)),
+                            at.1
                         ));
                         if ui.small_button("copy block").clicked() {
-                            ui.ctx().copy_text(pin.block.to_string());
+                            ui.ctx().copy_text(at.0.to_string());
                         }
                     });
-                    id_and_total(ui, addresses, (pin.block, pin.tx));
+                    id_and_total(ui, addresses, at);
                     ui.add_space(8.0);
                     let Some(card) = &addresses.card else {
                         ui.weak("reading...");
@@ -768,7 +769,7 @@ pub(crate) fn over(
                         && shown.mode == Mode::Transactions
                         && shown.tree.is_none()
                     {
-                        gold.extend(ties(&shown.map, pin.dot(), pointed));
+                        gold.extend(ties(&shown.map, dot, pointed));
                     }
                     clicked = row;
                     wanted.extend(seen);

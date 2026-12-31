@@ -640,7 +640,7 @@ fn steer(ui: &egui::Ui, shown: &mut Shown, response: &egui::Response, plot: Rect
 
 /// What is told of the bar of the transaction at `at`.
 fn about(shown: &Shown, at: At) -> String {
-    let when = shown.map.dot(at.0, at.1).map_or(0, |dot| dot.clock);
+    let when = shown.map.header_time(at.0);
     let pinned = shown.pin.as_ref().map(|pin| (pin.block, pin.tx));
     let click = if pinned == Some(at) {
         "click again: its money tree"

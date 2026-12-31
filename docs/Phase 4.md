@@ -40,19 +40,25 @@ Transactions mode is built first.
 
 ## 4. Where things are
 
+The scopes of the map, one by one, are in `docs/map-scopes.md`.
+
 - **x is time**, from the block headers (`blocks`).
 - **Single dots** stand on two time axes that follow the zoom, by the clock of
-  their block's header as it is. From 2 days in view a column is a day and up is
-  the time of day; from 3 hours a column is an hour and up is the minute; closer,
-  each block stands at its time and up is the place in it, the first one lowest.
-  Within a day or an hour, the transactions of a block are spread across the
-  column in block order. A header's clock can be earlier than that of the block
-  before, so a line can run a little to the left. The dots slide when the axes
-  change.
+  their block's header, but never less than 30 seconds after the block before,
+  so blocks stand in chain order. Pointing tells the header's own time.
+  From 2 days in view a column is a day and up is the time of day; from 3 hours a
+  column is an hour and up is the minute; closer, each block stands at its time
+  and up is the place in it, the first one lowest. Within a day or an hour, the
+  transactions of a block are spread across the column in block order, so a line
+  can run a little to the left there. The dots slide when the axes change.
 - The rings, the timeline and the rows of the addresses mode go by a time that
   is never earlier than the block before.
-- A lock keeps those axes while zooming, in the transactions mode (#80). Where
-  there are too many transactions for dots, the rings show and the map says why.
+- A lock keeps the scope while zooming, in the transactions mode (#80): the axes
+  of the dots, or the period of the rings. Locked dots go no further out than a
+  scope holds: the wheel stops there, and a view made wider by dragging, Esc or
+  the timeline is drawn in around its middle. Where even the narrowest view
+  holds too much, only the biggest coin lines are drawn, and the map says so.
+  Locked rings stop at 1,500 in view.
 - Labels go from years to months, days and hours as the view zooms in. Quiet
   stretches stay true to time. Pointing shows the date and the block number.
 - The same data gives the same picture. Git lanes are used only once a dot is
@@ -62,27 +68,34 @@ Transactions mode is built first.
 
 Zoomed out, dots that are close in time fold into one, by month, week, day or
 hour. A folded dot shows its count, dates, blocks and amount, and the lines
-between folded dots merge into thicker ones. At most about 5,000 dots are on
-screen. Folds are worked out as the map loads. Folding by straight chains or by
+between folded dots merge into thicker ones. How many dots are on screen follows
+the machine. Folds are worked out as the map loads. Folding by straight chains or by
 address group can come later.
 
 Step 3 built the folding by time: one ring per period on one middle line,
-bigger the more transactions it has (by the fourth root of the count, so that
-quiet periods are not specks). The period (month, week, day or hour, by UTC) follows the zoom,
+its area following its number of transactions, against the busiest period of the
+same length in the whole chain, and never under 6 points wide (#90). The period (month, week, day or hour, by UTC) follows the zoom,
 pointing at a ring tells its dates, count, blocks and output total (change
-included), and a click zooms to it. Single dots show while a day is at least 24 points wide and at
-most 5,000 transactions are in view. Summing each block's outputs added
-about 1% to loading at most (measured).
+included), and a click zooms to it. Single dots show while a day is at least 24
+points wide, as many as the card holds and a quarter of the map's memory. A view
+with more than the map reads in full, about half as many transactions as a frame
+draws coin lines, shows its dots with only the biggest lines. Summing each block's outputs added
+about 1% to loading at most (measured). A dot's size follows what its transaction pays: the smallest up to 0.001 BTC,
+half a smallest dot more with each ten times the money, and four times the
+smallest from 1,000 BTC (#84).
 
 Step 4 built the coin lines. All that one transaction spends of another's coins
 is one line, drawn between single dots, very faint when neither end is on
-screen. Between rings the
+screen. Past 3,000 lines on screen each is that much fainter, and none is left
+out (#83). Between rings the
 lines merge into one arc for each pair of periods, and coins spent within one
 period draw none. At rest each ring shows only its biggest link to a later
 period, and a ring pointed at shows all of its links. Pointing at a dot lights
 the ways its coins came and went, as far as the scope and one step beyond it,
-and a clicked dot lights them through the whole chain. Both stop at 500
-transactions. A thicker line or arc is more money. Coinbases and unspent coins are marked in the money
+and a clicked dot is followed through the whole chain: among dots its path is
+the map's own lines, all bright, and over rings it has beads and arcs of its own
+(#87). Both stop at
+500 transactions, and a followed path says how many at least are left out. A thicker line or arc is more money. Coinbases and unspent coins are marked in the money
 tree of step 5, not on the map.
 
 So that no height is a limit, the map keeps for the whole chain only each
@@ -92,9 +105,9 @@ beside the window and dropped when the view leaves. Coins spent after the scope
 arrive after its dots, and the way of a clicked dot is looked up through the whole chain.
 The totals are saved between launches (section 8).
 
-Step 5 built the click. A first click on a dot pins it, keeps its ways lit
-while the view moves, and lists its addresses (section 6). A second click opens
-its branches as a git view in place of the map: the coins it spends go back to
+Step 5 built the click. A first click on a dot follows it (on a bar of the
+addresses mode, pins it), and lists its addresses (section 6). A second click
+opens its branches as a git view in place of the map: the coins it spends go back to
 the left, what it pays goes on to the right, with long straight chains folded.
 A tree stops at 500 transactions and says how many more at least are left out. The walk
 starts from a transaction and is made of the index's own spends, not of
@@ -109,11 +122,33 @@ details of the selected dot are on the right, only when something is selected,
 and the whole chain is a small timeline at the bottom. The sync status is in
 the bottom bar. The map opens on the whole chain, zoomed out.
 
+The warp mode (#89) draws the chain in chain order, at its own time: at opening
+once the chain is read and after 5 minutes without input from block 0, and from
+the warp button from the left edge of the view. Every transaction has its dot,
+in day columns with 2 to 14 days in view: a warp never turns into rings or
+waits for the index. Where even 2 days hold more than 5,000 transactions the
+sizes and the biggest coin lines of each block are read, block by block: as many
+lines as frames stay quick with, and the map says how many of all. A stopped or
+ended warp keeps its view and dots until zoomed, and until then or a move the
+warp button goes on from there. A warp that started after the 5 quiet minutes
+ends at the first touch of the mouse or a key, which does nothing else, and the
+window is as it was left.
+
+The settings panel (#93) switches coin lines, dots, dot sizes by amount, the
+warp at opening and the warp after some minutes without input. A change acts at
+once, also in a warp, and moves no view. Lines off also hides the arcs between
+rings, except those of the ring pointed at. A followed path shows with lines or
+dots off, and a hidden dot can still be pointed at and clicked. The switches
+are kept in a file of the window's own, `window.toml`, beside the config file,
+which the panel does not write.
+
+A line above the timeline says when the machine is below the minimum: less than
+16 GB entered, an integrated or software graphics card, or, told on Linux only,
+an index on a turning disk. Nothing is refused.
+
 Approved on 2026-12-29, after trying steps 3 and 4, and built:
 
 - The zoom levels stay month, week, day and hour.
-- Ring sizes are closer together, so that a quiet period is not a speck next to
-  a busy one.
 - Every coin line is drawn, also for a transaction with very many coins.
 - Coins that only pass through the view, with neither end on screen, are drawn
   very faint, from the loaded blocks. Those with an end on screen are brighter,
@@ -178,28 +213,30 @@ names the last block it holds and that block's hash. It can always be rebuilt
 from the index, and is not used when its version, checksum or block hash does
 not match.
 
-## 9. Not yet decided
+## 9. Decided while building
 
-Built as proposed, each easy to change, and not yet confirmed:
+Built as proposed, and decided on 2026-12-31. M6 changes the look of the rings
+(#90) and the size of the transaction dots (#84), as their issues say.
 
 - the sync runs in the same process as the window,
 - under the window the sync saves on a full batch, as `satoscope sync` does,
   and also once 5 seconds have passed since the last save,
-- the window takes a quarter of the memory entered, a sixteenth of it for the
-  written addresses,
-- the look of the rings, and the zoom levels at which they change,
+- beside a sync the window takes a quarter of the memory entered, and all of it
+  with no sync, a sixteenth of its share for the written addresses and an eighth for the blocks it has read, kept to be read
+  again,
+- the zoom levels at which the rings change,
 - the spans at which the time axes of the dots change (2 days and 3 hours),
-- the size of a transaction dot by what it pays, on a log scale up to 2.5 times
-  the smallest, green for newly mined coins, and in the addresses mode a dot by
-  each name sized by its transaction count,
+- green for newly mined coins, and in the addresses mode a dot by each name
+  sized by its transaction count,
 - a money tree opens on the second click on a dot or bar, folds straight chains
   from 4 transactions, and stops at 500 transactions,
 - the rows of the addresses mode: the searched address, then those of the pinned
   transaction, then those that moved most in view, all of them, and only the
   first two kinds when zoomed out to rings,
 - one arc per ring at rest, and the 500 transactions a lit way goes through,
-- a scope of about 15,000 transactions at most, with as many blocks again on each
-  side of the view as fit in that,
+- a scope as big as the machine allows (a quarter of the map's memory holds two,
+  and it has no more coins than a frame draws lines of), with as many blocks
+  again on each side of the view as fit in that,
 - leaving out the oldest arcs of hours and days when they do not fit in memory,
 - writing the saved copy again once it can hold 1,000 blocks more, or a tenth
   more.
@@ -215,6 +252,11 @@ chains with the fake peer, on a shared machine:
 
 So it costs about 8% where the processor sets the pace, and nothing seen where
 the peer does. No pauses were seen.
+
+Decided on 2026-12-31: what is drawn gets no fixed limits. It follows the memory
+entered and the graphics card. Built for the dots, what is read in full and the
+coin lines. A warp still counts a view past 5,000 transactions in 2 days as
+busy.
 
 Sizing the dots of the addresses mode by link count, with its switch, was
 dropped (2026-12-30).

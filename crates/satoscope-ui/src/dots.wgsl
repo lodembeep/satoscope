@@ -12,6 +12,10 @@ struct View {
     column_from: u32,
     column_to: u32,
     done: f32,
+    // The chain is drawn up to here, in Unix seconds: all of it but in a warp.
+    until: u32,
+    // Not 0: all dots are one size.
+    flat: u32,
 }
 
 @group(0) @binding(0) var<uniform> view: View;
@@ -58,7 +62,10 @@ fn vertex(
         (dot.y - view.top) * view.pixels_per_height,
     );
     let from_middle = vec2<f32>(f32(corner & 1u), f32(corner >> 1u)) * 2.0 - 1.0;
-    let pixel = middle + from_middle * view.radius * big;
+    // A transaction not come yet in a warp has no size.
+    let sized = select(big, 1.0, view.flat != 0u);
+    let radius = select(view.radius * sized, 0.0, clock > view.until);
+    let pixel = middle + from_middle * radius;
     var out: Out;
     out.position = vec4<f32>(
         pixel.x / view.size.x * 2.0 - 1.0,

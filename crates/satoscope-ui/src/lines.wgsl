@@ -12,12 +12,27 @@ struct View {
     column_from: u32,
     column_to: u32,
     done: f32,
+    // The chain is drawn up to here, in Unix seconds: all of it but in a warp.
+    until: u32,
 }
 
 @group(0) @binding(0) var<uniform> view: View;
 
-// The pieces a curve is cut into, as `lines.rs` counts them.
-const PIECES: f32 = 32.0;
+// How the lines of the scope show, as `Look` in `lines.rs`.
+struct Look {
+    passing: f32,
+    rest: f32,
+    // The pieces a curve is cut into.
+    pieces: f32,
+}
+
+@group(0) @binding(1) var<uniform> look: Look;
+
+// Whether a dot at `at` shows on the map, be it in part.
+fn shows(at: vec2<f32>) -> bool {
+    let spare = vec2<f32>(view.radius * 3.0);
+    return all(at >= -spare) && all(at <= view.size + spare);
+}
 
 struct Out {
     @builtin(position) position: vec4<f32>,
@@ -70,13 +85,32 @@ fn vertex(
 ) -> Out {
     var a = place(from_clock, from_order);
     var b = place(to_clock, to_order);
+    // A line of the scope comes with no strength of its own.
+    var solid = colour.a;
+    if solid == 0.0 {
+        solid = select(look.passing, look.rest, shows(a) || shows(b));
+    }
+    // In a warp a line grows from its maker, to reach the spender at the
+    // spender's time.
+    let growing = view.until < to_clock;
+    var drawn = 1.0;
+    var tip = 0.0;
+    if growing {
+        let come = max(view.until, from_clock) - from_clock;
+        drawn = f32(come) / f32(max(to_clock - from_clock, 1u));
+        tip = mix(a.x, b.x, drawn);
+    }
     // An end far off screen is brought near the edge, so that the part in
     // view stays smooth.
     a.x = max(a.x, -0.25 * view.size.x);
     b.x = min(b.x, 1.25 * view.size.x);
+    // Where the far end was brought in, the tip still keeps up.
+    if growing && b.x - a.x > 1.0 {
+        drawn = clamp((tip - a.x) / (b.x - a.x), 0.0, 1.0);
+    }
     // A curve that leaves and arrives level, as in a git graph.
     let middle = (a.x + b.x) * 0.5;
-    let t = f32(index / 2u) / PIECES;
+    let t = f32(index / 2u) / look.pieces * drawn;
     let u = 1.0 - t;
     let point = vec2<f32>(
         u * u * u * a.x + 3.0 * u * t * middle + t * t * t * b.x,
@@ -105,7 +139,8 @@ fn vertex(
     );
     out.across = across;
     out.half_width = half_width;
-    out.colour = colour;
+    // A line whose maker has not come yet is not there.
+    out.colour = vec4<f32>(colour.rgb, select(solid, 0.0, from_clock > view.until));
     return out;
 }
 

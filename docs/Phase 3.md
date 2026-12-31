@@ -156,12 +156,8 @@ with the files in the system's memory:
 | Question | Reader open | With opening the reader |
 |---|---|---|
 | lifeline of 1,000 transactions | 9.0 ms | about 200 ms |
-| walks from a normal address | 12 to 14 ms | about 205 ms |
-| walks from the busy address | 34 to 37 ms | about 225 ms |
-| walks from a group of 50,000 | 24 ms | not measured |
 
-The walks were timed before they followed coins, and have not been timed
-since.
+The walks have not been timed since they follow coins.
 
 Nearly all of the second column is opening the reader, which reads the newest
 101 blocks, so a program should keep its reader open.

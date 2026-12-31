@@ -144,7 +144,7 @@ pub(crate) fn encode(
 }
 
 /// What [`encode`] made, or `None` for anything else.
-fn decode(bytes: &[u8]) -> Option<Saved> {
+pub(crate) fn decode(bytes: &[u8]) -> Option<Saved> {
     let (body, sum) = bytes.split_last_chunk::<4>()?;
     if crc32c(0, body) != u32::from_be_bytes(*sum) {
         return None;

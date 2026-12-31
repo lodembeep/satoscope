@@ -1,6 +1,6 @@
-//! What the window says at the top of the view while something it asked for
-//! has not come: a bar where it is known how much there is, and a turning ring
-//! where it is not.
+//! What the window says while something it asked for has not come: a bar where
+//! it is known how much there is, and a turning ring where it is not. It stands
+//! at the top of the view, and in its middle where the view shows nothing.
 
 use egui::{Align2, Color32, Id, Rect, vec2};
 
@@ -29,6 +29,16 @@ impl Loading {
 /// What the view still waits for: `rows` are the addresses on screen.
 pub(crate) fn of(shown: &Shown, rows: &[u32]) -> Option<Loading> {
     let blocks = shown.map.blocks();
+    if blocks == 0 {
+        let why = shown.waiting.as_deref().unwrap_or("reading the index...");
+        return Some(shown.reading.map_or_else(
+            || Loading::unknown(why),
+            |total| Loading {
+                text: format!("reading the chain: block 0 of {}", grouped(total.into())),
+                done: Some((0, total as usize)),
+            },
+        ));
+    }
     if let Some(total) = shown.reading.map(|total| total as usize)
         && blocks < total
     {
@@ -47,6 +57,10 @@ pub(crate) fn of(shown: &Shown, rows: &[u32]) -> Option<Loading> {
     }
     let (left, span) = shown.camera?.times();
     match shown.mode {
+        // A busy view has its dots at once, and its lines block by block.
+        Mode::Transactions if shown.busy => (shown.reads_busy()
+            && shown.map.busy_lacks(shown.map.blocks_in(left, left + span)))
+        .then(|| Loading::unknown("reading the lines of this view...")),
         Mode::Transactions => shown
             .map
             .lacks(left, left + span)
@@ -64,15 +78,29 @@ pub(crate) fn of(shown: &Shown, rows: &[u32]) -> Option<Loading> {
     }
 }
 
-/// Shows [`of`] over the middle of the top of the view at `area`.
+/// Whether the view at hand has no block in it, so that nothing is drawn.
+fn empty(shown: &Shown) -> bool {
+    shown.camera.is_none_or(|camera| {
+        let (left, span) = camera.times();
+        shown.map.blocks_in(left, left + span).is_empty()
+    })
+}
+
+/// Shows [`of`] over the view at `area`: in the middle of an empty one, and at
+/// the top of any other.
 #[allow(clippy::cast_precision_loss)]
 pub(crate) fn over(ui: &egui::Ui, shown: &Shown, area: Rect, rows: &[u32]) {
     let Some(loading) = of(shown, rows) else {
         return;
     };
+    let (pivot, at) = if empty(shown) {
+        (Align2::CENTER_CENTER, area.center())
+    } else {
+        (Align2::CENTER_TOP, area.center_top() + vec2(0.0, 8.0))
+    };
     egui::Area::new(Id::unique("loading"))
-        .pivot(Align2::CENTER_TOP)
-        .fixed_pos(area.center_top() + vec2(0.0, 8.0))
+        .pivot(pivot)
+        .fixed_pos(at)
         .fade_in(false)
         .interactable(false)
         .show(ui.ctx(), |ui| {
@@ -114,13 +142,19 @@ mod tests {
     #[test]
     fn the_chain_is_told_as_it_comes() {
         let mut shown = Shown::new(1 << 30);
-        assert_eq!(of(&shown, &[]), None);
+        assert_eq!(
+            of(&shown, &[]),
+            Some(Loading::unknown("reading the index..."))
+        );
+        assert!(empty(&shown));
 
         shown.take(Update::Reading { total: 3 });
         shown.take(Update::Blocks(vec![block(0)]));
         let told = of(&shown, &[]).unwrap();
         assert_eq!(told.done, Some((1, 3)));
         assert_eq!(told.text, "reading the chain: block 1 of 3");
+
+        assert!(!empty(&shown));
 
         shown.take(Update::Blocks(vec![block(1), block(2)]));
         assert_eq!(of(&shown, &[]), None);

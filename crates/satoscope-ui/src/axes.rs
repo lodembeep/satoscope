@@ -88,20 +88,66 @@ impl Axes {
         }
     }
 
-    /// The heights to name at the left of the map, and their names.
+    /// The heights to name at the left of a view of `top` and `part` of the
+    /// height, and their names: the less of a column is in view, the finer.
     #[must_use]
-    pub fn marks(self) -> Vec<(f32, String)> {
-        #[allow(clippy::cast_precision_loss)]
-        let parts = |count: u32, step: usize, name: fn(u32) -> String| {
-            (0..=count)
-                .step_by(step)
-                .map(|part| (rise(part as f32 / count as f32), name(part)))
-                .collect()
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_precision_loss,
+        clippy::cast_sign_loss
+    )]
+    pub fn marks(self, (top, part): (f64, f64)) -> Vec<(f32, String)> {
+        // What a column is counted in, the steps of it that are named, widest
+        // first, and the most names in view.
+        let (count, steps, most): (u32, &[u32], f64) = match self {
+            // Seconds.
+            Self::Days => (
+                DAY,
+                &[
+                    14_400, 7_200, 3_600, 1_800, 900, 600, 300, 120, 60, 30, 15, 10, 5,
+                ],
+                8.0,
+            ),
+            Self::Hours => (HOUR, &[600, 300, 120, 60, 30, 15, 10, 5, 2, 1], 8.0),
+            // Thousandths of the block: whole, only its ends are named.
+            Self::Blocks => (1_000, &[1_000, 250, 100, 50, 20, 10, 5, 2, 1], 4.0),
+        };
+        let column = f64::from(LOW - HIGH);
+        let seen = part / column * f64::from(count);
+        let step = steps
+            .iter()
+            .rev()
+            .copied()
+            .find(|&step| seen / f64::from(step) <= most)
+            .unwrap_or(steps[0]);
+        // How much of the column is under a height.
+        let under =
+            |height: f64| ((f64::from(LOW) - height) / column).clamp(0.0, 1.0) * f64::from(count);
+        let first = (under(top + part) / f64::from(step)).ceil() as u32;
+        let last = (under(top) / f64::from(step)).floor() as u32;
+
+        (first..=last)
+            .map(|mark| {
+                let at = mark * step;
+                (rise(at as f32 / count as f32), self.name(at, step))
+            })
+            .collect()
+    }
+
+    /// What the mark `at` of a column is called, among marks `step` apart.
+    fn name(self, at: u32, step: u32) -> String {
+        let seconds = if step.is_multiple_of(60) {
+            String::new()
+        } else {
+            format!(":{:02}", at % 60)
         };
         match self {
-            Self::Days => parts(24, 4, |hour| format!("{hour:02}:00")),
-            Self::Hours => parts(60, 10, |minute| format!(":{minute:02}")),
-            Self::Blocks => vec![(LOW, "first".to_string()), (HIGH, "last".to_string())],
+            Self::Days => format!("{:02}:{:02}{seconds}", at / HOUR, at / 60 % 60),
+            Self::Hours => format!(":{:02}{seconds}", at / 60),
+            Self::Blocks if at == 0 => "first".to_string(),
+            Self::Blocks if at == 1_000 => "last".to_string(),
+            Self::Blocks if step >= 10 => format!("{}%", at / 10),
+            Self::Blocks => format!("{}.{}%", at / 10, at % 10),
         }
     }
 }
@@ -188,6 +234,52 @@ mod tests {
             assert!((across - f64::from(TIME)).abs() < 1e-6);
             assert!((height - at).abs() < 1e-6);
         }
+    }
+
+    /// The names of the marks of a view of `part` of the height, its middle at
+    /// the height `middle`.
+    fn names(axes: Axes, middle: f64, part: f64) -> Vec<String> {
+        axes.marks((middle - part / 2.0, part))
+            .into_iter()
+            .map(|(_, name)| name)
+            .collect()
+    }
+
+    #[test]
+    fn the_whole_height_names_a_few_times_of_a_column() {
+        assert_eq!(
+            names(Axes::Days, 0.5, 1.04),
+            [
+                "00:00", "04:00", "08:00", "12:00", "16:00", "20:00", "24:00"
+            ]
+        );
+        assert_eq!(
+            names(Axes::Hours, 0.5, 1.04),
+            [":00", ":10", ":20", ":30", ":40", ":50", ":60"]
+        );
+        assert_eq!(names(Axes::Blocks, 0.5, 1.04), ["first", "last"]);
+    }
+
+    #[test]
+    fn a_closer_height_names_finer_times_of_those_in_view() {
+        // A little over two hours around noon.
+        assert_eq!(
+            names(Axes::Days, 0.5, 0.09),
+            ["11:00", "11:30", "12:00", "12:30", "13:00"]
+        );
+        // The closest the camera goes.
+        assert_eq!(
+            names(Axes::Days, 0.5, 0.001),
+            [
+                "11:59:15", "11:59:30", "11:59:45", "12:00:00", "12:00:15", "12:00:30", "12:00:45"
+            ]
+        );
+        assert_eq!(
+            names(Axes::Hours, 0.5, 0.001),
+            [":29:58", ":29:59", ":30:00", ":30:01", ":30:02"]
+        );
+        assert_eq!(names(Axes::Blocks, 0.5, 0.45), ["25%", "50%", "75%"]);
+        assert_eq!(names(Axes::Blocks, 0.5, 0.004), ["49.8%", "50.0%", "50.2%"]);
     }
 
     #[test]

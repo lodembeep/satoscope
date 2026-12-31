@@ -2,28 +2,28 @@
 
 ## 1. Purpose
 
-Satoscope is being built as a Rust workspace with a modular architecture.
+Satoscope is a Rust workspace. The storage format came first, before ingest,
+indexing, queries and the map, to make the data predictable, testable and safe
+to change.
 
-The initial work establishes the storage foundation before implementing ingestion, indexing logic, querying, and visualization.
-
-The goal is to make the data representation predictable, testable, and safe to evolve.
-
-## 2. Workspace structure
-
-This document records the foundation work. The workspace started with five
-crates:
+## 2. Workspace
 
 | Crate | Responsibility |
 |---|---|
-| `codec` | Binary encoding and decoding of database records |
-| `ingest` | Data ingestion |
-| `query` | Query operations |
+| `codec` | Binary encoding and decoding of the records |
+| `ingest` | Reads blocks from peers and feeds the index |
+| `engine` | The storage engine, over `sorted`, `logs` and `coins` |
+| `sorted` | Sorted files that never change, for the tables written at random places |
+| `logs` | The data that only grows |
+| `coins` | The unspent coins and the balances |
+| `query` | Answers questions about addresses |
+| `os` | What Linux and Windows do differently |
+| `satoscope` | The command line program |
 | `satoscope-ui` | The map in a window (it started as `map`) |
+| `faults`, `testkit` | For tests only |
 
-The `codec` foundation was implemented first. The first index used LMDB, in an
-`index` crate. That was removed in M4 (#68): the index is now kept by the
-storage engine (#59, `docs/engine-file-formats.md`), in the crates `engine`,
-`sorted`, `logs` and `coins`.
+The first index used LMDB, in an `index` crate. That was removed in M4 (#68):
+the index is kept by the storage engine (#59, `docs/engine-file-formats.md`).
 
 ## 3. Binary codec (`codec`)
 
@@ -88,40 +88,7 @@ Property-based tests using `proptest` exercise this ordering relationship over 1
 The engine writes a version into each of its file formats and refuses one it
 cannot read, leaving the folder unchanged (`docs/engine-file-formats.md`).
 
-## 6. Testing and quality checks
+## 6. Conventions
 
-The following checks have passed during this phase:
-
-```bash
-cargo fmt --all -- --check
-cargo test --workspace
-cargo clippy --workspace --all-targets -- -D warnings
-```
-
-The codec also has dedicated integration tests and documentation checks.
-
-## 7. Development conventions
-
-The project uses standard Rust tooling:
-
-- `rustfmt` for formatting.
-- `clippy` for static linting.
-- Cargo tests for verification.
-- Rust documentation comments for public APIs.
-
-Changes should preserve the workspace's lint and formatting requirements.
-
-## 8. Current status
-
-The foundation work establishes:
-
-- The workspace crate structure.
-- Shared binary primitives.
-- Encoding and decoding traits.
-- Database record definitions.
-- Property-based key-ordering tests.
-- Automated tests and lint checks.
-
-This is foundational work, not the completed application.
-
-The next development stages can build on these contracts without having to redefine the binary storage format or database compatibility mechanism.
+`rustfmt`, `clippy` and Cargo tests, and Rust documentation comments for public
+APIs. The checks to pass are in `README.md`, "Format and lint checks".
