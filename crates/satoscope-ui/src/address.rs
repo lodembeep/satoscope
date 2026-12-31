@@ -740,7 +740,7 @@ pub(crate) fn over(
                     let inside = vec2(width - 24.0, area.height() - 24.0);
                     ui.set_min_size(inside);
                     ui.set_max_size(inside);
-                    let when = date(i64::from(dot.clock)).replace(" UTC", "");
+                    let when = date(i64::from(shown.map.header_time(at.0))).replace(" UTC", "");
                     ui.heading(egui::RichText::new(when).color(Color32::from_gray(235)));
                     ui.horizontal(|ui| {
                         ui.weak(format!(

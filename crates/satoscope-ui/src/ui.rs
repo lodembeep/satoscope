@@ -12,7 +12,7 @@ use crate::axis::{civil, date, days, ticks};
 use crate::camera::{Camera, LEAST_SPAN, Size};
 use crate::coins::{At, Coin};
 use crate::fold::{Fold, Folds, Level, Link, btc, grouped, short};
-use crate::follow::{self, Shape};
+use crate::follow;
 use crate::lines::Gold;
 use crate::load::PATH_TXS;
 use crate::load::Update;
@@ -48,10 +48,6 @@ const MOST_RING: f64 = 46.0;
 const LEAST_RING: f64 = 6.0;
 /// The least a period is wide to have its count written, in points.
 const LABELLED: f64 = 36.0;
-
-/// The transactions of the followed path that stand nearer than this, in
-/// points, are one bead.
-const APART: f64 = 8.0;
 
 /// The most dots a lit path goes through.
 const MOST_LIT: usize = 500;
@@ -102,9 +98,13 @@ impl Pin {
         pin
     }
 
-    /// True if it is the pin of the dot found.
-    fn is(&self, found: Found) -> bool {
-        (self.block, self.tx) == (found.block, found.tx)
+    /// Whether a transaction is on its path.
+    fn holds(&self, at: At) -> bool {
+        (self.block, self.tx) == at
+            || self
+                .coins
+                .iter()
+                .any(|coin| coin.maker == at || coin.spender == at)
     }
 
     /// Adds the coins on its ways that the map now holds. None is taken away,
@@ -346,6 +346,8 @@ impl Shown {
                 {
                     pin.coins = self.map.placed(&coins);
                     pin.left_out = left_out;
+                    // Nothing that was lit goes out.
+                    pin.look(&self.map);
                 }
             }
             Update::Card(card) => self.addresses.take_card(card),
@@ -866,113 +868,12 @@ fn dot_at(map: &Map, camera: &Camera, area: Rect, lay: Lay, mouse: Pos2) -> Opti
     )
 }
 
-/// The followed path as it stands in the view, if one is followed.
-fn path_of(shown: &Shown, area: Rect) -> Option<Shape> {
-    let pin = shown.pin.as_ref()?;
-    let camera = shown.camera.as_ref()?;
-    let size = size(area);
-    let view = if let Some(level) = shown.fold_level(size.width) {
-        let (first, last) = shown.map.times().unwrap_or_default();
-        follow::View::Rings {
-            level,
-            first: first.into(),
-            last: last.into(),
-        }
-    } else {
-        follow::View::Dots {
-            lay: shown.lay,
-            wide: APART / size.width * camera.times().1,
-            tall: APART / size.height * camera.heights().1,
-        }
-    };
-
-    #[allow(clippy::cast_possible_truncation)]
-    Some(follow::shape(
-        ((pin.block, pin.tx), pin.dot),
-        &pin.coins,
-        view,
-        |(time, height)| {
-            area.min
-                + vec2(
-                    camera.x(time, size) as f32,
-                    camera.y(f64::from(height), size) as f32,
-                )
-        },
-    ))
-}
-
-/// Zooms in on the transactions `held` of the path `txs`, to where they will
-/// stand: the axes, `lock` or else those of the new view, may change with the
-/// zoom.
-fn closer(camera: &mut Camera, lock: Option<Axes>, txs: &[(At, Dot)], held: &[At]) {
-    let ends = |all: &mut dyn Iterator<Item = f64>| {
-        all.fold((f64::MAX, f64::MIN), |(low, high), at| {
-            (low.min(at), high.max(at))
-        })
-    };
-    let ((_, span), (_, height)) = (camera.times(), camera.heights());
-    // A quarter of the view, or what it takes to hold them all. A wider one
-    // may stand them on other axes, so it is worked out again.
-    let mut wide = span / 4.0;
-    let mut times = (0.0, 0.0);
-    let mut heights = (0.0, 0.0);
-    for _ in 0..3 {
-        let axes = lock.unwrap_or(Axes::of(wide));
-        let spots: Vec<follow::Spot> = txs
-            .iter()
-            .zip(follow::spots(txs, Lay::still(axes)))
-            .filter(|((at, _), _)| held.contains(at))
-            .map(|(_, spot)| spot)
-            .collect();
-        times = ends(&mut spots.iter().map(|spot| spot.0));
-        heights = ends(&mut spots.iter().map(|spot| f64::from(spot.1)));
-        wide = ((times.1 - times.0) * 1.25).clamp(span / 4.0, span);
-    }
-    let middle = f64::midpoint(times.0, times.1);
-    camera.show(middle - wide / 2.0, middle + wide / 2.0);
-    let tall = ((heights.1 - heights.0) * 1.25).max(height / 4.0);
-    let middle = f64::midpoint(heights.0, heights.1);
-    camera.show_heights(middle - tall / 2.0, middle + tall / 2.0);
-}
-
-/// A click on a bead of the path that holds `held`: several are zoomed in on,
-/// a lone one is looked at, and the one looked at opens its money tree.
-fn open_bead(shown: &mut Shown, held: &[At]) {
-    let lock = shown.locked_axes();
-    let (Some(pin), Some(camera)) = (&mut shown.pin, &mut shown.camera) else {
-        return;
-    };
-    match *held {
-        [at] if pin.seen().0 != at => {
-            let dot = shown.map.dot(at.0, at.1);
-            pin.chosen = dot
-                .map(|dot| (at, dot))
-                .filter(|_| at != (pin.block, pin.tx));
-        }
-        [at] => shown.open_tree(at),
-        _ => {
-            let txs = follow::path(((pin.block, pin.tx), pin.dot), &pin.coins);
-            closer(camera, lock, &txs, held);
-        }
-    }
-}
-
 /// A click: on a ring it zooms to the ring's period, and on a dot it follows
-/// the dot. While a path is followed, no click drops it or takes another in
-/// its place: a click on one of its points looks at that one.
+/// the dot. Of a path already followed, a dot is only looked at: the path
+/// stays as it is. Empty space keeps it too.
 #[allow(clippy::cast_precision_loss)]
 fn click(shown: &mut Shown, area: Rect, mouse: Pos2) {
     let level = shown.fold_level(f64::from(area.width()));
-    // A point of the path comes before what is under it. Over rings, a click
-    // is the ring's.
-    if level.is_none()
-        && let Some(path) = path_of(shown, area)
-        && let Some(bead) = path.at(mouse)
-    {
-        open_bead(shown, &path.beads[bead].1);
-        return;
-    }
-    let following = shown.pin.is_some();
     let Some(camera) = &mut shown.camera else {
         return;
     };
@@ -980,18 +881,22 @@ fn click(shown: &mut Shown, area: Rect, mouse: Pos2) {
         if let Some(ring) = ring_at(&rings(&shown.map, camera, level, area), mouse) {
             camera.show(ring.fold.start as f64, ring.fold.end as f64);
         }
-    } else {
-        match dot_at(&shown.map, camera, area, shown.lay, mouse) {
-            // Clicked again, its tree opens.
-            Some(found) if shown.pin.as_ref().is_some_and(|pin| pin.is(found)) => {
-                shown.open_tree((found.block, found.tx));
-            }
-            _ if following => {}
-            found => {
-                shown.pin = found.map(|found| Pin::new(&shown.map, found));
-                // The way beyond the scope is read from the index.
-                shown.ask_path = found.map(|found| (found.block, found.tx));
-            }
+        return;
+    }
+    let Some(found) = dot_at(&shown.map, camera, area, shown.lay, mouse) else {
+        return;
+    };
+    let at = (found.block, found.tx);
+    match &mut shown.pin {
+        // Clicked again, its tree opens.
+        Some(pin) if pin.seen().0 == at => shown.open_tree(at),
+        Some(pin) if pin.holds(at) => {
+            pin.chosen = (at != (pin.block, pin.tx)).then_some((at, found.dot));
+        }
+        _ => {
+            shown.pin = Some(Pin::new(&shown.map, found));
+            // The way beyond the scope is read from the index.
+            shown.ask_path = Some(at);
         }
     }
 }
@@ -1019,12 +924,9 @@ fn point(
             .unwrap_or_default();
     }
     let white = Color32::from_rgb(235, 247, 255);
-    // A followed path is drawn apart from the dots.
-    if shown.pin.is_none() {
-        for coin in &shown.lit {
-            for dot in [coin.from, coin.to] {
-                painter.circle_filled(place(camera, area, shown.lay, dot), 2.5, white);
-            }
+    for coin in &shown.lit {
+        for dot in [coin.from, coin.to] {
+            painter.circle_filled(place(camera, area, shown.lay, dot), 2.5, white);
         }
     }
     let found = found?;
@@ -1032,38 +934,19 @@ fn point(
         response.ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     mark(painter, place(camera, area, shown.lay, found.dot), white);
+    let at = (found.block, found.tx);
     let click = match &shown.pin {
-        Some(pin) if pin.is(found) => "click again: its money tree. Esc lets go",
-        Some(_) => "Esc lets go of the path, to follow another",
-        None => "click: follow it",
+        Some(pin) if pin.seen().0 == at => "click again: its money tree. Esc lets go",
+        Some(pin) if pin.holds(at) => "click: its details",
+        _ => "click: follow it",
     };
 
     Some(format!(
         "{}\nblock {}, transaction {}\n{click}",
-        date(i64::from(found.dot.clock)),
+        date(i64::from(shown.map.header_time(found.block))),
         found.block,
         found.tx
     ))
-}
-
-/// What is told of a bead of the path that is pointed at.
-fn told(shown: &Shown, txs: &[At]) -> String {
-    let (Some(pin), [at]) = (&shown.pin, txs) else {
-        return format!("{} transactions of the path\nclick: zoom in", txs.len());
-    };
-    let click = if pin.seen().0 == *at {
-        "click again: its money tree"
-    } else {
-        "click: its line"
-    };
-    let when = shown.map.dot(at.0, at.1).map_or(0, |dot| dot.clock);
-
-    format!(
-        "{}\nblock {}, transaction {}\n{click}",
-        date(i64::from(when)),
-        at.0,
-        at.1
-    )
 }
 
 /// What across and up stand for, while dots show, and what the lock holds.
@@ -1340,7 +1223,7 @@ fn map(ui: &mut egui::Ui, shown: &mut Shown, typing: bool) -> Rect {
         }
         point(&painter, &response, shown, &camera, area)
     };
-    let pointed = draw_path(&painter, &response, shown, area).or(pointed);
+    mark_path(&painter, shown, &camera, area);
     if let Some(text) = pointed {
         response.on_hover_text_at_pointer(text);
     }
@@ -1360,30 +1243,30 @@ fn escape(shown: &mut Shown) {
     }
 }
 
-/// Draws the followed path, if there is one, and returns what to tell of the
-/// bead of it under the mouse. Over rings a bead tells nothing of its own.
-fn draw_path(
-    painter: &egui::Painter,
-    response: &egui::Response,
-    shown: &Shown,
-    area: Rect,
-) -> Option<String> {
-    let pin = shown.pin.as_ref()?;
-    let path = path_of(shown, area)?;
-    path.draw(
-        painter,
-        &pin.coins,
-        (pin.block, pin.tx),
-        pin.seen().0,
-        PINNED,
-    );
-    if shown.fold_level(f64::from(area.width())).is_some() {
-        return None;
+/// Marks the followed transaction and the point of its path looked at. Over
+/// rings, where no line has a dot to start from, the path has beads and arcs
+/// of its own.
+fn mark_path(painter: &egui::Painter, shown: &Shown, camera: &Camera, area: Rect) {
+    let Some(pin) = &shown.pin else {
+        return;
+    };
+    let size = size(area);
+    let (at, dot) = pin.seen();
+    let root = ((pin.block, pin.tx), pin.dot);
+    if let Some(level) = shown.fold_level(size.width) {
+        let (first, last) = shown.map.times().unwrap_or_default();
+        #[allow(clippy::cast_possible_truncation)]
+        let screen =
+            |time| area.min + vec2(camera.x(time, size) as f32, camera.y(0.5, size) as f32);
+        let chain = (first.into(), last.into());
+        follow::draw(painter, root, at, &pin.coins, level, chain, screen, PINNED);
+    } else {
+        if at != root.0 {
+            let ring = Stroke::new(1.5, Color32::from_rgb(235, 247, 255));
+            painter.circle_stroke(place(camera, area, shown.lay, dot), 6.0, ring);
+        }
+        mark(painter, place(camera, area, shown.lay, pin.dot), PINNED);
     }
-    let bead = path.at(response.hover_pos()?)?;
-    response.ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-
-    Some(told(shown, &path.beads[bead].1))
 }
 
 /// How busy each period is, as bars along the timeline. The square root
@@ -1990,78 +1873,6 @@ mod tests {
     }
 
     #[test]
-    fn a_bead_of_several_is_zoomed_in_on_and_stays_on_screen_on_new_axes() {
-        // Hops two seconds apart from a noon, in a chain of some days.
-        let noon = 10 * 86_400 + 43_200;
-        let time = |height: u32| match height {
-            0..200 => noon + height * 2,
-            _ => noon + (height - 199) * 86_400,
-        };
-        let blocks: Vec<Block> = (0..206)
-            .map(|height| Block {
-                height,
-                time: time(height),
-                clock: time(height),
-                gap: 2,
-                txs: 1,
-                out: 0,
-                coins: Vec::new(),
-            })
-            .collect();
-        let mut shown = Shown::new(ROOM);
-        shown.take(Update::Blocks(blocks));
-        shown.pin_at(Some((0, 0)));
-        shown.take(Update::Path {
-            at: (0, 0),
-            coins: (1..200)
-                .map(|spender| load::Spend {
-                    maker: (spender - 1, 0),
-                    spender: (spender, 0),
-                    amount: 1,
-                })
-                .collect(),
-            left_out: 0,
-        });
-        // Six days across: a column is a day.
-        let camera = shown.camera.as_mut().unwrap();
-        camera.show(
-            f64::from(noon) - 3.0 * 86_400.0,
-            f64::from(noon) + 3.0 * 86_400.0,
-        );
-        shown.lay = Lay::still(Axes::Days);
-        let path = path_of(&shown, AREA).unwrap();
-        let held = path
-            .beads
-            .iter()
-            .map(|bead| bead.1.clone())
-            .find(|held| held.len() > 1)
-            .unwrap();
-
-        let before = shown.camera.unwrap();
-        open_bead(&mut shown, &held);
-
-        let camera = shown.camera.unwrap();
-        assert!(camera.times().1 < before.times().1 / 2.0);
-        assert!(camera.heights().1 < before.heights().1 / 2.0);
-        assert_eq!(pinned(&shown), Some(0));
-        let axes = Axes::of(camera.times().1);
-        assert_ne!(axes, Axes::Days);
-        shown.lay = Lay::still(axes);
-        let pin = shown.pin.as_ref().unwrap();
-        let txs = follow::path(((0, 0), pin.dot), &pin.coins);
-        for (&(at, _), (time, height)) in txs.iter().zip(follow::spots(&txs, shown.lay)) {
-            if held.contains(&at) {
-                let x = camera.x(time, size(AREA));
-                let y = camera.y(f64::from(height), size(AREA));
-                assert!(
-                    (0.0..=1280.0).contains(&x) && (0.0..=600.0).contains(&y),
-                    "{x} {y}"
-                );
-            }
-        }
-    }
-
-    #[test]
     fn a_followed_dot_keeps_its_path_until_let_go() {
         let (mut shown, context) = close();
         let first = on_screen(&mut shown, &context, 0);
@@ -2107,6 +1918,52 @@ mod tests {
         assert!(shown.tree.is_some());
         assert_eq!(shown.ask_tree, Some((0, 0)));
         assert_eq!(pinned(&shown), Some(1));
+    }
+
+    #[test]
+    fn a_dot_off_the_path_is_followed_at_once() {
+        // Each block spends the one before, but for the fourth, which spends none.
+        let mut blocks = chain(6);
+        blocks[3].coins.clear();
+        let mut shown = Shown::new(ROOM);
+        shown.take(Update::Blocks(blocks.clone()));
+        shown.camera.as_mut().unwrap().show(400.0, 4_600.0);
+        let context = egui::Context::default();
+        frame(&context, &mut shown, Vec::new());
+        frame(&context, &mut shown, Vec::new());
+        answer(&mut shown, &blocks);
+        let on_path = on_screen(&mut shown, &context, 1);
+
+        click_at(&mut shown, &context, on_path);
+        // Asked for now: the panel that opened has made the map narrower.
+        let off_path = on_screen(&mut shown, &context, 3);
+        click_at(&mut shown, &context, off_path);
+
+        assert_eq!(pinned(&shown), Some(3));
+        assert_eq!(seen(&shown), Some((3, 0)));
+        assert_eq!(shown.ask_path, Some((3, 0)));
+        // The three before it are on another path.
+        assert!(!shown.pin.as_ref().unwrap().holds((1, 0)));
+    }
+
+    #[test]
+    fn what_pointing_lit_stays_lit_after_a_click_and_after_the_path_comes() {
+        let (mut shown, context) = close();
+        let at = on_screen(&mut shown, &context, 1);
+        frame(&context, &mut shown, vec![egui::Event::PointerMoved(at)]);
+        let hovered = shown.lit.clone();
+        assert_eq!(hovered.len(), 2);
+
+        click_at(&mut shown, &context, at);
+        assert!(hovered.iter().all(|coin| shown.lit.contains(coin)));
+        // The index's answer may stop short of what the scope held.
+        shown.take(Update::Path {
+            at: (1, 0),
+            coins: Vec::new(),
+            left_out: 0,
+        });
+        frame(&context, &mut shown, Vec::new());
+        assert!(hovered.iter().all(|coin| shown.lit.contains(coin)));
     }
 
     #[test]
