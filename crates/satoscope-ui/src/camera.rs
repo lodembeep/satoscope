@@ -143,8 +143,20 @@ impl Camera {
         self.height = (self.height / down).clamp(LEAST_HEIGHT, MARGIN);
         self.time = time - (x / size.width - 0.5) * self.span;
         self.middle = at - (y / size.height - 0.5) * self.height;
+        // Zoomed all the way out, the whole height is in view again.
+        if down < 1.0 && self.height >= MARGIN {
+            self.middle = 0.5;
+        }
         self.moved = true;
         self.hold(was);
+    }
+
+    /// Takes back a zoom up and down, as rings stand on the middle line.
+    pub fn whole_height(&mut self) {
+        if self.height < MARGIN {
+            self.height = MARGIN;
+            self.middle = 0.5;
+        }
     }
 
     /// Shows exactly the time from `from` to `to`, even where that reaches past
@@ -266,6 +278,22 @@ mod tests {
         camera.zoom(8.0, 2.0, 700.0, 100.0, SIZE);
         near(camera.x(time, SIZE), 700.0);
         near(camera.y(at, SIZE), 100.0);
+    }
+
+    #[test]
+    fn the_height_zooms_alone_and_comes_back_whole() {
+        let mut camera = Camera::new(FIRST, LAST);
+        let times = camera.times();
+        camera.zoom(1.0, 4.0, 500.0, 0.0, SIZE);
+        assert_eq!(camera.times(), times);
+        near(camera.heights().1, MARGIN / 4.0);
+
+        camera.whole_height();
+        assert_eq!(camera.heights(), Camera::new(FIRST, LAST).heights());
+
+        camera.zoom(1.0, 4.0, 500.0, 0.0, SIZE);
+        camera.zoom(1.0, 1e-3, 500.0, 0.0, SIZE);
+        assert_eq!(camera.heights(), Camera::new(FIRST, LAST).heights());
     }
 
     #[test]

@@ -894,13 +894,17 @@ fn scale(
 fn heights(painter: &egui::Painter, camera: &Camera, area: Rect, axes: Axes, locked: bool) {
     let size = size(area);
     let small = FontId::proportional(12.0);
-    for (height, name) in axes.marks() {
+    for (height, name) in axes.marks(camera.heights()) {
         let y = area.min.y + camera.y(f64::from(height), size) as f32;
         painter.hline(
             area.x_range(),
             y,
             Stroke::new(1.0, Color32::from_white_alpha(12)),
         );
+        // Not over what is written along the top and the bottom.
+        if !(area.min.y + 32.0..=area.max.y - 18.0).contains(&y) {
+            continue;
+        }
         painter.text(
             pos2(area.min.x + 4.0, y - 2.0),
             Align2::LEFT_BOTTOM,
@@ -960,6 +964,28 @@ fn hold(ui: &egui::Ui, shown: &mut Shown, level: Option<Level>, (left, span): (f
     }
 }
 
+/// Drags the map, and zooms it by the wheel: across, and with Ctrl up and down
+/// while dots show.
+fn steer(ui: &egui::Ui, shown: &mut Shown, response: &egui::Response, area: Rect) {
+    let size = size(area);
+    let dots = shown.fold_level(size.width).is_none();
+    let Some(camera) = &mut shown.camera else {
+        return;
+    };
+    let drag = response.drag_delta();
+    camera.pan(f64::from(drag.x), f64::from(drag.y), size);
+    if let Some(mouse) = response.hover_pos() {
+        // With Ctrl held, egui tells the wheel as a zoom, not a scroll.
+        let (scroll, zoom) = ui.input(|input| (input.smooth_scroll_delta.y, input.zoom_delta()));
+        let across = f64::from((scroll * ZOOM_PER_POINT).exp());
+        let down = if dots { f64::from(zoom) } else { 1.0 };
+        if scroll != 0.0 || (down - 1.0).abs() > 0.0 {
+            let at = mouse - area.min;
+            camera.zoom(across, down, f64::from(at.x), f64::from(at.y), size);
+        }
+    }
+}
+
 /// The map itself: drag, wheel, time labels, the rings and what is pointed at.
 /// Single dots are drawn under it.
 #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
@@ -967,18 +993,7 @@ fn map(ui: &mut egui::Ui, shown: &mut Shown, typing: bool) -> Rect {
     let area = ui.available_rect_before_wrap();
     let response = ui.allocate_rect(area, Sense::click_and_drag());
     let size = size(area);
-    if let Some(camera) = &mut shown.camera {
-        let drag = response.drag_delta();
-        camera.pan(f64::from(drag.x), f64::from(drag.y), size);
-        if let Some(mouse) = response.hover_pos() {
-            let scroll = ui.input(|input| input.smooth_scroll_delta.y);
-            if scroll != 0.0 {
-                let across = f64::from((scroll * ZOOM_PER_POINT).exp());
-                let at = mouse - area.min;
-                camera.zoom(across, 1.0, f64::from(at.x), f64::from(at.y), size);
-            }
-        }
-    }
+    steer(ui, shown, &response, area);
     // Before anything is drawn, so that the frame shows where a click leads.
     let clicked = response.clicked().then(|| response.interact_pointer_pos());
     if let Some(mouse) = clicked.flatten() {
@@ -999,6 +1014,12 @@ fn map(ui: &mut egui::Ui, shown: &mut Shown, typing: bool) -> Rect {
     shown.lit.clear();
     if let Some(pin) = &shown.pin {
         shown.lit.clone_from(&pin.coins);
+    }
+    // By whatever way the view came to rings, their line is in it.
+    if level.is_some()
+        && let Some(camera) = &mut shown.camera
+    {
+        camera.whole_height();
     }
     let Some(camera) = shown.camera else {
         return area;
@@ -1560,6 +1581,76 @@ mod tests {
     /// The block of the pinned dot.
     fn pinned(shown: &Shown) -> Option<u32> {
         shown.pin.as_ref().map(|pin| pin.block)
+    }
+
+    /// A turn of the wheel by `points` at `pos`, with Ctrl as a window on Linux
+    /// tells it, for as many frames as egui smooths it over.
+    fn wheel_with_ctrl(shown: &mut Shown, context: &egui::Context, pos: Pos2, points: f32) {
+        let ctrl = egui::Modifiers {
+            ctrl: true,
+            command: true,
+            ..Default::default()
+        };
+        frame(context, shown, vec![egui::Event::PointerMoved(pos)]);
+        frame(
+            context,
+            shown,
+            vec![egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: vec2(0.0, points),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
+                modifiers: ctrl,
+            }],
+        );
+        for _ in 0..60 {
+            frame(context, shown, Vec::new());
+        }
+    }
+
+    #[test]
+    fn ctrl_and_the_wheel_zoom_the_height_under_the_mouse() {
+        let (mut shown, context) = close();
+        let at = on_screen(&mut shown, &context, 1);
+        let (area, _) = frame(&context, &mut shown, Vec::new());
+        let before = shown.camera.unwrap();
+        let under = before.height_at(f64::from(at.y - area.min.y), size(area));
+
+        wheel_with_ctrl(&mut shown, &context, at, 200.0);
+
+        let after = shown.camera.unwrap();
+        assert_eq!(after.times(), before.times());
+        assert!(after.heights().1 < before.heights().1 / 2.0);
+        let y = after.y(under, size(area));
+        assert!((y - f64::from(at.y - area.min.y)).abs() < 0.5, "{y}");
+    }
+
+    #[test]
+    fn the_way_out_to_rings_brings_the_whole_height_back() {
+        let (mut shown, context) = close();
+        let at = on_screen(&mut shown, &context, 1);
+        let whole = shown.camera.unwrap().heights();
+        wheel_with_ctrl(&mut shown, &context, at, 200.0);
+        assert!(shown.camera.unwrap().heights().1 < whole.1);
+
+        // Months across is more than single dots show.
+        shown.take(Update::Blocks(vec![Block {
+            height: 3,
+            time: 10_000_000,
+            clock: 10_000_000,
+            gap: 600,
+            txs: 1,
+            out: 0,
+            coins: Vec::new(),
+        }]));
+        shown.camera.as_mut().unwrap().show(0.0, 10_000_000.0);
+        frame(&context, &mut shown, Vec::new());
+        assert!(shown.fold_level(1280.0).is_some());
+        assert_eq!(shown.camera.unwrap().heights(), whole);
+
+        // Among rings, Ctrl and the wheel leave the height alone.
+        wheel_with_ctrl(&mut shown, &context, at, 200.0);
+        assert_eq!(shown.camera.unwrap().heights(), whole);
     }
 
     #[test]
