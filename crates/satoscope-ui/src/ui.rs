@@ -11,6 +11,7 @@ use crate::axes::{Axes, Lay};
 use crate::axis::{civil, date, days, ticks};
 use crate::camera::{Camera, LEAST_SPAN, Size};
 use crate::coins::{At, Coin};
+use crate::dots;
 use crate::fold::{Fold, Folds, Level, Link, btc, grouped, short};
 use crate::follow;
 use crate::lines::Gold;
@@ -132,8 +133,8 @@ impl Pin {
     }
 }
 
-/// The places of the dots a play shows, read or not: see [`Map::places`]. So
-/// a play waits for nothing.
+/// The places of the dots of a view, read or not: see [`Map::places`]. So
+/// dots show without waiting, in a play and out of one.
 #[derive(Debug, Default)]
 pub(crate) struct Bare {
     /// The blocks they are of.
@@ -153,6 +154,12 @@ impl Bare {
             || self.blocks.end as usize > map.blocks()
             || map.txs_before(need.start) - map.txs_before(self.blocks.start)
                 > map.txs_before(need.end) - map.txs_before(need.start);
+        // As many as the card is sure to hold.
+        let held = map.txs_before(need.end) - map.txs_before(need.start);
+        if held > dots::MOST as u64 {
+            self.clear();
+            return;
+        }
         if anew {
             self.dots.clear();
             self.blocks = need.start..need.start;
@@ -533,8 +540,13 @@ impl Shown {
         }
     }
 
+    /// Whether dots not read show by their places.
+    pub(crate) fn shows_bare(&self) -> bool {
+        self.mode == Mode::Transactions && self.tree.is_none() && !self.bare.dots.is_empty()
+    }
+
     /// Whether the dots are a play's: one under way, or what one left.
-    pub(crate) fn playing(&self) -> bool {
+    fn playing(&self) -> bool {
         self.play.is_some() || self.kept.is_some()
     }
 
@@ -1348,7 +1360,7 @@ fn scale(
         let note = if !locked {
             ""
         } else if !shown.fits(view) {
-            " (locked: too many transactions here for dots, drag away or unlock)"
+            " (locked: too many transactions here for coin lines, drag away or unlock)"
         } else if shown.stopped == Some(view) {
             " (locked: the dots go no further out)"
         } else {
@@ -1457,9 +1469,9 @@ fn hold(ui: &egui::Ui, shown: &mut Shown, level: Option<Level>, (left, span): (f
         hold_bare(shown, (left, span), kept.full);
         return;
     }
-    shown.bare.clear();
     let axes = shown.locked_axes().unwrap_or(Axes::of(span));
     if level.is_some() {
+        shown.bare.clear();
         shown.map.drop_scope();
         shown.slid = None;
         // What is drawn over the rings goes by the zoom, not by what showed.
@@ -1469,14 +1481,25 @@ fn hold(ui: &egui::Ui, shown: &mut Shown, level: Option<Level>, (left, span): (f
     if shown.slide(axes, ui.input(|input| input.time)) {
         ui.ctx().request_repaint();
     }
-    // Locked where even this view holds too much, no dot is read.
+    let near = shown.lay.reach() + span / 100.0;
+    let (from, to) = (left - near, left + span + near);
+    let need = shown.map.blocks_in(from, to);
+    // Locked where even this view holds too much, nothing is read, and every
+    // dot shows by its place.
     if !shown.fits((left, span)) {
         shown.map.drop_scope();
+        shown.bare.cover(&shown.map, need);
         return;
     }
-    let near = shown.lay.reach();
-    if let Some(blocks) = shown.map.wants(left - near, left + span + near) {
+    if let Some(blocks) = shown.map.wants(from, to) {
         shown.ask = Some(blocks);
+    }
+    // Until the view is read, so do those still to come.
+    let held = shown.map.held();
+    if held.start <= need.start && need.end <= held.end {
+        shown.bare.clear();
+    } else {
+        shown.bare.cover(&shown.map, need);
     }
 }
 
@@ -3361,8 +3384,45 @@ mod tests {
         let camera = shown.camera.as_mut().unwrap();
         camera.show(view.0, view.0 + view.1 * 2.0);
         frame_at(&context, &mut shown, 5.3, Vec::new());
-        assert!(!shown.playing() && shown.bare.dots.is_empty());
+        assert!(!shown.playing());
         assert!(shown.fold_level(1280.0).is_some());
+    }
+
+    #[test]
+    fn a_view_shows_its_dots_before_they_are_read() {
+        let blocks = chain(3);
+        let mut shown = Shown::new(ROOM);
+        shown.take(Update::Blocks(blocks.clone()));
+        let context = egui::Context::default();
+        frame(&context, &mut shown, Vec::new());
+        frame(&context, &mut shown, Vec::new());
+        assert!(shown.map.dots().is_empty() && shown.shows_bare());
+
+        answer_whole(&mut shown, &blocks);
+        frame(&context, &mut shown, Vec::new());
+        assert!(!shown.map.dots().is_empty() && !shown.shows_bare());
+    }
+
+    #[test]
+    fn a_locked_view_too_full_to_read_is_not_blank() {
+        // A day of 1,000 transactions every ten minutes.
+        let blocks: Vec<Block> = (0..144)
+            .map(|height| Block {
+                txs: 1_000,
+                coins: Vec::new(),
+                ..spender(height)
+            })
+            .collect();
+        let mut shown = Shown::new(ROOM);
+        shown.take(Update::Blocks(blocks));
+        shown.lock = Some(Lock::Dots(Axes::Days));
+        let context = egui::Context::default();
+        frame(&context, &mut shown, Vec::new());
+        frame(&context, &mut shown, Vec::new());
+
+        assert!(shown.ask.is_none());
+        assert_eq!(shown.fold_level(1280.0), None);
+        assert_eq!(shown.bare.dots.len(), 144_000);
     }
 
     #[test]

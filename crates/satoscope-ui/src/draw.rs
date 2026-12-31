@@ -158,8 +158,8 @@ impl Painter {
         } else {
             shown.map.visible(left - near, left + span + near)
         };
-        // In a play, the places of those not read show too.
-        let bare = if shown.playing() {
+        // The places of the dots not read show too.
+        let bare = if shown.shows_bare() {
             if shown.bare.id != self.bare_id {
                 self.bare_id = shown.bare.id;
                 self.bare.forget();
