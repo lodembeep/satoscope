@@ -40,6 +40,8 @@ Transactions mode is built first.
 
 ## 4. Where things are
 
+The scopes of the map, one by one, are in `docs/map-scopes.md`.
+
 - **x is time**, from the block headers (`blocks`).
 - **Single dots** stand on two time axes that follow the zoom, by the clock of
   their block's header, but never less than 30 seconds after the block before,
@@ -55,7 +57,7 @@ Transactions mode is built first.
   of the dots, or the period of the rings. Locked dots go no further out than a
   scope holds: the wheel stops there, and a view made wider by dragging, Esc or
   the timeline is drawn in around its middle. Where even the narrowest view
-  holds too much, the dots show bare, without coin lines, and the map says so.
+  holds too much, only the biggest coin lines are drawn, and the map says so.
   Locked rings stop at 1,500 in view.
 - Labels go from years to months, days and hours as the view zooms in. Quiet
   stretches stay true to time. Pointing shows the date and the block number.
@@ -123,7 +125,8 @@ once the chain is read and after 5 minutes without input from block 0, and from
 the play button from the left edge of the view. Every transaction has its dot,
 in day columns with 2 to 14 days in view: a play never turns into rings or
 waits for the index. Where even 2 days hold more than 5,000 transactions the
-dots show bare, without sizes or coin lines, which is not final. A stopped or
+sizes and the biggest coin lines of each block are read, block by block: as many
+lines as frames stay quick with, and the map says how many of all. A stopped or
 ended play keeps its view and dots until zoomed, and until then or a move the
 play button goes on from there. A play that started after the 5 quiet minutes
 ends at the first touch of the mouse or a key, which does nothing else, and the
@@ -242,9 +245,9 @@ chains with the fake peer, on a shared machine:
 So it costs about 8% where the processor sets the pace, and nothing seen where
 the peer does. No pauses were seen.
 
-Decided on 2026-12-31 and not built yet: what is drawn gets no fixed limits. It
-follows the memory entered and the graphics card, so the counts above that hold
-the map back are to go.
+Decided on 2026-12-31: what is drawn gets no fixed limits. It follows the memory
+entered and the graphics card. Built so far for the coin lines of busy views.
+The other counts above that hold the map back are still to go.
 
 Sizing the dots of the addresses mode by link count, with its switch, was
 dropped (2026-12-30).

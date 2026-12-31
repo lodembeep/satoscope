@@ -21,9 +21,11 @@ later number, such as `0.4.1`, fixes a finished one.
   input, the map draws itself in chain order, a day a second, with slower,
   faster and stop. It starts from block 0, and the play button from where the
   view is. Every transaction gets its dot, and a play never turns into rings.
-  After stop, play goes on from where it was. Where it is too full, the dots
-  show without sizes or coin lines. A play that started on its own after a
-  quiet while gives the window back as it was, at the first touch.
+  After stop, play goes on from where it was. Where it is too full to read in
+  full, as in a locked view that holds too much, the biggest coin lines of each
+  block are drawn, as many as frames stay quick with, and the map says how
+  many. A play that started on its own after a quiet while gives the window
+  back as it was, at the first touch.
 - The lock scale button holds the scope while zooming: dots stay dots on the
   same axes, and rings stay rings of the same period, no further out than can
   be drawn.

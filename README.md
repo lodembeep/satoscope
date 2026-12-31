@@ -383,10 +383,10 @@ or OpenGL driver.
   click, wheel or key, and gives back the window as it was left. That first
   touch does nothing else.
 - Every transaction gets its dot: a play never turns into rings and never stops
-  to wait. Where even 2 days hold more than 5,000 transactions, the dots are all
-  one size with no coin lines, and the map says "No lines here". A stretch still
-  being read shows the same way until it arrives. Quiet stretches are not
-  skipped.
+  to wait. Where even 2 days hold more than 5,000 transactions, the sizes and
+  the biggest coin lines of each block arrive block by block, as many lines as
+  stay smooth, and the map says how many of them it draws. A stretch still being
+  read shows bare dots until it arrives. Quiet stretches are not skipped.
 - It plays in Transactions, with the side panel and the followed path hidden.
 
 ### Settings
@@ -422,7 +422,7 @@ kept in `window.toml`, beside the config file, which the window does not write.
   same two axes, and rings stay rings of the same period. Locked, the view goes
   no further out than it can draw, and the map says so: as many dots as the
   window holds at once, or 1,500 rings. Where even the narrowest view holds too
-  many dots, they show bare, without coin lines.
+  many dots, only the biggest coin lines are drawn.
 - A dot is bigger the more its transaction pays: the smallest up to 0.001 BTC,
   half a smallest dot more with each ten times the money, and four times the
   smallest from 1,000 BTC. Newly mined coins are
@@ -598,6 +598,7 @@ After resetting the regtest chain, delete the folder first.
 ## More
 
 - [COMMANDS.md](COMMANDS.md): the commands for Windows, one by one.
-- `docs/`: how it is designed. `docs/Phase 4.md` is the map.
+- `docs/`: how it is designed. `docs/Phase 4.md` is the map, and
+  `docs/map-scopes.md` lists its scopes.
 - [CHANGELOG.md](CHANGELOG.md): what each version added.
 - [LICENSE](LICENSE): MIT.
