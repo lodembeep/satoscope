@@ -371,15 +371,20 @@ or OpenGL driver.
 
 - Once the chain is read, the map draws itself from block 0 in chain order: the
   dots appear at their time and the lines grow from maker to spender. It does so
-  at every opening, from the play button and after 5 minutes without input.
+  at every opening and after 5 minutes without input. The play button starts
+  from the left edge of the view instead, with what came before already drawn.
 - It goes a day a second, with buttons for slower and faster (1 hour to 64 days
   a second) and stop. A drag, the wheel, a click or Esc also stops it and leaves
-  the view there.
+  the view there. What it showed stays until you zoom: dragged across, it stays
+  in dots, with the whole chain drawn.
 - A play that started after 5 minutes without input ends at any mouse move,
   click, wheel or key, and gives back the window as it was left. That first
   touch does nothing else.
-- Days too full for dots show as rings that grow. Quiet stretches are not
-  skipped, and it waits while the map is still reading.
+- Every transaction gets its dot: a play never turns into rings and never stops
+  to wait. Where even 2 days hold more than 5,000 transactions, the dots are all
+  one size with no coin lines, and the map says "No lines here". A stretch still
+  being read shows the same way until it arrives. Quiet stretches are not
+  skipped.
 - It plays in Transactions, with the side panel and the followed path hidden.
 
 ### Rings, dots and lines
@@ -393,12 +398,13 @@ or OpenGL driver.
   the day and the time of day; from three hours, the hour and the minute; closer,
   the block and the place in it. The top of the map says which. On these axes a
   block stands at least 30 seconds after the block before. Within a column of a
-  day or an hour a line can still run a little to the left.
+  day or an hour a line can still run a little to the left. Until a view is
+  read, its transactions show as bare dots.
 - The lock scale button keeps the scope while you zoom: dots stay dots on the
   same two axes, and rings stay rings of the same period. Locked, the view goes
   no further out than it can draw, and the map says so: as many dots as the
   window holds at once, or 1,500 rings. Where even the narrowest view holds too
-  many dots, none is drawn.
+  many dots, they show bare, without coin lines.
 - A dot is bigger the more its transaction pays: the smallest up to 0.001 BTC,
   half a smallest dot more with each ten times the money, and four times the
   smallest from 1,000 BTC. Newly mined coins are

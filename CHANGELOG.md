@@ -18,12 +18,16 @@ later number, such as `0.4.1`, fixes a finished one.
 - On the time axes of the dots a block stands at least 30 seconds after the
   block before, so blocks stand in chain order.
 - Play mode: at opening, from the play button and after 5 minutes without
-  input, the map draws itself from block 0 in chain order, a day a second, with
-  slower, faster and stop. A play that started on its own after a quiet while
+  input, the map draws itself in chain order, a day a second, with slower,
+  faster and stop. It starts from block 0, and the play button from where the
+  view is. Every transaction gets its dot, and a play never turns into rings.
+  Where it is too full, the dots show without sizes or coin lines. A play that started on its own after a quiet while
   gives the window back as it was, at the first touch.
 - The lock scale button holds the scope while zooming: dots stay dots on the
   same axes, and rings stay rings of the same period, no further out than can
   be drawn.
+- A view that is still being read shows its transactions as bare dots instead of
+  nothing.
 
 ### Changed
 
@@ -33,6 +37,8 @@ later number, such as `0.4.1`, fixes a finished one.
   close into a solid wall. All are still drawn.
 - Dot sizes differ more: the smallest up to 0.001 BTC, half a smallest dot more
   with each ten times the money, and four times the smallest from 1,000 BTC.
+- The map reads faster: it keeps the blocks it has read and reads on several
+  threads, and it sends coin lines to the graphics card only when they change.
 
 ## 0.5.0: M5, first pixels (2026-12-30)
 

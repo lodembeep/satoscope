@@ -55,8 +55,8 @@ Transactions mode is built first.
   of the dots, or the period of the rings. Locked dots go no further out than a
   scope holds: the wheel stops there, and a view made wider by dragging, Esc or
   the timeline is drawn in around its middle. Where even the narrowest view
-  holds too much, no dot is drawn and the map says so. Locked rings stop at
-  1,500 in view.
+  holds too much, the dots show bare, without coin lines, and the map says so.
+  Locked rings stop at 1,500 in view.
 - Labels go from years to months, days and hours as the view zooms in. Quiet
   stretches stay true to time. Pointing shows the date and the block number.
 - The same data gives the same picture. Git lanes are used only once a dot is
@@ -118,13 +118,15 @@ details of the selected dot are on the right, only when something is selected,
 and the whole chain is a small timeline at the bottom. The sync status is in
 the bottom bar. The map opens on the whole chain, zoomed out.
 
-The play mode (#89) draws the chain from block 0 in chain order, at its own
-time: at opening once the chain is read, from the play button and after 5
-minutes without input. It holds dots in day columns with 2 to 14 days in view,
-and gives way to rings of days where even 2 days hold more than 5,000
-transactions. It waits for the dots to be read and skips nothing. A play that
-started after the 5 quiet minutes ends at the first touch of the mouse or a key,
-which does nothing else, and the window is as it was left.
+The play mode (#89) draws the chain in chain order, at its own time: at opening
+once the chain is read and after 5 minutes without input from block 0, and from
+the play button from the left edge of the view. Every transaction has its dot,
+in day columns with 2 to 14 days in view: a play never turns into rings or
+waits for the index. Where even 2 days hold more than 5,000 transactions the
+dots show bare, without sizes or coin lines, which is not final. A stopped or
+ended play keeps its view and dots until zoomed. A play that started after the 5
+quiet minutes ends at the first touch of the mouse or a key, which does nothing
+else, and the window is as it was left.
 
 Approved on 2026-12-29, after trying steps 3 and 4, and built:
 
@@ -202,7 +204,8 @@ Built as proposed, and decided on 2026-12-31. M6 changes the look of the rings
 - under the window the sync saves on a full batch, as `satoscope sync` does,
   and also once 5 seconds have passed since the last save,
 - the window takes a quarter of the memory entered, a sixteenth of it for the
-  written addresses,
+  written addresses and an eighth for the blocks it has read, kept to be read
+  again,
 - the zoom levels at which the rings change,
 - the spans at which the time axes of the dots change (2 days and 3 hours),
 - green for newly mined coins, and in the addresses mode a dot by each name
@@ -230,6 +233,10 @@ chains with the fake peer, on a shared machine:
 
 So it costs about 8% where the processor sets the pace, and nothing seen where
 the peer does. No pauses were seen.
+
+Decided on 2026-12-31 and not built yet: what is drawn gets no fixed limits. It
+follows the memory entered and the graphics card, so the counts above that hold
+the map back are to go.
 
 Sizing the dots of the addresses mode by link count, with its switch, was
 dropped (2026-12-30).
