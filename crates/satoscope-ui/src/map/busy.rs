@@ -123,7 +123,6 @@ impl Map {
                     coins: all,
                 },
             );
-            self.busy.sized += 1;
         }
         let end = start.saturating_add(u32::try_from(coins.len()).unwrap_or(u32::MAX));
         if self
@@ -133,6 +132,9 @@ impl Map {
             .is_some_and(|asked| end >= asked.end)
         {
             self.busy.asked = None;
+            // Placing every dot anew takes a while with millions of them: once
+            // for all that was asked, not for each piece of it.
+            self.busy.sized += 1;
         }
     }
 
@@ -246,7 +248,10 @@ mod tests {
         let asked = map.busy_wants(10..20).unwrap();
         assert_eq!(asked, (10..30, 3_000));
         assert_eq!(map.busy_wants(10..20), None);
+        let sized = map.sized();
         give(&mut map, 10..15);
+        // The dots are not placed anew for a part of what was asked.
+        assert_eq!(map.sized(), sized);
         let (id, lines) = map.busy_lines();
         assert_eq!(lines.len(), 10);
         // The biggest of a block first.
@@ -255,6 +260,7 @@ mod tests {
         // The rest is on its way.
         assert_eq!(map.busy_wants(12..22), None);
         give(&mut map, 15..30);
+        assert_ne!(map.sized(), sized);
         assert_eq!(map.busy_wants(12..22), None);
         assert_eq!(map.busy_lines().0, id);
 

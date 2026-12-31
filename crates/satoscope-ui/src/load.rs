@@ -587,6 +587,8 @@ impl<W: Fn()> Follow<W> {
     fn note(&mut self, ask: Ask) {
         match ask {
             Ask::Scope(blocks) => {
+                // A scope is asked for a view that is busy no more.
+                self.busy = None;
                 self.scope = Some(blocks);
                 self.outgoing = None;
                 self.ahead = None;
@@ -738,7 +740,16 @@ impl<W: Fn()> Follow<W> {
                 .cache
                 .get(height)
                 .ok_or(engine::Error::from(LogError::Reorged))?;
+            // One line for all a transaction spends of another's.
             let mut of = kept.coins.clone();
+            of.sort_unstable_by_key(|coin| (coin.tx, coin.maker));
+            of.dedup_by(|next, first| {
+                let same = (next.tx, next.maker) == (first.tx, first.maker);
+                if same {
+                    first.amount = first.amount.saturating_add(next.amount);
+                }
+                same
+            });
             all.push(of.len());
             if of.len() > most {
                 of.select_nth_unstable_by_key(most, |coin| std::cmp::Reverse(coin.amount));
@@ -2218,8 +2229,21 @@ mod tests {
     fn a_busy_view_gets_the_biggest_coins_of_each_block() {
         let dir = tempfile::tempdir().unwrap();
         let mut engine = Engine::open(dir.path(), RAM).unwrap();
-        let made = [held(0, 0, 0, 50), held(0, 0, 1, 30), held(0, 0, 2, 70)];
-        spending(&mut engine, 0, 1_000, &[&[50, 30, 70]], &made, &[]);
+        // The last two were made by one transaction.
+        let made = [
+            held(0, 0, 0, 50),
+            held(0, 1, 0, 30),
+            held(0, 2, 0, 60),
+            held(0, 2, 1, 10),
+        ];
+        spending(
+            &mut engine,
+            0,
+            1_000,
+            &[&[50], &[30], &[60, 10]],
+            &made,
+            &[],
+        );
         spending(&mut engine, 0, 1_600, &[&[], &[]], &[], &[&made]);
 
         let (send, updates) = mpsc::channel();
