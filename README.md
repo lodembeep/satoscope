@@ -371,8 +371,9 @@ or OpenGL driver.
 
 - Once the chain is read, the map draws itself from block 0 in chain order: the
   dots appear at their time and the lines grow from maker to spender. It does so
-  at every opening and after 5 minutes without input. The play button starts
-  from the left edge of the view instead, with what came before already drawn.
+  at every opening and after 5 minutes without input (see "Settings"). The play
+  button starts from the left edge of the view instead, with what came before
+  already drawn.
 - It goes a day a second, with buttons for slower and faster (1 hour to 64 days
   a second) and stop. A drag, the wheel, a click or Esc also stops it and leaves
   the view there. What it showed stays until you zoom: dragged across, it stays
@@ -386,6 +387,20 @@ or OpenGL driver.
   being read shows the same way until it arrives. Quiet stretches are not
   skipped.
 - It plays in Transactions, with the side panel and the followed path hidden.
+
+### Settings
+
+The settings button at the top right opens a panel with four switches, all on at
+first:
+
+- coin lines (a followed path shows either way),
+- dot sizes by amount,
+- play at opening,
+- play when left alone, after 1 to 120 minutes (5 at first).
+
+A change acts at once and doesn't move the view. Esc or the button closes the
+panel, which also shows the version and commit you are running. The choices are
+kept in `window.toml`, beside the config file, which the window does not write.
 
 ### Rings, dots and lines
 

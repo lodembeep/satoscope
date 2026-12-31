@@ -128,6 +128,12 @@ ended play keeps its view and dots until zoomed. A play that started after the 5
 quiet minutes ends at the first touch of the mouse or a key, which does nothing
 else, and the window is as it was left.
 
+The settings panel (#93) switches coin lines, dot sizes by amount, the play at
+opening and the play after some minutes without input. A change acts at once,
+also in a play, and moves no view. A followed path shows with lines off. The
+switches are kept in a file of the window's own, `window.toml`, beside the config
+file, which the window does not write.
+
 Approved on 2026-12-29, after trying steps 3 and 4, and built:
 
 - The zoom levels stay month, week, day and hour.
