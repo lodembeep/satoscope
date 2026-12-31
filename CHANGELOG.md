@@ -10,13 +10,16 @@ later number, such as `0.4.1`, fixes a finished one.
 
 - Ctrl and the wheel zoom the map up and down, with finer names of the heights
   the closer it goes. Going out to rings brings the whole height back.
-- A click on a dot follows its transaction: the path of its coins is drawn over
-  the map at every zoom and never runs back, with what would overlap drawn as
-  one bead. A click on a point of the path looks at it, and only Esc lets the
-  path go. It stops at 500 transactions, and says how many at least are left
-  out.
+- A click on a dot follows its transaction: the lines of its coins' path are
+  drawn bright over the map at every zoom, as beads and arcs over rings. A click
+  on a point of the path shows its details, one off the path follows that
+  instead, and only Esc lets the path go. It stops at 500 transactions, and says
+  how many at least are left out.
+- On the time axes of the dots a block stands at least 30 seconds after the
+  block before, so none runs back or covers another.
 - The lock scale button holds the scope while zooming: dots stay dots on the
-  same axes, and rings stay rings of the same period.
+  same axes, and rings stay rings of the same period, no further out than can
+  be drawn.
 
 ## 0.5.0: M5, first pixels (2026-12-30)
 

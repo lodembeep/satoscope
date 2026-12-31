@@ -375,11 +375,13 @@ or OpenGL driver.
 - Single dots show while a day is wide enough to be a column and at most 5,000
   transactions are in view. Across and up follow the zoom: from two days in view,
   the day and the time of day; from three hours, the hour and the minute; closer,
-  the block and the place in it. The top of the map says which.
+  the block and the place in it. The top of the map says which. On these axes a
+  block stands at least 30 seconds after the block before, so none runs back.
 - The lock scale button keeps the scope while you zoom: dots stay dots on the
-  same two axes, and rings stay rings of the same period. Locked dots go no
-  further out than the window can hold them. Where even the narrowest view holds
-  too many, no dot is drawn and the map says so.
+  same two axes, and rings stay rings of the same period. Locked, the view goes
+  no further out than it can draw, and the map says so: as many dots as the
+  window holds at once, or 1,500 rings. Where even the narrowest view holds too
+  many dots, none is drawn.
 - A dot is bigger the more its transaction pays, and newly mined coins are
   green. Point at it for its date and block.
 - A line goes from the transaction that made coins to the one that spends them,
@@ -391,18 +393,14 @@ or OpenGL driver.
 
 ### Follow a transaction
 
-- In Transactions, click a dot to follow it: everywhere its coins came from and
-  went is drawn over the map at every zoom, through 500 transactions at most,
-  and it says how many at least are left out.
-- The path never runs back. In a column of days or hours its transactions stand
-  side by side in order, closer in at the time of their block, and over rings
-  there is one bead with a count for each period. Transactions that would sit on
-  each other are one bead: click it to zoom in.
-- Click a point of the path to look at it: its line to the followed one is
-  bright, the rest fades and the panel shows it. Over rings a click zooms to the
-  ring.
-- No other click drops the path or follows another. Esc lets go of the line
-  first, then of the path.
+- In Transactions, click a dot to follow it: the lines of everywhere its coins
+  came from and went are drawn bright at every zoom, through 500 transactions at
+  most, and it says how many at least are left out. Over rings the path is a
+  bead with a count for each period, and arcs to later ones.
+- Click a dot on the path to see its details, and again for its money tree. A
+  click on a dot off the path follows that one instead. Empty space keeps the
+  path.
+- Esc lets go of the point looked at first, then of the path.
 - The panel on the right shows its transaction id, what it pays in all, and the
   addresses its coins came from and went to, each with its amount and number of
   transactions. Point at a row to light its lines, click it to search it.

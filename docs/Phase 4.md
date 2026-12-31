@@ -42,20 +42,21 @@ Transactions mode is built first.
 
 - **x is time**, from the block headers (`blocks`).
 - **Single dots** stand on two time axes that follow the zoom, by the clock of
-  their block's header as it is. From 2 days in view a column is a day and up is
-  the time of day; from 3 hours a column is an hour and up is the minute; closer,
-  each block stands at its time and up is the place in it, the first one lowest.
-  Within a day or an hour, the transactions of a block are spread across the
-  column in block order. A header's clock can be earlier than that of the block
-  before, so a line can run a little to the left. The dots slide when the axes
-  change.
+  their block's header, but never less than 30 seconds after the block before,
+  so none runs back or covers another. Pointing tells the header's own time.
+  From 2 days in view a column is a day and up is the time of day; from 3 hours a
+  column is an hour and up is the minute; closer, each block stands at its time
+  and up is the place in it, the first one lowest. Within a day or an hour, the
+  transactions of a block are spread across the column in block order. The dots
+  slide when the axes change.
 - The rings, the timeline and the rows of the addresses mode go by a time that
   is never earlier than the block before.
 - A lock keeps the scope while zooming, in the transactions mode (#80): the axes
   of the dots, or the period of the rings. Locked dots go no further out than a
   scope holds: the wheel stops there, and a view made wider by dragging, Esc or
   the timeline is drawn in around its middle. Where even the narrowest view
-  holds too much, no dot is drawn and the map says so.
+  holds too much, no dot is drawn and the map says so. Locked rings stop at
+  1,500 in view.
 - Labels go from years to months, days and hours as the view zooms in. Quiet
   stretches stay true to time. Pointing shows the date and the block number.
 - The same data gives the same picture. Git lanes are used only once a dot is
@@ -84,8 +85,9 @@ lines merge into one arc for each pair of periods, and coins spent within one
 period draw none. At rest each ring shows only its biggest link to a later
 period, and a ring pointed at shows all of its links. Pointing at a dot lights
 the ways its coins came and went, as far as the scope and one step beyond it,
-and a clicked dot is followed through the whole chain: its path is drawn over
-the map, apart from the dots, so that it never runs back (#87). Both stop at
+and a clicked dot is followed through the whole chain: among dots its path is
+the map's own lines, all bright, and over rings it has beads and arcs of its own
+(#87). Both stop at
 500 transactions, and a followed path says how many at least are left out. A thicker line or arc is more money. Coinbases and unspent coins are marked in the money
 tree of step 5, not on the map.
 
