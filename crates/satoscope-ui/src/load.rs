@@ -668,6 +668,11 @@ impl<W: Fn()> Follow<W> {
                 self.history.pop_front();
             } else if let Some(rest) = self.outgoing.clone().filter(|rest| rest.end <= sent) {
                 self.later_of(reader, rest, sent)?;
+            } else if let Some((blocks, most)) =
+                self.busy.clone().filter(|(blocks, _)| blocks.end <= sent)
+            {
+                // Read in pieces: whatever else is asked goes between them.
+                self.busy_of(reader, blocks, most)?;
             } else if let Some(search) = self.search.clone() {
                 // Last, so that the view does not wait for a long history.
                 let found = piece(reader, &mut walk, &search, PIECE, sent)?;
@@ -684,11 +689,6 @@ impl<W: Fn()> Follow<W> {
                     walk = None;
                 }
                 self.search = next;
-            } else if let Some((blocks, most)) =
-                self.busy.clone().filter(|(blocks, _)| blocks.end <= sent)
-            {
-                // Read in pieces: whatever else is asked goes between them.
-                self.busy_of(reader, blocks, most)?;
             } else if !self.read_ahead(reader, sent)? {
                 return Ok(());
             }
