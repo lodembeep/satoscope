@@ -35,9 +35,10 @@ pub struct Laid {
 /// Lays out one frame.
 pub fn lay_out(
     context: &egui::Context,
-    input: egui::RawInput,
+    mut input: egui::RawInput,
     shown: &mut Shown,
 ) -> (Laid, egui::PlatformOutput) {
+    shown.come_back(&mut input);
     let mut map = egui::Rect::NOTHING;
     let out = context.run_ui(input, |ui| map = ui::panels(ui, shown));
     let shapes = context.tessellate(out.shapes, out.pixels_per_point);

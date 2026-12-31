@@ -57,6 +57,14 @@ const MOST_RINGS: f64 = 1_500.0;
 /// The seconds without input after which a play starts by itself.
 const IDLE: f64 = 300.0;
 
+/// The window as it was before a play that started by itself.
+#[derive(Debug)]
+struct Away {
+    camera: Camera,
+    mode: Mode,
+    tree: Option<TreeView>,
+}
+
 /// The most dots a lit path goes through.
 const MOST_LIT: usize = 500;
 
@@ -166,6 +174,9 @@ pub struct Shown {
     stopped: Option<(f64, f64)>,
     /// The play under way, if one is.
     play: Option<Play>,
+    /// What to come back to, while a play that started by itself has the
+    /// window.
+    away: Option<Away>,
     /// How fast a play goes, kept from one to the next.
     speed: Speed,
     /// Whether a play starts by itself: at opening, and when no input came for
@@ -247,6 +258,7 @@ impl Shown {
             folded: None,
             stopped: None,
             play: None,
+            away: None,
             speed: Speed::default(),
             screensaver: false,
             opened: false,
@@ -312,6 +324,7 @@ impl Shown {
             Update::Reading { total } => self.reading = Some(total),
             Update::Reset => {
                 self.map.clear();
+                self.away = None;
                 self.reading = None;
                 self.ask = None;
                 self.ask_path = None;
@@ -443,6 +456,56 @@ impl Shown {
     /// The time the chain is drawn up to: all of it, outside a play.
     pub(crate) fn until(&self) -> f64 {
         self.play.map_or(f64::INFINITY, |play| play.at)
+    }
+
+    /// A play that started by itself ends at the first touch, of the mouse or
+    /// a key, and the window is as it was left. The touch does nothing else.
+    pub(crate) fn come_back(&mut self, input: &mut egui::RawInput) {
+        use egui::Event;
+        let touched = input.events.iter().any(|event| {
+            matches!(
+                event,
+                Event::PointerMoved(_)
+                    | Event::PointerButton { .. }
+                    | Event::MouseWheel { .. }
+                    | Event::Zoom(_)
+                    | Event::Key { pressed: true, .. }
+                    | Event::Text(_)
+                    | Event::Touch { .. }
+            )
+        });
+        if !touched {
+            return;
+        }
+        let Some(away) = self.away.take() else {
+            return;
+        };
+        self.play = None;
+        self.mode = away.mode;
+        self.tree = away.tree;
+        let mut camera = away.camera;
+        // Blocks may have come in the meantime.
+        if let Some((first, last)) = self.map.times() {
+            camera.set_chain(first.into(), last.into());
+        }
+        self.camera = Some(camera);
+        // The wait for the next one starts anew.
+        self.touched = None;
+        input
+            .events
+            .retain(|event| matches!(event, Event::PointerMoved(_) | Event::PointerGone));
+    }
+
+    /// Starts a play by itself, keeping what the window showed.
+    fn start_away(&mut self) {
+        if let (None, Some(camera)) = (&self.away, self.camera) {
+            self.away = Some(Away {
+                camera,
+                mode: self.mode,
+                tree: self.tree.take(),
+            });
+        }
+        self.start_play();
     }
 
     /// Starts a play from block 0.
@@ -679,9 +742,11 @@ fn play_on(ui: &egui::Ui, shown: &mut Shown) {
     let read = shown.reading.is_none_or(|total| blocks >= total as usize);
     if shown.screensaver && shown.play.is_none() && blocks > 0 && read {
         let left = IDLE - (now - touched);
-        if !shown.opened || (left <= 0.0 && !any) {
+        if !shown.opened {
             shown.opened = true;
             shown.start_play();
+        } else if left <= 0.0 && !any {
+            shown.start_away();
         } else {
             let left = std::time::Duration::from_secs_f64(left.max(1.0));
             ui.ctx().request_repaint_after(left);
@@ -3032,6 +3097,29 @@ mod tests {
         assert!(shown.play.is_none());
         frame_at(&context, &mut shown, 302.0, Vec::new());
         assert!(shown.play.is_some());
+    }
+
+    #[test]
+    fn a_touch_after_an_idle_play_brings_the_window_back() {
+        let (mut shown, context) = opened(chain(3));
+        frame_at(&context, &mut shown, 1.0, vec![key(egui::Key::Escape)]);
+        shown.camera.as_mut().unwrap().show(400.0, 2_800.0);
+        shown.mode = Mode::Addresses;
+        frame_at(&context, &mut shown, 2.0, Vec::new());
+        let left = shown.camera.unwrap().times();
+
+        frame_at(&context, &mut shown, 303.0, Vec::new());
+        assert!(shown.play.is_some());
+        assert_eq!(shown.mode, Mode::Transactions);
+        frame_at(&context, &mut shown, 305.0, Vec::new());
+        assert_ne!(shown.camera.unwrap().times(), left);
+
+        // The mouse only has to move.
+        let moved = egui::Event::PointerMoved(pos2(600.0, 300.0));
+        frame_at(&context, &mut shown, 306.0, vec![moved]);
+        assert!(shown.play.is_none());
+        assert_eq!(shown.mode, Mode::Addresses);
+        assert_eq!(shown.camera.unwrap().times(), left);
     }
 
     #[test]
