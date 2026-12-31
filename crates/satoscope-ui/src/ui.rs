@@ -1,5 +1,6 @@
 //! What egui draws over and around the map, and what the mouse does on it.
 
+use std::fmt::Write as _;
 use std::ops::Range;
 
 use egui::epaint::CubicBezierShape;
@@ -12,6 +13,7 @@ use crate::camera::{Camera, Size};
 use crate::coins::{At, Coin};
 use crate::fold::{Fold, Folds, Level, Link, btc, grouped, short};
 use crate::lines::Gold;
+use crate::load::PATH_TXS;
 use crate::load::Update;
 use crate::loading;
 use crate::map::{Dot, Found, Map, SCOPE_TXS};
@@ -67,6 +69,8 @@ pub struct Pin {
     /// The coins on its ways, as far as they have been seen. They hold their
     /// own ends, so they stay when the map lets the scope go.
     coins: Vec<Coin>,
+    /// How many transactions its ways stop short of at their limit, at least.
+    left_out: u32,
 }
 
 impl Pin {
@@ -82,6 +86,7 @@ impl Pin {
             tx: found.tx,
             dot: found.dot,
             coins: Vec::new(),
+            left_out: 0,
         };
         pin.look(map);
 
@@ -301,12 +306,17 @@ impl Shown {
                 self.map.add_outgoing(blocks, &coins);
                 self.look();
             }
-            Update::Path { at, coins } => {
+            Update::Path {
+                at,
+                coins,
+                left_out,
+            } => {
                 // The pin may have moved on since it was asked.
                 if let Some(pin) = &mut self.pin
                     && (pin.block, pin.tx) == at
                 {
                     pin.coins = self.map.placed(&coins);
+                    pin.left_out = left_out;
                 }
             }
             Update::Card(card) => self.addresses.take_card(card),
@@ -402,6 +412,14 @@ impl Shown {
             status.push_str(". Arcs of hours and days before ");
             status.push_str(&date(before));
             status.push_str(" do not fit in memory and are left out");
+        }
+        if let Some(pin) = self.pin.as_ref().filter(|pin| pin.left_out > 0) {
+            // Writing to a String cannot fail.
+            let _ = write!(
+                status,
+                ". The path stops at {PATH_TXS} transactions: at least {} more are left out",
+                grouped(u64::from(pin.left_out))
+            );
         }
 
         status
@@ -1772,6 +1790,7 @@ mod tests {
 
         let whole = |at, coins: u32| Update::Path {
             at,
+            left_out: coins * 2,
             coins: (1..=coins)
                 .map(|spender| load::Spend {
                     maker: (spender - 1, 0),
@@ -1780,6 +1799,7 @@ mod tests {
                 })
                 .collect(),
         };
+        let stops = "The path stops at 500 transactions: at least 6 more are left out";
         // Asked for a pin that has moved since.
         shown.take(whole((0, 0), 1));
         frame(&context, &mut shown, Vec::new());
@@ -1789,6 +1809,7 @@ mod tests {
         shown.take(whole((1, 0), 3));
         frame(&context, &mut shown, Vec::new());
         assert_eq!(shown.lit.len(), 3);
+        assert!(shown.status().contains(stops), "{}", shown.status());
     }
 
     /// The card of the second block of [`chain`]: it spends what the first

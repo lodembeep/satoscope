@@ -39,7 +39,7 @@ const BATCH_TXS: u32 = 20_000;
 /// [`Update::Outgoing`].
 const OUTGOING_TXS: usize = 2_000;
 /// The most transactions a path goes through.
-const PATH_TXS: usize = 500;
+pub(crate) const PATH_TXS: usize = 500;
 /// The most transactions of a searched address sent at once.
 const PIECE: usize = 50_000;
 
@@ -190,8 +190,14 @@ pub enum Update {
         coins: Vec<Spend>,
     },
     /// The coins on the ways into and out of the transaction asked with
-    /// [`Loader::ask_path`], nearest first.
-    Path { at: At, coins: Vec<Spend> },
+    /// [`Loader::ask_path`], nearest first. `left_out` is how many
+    /// transactions next to those of the ways it stopped short of at its
+    /// limit, at least.
+    Path {
+        at: At,
+        coins: Vec<Spend>,
+        left_out: u32,
+    },
     /// The blocks of a saved copy of the map, in place of all sent before:
     /// only those after them follow.
     Restored(Box<Saved>),
@@ -581,8 +587,14 @@ impl<W: Fn()> Follow<W> {
                 return Ok(());
             };
             if let Some(at) = self.path {
-                let coins = path(reader, at, PATH_TXS, sent)?.coins;
-                self.send(Update::Path { at, coins })?;
+                let walk = path(reader, at, PATH_TXS, sent)?;
+                let left_out = walk.left_out_txs();
+                let coins = walk.coins;
+                self.send(Update::Path {
+                    at,
+                    coins,
+                    left_out,
+                })?;
                 self.path = None;
             } else if let Some(at) = self.tree {
                 let tree = tree(reader, at, PATH_TXS, sent)?;
@@ -1021,6 +1033,13 @@ struct Walk {
     beyond: HashSet<At>,
 }
 
+impl Walk {
+    /// How many transactions the limit left out, at least.
+    fn left_out_txs(&self) -> u32 {
+        u32::try_from(self.beyond.len()).unwrap_or(u32::MAX)
+    }
+}
+
 /// The ways into and out of `at`: back through what was spent to make it, and
 /// on through what spends it, in the blocks below `end`. They touch `most`
 /// transactions at most.
@@ -1140,7 +1159,7 @@ fn tree(reader: &Reader, at: At, most: usize, end: u32) -> Result<Tree, engine::
             more_on,
         });
     }
-    tree.beyond = u32::try_from(walk.beyond.len()).unwrap_or(u32::MAX);
+    tree.beyond = walk.left_out_txs();
     tree.coins = walk.coins;
 
     Ok(tree)
@@ -1838,7 +1857,15 @@ mod tests {
             ((9, 9), Vec::new()),
         ] {
             loader.ask_path(at);
-            assert_eq!(next(&updates), Update::Path { at, coins });
+            let left_out = 0;
+            assert_eq!(
+                next(&updates),
+                Update::Path {
+                    at,
+                    coins,
+                    left_out,
+                }
+            );
         }
     }
 
@@ -2083,6 +2110,8 @@ mod tests {
         );
         assert_eq!(cut.coins, [back]);
         assert_eq!(cut.beyond, 1);
+        assert_eq!(path(&reader, (1, 1), 2, 3).unwrap().left_out_txs(), 1);
+        assert_eq!(path(&reader, (1, 1), 500, 3).unwrap().left_out_txs(), 0);
         assert_eq!(tree(&reader, (1, 1), 2, 1).unwrap().nodes, []);
     }
 
