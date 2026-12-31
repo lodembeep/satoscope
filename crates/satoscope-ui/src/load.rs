@@ -656,10 +656,6 @@ impl<W: Fn()> Follow<W> {
                 let card = card(reader, at, sent)?;
                 self.send(Update::Card(card))?;
                 self.card = None;
-            } else if let Some((blocks, most)) =
-                self.busy.clone().filter(|(blocks, _)| blocks.end <= sent)
-            {
-                self.busy_of(reader, blocks, most)?;
             } else if let Some(blocks) = self.scope.clone().filter(|blocks| blocks.end <= sent) {
                 self.scope_of(reader, blocks)?;
             } else if let Some(blocks) = self.flows.clone().filter(|blocks| blocks.end <= sent) {
@@ -688,6 +684,11 @@ impl<W: Fn()> Follow<W> {
                     walk = None;
                 }
                 self.search = next;
+            } else if let Some((blocks, most)) =
+                self.busy.clone().filter(|(blocks, _)| blocks.end <= sent)
+            {
+                // Read in pieces: whatever else is asked goes between them.
+                self.busy_of(reader, blocks, most)?;
             } else if !self.read_ahead(reader, sent)? {
                 return Ok(());
             }
