@@ -1221,7 +1221,7 @@ mod tests {
         // With nothing read, and so no scope, it is found all the same.
         let mut unread = Map::new(ROOM);
         unread.add(&[block(0, 1000, 0, 1), block(1, 1600, 600, 2)]);
-        assert!(unread.dots().is_empty());
+        assert_eq!(unread.dots(), []);
         let found = unread.at(1600.0, height, (5.0, 0.01), lay, true);
         assert_eq!(found.map(|found| (found.block, found.tx)), Some((1, 0)));
     }
