@@ -376,8 +376,10 @@ or OpenGL driver.
   transactions are in view. Across and up follow the zoom: from two days in view,
   the day and the time of day; from three hours, the hour and the minute; closer,
   the block and the place in it. The top of the map says which.
-- The lock scale button keeps those two while you zoom. With too many
-  transactions for dots, the rings show and the map says why.
+- The lock scale button keeps the scope while you zoom: dots stay dots on the
+  same two axes, and rings stay rings of the same period. Locked dots go no
+  further out than the window can hold them. Where even the narrowest view holds
+  too many, no dot is drawn and the map says so.
 - A dot is bigger the more its transaction pays, and newly mined coins are
   green. Point at it for its date and block.
 - A line goes from the transaction that made coins to the one that spends them,

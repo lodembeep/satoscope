@@ -22,7 +22,7 @@ Built: `CHANGELOG.md`, 0.6.0.
 
 ## #80 Lock the scope
 
-`fold_level` in `ui.rs` picks rings or dots, and their period. Today the lock holds the two axes of the dots (`lock`), and keeps dots only while a scope has room for them (`SCOPE_TXS`).
+Built: `CHANGELOG.md`, 0.6.0.
 
 ---
 

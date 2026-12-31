@@ -15,6 +15,8 @@ later number, such as `0.4.1`, fixes a finished one.
   one bead. A click on a point of the path looks at it, and only Esc lets the
   path go. It stops at 500 transactions, and says how many at least are left
   out.
+- The lock scale button holds the scope while zooming: dots stay dots on the
+  same axes, and rings stay rings of the same period.
 
 ## 0.5.0: M5, first pixels (2026-12-30)
 

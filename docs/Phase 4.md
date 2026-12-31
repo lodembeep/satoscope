@@ -51,8 +51,11 @@ Transactions mode is built first.
   change.
 - The rings, the timeline and the rows of the addresses mode go by a time that
   is never earlier than the block before.
-- A lock keeps those axes while zooming, in the transactions mode (#80). Where
-  there are too many transactions for dots, the rings show and the map says why.
+- A lock keeps the scope while zooming, in the transactions mode (#80): the axes
+  of the dots, or the period of the rings. Locked dots go no further out than a
+  scope holds: the wheel stops there, and a view made wider by dragging, Esc or
+  the timeline is drawn in around its middle. Where even the narrowest view
+  holds too much, no dot is drawn and the map says so.
 - Labels go from years to months, days and hours as the view zooms in. Quiet
   stretches stay true to time. Pointing shows the date and the block number.
 - The same data gives the same picture. Git lanes are used only once a dot is
