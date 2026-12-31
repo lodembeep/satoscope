@@ -18,8 +18,21 @@ struct View {
 
 @group(0) @binding(0) var<uniform> view: View;
 
-// The pieces a curve is cut into, as `lines.rs` counts them.
-const PIECES: f32 = 32.0;
+// How the lines of the scope show, as `Look` in `lines.rs`.
+struct Look {
+    passing: f32,
+    rest: f32,
+    // The pieces a curve is cut into.
+    pieces: f32,
+}
+
+@group(0) @binding(1) var<uniform> look: Look;
+
+// Whether a dot at `at` shows on the map, be it in part.
+fn shows(at: vec2<f32>) -> bool {
+    let spare = vec2<f32>(view.radius * 3.0);
+    return all(at >= -spare) && all(at <= view.size + spare);
+}
 
 struct Out {
     @builtin(position) position: vec4<f32>,
@@ -72,6 +85,11 @@ fn vertex(
 ) -> Out {
     var a = place(from_clock, from_order);
     var b = place(to_clock, to_order);
+    // A line of the scope comes with no strength of its own.
+    var solid = colour.a;
+    if solid == 0.0 {
+        solid = select(look.passing, look.rest, shows(a) || shows(b));
+    }
     // In a play a line grows from its maker, to reach the spender at the
     // spender's time.
     let growing = view.until < to_clock;
@@ -92,7 +110,7 @@ fn vertex(
     }
     // A curve that leaves and arrives level, as in a git graph.
     let middle = (a.x + b.x) * 0.5;
-    let t = f32(index / 2u) / PIECES * drawn;
+    let t = f32(index / 2u) / look.pieces * drawn;
     let u = 1.0 - t;
     let point = vec2<f32>(
         u * u * u * a.x + 3.0 * u * t * middle + t * t * t * b.x,
@@ -122,7 +140,7 @@ fn vertex(
     out.across = across;
     out.half_width = half_width;
     // A line whose maker has not come yet is not there.
-    out.colour = vec4<f32>(colour.rgb, select(colour.a, 0.0, from_clock > view.until));
+    out.colour = vec4<f32>(colour.rgb, select(solid, 0.0, from_clock > view.until));
     return out;
 }
 

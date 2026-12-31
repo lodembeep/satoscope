@@ -3,7 +3,7 @@
 use egui_wgpu::{Renderer, RendererOptions, ScreenDescriptor};
 
 use crate::dots::{Dots, View};
-use crate::lines::{self, Lines};
+use crate::lines::{self, Lines, Look};
 use crate::map::{Dot, MOST_BIG, RADIUS};
 use crate::ui::{self, Shown};
 
@@ -98,6 +98,7 @@ impl Painter {
     pub fn forget(&mut self) {
         self.dots.forget();
         self.bare.forget();
+        self.lines.forget();
     }
 
     /// Sets the card up to draw the map of `shown` where `laid` has it.
@@ -172,23 +173,24 @@ impl Painter {
         };
         // The coins of the transactions that show by themselves, and the lit
         // ones, which stay when the view is folded or far from their dots.
-        let coins = {
-            // A scope takes in whole blocks: not all their dots are on screen.
-            let tall = part / f64::from(height) * f64::from(RADIUS * MOST_BIG * laid.scale);
-            let on_screen = |dot: &Dot| {
-                let (time, height) = shown.lay.spot(*dot);
-                (left - spare..=left + span + spare).contains(&time)
-                    && (top - tall..=top + part + tall).contains(&f64::from(height))
-            };
-            lines::of(
-                shown.map.coins(),
-                on_screen,
-                &shown.lit,
-                &shown.gold,
-                laid.scale,
-            )
+        // A scope takes in whole blocks: not all their dots are on screen.
+        let tall = part / f64::from(height) * f64::from(RADIUS * MOST_BIG * laid.scale);
+        let on_screen = |dot: &Dot| {
+            let (time, height) = shown.lay.spot(*dot);
+            (left - spare..=left + span + spare).contains(&time)
+                && (top - tall..=top + part + tall).contains(&f64::from(height))
         };
-        self.lines.take(device, queue, &coins);
+        let coins = shown.map.coins();
+        let over = !shown.lit.is_empty() || !shown.gold.is_empty();
+        self.lines.take(
+            device,
+            queue,
+            shown.map.scope_id(),
+            coins,
+            &lines::over(&shown.lit, &shown.gold, laid.scale),
+            Look::of(coins, on_screen, over),
+            laid.scale,
+        );
 
         Some(Drawn {
             viewport: [x, y, width, height],
