@@ -1,0 +1,2202 @@
+//! What egui draws over and around the map, and what the mouse does on it.
+
+use std::ops::Range;
+
+use egui::epaint::CubicBezierShape;
+use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, pos2, vec2};
+
+use crate::address::{self, Addresses, GOLD};
+use crate::axes::{Axes, Lay};
+use crate::axis::{civil, date, days, ticks};
+use crate::camera::{Camera, Size};
+use crate::coins::{At, Coin};
+use crate::fold::{Fold, Folds, Level, Link, btc, grouped, short};
+use crate::lines::Gold;
+use crate::load::Update;
+use crate::loading;
+use crate::map::{Dot, Found, Map, SCOPE_TXS};
+use crate::streams::{self, Streams};
+use crate::syncer::Shared;
+use crate::treeview::{self, TreeView};
+
+/// The nearest two time labels stand, in points.
+pub(crate) const LABEL_GAP: f64 = 90.0;
+
+/// The timeline's height, in points.
+const TIMELINE_HEIGHT: f32 = 40.0;
+
+/// The width of one bar of the timeline, in points.
+const BAR: f32 = 2.0;
+
+/// How long the dots take to slide from one pair of axes to another, in
+/// seconds.
+const SLIDE: f64 = 0.3;
+
+/// How far from a dot the mouse still points at it, in points.
+const REACH: f64 = 5.0;
+
+/// How much one point of scrolling zooms: a wheel notch of 50 points zooms by
+/// about a quarter.
+pub(crate) const ZOOM_PER_POINT: f32 = 0.0045;
+
+/// The widest a ring gets, in points.
+const MOST_RING: f64 = 46.0;
+/// The narrowest, so that a quiet period is still seen.
+const LEAST_RING: f64 = 6.0;
+/// The least a period is wide to have its count written, in points.
+const LABELLED: f64 = 36.0;
+
+/// The most dots a lit path goes through.
+const MOST_LIT: usize = 500;
+
+/// The colour of dots and ring rims.
+const RIM: Color32 = Color32::from_rgb(122, 196, 242);
+
+/// The colour of the ring on a pinned dot.
+const PINNED: Color32 = GOLD;
+
+/// A transaction that was clicked: its ways stay lit until it is let go.
+#[derive(Debug, Clone)]
+pub struct Pin {
+    /// The block it is in.
+    pub block: u32,
+    /// Its place in the block.
+    pub tx: u32,
+    /// Where it stands.
+    dot: Dot,
+    /// The coins on its ways, as far as they have been seen. They hold their
+    /// own ends, so they stay when the map lets the scope go.
+    coins: Vec<Coin>,
+}
+
+impl Pin {
+    /// Where the pinned dot stands.
+    pub(crate) fn dot(&self) -> Dot {
+        self.dot
+    }
+
+    /// The pin of the dot found.
+    fn new(map: &Map, found: Found) -> Self {
+        let mut pin = Self {
+            block: found.block,
+            tx: found.tx,
+            dot: found.dot,
+            coins: Vec::new(),
+        };
+        pin.look(map);
+
+        pin
+    }
+
+    /// True if it is the pin of the dot found.
+    fn is(&self, found: Found) -> bool {
+        (self.block, self.tx) == (found.block, found.tx)
+    }
+
+    /// Adds the coins on its ways that the map now holds. None is taken away,
+    /// so a lit way does not shrink as the view moves.
+    fn look(&mut self, map: &Map) {
+        for coin in map.path(self.block, self.tx, MOST_LIT).unwrap_or_default() {
+            if !self.coins.contains(&coin) {
+                self.coins.push(coin);
+            }
+        }
+    }
+}
+
+/// What a dot or a row stands for.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Mode {
+    /// A dot is a transaction, a line is a coin.
+    #[default]
+    Transactions,
+    /// A row is an address, a bar is a transaction.
+    Addresses,
+}
+
+/// What the window shows.
+#[derive(Debug)]
+pub struct Shown {
+    /// The dots.
+    pub map: Map,
+    /// Which part of them is on screen, once there is a block.
+    pub camera: Option<Camera>,
+    /// Why there is nothing to read, if so.
+    pub waiting: Option<String>,
+    /// How many blocks the loader has to read, once it said so.
+    pub(crate) reading: Option<u32>,
+    /// The axes the dots keep while the scale is locked, whatever the zoom.
+    pub lock: Option<Axes>,
+    /// What the sync says, or why there is none.
+    pub sync: String,
+    /// Where the sync writes its status, if one runs.
+    pub sync_status: Option<Shared>,
+    /// The blocks to ask the loader for, as a frame found it has no dots for
+    /// them.
+    pub ask: Option<Range<u32>>,
+    /// The transaction whose whole way to ask the loader for.
+    pub ask_path: Option<At>,
+    /// The bytes of a copy of the map, for the loader to save.
+    pub save: Option<Vec<u8>>,
+    /// The transaction whose addresses to ask the loader for.
+    pub ask_card: Option<At>,
+    /// The search to ask the loader for.
+    pub ask_search: Option<String>,
+    /// The searched address and its last transaction, to ask the loader for
+    /// those after it.
+    pub ask_newer: Option<(String, At)>,
+    /// The ids whose written addresses the loader is to fetch, in place of
+    /// those asked before.
+    pub ask_texts: Option<Vec<u32>>,
+    /// The transaction whose id is wanted.
+    pub ask_txid: Option<At>,
+    /// What is known of addresses.
+    pub addresses: Addresses,
+    /// How the dots are laid out this frame.
+    pub lay: Lay,
+    /// When the last slide of the dots began, while single dots show.
+    slid: Option<f64>,
+    /// Which of the two modes is on.
+    pub mode: Mode,
+    /// What the addresses mode holds.
+    pub streams: Streams,
+    /// The blocks to ask the loader for, for the addresses of their
+    /// transactions.
+    pub ask_flows: Option<Range<u32>>,
+    /// The ids whose balances to ask the loader for, in place of those asked
+    /// before.
+    pub ask_history: Option<Vec<u32>>,
+    /// The money tree that is open, in place of the map.
+    pub tree: Option<TreeView>,
+    /// The transaction whose tree to ask the loader for.
+    pub ask_tree: Option<At>,
+    /// The gold lines of this frame.
+    pub gold: Vec<Gold>,
+    /// The dot clicked, if one is.
+    pub pin: Option<Pin>,
+    /// The coins to draw bright: those of the pinned dot, or else of the one
+    /// pointed at.
+    pub lit: Vec<Coin>,
+}
+
+impl Shown {
+    /// An empty map that may take `room` bytes.
+    #[must_use]
+    pub fn new(room: u64) -> Self {
+        Self {
+            map: Map::new(room),
+            camera: None,
+            waiting: None,
+            reading: None,
+            lock: None,
+            sync: String::new(),
+            sync_status: None,
+            ask: None,
+            ask_path: None,
+            save: None,
+            ask_card: None,
+            ask_search: None,
+            ask_newer: None,
+            ask_texts: None,
+            ask_txid: None,
+            addresses: Addresses::default(),
+            lay: Lay::default(),
+            slid: None,
+            mode: Mode::default(),
+            streams: Streams::default(),
+            ask_flows: None,
+            ask_history: None,
+            tree: None,
+            ask_tree: None,
+            gold: Vec::new(),
+            pin: None,
+            lit: Vec::new(),
+        }
+    }
+
+    /// Pins the transaction at `at`, or lets the pin go with none.
+    pub(crate) fn pin_at(&mut self, at: Option<At>) {
+        let found = at.and_then(|(block, tx)| {
+            let dot = self.map.dot(block, tx)?;
+            Some(Found {
+                block,
+                tx,
+                time: dot.time,
+                dot,
+            })
+        });
+        // Clicked again, its tree opens.
+        if let Some(found) = found
+            && self.pin.as_ref().is_some_and(|pin| pin.is(found))
+        {
+            self.open_tree((found.block, found.tx));
+            return;
+        }
+        self.pin = found.map(|found| Pin::new(&self.map, found));
+        // The way beyond the scope is read from the index.
+        self.ask_path = at;
+    }
+
+    /// Takes in what the loader tells. True if the dots held are forgotten.
+    pub fn take(&mut self, update: Update) -> bool {
+        match update {
+            Update::Waiting(why) => self.waiting = Some(why),
+            Update::Reading { total } => self.reading = Some(total),
+            Update::Reset => {
+                self.map.clear();
+                self.reading = None;
+                self.ask = None;
+                self.ask_path = None;
+                // Another transaction may stand where it did.
+                self.pin = None;
+                self.lit.clear();
+                self.gold.clear();
+                self.ask_card = None;
+                self.ask_texts = None;
+                self.ask_txid = None;
+                self.ask_search = self.addresses.reset();
+                self.ask_newer = None;
+                self.streams = Streams::default();
+                self.ask_flows = None;
+                self.ask_history = None;
+                // Another transaction may stand where it did.
+                self.tree = None;
+                self.ask_tree = None;
+                return true;
+            }
+            Update::Restored(saved) => {
+                self.map.restore(*saved);
+                return self.take(Update::Blocks(Vec::new()));
+            }
+            Update::Mark { hash } => self.save = Some(self.map.save(hash)),
+            Update::Blocks(blocks) => {
+                self.waiting = None;
+                self.map.add(&blocks);
+                if !blocks.is_empty() {
+                    self.look_up_again();
+                    self.streams.stale();
+                    // New blocks may spend what it paid.
+                    self.ask_tree = self.tree.as_ref().map(TreeView::at);
+                }
+                if let Some((first, last)) = self.map.times() {
+                    let (first, last) = (f64::from(first), f64::from(last));
+                    match &mut self.camera {
+                        Some(camera) => camera.set_chain(first, last),
+                        None => self.camera = Some(Camera::new(first, last)),
+                    }
+                }
+            }
+            Update::Flows { blocks, txs } => self.streams.take_flows(blocks, txs),
+            Update::History { id, steps } => self.streams.take_history(id, steps),
+            Update::Tree(tree) => self.tree_came(tree),
+            Update::Scope {
+                blocks,
+                coins,
+                outs,
+            } => {
+                self.map.set_scope(blocks, &coins, &outs);
+                self.look();
+            }
+            Update::Outgoing { blocks, coins } => {
+                self.map.add_outgoing(blocks, &coins);
+                self.look();
+            }
+            Update::Path { at, coins } => {
+                // The pin may have moved on since it was asked.
+                if let Some(pin) = &mut self.pin
+                    && (pin.block, pin.tx) == at
+                {
+                    pin.coins = self.map.placed(&coins);
+                }
+            }
+            Update::Card(card) => self.addresses.take_card(card),
+            Update::Search { text, found } => {
+                self.addresses
+                    .found(&self.map, self.camera.as_mut(), &text, found);
+            }
+            Update::More {
+                text,
+                balance,
+                txs,
+                more,
+            } => {
+                let piece = (balance, txs.as_slice(), more);
+                self.addresses
+                    .add(&self.map, self.camera.as_mut(), &text, piece);
+            }
+            Update::Text { id, text } => self.addresses.take_text(id, text),
+            Update::Txid { at, txid } => self.addresses.take_txid(at, txid),
+            Update::TextTrouble(why) => self.addresses.trouble = why,
+        }
+
+        false
+    }
+
+    /// Lays the dots out by `axes` at the time `now`: they slide there from
+    /// the axes before. True while they are on the way.
+    #[allow(clippy::cast_possible_truncation)]
+    fn slide(&mut self, axes: Axes, now: f64) -> bool {
+        let since = match self.slid {
+            // None showed before: they stand there at once.
+            None => {
+                self.lay = Lay::still(axes);
+                now - SLIDE
+            }
+            Some(_) if axes != self.lay.to => {
+                self.lay = Lay {
+                    from: self.lay.to,
+                    to: axes,
+                    done: 0.0,
+                };
+                now
+            }
+            Some(since) => since,
+        };
+        self.slid = Some(since);
+        self.lay.done = ((now - since) / SLIDE).clamp(0.0, 1.0) as f32;
+
+        self.lay.done < 1.0
+    }
+
+    /// Adds what the map now holds to the way of the pin.
+    fn look(&mut self) {
+        if let Some(pin) = &mut self.pin {
+            pin.look(&self.map);
+        }
+    }
+
+    /// The period the map is folded by when it is `width` points across, or
+    /// `None` when transactions show one by one.
+    #[must_use]
+    pub fn fold_level(&self, width: f64) -> Option<Level> {
+        let (left, span) = self.camera.as_ref()?.times();
+        // Locked, the dots stay as far as a scope has room for all that would
+        // be read for them.
+        if let Some(axes) = self.lock.filter(|_| self.mode == Mode::Transactions) {
+            let near = f64::from(axes.column());
+            let held =
+                self.map.count_before(left + span + near) - self.map.count_before(left - near);
+            if held <= SCOPE_TXS {
+                return None;
+            }
+        }
+        let count = self.map.count_before(left + span) - self.map.count_before(left);
+
+        Level::of(span, width, usize::try_from(count).unwrap_or(usize::MAX))
+    }
+
+    /// The line at the top.
+    fn status(&self) -> String {
+        if let Some(why) = &self.waiting {
+            return why.clone();
+        }
+        if self.map.blocks() == 0 {
+            return "Reading the index...".to_string();
+        }
+        let mut status = format!(
+            "{} transactions in {} blocks",
+            self.map.txs(),
+            self.map.blocks()
+        );
+        if let Some(before) = self.map.left_out() {
+            status.push_str(". Arcs of hours and days before ");
+            status.push_str(&date(before));
+            status.push_str(" do not fit in memory and are left out");
+        }
+
+        status
+    }
+}
+
+/// The size of a part of the screen, in points.
+fn size(rect: Rect) -> Size {
+    Size {
+        width: f64::from(rect.width()),
+        height: f64::from(rect.height()),
+    }
+}
+
+/// A period the view is inside: its name, and when it starts and ends.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Crumb {
+    name: String,
+    start: i64,
+    end: i64,
+}
+
+/// The periods that hold the view from `left` that is `span` across, widest
+/// first: the year, month, day and hour of its middle, as far as the view is
+/// no longer than each.
+#[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+fn crumbs(left: f64, span: f64) -> Vec<Crumb> {
+    const DAY: i64 = 86_400;
+    let middle = (left + span / 2.0) as i64;
+    let (year, ..) = civil(middle.div_euclid(DAY));
+    let (day_start, day_end) = Level::Day.period(middle);
+    let title = Level::Day.title(day_start);
+    // "5 Jul 2012": the day and the month, then the month alone.
+    let mut words = title.split(' ');
+    let day = words.next().unwrap_or_default();
+    let short = words.next().unwrap_or_default();
+    let (month_start, month_end) = Level::Month.period(middle);
+    let hour = Level::Hour.period(middle);
+    let periods = [
+        Crumb {
+            name: year.to_string(),
+            start: days(year, 1, 1) * DAY,
+            end: days(year + 1, 1, 1) * DAY,
+        },
+        Crumb {
+            name: short.to_string(),
+            start: month_start,
+            end: month_end,
+        },
+        Crumb {
+            name: format!("{day} {short}"),
+            start: day_start,
+            end: day_end,
+        },
+        Crumb {
+            name: format!("{:02}:00", hour.0.rem_euclid(DAY) / 3_600),
+            start: hour.0,
+            end: hour.1,
+        },
+    ];
+
+    periods
+        .into_iter()
+        .take_while(|crumb| span <= (crumb.end - crumb.start) as f64 * 1.01)
+        .collect()
+}
+
+/// One step out: to the narrowest period around that is wider than the view,
+/// or else to the whole chain.
+#[allow(clippy::cast_precision_loss)]
+pub(crate) fn step_out(camera: &mut Camera) {
+    let (left, span) = camera.times();
+    let wider = crumbs(left, span)
+        .into_iter()
+        .rev()
+        .find(|crumb| (crumb.end - crumb.start) as f64 > span * 1.01);
+    let mut next = *camera;
+    if let Some(crumb) = wider {
+        next.show(crumb.start as f64, crumb.end as f64);
+    }
+    // A period longer than the chain changes nothing.
+    if next == *camera {
+        camera.fit();
+    } else {
+        *camera = next;
+    }
+}
+
+/// Where the view is, as periods from the widest down. A click on one goes
+/// there.
+#[allow(clippy::cast_precision_loss)]
+fn trail(ui: &mut egui::Ui, shown: &mut Shown) {
+    let Some(camera) = &mut shown.camera else {
+        return;
+    };
+    let (left, span) = camera.times();
+    // A way on the map closes the tree that stands over it.
+    if ui.add(egui::Button::new("All").frame(false)).clicked() {
+        camera.fit();
+        shown.tree = None;
+    }
+    for crumb in crumbs(left, span) {
+        ui.label("\u{203a}");
+        if ui.add(egui::Button::new(crumb.name).frame(false)).clicked() {
+            camera.show(crumb.start as f64, crumb.end as f64);
+            shown.tree = None;
+        }
+    }
+}
+
+/// The panels of one frame. Returns where the map goes, in points.
+pub fn panels(ui: &mut egui::Ui, shown: &mut Shown) -> Rect {
+    let mut typing = false;
+    egui::Panel::top("top").show(ui, |ui| {
+        ui.horizontal(|ui| {
+            typing = address::search_bar(ui, shown);
+            ui.separator();
+            for (mode, name) in [
+                (Mode::Transactions, "Transactions"),
+                (Mode::Addresses, "Addresses"),
+            ] {
+                if ui.selectable_value(&mut shown.mode, mode, name).clicked() {
+                    shown.tree = None;
+                }
+            }
+            if shown.mode == Mode::Transactions {
+                lock_button(ui, shown);
+            }
+            ui.separator();
+            trail(ui, shown);
+            let right = egui::Layout::right_to_left(egui::Align::Center);
+            ui.with_layout(right, |ui| ui.label(shown.status()));
+        });
+    });
+    egui::Panel::bottom("timeline").show(ui, |ui| {
+        if !shown.sync.is_empty() {
+            ui.label(&shown.sync);
+        }
+        timeline(ui, shown);
+    });
+    let mut area = Rect::NOTHING;
+    egui::CentralPanel::default()
+        .frame(egui::Frame::NONE)
+        .show(ui, |ui| {
+            // The tree stands in place of either mode.
+            let (folded, rows) = if shown.tree.is_some() {
+                area = treeview::show(ui, shown, typing);
+                (true, Vec::new())
+            } else {
+                match shown.mode {
+                    Mode::Transactions => {
+                        area = map(ui, shown, typing);
+                        let folded = shown.fold_level(f64::from(area.width())).is_some();
+                        (folded, Vec::new())
+                    }
+                    // It has no thread lines: the searched address has a row.
+                    Mode::Addresses => {
+                        let (all, rows) = streams::show(ui, shown, typing);
+                        area = all;
+                        (true, rows)
+                    }
+                }
+            };
+            loading::over(ui, shown, area, &rows);
+            address::over(ui, shown, area, folded, rows);
+        });
+
+    area
+}
+
+/// A ring as it stands on screen.
+#[derive(Debug, Clone, Copy)]
+struct Ring {
+    fold: Fold,
+    centre: Pos2,
+    radius: f32,
+}
+
+/// The ring of one period, in view or not.
+#[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+fn ring_of(map: &Map, camera: &Camera, level: Level, area: Rect, fold: Fold) -> Ring {
+    let size = size(area);
+    let (first, last) = map.times().unwrap_or_default();
+    // The first and newest rings stay inside the chain.
+    let time =
+        f64::midpoint(fold.start as f64, fold.end as f64).clamp(f64::from(first), f64::from(last));
+    let widest = (level.nominal() / camera.times().1 * size.width * 0.9).min(MOST_RING);
+    let most = map.folds().most(level).max(1) as f64;
+    // The fourth root, so that the quiet first years are not all specks beside
+    // the busy ones.
+    let across = (widest * (fold.txs as f64 / most).powf(0.25)).max(LEAST_RING);
+    let y = area.min.y + camera.y(0.5, size) as f32;
+
+    Ring {
+        fold,
+        centre: pos2(area.min.x + camera.x(time, size) as f32, y),
+        radius: (across / 2.0) as f32,
+    }
+}
+
+/// The rings in view. Their size depends on the zoom alone, not on where the
+/// view stands.
+fn rings(map: &Map, camera: &Camera, level: Level, area: Rect) -> Vec<Ring> {
+    let (left, span) = camera.times();
+    // A ring just outside still shows in part.
+    let spare = span / size(area).width * MOST_RING;
+
+    map.folds()
+        .between(level, left - spare, left + span + spare)
+        .iter()
+        .map(|&fold| ring_of(map, camera, level, area, fold))
+        .collect()
+}
+
+/// The links shown as arcs. First the faint ones: the biggest out of each ring
+/// in view. Then the lit ones: all those of the ring pointed at.
+fn arcs(
+    folds: &Folds,
+    level: Level,
+    rings: &[Ring],
+    hovered: Option<Ring>,
+) -> (Vec<Link>, Vec<Link>) {
+    let faint = rings
+        .iter()
+        .filter_map(|ring| {
+            folds
+                .links_from(level, ring.fold.start)
+                .max_by_key(|link| link.amount)
+        })
+        .collect();
+    let lit = hovered.map_or_else(Vec::new, |ring| {
+        folds
+            .links_to(level, ring.fold.start)
+            .chain(folds.links_from(level, ring.fold.start))
+            .collect()
+    });
+
+    (faint, lit)
+}
+
+/// How thick the arc of a link is, in points: more money, thicker. `most` is
+/// the biggest link of its level.
+#[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+fn arc_width(amount: u64, most: u64) -> f32 {
+    1.0 + 5.0 * (amount as f64 / most.max(1) as f64).sqrt() as f32
+}
+
+/// Draws the arcs of the links over the middle line.
+#[allow(clippy::cast_precision_loss)]
+fn draw_arcs(
+    painter: &egui::Painter,
+    map: &Map,
+    camera: &Camera,
+    level: Level,
+    area: Rect,
+    links: &[Link],
+    colour: Color32,
+) {
+    let most = map.folds().most_link(level);
+    // The ring at an end of a link, which may be out of view.
+    let end = |start: i64| {
+        let fold = map
+            .folds()
+            .between(level, start as f64, start as f64 + 1.0)
+            .first()?;
+
+        Some(ring_of(map, camera, level, area, *fold))
+    };
+    for link in links {
+        let (Some(from), Some(to)) = (end(link.from), end(link.to)) else {
+            continue;
+        };
+        let ceiling = ((from.centre.y - area.min.y) * 0.6).max(0.0);
+        let rise = (14.0 + 0.34 * (to.centre.x - from.centre.x).abs()).min(ceiling) * 1.25;
+        let a = from.centre - vec2(0.0, from.radius);
+        let b = to.centre - vec2(0.0, to.radius);
+        painter.add(CubicBezierShape::from_points_stroke(
+            [a, a - vec2(0.0, rise), b - vec2(0.0, rise), b],
+            false,
+            Color32::TRANSPARENT,
+            Stroke::new(arc_width(link.amount, most), colour),
+        ));
+    }
+}
+
+/// The ring under the mouse, the nearest if two are.
+fn ring_at(rings: &[Ring], mouse: Pos2) -> Option<Ring> {
+    rings
+        .iter()
+        .filter(|ring| ring.centre.distance(mouse) <= ring.radius + 2.0)
+        .min_by(|a, b| {
+            let (a, b) = (a.centre.distance(mouse), b.centre.distance(mouse));
+            a.total_cmp(&b)
+        })
+        .copied()
+}
+
+/// Draws the middle line and the rings on it, with their counts when there is
+/// room.
+fn draw_rings(
+    painter: &egui::Painter,
+    rings: &[Ring],
+    line: f32,
+    labelled: bool,
+    hovered: Option<Ring>,
+) {
+    painter.hline(
+        painter.clip_rect().x_range(),
+        line,
+        Stroke::new(1.0, Color32::from_white_alpha(26)),
+    );
+    for ring in rings {
+        let hovered = hovered.is_some_and(|other| other.fold.start == ring.fold.start);
+        let (alpha, rim, width, text) = if hovered {
+            (110, Color32::from_rgb(235, 247, 255), 2.0, Color32::WHITE)
+        } else {
+            (56, RIM, 1.5, Color32::from_rgb(160, 166, 176))
+        };
+        let fill = Color32::from_rgba_unmultiplied(122, 196, 242, alpha);
+        painter.circle(ring.centre, ring.radius, fill, Stroke::new(width, rim));
+        if labelled {
+            // Under the ring: the arcs are over it.
+            painter.text(
+                pos2(ring.centre.x, ring.centre.y + ring.radius + 7.0),
+                Align2::CENTER_TOP,
+                short(ring.fold.txs),
+                FontId::proportional(11.0),
+                text,
+            );
+        }
+    }
+}
+
+/// What is told of a ring that is pointed at.
+fn about(level: Level, fold: &Fold) -> String {
+    let transactions = if fold.txs == 1 {
+        "transaction"
+    } else {
+        "transactions"
+    };
+    let first = grouped(u64::from(fold.first));
+    let blocks = if fold.first == fold.last {
+        format!("block {first}")
+    } else {
+        format!("blocks {first} to {}", grouped(u64::from(fold.last)))
+    };
+
+    format!(
+        "{}\n{} {transactions}\n{blocks}\n{} in outputs, change included\nclick: open its {}",
+        level.title(fold.start),
+        grouped(fold.txs),
+        btc(fold.out),
+        level.opens()
+    )
+}
+
+/// Where a dot is on screen.
+#[allow(clippy::cast_possible_truncation)]
+fn place(camera: &Camera, area: Rect, lay: Lay, dot: Dot) -> Pos2 {
+    let size = size(area);
+    let (time, height) = lay.spot(dot);
+
+    area.min
+        + vec2(
+            camera.x(time, size) as f32,
+            camera.y(f64::from(height), size) as f32,
+        )
+}
+
+/// Marks a dot, with a ring in `colour`.
+fn mark(painter: &egui::Painter, centre: Pos2, colour: Color32) {
+    painter.circle_filled(centre, 3.0, colour);
+    painter.circle_stroke(centre, 6.0, Stroke::new(1.5, colour));
+}
+
+/// The dot under the mouse, when transactions show one by one.
+fn dot_at(map: &Map, camera: &Camera, area: Rect, lay: Lay, mouse: Pos2) -> Option<Found> {
+    let size = size(area);
+    let at = mouse - area.min;
+    let reach = (
+        REACH / size.width * camera.times().1,
+        REACH / size.height * camera.heights().1,
+    );
+
+    map.at(
+        camera.time_at(f64::from(at.x), size),
+        camera.height_at(f64::from(at.y), size),
+        reach,
+        lay,
+    )
+}
+
+/// A click: on a ring it zooms to the ring's period, on a dot it pins the dot,
+/// and on empty space it lets the pin go.
+#[allow(clippy::cast_precision_loss)]
+fn click(shown: &mut Shown, area: Rect, mouse: Pos2) {
+    let level = shown.fold_level(f64::from(area.width()));
+    let Some(camera) = &mut shown.camera else {
+        return;
+    };
+    if let Some(level) = level {
+        if let Some(ring) = ring_at(&rings(&shown.map, camera, level, area), mouse) {
+            camera.show(ring.fold.start as f64, ring.fold.end as f64);
+        } else {
+            shown.pin = None;
+        }
+    } else {
+        match dot_at(&shown.map, camera, area, shown.lay, mouse) {
+            // Clicked again, its tree opens.
+            Some(found) if shown.pin.as_ref().is_some_and(|pin| pin.is(found)) => {
+                shown.open_tree((found.block, found.tx));
+            }
+            found => {
+                shown.pin = found.map(|found| Pin::new(&shown.map, found));
+                // The way beyond the scope is read from the index.
+                shown.ask_path = found.map(|found| (found.block, found.tx));
+            }
+        }
+    }
+}
+
+/// What is under the mouse when transactions show one by one: lights its ways,
+/// unless a dot is pinned, marks the ends of what is lit and the dot, and
+/// returns what to tell of it.
+fn point(
+    painter: &egui::Painter,
+    response: &egui::Response,
+    shown: &mut Shown,
+    camera: &Camera,
+    area: Rect,
+) -> Option<String> {
+    let found = response
+        .hover_pos()
+        .and_then(|mouse| dot_at(&shown.map, camera, area, shown.lay, mouse));
+    // While one is pinned, the one pointed at is only told of.
+    if let Some(found) = found
+        && shown.pin.is_none()
+    {
+        shown.lit = shown
+            .map
+            .path(found.block, found.tx, MOST_LIT)
+            .unwrap_or_default();
+    }
+    let white = Color32::from_rgb(235, 247, 255);
+    for coin in &shown.lit {
+        for dot in [coin.from, coin.to] {
+            painter.circle_filled(place(camera, area, shown.lay, dot), 2.5, white);
+        }
+    }
+    let found = found?;
+    if !response.dragged() {
+        response.ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    mark(painter, place(camera, area, shown.lay, found.dot), white);
+    let click = if shown.pin.as_ref().is_some_and(|pin| pin.is(found)) {
+        "click again: its money tree. Esc lets go"
+    } else {
+        "click: keep its threads lit"
+    };
+
+    Some(format!(
+        "{}\nblock {}, transaction {}\n{click}",
+        date(i64::from(found.dot.clock)),
+        found.block,
+        found.tx
+    ))
+}
+
+/// What across and up stand for, while dots show, or why a locked scale
+/// shows none.
+fn scale(
+    painter: &egui::Painter,
+    camera: &Camera,
+    area: Rect,
+    shown: &Shown,
+    level: Option<Level>,
+) {
+    let locked = shown.lock.is_some();
+    if level.is_none() {
+        heights(painter, camera, area, shown.lay.to, locked);
+    } else if locked {
+        let why = "scale locked: too many transactions here for dots, zoom in";
+        corner(painter, area, why);
+    }
+}
+
+/// What up stands for: a faint line at each named height, and at the top
+/// what across and up are. `locked` if the zoom does not change them.
+#[allow(clippy::cast_possible_truncation)]
+fn heights(painter: &egui::Painter, camera: &Camera, area: Rect, axes: Axes, locked: bool) {
+    let size = size(area);
+    let small = FontId::proportional(12.0);
+    for (height, name) in axes.marks() {
+        let y = area.min.y + camera.y(f64::from(height), size) as f32;
+        painter.hline(
+            area.x_range(),
+            y,
+            Stroke::new(1.0, Color32::from_white_alpha(12)),
+        );
+        painter.text(
+            pos2(area.min.x + 4.0, y - 2.0),
+            Align2::LEFT_BOTTOM,
+            name,
+            small.clone(),
+            Color32::GRAY,
+        );
+    }
+    let mut told = axes.told().to_string();
+    if locked {
+        told.push_str(" (locked)");
+    }
+    corner(painter, area, told);
+}
+
+/// Writes at the top left of the map.
+fn corner(painter: &egui::Painter, area: Rect, text: impl ToString) {
+    painter.text(
+        pos2(area.min.x + 4.0, area.min.y + 4.0),
+        Align2::LEFT_TOP,
+        text,
+        FontId::proportional(12.0),
+        Color32::GRAY,
+    );
+}
+
+/// The button that keeps what across and up stand for, whatever the zoom.
+fn lock_button(ui: &mut egui::Ui, shown: &mut Shown) {
+    let mut locked = shown.lock.is_some();
+    let hint = "zoom without changing what across and up stand for";
+    if ui
+        .toggle_value(&mut locked, "lock scale")
+        .on_hover_text(hint)
+        .changed()
+    {
+        shown.lock = locked.then_some(shown.lay.to);
+    }
+}
+
+/// Holds the dots and coins of the view while they show, folded by no
+/// `level`, and lays them out.
+fn hold(ui: &egui::Ui, shown: &mut Shown, level: Option<Level>, (left, span): (f64, f64)) {
+    let axes = shown.lock.unwrap_or(Axes::of(span));
+    if level.is_some() {
+        shown.map.drop_scope();
+        shown.slid = None;
+        // What is drawn over the rings goes by the zoom, not by what showed.
+        shown.lay = Lay::still(axes);
+        return;
+    }
+    if shown.slide(axes, ui.input(|input| input.time)) {
+        ui.ctx().request_repaint();
+    }
+    let near = shown.lay.reach();
+    if let Some(blocks) = shown.map.wants(left - near, left + span + near) {
+        shown.ask = Some(blocks);
+    }
+}
+
+/// The map itself: drag, wheel, time labels, the rings and what is pointed at.
+/// Single dots are drawn under it.
+#[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+fn map(ui: &mut egui::Ui, shown: &mut Shown, typing: bool) -> Rect {
+    let area = ui.available_rect_before_wrap();
+    let response = ui.allocate_rect(area, Sense::click_and_drag());
+    let size = size(area);
+    if let Some(camera) = &mut shown.camera {
+        let drag = response.drag_delta();
+        camera.pan(f64::from(drag.x), f64::from(drag.y), size);
+        if let Some(mouse) = response.hover_pos() {
+            let scroll = ui.input(|input| input.smooth_scroll_delta.y);
+            if scroll != 0.0 {
+                let across = f64::from((scroll * ZOOM_PER_POINT).exp());
+                let at = mouse - area.min;
+                camera.zoom(across, 1.0, f64::from(at.x), f64::from(at.y), size);
+            }
+        }
+    }
+    // Before anything is drawn, so that the frame shows where a click leads.
+    let clicked = response.clicked().then(|| response.interact_pointer_pos());
+    if let Some(mouse) = clicked.flatten() {
+        click(shown, area, mouse);
+    }
+    // Lets the pin go first, and with none goes a step out.
+    if !typing
+        && ui.input(|input| input.key_pressed(egui::Key::Escape))
+        && shown.pin.take().is_none()
+        && let Some(camera) = &mut shown.camera
+    {
+        step_out(camera);
+    }
+
+    shown.look_up_pin();
+
+    let level = shown.fold_level(size.width);
+    shown.lit.clear();
+    if let Some(pin) = &shown.pin {
+        shown.lit.clone_from(&pin.coins);
+    }
+    let Some(camera) = shown.camera else {
+        return area;
+    };
+    let (left, span) = camera.times();
+    hold(ui, shown, level, (left, span));
+    let painter = ui.painter_at(area);
+    scale(&painter, &camera, area, shown, level);
+    // Inside a column, across is not the time: no label is finer than one.
+    let column = level.map_or(i64::from(shown.lay.to.column()), |_| 0);
+    for tick in ticks(left, span, size.width, LABEL_GAP)
+        .into_iter()
+        .filter(|tick| column == 0 || tick.time % column == 0)
+    {
+        let x = area.min.x + camera.x(tick.time as f64, size) as f32;
+        painter.vline(
+            x,
+            area.y_range(),
+            Stroke::new(1.0, Color32::from_white_alpha(12)),
+        );
+        painter.text(
+            pos2(x + 4.0, area.max.y - 4.0),
+            Align2::LEFT_BOTTOM,
+            tick.label,
+            FontId::proportional(12.0),
+            Color32::GRAY,
+        );
+    }
+
+    let pointed = if let Some(level) = level {
+        let rings = rings(&shown.map, &camera, level, area);
+        let hovered = response
+            .hover_pos()
+            .and_then(|mouse| ring_at(&rings, mouse));
+        let line = area.min.y + camera.y(0.5, size) as f32;
+        let labelled = level.nominal() / span * size.width >= LABELLED;
+        let (faint, lit) = arcs(shown.map.folds(), level, &rings, hovered);
+        // Fainter still while others are lit.
+        let alpha = if lit.is_empty() { 70 } else { 30 };
+        let colour = Color32::from_rgba_unmultiplied(122, 196, 242, alpha);
+        draw_arcs(&painter, &shown.map, &camera, level, area, &faint, colour);
+        let colour = Color32::from_rgba_unmultiplied(235, 247, 255, 190);
+        draw_arcs(&painter, &shown.map, &camera, level, area, &lit, colour);
+        draw_rings(&painter, &rings, line, labelled, hovered);
+        // The rings that hold the searched address.
+        for ring in &rings {
+            if shown.addresses.holds(&ring.fold) {
+                painter.circle_stroke(ring.centre, ring.radius + 2.0, Stroke::new(2.0, GOLD));
+            }
+        }
+        // A ring takes a click.
+        if hovered.is_some() && !response.dragged() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+
+        hovered.map(|ring| about(level, &ring.fold))
+    } else {
+        let near = shown.lay.reach();
+        for &dot in shown
+            .addresses
+            .dots_between(left - near, left + span + near)
+        {
+            painter.circle_filled(place(&camera, area, shown.lay, dot), 3.5, GOLD);
+        }
+        point(&painter, &response, shown, &camera, area)
+    };
+    if let Some(pin) = &shown.pin {
+        mark(&painter, place(&camera, area, shown.lay, pin.dot), PINNED);
+    }
+    if let Some(text) = pointed {
+        response.on_hover_text_at_pointer(text);
+    }
+
+    area
+}
+
+/// How busy each period is, as bars along the timeline. The square root
+/// keeps the quiet first year visible beside the busy months.
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss
+)]
+fn bars(painter: &egui::Painter, rect: Rect, map: &Map) {
+    let parts = (rect.width() / BAR) as usize;
+    for (part, share) in map.activity(parts).into_iter().enumerate() {
+        if share == 0.0 {
+            continue;
+        }
+        let x = rect.min.x + part as f32 * rect.width() / parts as f32;
+        let tall = (share.sqrt() * rect.height()).max(1.0);
+        painter.rect_filled(
+            Rect::from_min_max(pos2(x, rect.max.y - tall), pos2(x + BAR, rect.max.y)),
+            0.0,
+            Color32::from_rgb(45, 90, 140),
+        );
+    }
+}
+
+/// Gold on the timeline at `rect`, which is `length` seconds from `first`,
+/// where the searched address was active.
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss
+)]
+fn active(painter: &egui::Painter, rect: Rect, addresses: &Addresses, first: f64, length: f64) {
+    if addresses.dots().is_empty() {
+        return;
+    }
+    let parts = (rect.width() / BAR) as usize;
+    let each = length / parts.max(1) as f64;
+    for part in 0..parts {
+        let from = first + part as f64 * each;
+        // The last one takes in the last block.
+        let to = if part + 1 == parts {
+            f64::MAX
+        } else {
+            from + each
+        };
+        if addresses.any_between(from, to) {
+            let x = rect.min.x + part as f32 * rect.width() / parts as f32;
+            painter.rect_filled(
+                // Half a bar wide, so that the bars still show between.
+                Rect::from_min_max(pos2(x, rect.min.y), pos2(x + BAR / 2.0, rect.max.y)),
+                0.0,
+                GOLD,
+            );
+        }
+    }
+}
+
+/// The whole chain in a strip, with what is on screen marked. A click or a
+/// drag on it moves there.
+#[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+fn timeline(ui: &mut egui::Ui, shown: &mut Shown) {
+    let (rect, response) = ui.allocate_exact_size(
+        vec2(ui.available_width(), TIMELINE_HEIGHT),
+        Sense::click_and_drag(),
+    );
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 2.0, Color32::from_gray(24));
+    let (Some(camera), Some((first, last))) = (&mut shown.camera, shown.map.times()) else {
+        return;
+    };
+    let width = f64::from(rect.width());
+    if let Some(mouse) = response.interact_pointer_pos() {
+        camera.jump(f64::from(mouse.x - rect.min.x), width);
+        shown.tree = None;
+    }
+    bars(&painter, rect, &shown.map);
+    let (first, length) = (f64::from(first), f64::from(last - first).max(1.0));
+    active(&painter, rect, &shown.addresses, first, length);
+    for tick in ticks(first, length, width, LABEL_GAP) {
+        let x = rect.min.x + ((tick.time as f64 - first) / length * width) as f32;
+        painter.text(
+            pos2(x + 3.0, rect.center().y),
+            Align2::LEFT_CENTER,
+            tick.label,
+            FontId::proportional(11.0),
+            Color32::from_gray(220),
+        );
+    }
+    let (from, to) = camera.mark(width);
+    let mark = Rect::from_x_y_ranges(
+        rect.min.x + from as f32..=rect.min.x + to as f32,
+        rect.y_range(),
+    );
+    painter.rect_stroke(
+        mark,
+        2.0,
+        Stroke::new(1.5, Color32::from_rgb(120, 180, 240)),
+        egui::StrokeKind::Inside,
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::draw::lay_out;
+    use crate::load::{self, Block};
+    use crate::rows::Flow;
+    use crate::tree::{Node, Tree};
+    use crate::treeview::TreeView;
+
+    /// Room for any map of these tests.
+    const ROOM: u64 = 1 << 30;
+
+    /// Answers what the last frame asked for, as the loader would.
+    fn answer(shown: &mut Shown, blocks: &[Block]) {
+        if let Some(asked) = shown.ask.take() {
+            let coins = blocks[asked.start as usize..asked.end as usize]
+                .iter()
+                .map(|block| block.coins.clone())
+                .collect();
+            let outs = blocks[asked.start as usize..asked.end as usize]
+                .iter()
+                .map(|block| vec![0; block.txs as usize])
+                .collect();
+            shown.take(Update::Scope {
+                blocks: asked,
+                coins,
+                outs,
+            });
+        }
+    }
+
+    fn blocks() -> Vec<Block> {
+        vec![Block {
+            height: 0,
+            time: 1000,
+            clock: 1000,
+            gap: 0,
+            txs: 2,
+            out: 0,
+            coins: Vec::new(),
+        }]
+    }
+
+    /// Two years of a block a day, the newest with many transactions.
+    fn years() -> Shown {
+        let blocks: Vec<Block> = (0..730)
+            .map(|height| Block {
+                height,
+                time: 1_231_006_505 + height * 86_400,
+                clock: 1_231_006_505 + height * 86_400,
+                gap: if height == 0 { 0 } else { 86_400 },
+                txs: if height == 729 { 900 } else { 1 },
+                out: 5_000_000_000,
+                coins: Vec::new(),
+            })
+            .collect();
+        let mut shown = Shown::new(ROOM);
+        shown.take(Update::Blocks(blocks));
+
+        shown
+    }
+
+    const AREA: Rect = Rect {
+        min: pos2(0.0, 0.0),
+        max: pos2(1280.0, 600.0),
+    };
+
+    #[test]
+    fn the_whole_chain_is_rings_of_months_on_one_line() {
+        let shown = years();
+        assert_eq!(shown.fold_level(1280.0), Some(Level::Month));
+
+        let camera = shown.camera.unwrap();
+        let rings = rings(&shown.map, &camera, Level::Month, AREA);
+
+        // 3 January 2009 to 1 January 2011 touches 25 months.
+        assert_eq!(rings.len(), 25);
+        assert!(rings.iter().all(|ring| (ring.centre.y - 300.0).abs() < 0.1));
+        assert!(rings[24].radius > rings[0].radius);
+        assert!(rings.iter().all(|ring| ring.radius >= 3.0));
+    }
+
+    #[test]
+    fn a_rings_size_stays_as_the_view_moves() {
+        let shown = years();
+        let mut camera = shown.camera.unwrap();
+        let before = rings(&shown.map, &camera, Level::Month, AREA);
+        camera.pan(300.0, 0.0, size(AREA));
+        let after = rings(&shown.map, &camera, Level::Month, AREA);
+
+        let same = after
+            .iter()
+            .find(|ring| ring.fold.start == before[0].fold.start)
+            .unwrap();
+        assert!((same.radius - before[0].radius).abs() < 1e-6);
+    }
+
+    #[test]
+    fn sixteen_times_the_transactions_make_a_ring_twice_as_wide() {
+        let shown = years();
+        let camera = shown.camera.unwrap();
+        let most = shown.map.folds().most(Level::Month);
+        let radius = |txs| {
+            let fold = Fold {
+                start: 1_250_000_000,
+                end: 1_252_000_000,
+                txs,
+                out: 0,
+                first: 0,
+                last: 0,
+            };
+            ring_of(&shown.map, &camera, Level::Month, AREA, fold).radius
+        };
+
+        assert!((radius(most) / radius(most / 16) - 2.0).abs() < 0.05);
+    }
+
+    /// The names of the periods around a view of the period of `level` that
+    /// holds `time`.
+    #[allow(clippy::cast_precision_loss)]
+    fn trail_of(level: Level, time: i64) -> Vec<String> {
+        let (start, end) = level.period(time);
+
+        crumbs(start as f64, (end - start) as f64)
+            .into_iter()
+            .map(|crumb| crumb.name)
+            .collect()
+    }
+
+    #[test]
+    fn the_trail_names_the_periods_that_hold_the_view() {
+        // 5 July 2012, 16:20.
+        let time = 1_341_505_200;
+
+        assert_eq!(trail_of(Level::Month, time), ["2012", "Jul"]);
+        assert_eq!(trail_of(Level::Week, time), ["2012", "Jul"]);
+        assert_eq!(trail_of(Level::Day, time), ["2012", "Jul", "5 Jul"]);
+        assert_eq!(
+            trail_of(Level::Hour, time),
+            ["2012", "Jul", "5 Jul", "16:00"]
+        );
+        // More than a year across, no period holds it.
+        assert_eq!(crumbs(0.0, 4e8), []);
+    }
+
+    #[test]
+    #[allow(clippy::cast_precision_loss)]
+    fn escape_goes_out_a_period_at_a_time() {
+        let mut shown = years();
+        let camera = shown.camera.as_mut().unwrap();
+        let whole = camera.times();
+        // Noon on 1 July 2009.
+        let noon = 1_246_449_600;
+        let on_period = |camera: &Camera, level: Level| {
+            let (start, end) = level.period(noon);
+            camera.times() == (start as f64, (end - start) as f64)
+        };
+        let (start, end) = Level::Day.period(noon);
+        camera.show(start as f64, end as f64);
+
+        step_out(camera);
+        assert!(on_period(camera, Level::Month));
+        step_out(camera);
+        assert_eq!(camera.times().1, 365.0 * 86_400.0);
+        step_out(camera);
+        assert_eq!(camera.times(), whole);
+    }
+
+    #[test]
+    fn a_ring_shows_its_period_then_single_dots() {
+        let mut shown = years();
+        let camera = shown.camera.as_mut().unwrap();
+        let month = rings(&shown.map, camera, Level::Month, AREA)[5];
+        assert_eq!(ring_at(&[month], month.centre).unwrap().fold, month.fold);
+        assert!(ring_at(&[month], month.centre + vec2(30.0, 0.0)).is_none());
+
+        #[allow(clippy::cast_precision_loss)]
+        let (from, to) = (month.fold.start as f64, month.fold.end as f64);
+        camera.show(from, to);
+
+        assert_eq!(camera.times(), (from, to - from));
+        // A column a day is wide enough, and a transaction a day quiet enough.
+        assert_eq!(shown.fold_level(1280.0), None);
+        let camera = shown.camera.as_mut().unwrap();
+        camera.show(from, from + 100.0 * 86_400.0);
+        assert_eq!(shown.fold_level(1280.0), Some(Level::Week));
+        shown.camera.as_mut().unwrap().show(from, from + 3_600.0);
+        assert_eq!(shown.fold_level(1280.0), None);
+    }
+
+    #[test]
+    fn one_transaction_and_one_block_are_told_as_one() {
+        let one = Fold {
+            start: 1_231_006_505,
+            end: 1_231_010_105,
+            txs: 1,
+            out: 5_000_000_000,
+            first: 5,
+            last: 5,
+        };
+        let told = about(Level::Hour, &one);
+        assert!(told.contains("\n1 transaction\nblock 5\n"), "{told}");
+
+        let two = Fold {
+            txs: 2,
+            last: 6,
+            ..one
+        };
+        let told = about(Level::Hour, &two);
+        assert!(told.contains("\n2 transactions\nblocks 5 to 6\n"), "{told}");
+    }
+
+    /// Lays out one frame of a window 1280 points by 720 after `events`.
+    /// Returns where the map goes and the cursor asked for.
+    fn frame(
+        context: &egui::Context,
+        shown: &mut Shown,
+        events: Vec<egui::Event>,
+    ) -> (Rect, egui::CursorIcon) {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0))),
+            events,
+            ..Default::default()
+        };
+        let (mut laid, output) = lay_out(context, input, shown);
+        laid.textures.clear();
+
+        (laid.map, output.cursor_icon)
+    }
+
+    #[test]
+    fn a_ring_takes_the_hand_and_a_click_opens_it() {
+        let mut shown = years();
+        let context = egui::Context::default();
+        frame(&context, &mut shown, Vec::new());
+        let (area, _) = frame(&context, &mut shown, Vec::new());
+        let camera = shown.camera.unwrap();
+        let ring = rings(&shown.map, &camera, Level::Month, area)[5];
+        let button = |pressed| egui::Event::PointerButton {
+            pos: ring.centre,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+
+        let beside = ring.centre + vec2(0.0, 100.0);
+        let moved = vec![egui::Event::PointerMoved(beside)];
+        assert_eq!(
+            frame(&context, &mut shown, moved).1,
+            egui::CursorIcon::Default
+        );
+        let moved = vec![egui::Event::PointerMoved(ring.centre)];
+        assert_eq!(
+            frame(&context, &mut shown, moved).1,
+            egui::CursorIcon::PointingHand
+        );
+
+        frame(&context, &mut shown, vec![button(true)]);
+        frame(&context, &mut shown, vec![button(false)]);
+
+        #[allow(clippy::cast_precision_loss)]
+        let period = (ring.fold.start as f64, ring.fold.end as f64);
+        let (left, span) = shown.camera.unwrap().times();
+        assert_eq!((left, left + span), period);
+    }
+
+    /// Three blocks a month apart. The second spends 10 bitcoins of the
+    /// first, the third 1 of the first and 2 of the second.
+    fn paid() -> Shown {
+        let spends: [&[(u32, u64)]; 3] = [&[], &[(0, 10)], &[(0, 1), (1, 2)]];
+        let blocks: Vec<Block> = (0..)
+            .zip(spends)
+            .map(|(height, spends)| Block {
+                height,
+                time: 1_231_006_505 + height * 31 * 86_400,
+                clock: 1_231_006_505 + height * 31 * 86_400,
+                gap: if height == 0 { 0 } else { 31 * 86_400 },
+                txs: 1,
+                out: 0,
+                coins: spends
+                    .iter()
+                    .map(|&(maker, bitcoins)| load::Coin {
+                        tx: 0,
+                        maker: (maker, 0),
+                        amount: bitcoins * 100_000_000,
+                    })
+                    .collect(),
+            })
+            .collect();
+        let mut shown = Shown::new(ROOM);
+        shown.take(Update::Blocks(blocks));
+
+        shown
+    }
+
+    /// The bitcoins of each link.
+    fn amounts(links: &[Link]) -> Vec<u64> {
+        links.iter().map(|link| link.amount / 100_000_000).collect()
+    }
+
+    #[test]
+    fn a_ring_shows_its_biggest_link_and_all_of_them_when_pointed_at() {
+        let shown = paid();
+        let camera = shown.camera.unwrap();
+        let rings = rings(&shown.map, &camera, Level::Month, AREA);
+        assert_eq!(rings.len(), 3);
+
+        let (faint, lit) = arcs(shown.map.folds(), Level::Month, &rings, None);
+        assert_eq!(amounts(&faint), [10, 2]);
+        assert_eq!(amounts(&lit), []);
+
+        let (_, lit) = arcs(shown.map.folds(), Level::Month, &rings, Some(rings[2]));
+        let mut lit = amounts(&lit);
+        lit.sort_unstable();
+        assert_eq!(lit, [1, 2]);
+    }
+
+    #[test]
+    fn more_money_makes_a_thicker_arc() {
+        assert!((arc_width(0, 0) - 1.0).abs() < 1e-6);
+        assert!(arc_width(1, 100) < arc_width(50, 100));
+        assert!((arc_width(100, 100) - 6.0).abs() < 1e-6);
+    }
+
+    /// The block at `height` of a chain of one transaction every ten minutes,
+    /// each spending the one before.
+    fn spender(height: u32) -> Block {
+        Block {
+            height,
+            time: 1_000 + height * 600,
+            clock: 1_000 + height * 600,
+            gap: if height == 0 { 0 } else { 600 },
+            txs: 1,
+            out: 0,
+            coins: (height > 0)
+                .then(|| load::Coin {
+                    tx: 0,
+                    maker: (height - 1, 0),
+                    amount: 100_000_000,
+                })
+                .into_iter()
+                .collect(),
+        }
+    }
+
+    fn chain(blocks: u32) -> Vec<Block> {
+        (0..blocks).map(spender).collect()
+    }
+
+    /// The first three blocks of [`chain`], seen close enough for single dots.
+    fn close() -> (Shown, egui::Context) {
+        let mut shown = Shown::new(ROOM);
+        shown.take(Update::Blocks(chain(3)));
+        shown.camera.as_mut().unwrap().show(400.0, 2_800.0);
+        let context = egui::Context::default();
+        frame(&context, &mut shown, Vec::new());
+        frame(&context, &mut shown, Vec::new());
+        answer(&mut shown, &chain(3));
+
+        (shown, context)
+    }
+
+    /// Where the dot of the block at `height` is in the window.
+    fn on_screen(shown: &mut Shown, context: &egui::Context, height: u32) -> Pos2 {
+        let (area, _) = frame(context, shown, Vec::new());
+        let dot = shown.map.dot(height, 0).unwrap();
+
+        place(&shown.camera.unwrap(), area, shown.lay, dot)
+    }
+
+    fn click_at(shown: &mut Shown, context: &egui::Context, pos: Pos2) {
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(context, shown, vec![egui::Event::PointerMoved(pos)]);
+        frame(context, shown, vec![button(true)]);
+        frame(context, shown, vec![button(false)]);
+    }
+
+    /// The block of the pinned dot.
+    fn pinned(shown: &Shown) -> Option<u32> {
+        shown.pin.as_ref().map(|pin| pin.block)
+    }
+
+    #[test]
+    fn a_dot_pointed_at_lights_its_coins() {
+        let (mut shown, context) = close();
+        let at = on_screen(&mut shown, &context, 1);
+
+        frame(&context, &mut shown, vec![egui::Event::PointerMoved(at)]);
+        // What it spends of the first, and what the third spends of it.
+        assert_eq!(shown.lit.len(), 2);
+
+        frame(&context, &mut shown, vec![egui::Event::PointerGone]);
+        assert_eq!(shown.lit, []);
+    }
+
+    #[test]
+    fn a_clicked_dot_stays_lit_while_the_view_moves() {
+        let (mut shown, context) = close();
+        let at = on_screen(&mut shown, &context, 1);
+
+        click_at(&mut shown, &context, at);
+        frame(&context, &mut shown, vec![egui::Event::PointerGone]);
+        assert_eq!(pinned(&shown), Some(1));
+        assert_eq!(shown.lit.len(), 2);
+
+        // Folded into rings, where no dot is held.
+        shown.camera.as_mut().unwrap().show(1_000.0, 2_200.0);
+        shown.map.drop_scope();
+        frame(&context, &mut shown, Vec::new());
+        assert_eq!(shown.lit.len(), 2);
+    }
+
+    #[test]
+    fn a_pinned_dot_keeps_its_way_until_another_is_clicked() {
+        let (mut shown, context) = close();
+        let first = on_screen(&mut shown, &context, 0);
+        let second = on_screen(&mut shown, &context, 1);
+
+        click_at(&mut shown, &context, second);
+        let way = shown.lit.clone();
+        frame(&context, &mut shown, vec![egui::Event::PointerMoved(first)]);
+        assert_eq!(shown.lit, way);
+        assert_eq!(pinned(&shown), Some(1));
+
+        click_at(&mut shown, &context, first);
+        assert_eq!(pinned(&shown), Some(0));
+    }
+
+    #[test]
+    fn escape_and_a_click_on_empty_space_let_go() {
+        let (mut shown, context) = close();
+        let at = on_screen(&mut shown, &context, 1);
+
+        click_at(&mut shown, &context, at);
+        let escape = egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(&context, &mut shown, vec![escape]);
+        assert_eq!(pinned(&shown), None);
+
+        click_at(&mut shown, &context, at);
+        assert_eq!(pinned(&shown), Some(1));
+        click_at(&mut shown, &context, at + vec2(0.0, 40.0));
+        assert_eq!(pinned(&shown), None);
+    }
+
+    #[test]
+    fn a_pinned_way_grows_with_new_blocks_and_never_shrinks() {
+        let (mut shown, context) = close();
+        let at = on_screen(&mut shown, &context, 2);
+        click_at(&mut shown, &context, at);
+        assert_eq!(shown.lit.len(), 2);
+
+        shown.take(Update::Blocks(vec![spender(3)]));
+        frame(&context, &mut shown, Vec::new());
+        answer(&mut shown, &chain(4));
+        frame(&context, &mut shown, Vec::new());
+        assert_eq!(shown.lit.len(), 3);
+
+        // A scope with only its first coins.
+        shown.take(Update::Scope {
+            blocks: 0..2,
+            coins: chain(2).into_iter().map(|block| block.coins).collect(),
+            outs: chain(2)
+                .iter()
+                .map(|block| vec![0; block.txs as usize])
+                .collect(),
+        });
+        frame(&context, &mut shown, Vec::new());
+        assert_eq!(shown.lit.len(), 3);
+
+        shown.take(Update::Reset);
+        assert_eq!(pinned(&shown), None);
+        assert_eq!(shown.lit, []);
+    }
+
+    #[test]
+    fn a_pin_asks_for_its_whole_way_and_takes_only_its_own() {
+        let (mut shown, context) = close();
+        let at = on_screen(&mut shown, &context, 1);
+        click_at(&mut shown, &context, at);
+        assert_eq!(shown.ask_path.take(), Some((1, 0)));
+
+        let whole = |at, coins: u32| Update::Path {
+            at,
+            coins: (1..=coins)
+                .map(|spender| load::Spend {
+                    maker: (spender - 1, 0),
+                    spender: (spender, 0),
+                    amount: 100_000_000,
+                })
+                .collect(),
+        };
+        // Asked for a pin that has moved since.
+        shown.take(whole((0, 0), 1));
+        frame(&context, &mut shown, Vec::new());
+        assert_eq!(shown.lit.len(), 2);
+
+        shown.take(Update::Blocks(vec![spender(3)]));
+        shown.take(whole((1, 0), 3));
+        frame(&context, &mut shown, Vec::new());
+        assert_eq!(shown.lit.len(), 3);
+    }
+
+    /// The card of the second block of [`chain`]: it spends what the first
+    /// paid to `1`, and pays `2`, with change back to `1`.
+    fn card() -> load::Card {
+        let side = |id, amount, ties: &[At]| load::Side {
+            id,
+            amount,
+            txs: 3,
+            ties: ties.to_vec(),
+        };
+
+        load::Card {
+            at: (1, 0),
+            inputs: vec![side(1, 500_000_000, &[(0, 0)])],
+            outputs: vec![side(2, 300_000_000, &[(2, 0)]), side(1, 100_000_000, &[])],
+        }
+    }
+
+    /// Where the row of the panel at `index` is.
+    fn row(context: &egui::Context, index: usize) -> Pos2 {
+        context
+            .read_response(egui::Id::unique(("row", index)))
+            .expect("the row is drawn")
+            .rect
+            .center()
+    }
+
+    fn key(key: egui::Key) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    /// Writes `text` into the search box and presses Enter.
+    fn search(shown: &mut Shown, context: &egui::Context, text: &str) {
+        context.memory_mut(|memory| memory.request_focus(egui::Id::unique("search")));
+        frame(context, shown, Vec::new());
+        frame(context, shown, vec![egui::Event::Text(text.to_string())]);
+        frame(context, shown, vec![key(egui::Key::Enter)]);
+    }
+
+    fn found(txs: &[At]) -> Update {
+        Update::Search {
+            text: "id 9".to_string(),
+            found: Some(load::Found {
+                id: 9,
+                balance: 0,
+                txs: txs.to_vec(),
+                more: false,
+            }),
+        }
+    }
+
+    #[test]
+    fn a_pin_asks_for_its_addresses_and_their_texts() {
+        let (mut shown, context) = close();
+        let at = on_screen(&mut shown, &context, 1);
+
+        click_at(&mut shown, &context, at);
+        assert_eq!(shown.ask_card.take(), Some((1, 0)));
+        shown.take(Update::Card(card()));
+        frame(&context, &mut shown, Vec::new());
+        frame(&context, &mut shown, Vec::new());
+        assert_eq!(shown.ask_card, None);
+        assert_eq!(shown.ask_texts.take(), Some(vec![1, 2]));
+
+        shown.take(Update::Text { id: 1, text: None });
+        frame(&context, &mut shown, Vec::new());
+        assert_eq!(shown.ask_texts.take(), Some(vec![2]));
+
+        // New blocks may spend what it paid.
+        shown.take(Update::Blocks(vec![spender(3)]));
+        assert_eq!(shown.ask_card.take(), Some((1, 0)));
+    }
+
+    #[test]
+    fn a_row_pointed_at_copies_its_address_in_full() {
+        let text = "1BoatSLRHtKNngkdXEeobR76b53LETtpyT";
+        let (mut shown, context) = close();
+        let at = on_screen(&mut shown, &context, 1);
+        click_at(&mut shown, &context, at);
+        shown.take(Update::Card(card()));
+        shown.take(Update::Text {
+            id: 1,
+            text: Some(text.to_string()),
+        });
+        frame(&context, &mut shown, Vec::new());
+        frame(&context, &mut shown, Vec::new());
+
+        let first = row(&context, 1);
+        frame(&context, &mut shown, vec![egui::Event::PointerMoved(first)]);
+        let button = context
+            .read_response(egui::Id::unique(("copy", 1_usize)))
+            .expect("the button shows")
+            .rect
+            .center();
+        click_at_and_copied(&mut shown, &context, button, text);
+        frame(&context, &mut shown, vec![egui::Event::PointerMoved(first)]);
+        let button = context
+            .read_response(egui::Id::unique(("amount", 1_usize)))
+            .expect("the button shows")
+            .rect
+            .center();
+        click_at_and_copied(&mut shown, &context, button, "5.00000000");
+        // The row under the words was not clicked.
+        assert_eq!(shown.ask_search, None);
+    }
+
+    /// Where `text` is written.
+    fn written(context: &egui::Context, shown: &mut Shown, text: &str) -> Pos2 {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0))),
+            ..Default::default()
+        };
+        let mut out = context.run_ui(input, |ui| {
+            panels(ui, shown);
+        });
+        out.textures_delta.clear();
+
+        out.shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(shape) if shape.galley.text() == text => {
+                    Some(shape.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .expect("it is written")
+    }
+
+    /// Clicks at `pos`, after which `text` is copied.
+    fn click_at_and_copied(shown: &mut Shown, context: &egui::Context, pos: Pos2, text: &str) {
+        frame(context, shown, vec![egui::Event::PointerMoved(pos)]);
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(context, shown, vec![button(true)]);
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0))),
+            events: vec![button(false)],
+            ..Default::default()
+        };
+        let (mut laid, output) = lay_out(context, input, shown);
+        laid.textures.clear();
+        let copy = egui::OutputCommand::CopyText(text.to_string());
+        assert_eq!(output.commands, [copy]);
+    }
+
+    #[test]
+    fn a_row_pointed_at_is_tied_in_gold_and_a_click_searches_it() {
+        let (mut shown, context) = close();
+        let at = on_screen(&mut shown, &context, 1);
+        click_at(&mut shown, &context, at);
+        shown.take(Update::Card(card()));
+        frame(&context, &mut shown, Vec::new());
+        frame(&context, &mut shown, Vec::new());
+
+        // "came from", its row, "went to", then the row of 2.
+        let to = row(&context, 3);
+        frame(&context, &mut shown, vec![egui::Event::PointerMoved(to)]);
+        frame(&context, &mut shown, Vec::new());
+        let ends: Vec<(u32, u32)> = shown
+            .gold
+            .iter()
+            .map(|gold| (gold.from.time, gold.to.time))
+            .collect();
+        assert_eq!(ends, [(1_600, 2_200)]);
+
+        click_at(&mut shown, &context, to);
+        assert_eq!(shown.ask_search.take().as_deref(), Some("id 2"));
+        // The pin stays.
+        assert_eq!(pinned(&shown), Some(1));
+    }
+
+    #[test]
+    fn no_row_of_the_panel_is_tied_in_the_addresses_mode() {
+        let (mut shown, context) = close();
+        let at = on_screen(&mut shown, &context, 1);
+        click_at(&mut shown, &context, at);
+        shown.take(Update::Card(card()));
+        shown.mode = Mode::Addresses;
+        frame(&context, &mut shown, Vec::new());
+        frame(&context, &mut shown, Vec::new());
+
+        let to = row(&context, 3);
+        frame(&context, &mut shown, vec![egui::Event::PointerMoved(to)]);
+        frame(&context, &mut shown, Vec::new());
+        assert_eq!(shown.gold.len(), 0);
+    }
+
+    #[test]
+    fn a_searched_address_is_threaded_in_gold() {
+        let (mut shown, context) = close();
+
+        search(&mut shown, &context, "id 9");
+        assert_eq!(shown.ask_search.take().as_deref(), Some("id 9"));
+        shown.take(found(&[(0, 0), (1, 0), (2, 0)]));
+        frame(&context, &mut shown, Vec::new());
+        assert_eq!(shown.gold.len(), 2);
+
+        // An answer to something else changes nothing.
+        shown.take(Update::Search {
+            text: "id 8".to_string(),
+            found: None,
+        });
+        frame(&context, &mut shown, Vec::new());
+        assert_eq!(shown.gold.len(), 2);
+
+        // New blocks may bring more of its transactions.
+        shown.take(Update::Blocks(vec![spender(3)]));
+        assert_eq!(shown.ask_newer.take(), Some(("id 9".to_string(), (2, 0))));
+        shown.take(Update::More {
+            text: "id 9".to_string(),
+            balance: 0,
+            txs: vec![(2, 0), (3, 0)],
+            more: false,
+        });
+        frame(&context, &mut shown, Vec::new());
+        assert_eq!(shown.gold.len(), 3);
+        shown.take(Update::Reset);
+        assert_eq!(shown.gold, []);
+        assert_eq!(shown.ask_search.take().as_deref(), Some("id 9"));
+    }
+
+    #[test]
+    fn a_search_in_pieces_moves_the_view_once_whole() {
+        let mut shown = Shown::new(ROOM);
+        shown.take(Update::Blocks(chain(100)));
+        shown.camera.as_mut().unwrap().show(1_000.0, 2_800.0);
+        let context = egui::Context::default();
+        search(&mut shown, &context, "id 9");
+        let before = shown.camera.unwrap().times();
+
+        shown.take(Update::Search {
+            text: "id 9".to_string(),
+            found: Some(load::Found {
+                id: 9,
+                balance: 0,
+                txs: vec![(50, 0)],
+                more: true,
+            }),
+        });
+        assert_eq!(shown.camera.unwrap().times(), before);
+        // What is still coming is not asked for again.
+        shown.take(Update::Blocks(vec![spender(100)]));
+        assert_eq!(shown.ask_newer, None);
+
+        shown.take(Update::More {
+            text: "id 9".to_string(),
+            balance: 0,
+            txs: vec![(60, 0)],
+            more: false,
+        });
+        let (left, span) = shown.camera.unwrap().times();
+        let times = shown.addresses.dots().iter().map(|dot| f64::from(dot.time));
+        assert_eq!(times.clone().count(), 2);
+        for time in times {
+            assert!((left..=left + span).contains(&time));
+        }
+    }
+
+    #[test]
+    fn a_search_with_nothing_in_view_goes_to_it() {
+        let mut shown = Shown::new(ROOM);
+        shown.take(Update::Blocks(chain(100)));
+        shown.camera.as_mut().unwrap().show(1_000.0, 2_800.0);
+        let context = egui::Context::default();
+        frame(&context, &mut shown, Vec::new());
+
+        search(&mut shown, &context, "id 9");
+        shown.take(found(&[(90, 0)]));
+
+        let (left, span) = shown.camera.unwrap().times();
+        let at = f64::from(shown.map.dot(90, 0).unwrap().time);
+        assert!(left < at && at < left + span);
+    }
+
+    #[test]
+    fn single_dots_ask_for_their_blocks_once_and_rings_let_them_go() {
+        let (mut shown, context) = close();
+        assert_eq!(shown.map.dots().len(), 3);
+
+        frame(&context, &mut shown, Vec::new());
+        assert_eq!(shown.ask, None);
+
+        let mut years = years();
+        years
+            .camera
+            .as_mut()
+            .unwrap()
+            .show(1_231_006_505.0, 1_231_009_000.0);
+        frame(&context, &mut years, Vec::new());
+        assert!(years.ask.is_some());
+    }
+
+    #[test]
+    fn blocks_end_a_wait_and_start_the_view() {
+        let mut shown = Shown::new(10);
+        assert!(!shown.take(Update::Waiting("no index".to_string())));
+        assert_eq!(shown.status(), "no index");
+
+        assert!(!shown.take(Update::Blocks(blocks())));
+
+        assert_eq!(shown.status(), "2 transactions in 1 blocks");
+        assert!(shown.camera.is_some());
+    }
+
+    #[test]
+    fn a_reset_forgets_the_dots() {
+        let mut shown = Shown::new(10);
+        shown.take(Update::Blocks(blocks()));
+
+        assert!(shown.take(Update::Reset));
+
+        assert_eq!(shown.map.dots(), []);
+    }
+
+    #[test]
+    fn a_map_short_of_room_says_what_it_left_out() {
+        let mut shown = Shown::new(1);
+        // Seven blocks an hour apart, so arcs between hours.
+        let blocks = (0..7)
+            .map(|height| Block {
+                time: 1_000 + height * 3_600,
+                gap: if height == 0 { 0 } else { 3_600 },
+                ..spender(height)
+            })
+            .collect();
+        shown.take(Update::Blocks(blocks));
+
+        assert!(shown.status().contains("left out"), "{}", shown.status());
+    }
+
+    /// The three blocks of [`close`] in the addresses mode, where in each the
+    /// address 7 pays the address 8.
+    fn in_rows() -> (Shown, egui::Context) {
+        let (mut shown, context) = close();
+        shown.mode = Mode::Addresses;
+        frame(&context, &mut shown, Vec::new());
+        let blocks = shown.ask_flows.take().unwrap();
+        let txs = blocks
+            .clone()
+            .map(|height| Flow {
+                at: (height, 0),
+                inputs: vec![(7, 10)],
+                outputs: vec![(8, 9)],
+            })
+            .collect();
+        shown.take(Update::Flows { blocks, txs });
+        frame(&context, &mut shown, Vec::new());
+
+        (shown, context)
+    }
+
+    #[test]
+    fn the_addresses_mode_keeps_the_view_and_asks_for_what_its_rows_need() {
+        let (mut shown, context) = close();
+        let view = shown.camera.unwrap().times();
+        shown.mode = Mode::Addresses;
+        frame(&context, &mut shown, Vec::new());
+        assert_eq!(shown.camera.unwrap().times(), view);
+        // No dots are held while rows show.
+        assert_eq!(shown.map.dots().len(), 0);
+        assert!(shown.ask_flows.is_some());
+
+        let (shown, _) = in_rows();
+        assert_eq!(shown.ask_history, Some(vec![7, 8]));
+        assert_eq!(shown.ask_texts, Some(vec![7, 8]));
+    }
+
+    #[test]
+    fn a_name_clicked_is_searched_and_a_bar_clicked_is_pinned() {
+        let (mut shown, context) = in_rows();
+        let (area, _) = frame(&context, &mut shown, Vec::new());
+
+        click_at(&mut shown, &context, area.min + vec2(30.0, 58.0));
+        assert_eq!(shown.ask_search.as_deref(), Some("id 7"));
+
+        // Between the two rows, at the time of the second block.
+        let plot = f64::from(area.width() - 170.0);
+        let size = Size {
+            width: plot,
+            height: f64::from(area.height() - 70.0),
+        };
+        let dot = shown.map.dot(1, 0).unwrap();
+        let time = f64::from(dot.time) + f64::from(dot.offset);
+        #[allow(clippy::cast_possible_truncation)]
+        let x = 170.0 + shown.camera.unwrap().x(time, size) as f32;
+        click_at(&mut shown, &context, area.min + vec2(x, 86.0));
+        assert_eq!(pinned(&shown), Some(1));
+        assert_eq!(shown.ask_path, Some((1, 0)));
+    }
+
+    #[test]
+    fn the_dots_slide_when_the_zoom_changes_the_axes() {
+        // A transaction every ten minutes, for two days.
+        let mut shown = Shown::new(ROOM);
+        shown.take(Update::Blocks(chain(300)));
+        shown.camera.as_mut().unwrap().show(1_000.0, 4_600.0);
+        let context = egui::Context::default();
+        frame(&context, &mut shown, Vec::new());
+        frame(&context, &mut shown, Vec::new());
+        assert_eq!(shown.lay, Lay::still(Axes::Blocks));
+
+        // A day across: a column is an hour.
+        shown.camera.as_mut().unwrap().show(1_000.0, 87_400.0);
+        frame(&context, &mut shown, Vec::new());
+        assert_eq!((shown.lay.from, shown.lay.to), (Axes::Blocks, Axes::Hours));
+        assert!(shown.lay.done < 1.0);
+
+        for _ in 0..30 {
+            frame(&context, &mut shown, Vec::new());
+        }
+        assert!((shown.lay.done - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_pinned_dot_clicked_again_opens_its_tree_and_escape_goes_back() {
+        let (mut shown, context) = close();
+        let at = on_screen(&mut shown, &context, 1);
+
+        click_at(&mut shown, &context, at);
+        assert!(shown.tree.is_none());
+        click_at(&mut shown, &context, at);
+        assert_eq!(shown.ask_tree.take(), Some((1, 0)));
+        let node = |block| Node {
+            at: (block, 0),
+            spent: 100,
+            out: 100,
+            unspent: 0,
+            more_back: 0,
+            more_on: 0,
+        };
+        let coin = |maker, spender| load::Spend {
+            maker: (maker, 0),
+            spender: (spender, 0),
+            amount: 100,
+        };
+        shown.take(Update::Tree(Tree {
+            at: (1, 0),
+            nodes: vec![node(1), node(0), node(2)],
+            coins: vec![coin(0, 1), coin(1, 2)],
+            beyond: 0,
+            spends: vec![((0, 0), (1, 0), 1), ((1, 0), (2, 0), 2)],
+            pays: vec![((0, 0), 1), ((1, 0), 2), ((1, 0), 1)],
+        }));
+        frame(&context, &mut shown, Vec::new());
+        // The map is not drawn under it.
+        assert_eq!(shown.map.dots().len(), 0);
+
+        // A click on an amount of the tree copies it.
+        let amount = written(&context, &mut shown, "0.00000100 BTC");
+        click_at_and_copied(&mut shown, &context, amount, "0.00000100");
+
+        // A click on an address lights its way, and does not search it.
+        shown.take(Update::Card(card()));
+        frame(&context, &mut shown, Vec::new());
+        frame(&context, &mut shown, Vec::new());
+        let traced = |shown: &Shown| shown.tree.as_ref().and_then(TreeView::traced);
+        let first = row(&context, 1);
+        click_at(&mut shown, &context, first);
+        assert_eq!(traced(&shown), Some(1));
+        assert_eq!(shown.ask_search, None);
+        click_at(&mut shown, &context, first);
+        assert_eq!(traced(&shown), None);
+        click_at(&mut shown, &context, first);
+        frame(&context, &mut shown, vec![key(egui::Key::Escape)]);
+        assert_eq!(traced(&shown), None);
+        assert!(shown.tree.is_some());
+
+        frame(&context, &mut shown, vec![key(egui::Key::Escape)]);
+        assert!(shown.tree.is_none());
+        // The pin stays.
+        assert_eq!(pinned(&shown), Some(1));
+    }
+
+    #[test]
+    fn a_locked_scale_keeps_the_axes_and_the_dots_when_zoomed_out() {
+        // A transaction every ten minutes, for two days.
+        let mut shown = Shown::new(ROOM);
+        shown.take(Update::Blocks(chain(300)));
+        shown.camera.as_mut().unwrap().show(1_000.0, 4_600.0);
+        let context = egui::Context::default();
+        frame(&context, &mut shown, Vec::new());
+        frame(&context, &mut shown, Vec::new());
+        shown.lock = Some(shown.lay.to);
+        assert_eq!(shown.lock, Some(Axes::Blocks));
+
+        // Two days across: unlocked, columns would be days.
+        shown.camera.as_mut().unwrap().show(1_000.0, 173_800.0);
+        frame(&context, &mut shown, Vec::new());
+        assert_eq!(shown.lay, Lay::still(Axes::Blocks));
+        assert_eq!(shown.fold_level(1280.0), None);
+
+        // So narrow that unlocked it would be rings, but not while locked.
+        assert_eq!(shown.fold_level(40.0), None);
+        // The addresses mode has no lock: it folds as if there were none.
+        shown.mode = Mode::Addresses;
+        assert!(shown.fold_level(40.0).is_some());
+        shown.mode = Mode::Transactions;
+
+        shown.lock = None;
+        frame(&context, &mut shown, Vec::new());
+        assert_eq!(shown.lay.to, Axes::of(shown.camera.unwrap().times().1));
+    }
+}

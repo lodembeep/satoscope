@@ -1,8 +1,10 @@
 //! Finds public mainnet peers.
 
 use std::collections::HashSet;
-use std::net::{SocketAddr, ToSocketAddrs};
+use std::net::{AddrParseError, SocketAddr, ToSocketAddrs};
 use std::thread;
+
+use bitcoin::Network;
 
 /// Port of mainnet peers.
 const PORT: u16 = 8333;
@@ -18,6 +20,52 @@ const DNS_SEEDS: [&str; 7] = [
     "seed.bitcoin.wiz.biz.",
     "seed.mainnet.achownodes.xyz.",
 ];
+
+/// Why an address names no peer.
+#[derive(Debug, thiserror::Error)]
+pub enum PeersError {
+    /// The DNS seeds are only for mainnet.
+    #[error("`seeds` only works on the `bitcoin` network")]
+    SeedsOffMainnet,
+    /// It is neither `seeds` nor a peer.
+    #[error("invalid peer address: {addr} (see --addr, or `addr` in the file)")]
+    Address {
+        /// What was entered.
+        addr: String,
+        /// Why it is no address.
+        source: AddrParseError,
+    },
+    /// No DNS seed gave a peer.
+    #[error("no DNS seed answered")]
+    NoSeed,
+}
+
+/// The peers `addr` names: those of the DNS seeds with `seeds`, which waits
+/// for the DNS, else the one at that address.
+///
+/// # Errors
+///
+/// Returns an error if `addr` is neither, `seeds` is asked for off mainnet,
+/// or no seed answers.
+pub fn named(addr: &str, network: Network) -> Result<Vec<SocketAddr>, PeersError> {
+    if addr != "seeds" {
+        let peer = addr.parse().map_err(|source| PeersError::Address {
+            addr: addr.to_owned(),
+            source,
+        })?;
+        return Ok(vec![peer]);
+    }
+    if network != Network::Bitcoin {
+        return Err(PeersError::SeedsOffMainnet);
+    }
+
+    let peers = from_dns_seeds();
+    if peers.is_empty() {
+        return Err(PeersError::NoSeed);
+    }
+
+    Ok(peers)
+}
 
 /// Asks every DNS seed for peers. Seeds that do not answer are skipped, so
 /// the result is empty only if none does.

@@ -64,6 +64,7 @@ impl Running {
             window: 4,
             min_peers: ingest::multi_fetch::DEFAULT_PEERS,
             batch_txs: 5,
+            save_every: None,
             last_height,
             memory: Memory::default(),
         };

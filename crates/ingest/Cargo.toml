@@ -16,7 +16,7 @@ os = { path = "../os" }
 rayon = "1.12.0"
 serde = { version = "1.0.230", features = ["derive"] }
 thiserror = "2.0.21"
-tokio = { version = "1.55.0", features = ["net", "rt", "io-util", "sync", "time", "macros"] }
+tokio = { version = "1.55.0", features = ["net", "rt", "io-util", "sync", "time", "macros", "signal"] }
 toml = "1.2.1"
 
 [dev-dependencies]

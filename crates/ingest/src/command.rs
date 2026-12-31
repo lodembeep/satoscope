@@ -267,6 +267,23 @@ impl File {
     }
 }
 
+/// Reads the index folder and the memory limit the window needs, and takes
+/// what is not typed from the file under `home`.
+///
+/// # Errors
+///
+/// Returns an error for a wrong file, or if either is in neither place.
+pub fn view_args(
+    typed: Typed,
+    home: Option<&Path>,
+) -> Result<(PathBuf, u64, Option<FromFile>), CommandError> {
+    let mut file = File::read(home)?;
+    let folder = file.folder(typed.folder)?;
+    let memory_gb = file.memory_gb(typed.memory)?;
+
+    Ok((folder, memory_gb, file.told()))
+}
+
 /// Reads the options of `sync`, and takes what is not typed from the file
 /// under `home`.
 ///

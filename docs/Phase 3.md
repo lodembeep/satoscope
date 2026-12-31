@@ -140,7 +140,8 @@ byte order, with no padding.
 | 4 to 7 | `hop` | `target`, the slot of the transaction that spent it |
 | 8 to 11 | `flags`: 1 (`CUT`) if a limit cut a coin here | `hop`, from 1 |
 
-Nothing uploads them yet: that is M5 and later.
+Nothing uploads them yet. M5 does not use them: its money tree walks the
+index's own spends (`docs/Phase 4.md`, section 5).
 
 ## 6. Speed (#36)
 

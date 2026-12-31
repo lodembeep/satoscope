@@ -1,6 +1,7 @@
 # satoscope
 
-A Bitcoin indexer in Rust, on the way to being a map of how addresses connect.
+A Bitcoin indexer in Rust, with a first map of how money moves between
+addresses.
 It reads blocks from public Bitcoin peers.
 
 **You do not need a Bitcoin node, and nothing here asks you to run one.**
@@ -19,10 +20,17 @@ It reads blocks from public Bitcoin peers.
 - Looks an address up: its transactions, who may have fed it and whom it may
   have fed.
 - You set how much memory it may use, from 1 GB up.
+- `satoscope-ui`, a second program, is the map. It syncs in a window and draws
+  the transactions placed in time as the blocks arrive, with the coins between
+  them, folded into rings when zoomed out. A dot can be pinned to see its
+  addresses and follow its money through a tree, an address can be searched,
+  and a second mode shows a row for each address (see "Open the map").
 
 ## What does not work yet
 
-- There is no map and no window yet.
+- The map is rough where it is busy: zoomed in on a busy hour the lines cover
+  each other, and most dots are drawn at the smallest size. With a long chain
+  the first blocks take some seconds to show.
 - The whole chain has not been synced. The target so far is the first 100,000
   blocks.
 - Proof of work and merkle roots are not checked. This is a known gap, left on
@@ -36,9 +44,9 @@ It reads blocks from public Bitcoin peers.
 Satoscope is built by a crew of Claude agents (Claude is an AI made by
 Anthropic). They write the code, the tests and the docs, and review each
 other's work. A human maintainer decides what gets built and runs every real
-sync. Commits are signed with the agent's role, such as Mr. Meeseeks for code,
-The Scribe for docs and Tech Priest for reviews. No outside person has
-reviewed the code.
+sync. Commits are signed with the agent's role: Mr. Meeseeks or Necron Ferengi
+for code, Aun'Vael for UI code, The Scribe for docs and Tech Priest for
+reviews. No outside person has reviewed the code.
 
 ## Requirements
 
@@ -209,6 +217,125 @@ The index holds no address as text, so other addresses are printed as ids, and
 an id can be looked up too. With `--details` their text and the txids are
 fetched from public peers, on mainnet only. `--all` prints every row. The rest
 is in `docs/Phase 3.md`.
+
+## Open the map
+
+```
+cargo install --locked --path crates/satoscope-ui
+```
+
+```
+satoscope-ui [--folder <dir>] [--memory <GB>]
+```
+
+It opens a window, starts the sync with the settings of the config file, as
+`satoscope sync` does, and shows the transactions placed in time. The map grows
+as blocks arrive: while they come in, the sync saves at least every 5 seconds.
+A line above the timeline says what the sync is doing. A newer save is read
+beside the one on screen. If the two do not fit in the window's memory
+together, new blocks are not shown and the window says so: restart it, with
+more memory if need be. Closing the window or Ctrl+C saves first.
+
+- The window takes a quarter of the memory entered and the sync the rest, so a
+  sync needs at least 2 GB.
+- Without `last_height`, the window shows the map and does not sync.
+- If something else is syncing the folder, the window says so and shows the map.
+
+Zoomed out, the transactions of a month, week, day or hour fold into one ring,
+and a bigger ring holds more of them. Point at a ring for its dates, count,
+blocks and output total (change included), and click it to zoom to it.
+
+Single dots show while a day is wide enough to be a column and at most 5,000
+transactions are in view. They stand on two time axes that follow the zoom: with
+two days or more in view, across is the day and up is the time of day; from
+three hours, across is the hour and up is the minute; closer, across is the
+block and up is the place in it. The top of the map says which, and the dots
+slide when the axes change.
+
+A dot is bigger the more its transaction pays, and the dots of newly mined
+coins are green. In Addresses, a dot by each name is bigger the more
+transactions the address has, and green if it was paid newly mined coins.
+
+The lock scale button, in Transactions, keeps what across and up stand for while
+you zoom. If there get to be too many transactions in view for dots, the rings
+show and the map says why.
+
+Lines show the money. Between dots, a line goes from the transaction that made
+coins to the one that spends them. Pointing at a dot lights where its coins came
+from and went as far as what is in view goes, and a click shows all of it (500
+transactions at most). Zoomed out, each ring shows its biggest link to a later
+period as an arc, and all its links when you point at it. A thicker line or arc
+is more money. A line whose two dots are both off screen is very faint.
+
+Click a dot to pin it: its ways stay lit while you drag and zoom. Pointing at
+another dot then only tells about it, clicking another moves the pin, and Esc or
+a click on empty space lets go.
+
+A pinned dot also shows its transaction id and what it pays in all, and lists its
+addresses on the right: where its coins came from and where they went, each with its amount and its number of transactions. Point
+at a row to light its lines, and click it to search that address. The box at the
+top searches an address, or an id as `id 1234`: it shows the number of
+transactions and the balance, marks them in gold on the map and the timeline,
+and steps to the earlier or later ones. A very busy address arrives in pieces, so
+its count grows for a while, and the x button stops it.
+
+The index keeps only hashes of addresses and no transaction ids, so on mainnet
+both are read from blocks fetched from a public peer: an address from the block
+that first paid it, checked against the index. That peer learns which blocks you
+look at. Until an address arrives its id is shown, with why: still fetching, or
+what is in the way. On other chains nothing is fetched. A
+sixteenth of the window's memory is kept for this.
+
+The switch on top changes between Transactions and Addresses, and keeps the time
+in view and the pinned dot. In Addresses, each address in view has a row, and its
+stream is thicker the more it holds. A transaction is a bar that joins the rows:
+a hollow end is paid from, a full end is paid to, and a small loop means that
+money came back to the same address. The searched address comes first, then those
+of the pinned transaction, then those that moved the most. Drag up or down for
+more rows, click a name to search it, and click a bar to pin its transaction.
+Zoomed out to where dots fold into rings, only the searched and pinned addresses
+have rows.
+
+Click the pinned dot again, or the pinned bar in Addresses, to open its money
+tree in place of the map: where its money came from to the left, where it went to
+the right, a step for each transaction. The biggest coin goes straight on and
+smaller ones branch off, each with its amount and how long it waited. Four or
+more payments in a straight chain fold into one, which a click unfolds. A tree
+stops at 500 transactions, and then says how many more at least are left out. A
+big one opens on its own transaction: scroll to pack the rows or spread them,
+and amounts are written where there is room. Click a transaction in it for its
+own tree, drag to move, and press Esc or the map button to go back.
+A search, the top left or the timeline also closes it.
+
+In a tree, clicking an address in the panel lights its way instead of searching
+it: the transactions that pay it or spend what it has, and the coins between
+them. Click it again or press Esc to let go.
+
+The panel copies the block number, the transaction id, the total, and the amount
+and address of a row you point at. A click on an amount in a money tree copies
+it, and you can paste into the search box.
+
+While the window is still reading, it says so at the top of the map: a bar while
+it reads the chain at the start or the balances in Addresses, and a line while a
+view's dots or addresses have not come.
+
+The map reaches the last block of the index. It reads dots and lines only for
+what is in view, so they can take a moment to show. If the arcs of hours and
+days do not fit in the window's memory, the oldest are left out and the top bar
+says so.
+
+The top left says where the view is: click a part of it to go there. Esc lets go
+of a pin, and with none goes one step out. While you type in the search box, Esc
+leaves the map as it is.
+
+The window keeps a copy of its view of the whole chain in a file `map` in the
+index folder, so the next launch reads only the newer blocks. You can delete it:
+the map is then read from the index again.
+
+Drag to move, turn the wheel to zoom in time, point at a dot for its date and
+block, and click or drag the timeline to go elsewhere.
+
+On Linux it needs a graphics card with a Vulkan or OpenGL driver.
 
 ## Inspect the index
 

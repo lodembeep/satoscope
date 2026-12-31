@@ -52,6 +52,9 @@ The folder holds the logs, which say what is valid, and the tables:
   list                  what is valid. Replaced by a rename: the one commit point
   list.tmp              the next list, only while it is being written
   lock                  held by the one writer
+  map                   the map's copy of the chain's totals, not the engine's:
+                        written by satoscope-ui (docs/Phase 4.md, section 8)
+  map.new.<process>     the next copy, only while it is being written
   blocks.log            76 bytes per block, at height * 76
   links.log             one frame per block, back to back
   sources.log           the same, with the coins each transaction spends
@@ -1083,6 +1086,14 @@ save (the logs' list when it opened) with `addr_id`, `balance`, `history`,
   drop the reader and open another. If only a filter
   of the new save cannot be read, the save is taken in all the same and the
   error returned. After any other error it stays on the save it was on.
+- **`newer` and `read_filters`.** `newer` makes a second reader of the save
+  the writer has made since, or gives `None` if there is none, and the first
+  one goes on answering meanwhile. It opens only the files the first does not
+  have open. The two fit in `ram_bytes` together: where they do not, the first
+  reader's filters are dropped, and if the new save still does not fit it is
+  the same error as from `refresh` and the first goes on. The new files have
+  no filter until `read_filters` is called on the new reader, which is for once
+  the first is gone.
 - **Buckets of counts (`ae6e589`).** `Reader::bucket(level, day)` gives the
   counts of the day, week, month or year that holds `day`, by `addr_id` and in
   that order, as an iterator that takes `&mut self`, so one bucket is read at

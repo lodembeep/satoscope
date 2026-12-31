@@ -3,6 +3,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::time::Duration;
 
 use bitcoin::BlockHash;
 use codec::primitives::Height;
@@ -56,12 +57,14 @@ pub(crate) trait Writer {
     fn writing(&self) -> Arc<Writing>;
 
     /// Indexes every block of `source`, saving every `batch_txs`
-    /// transactions, until the last one or until `stop` is set. `on_ahead`
+    /// transactions, and once `save_every` has passed since the last save if
+    /// one is given, until the last one or until `stop` is set. `on_ahead`
     /// is told when [`Writer::ahead_bytes`] changes on the way.
     fn run<S>(
         self,
         source: &mut S,
         batch_txs: usize,
+        save_every: Option<Duration>,
         stop: &AtomicBool,
         on_ahead: impl FnMut(u64),
         on_save: impl FnMut(Saved),

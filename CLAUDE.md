@@ -2,7 +2,7 @@
 
 Bitcoin indexer and map, in Rust. The program, `satoscope`, reads blocks from
 public peers over raw P2P, indexes which addresses each transaction links and
-with what amounts, and looks an address up. The map is not built yet.
+with what amounts, and looks an address up. The map is `satoscope-ui`, a program of its own.
 
 ## Hard rules
 
@@ -30,17 +30,18 @@ When two disagree, the higher one wins:
 2. This file, and `docs/Phase 2.md`, section 9 (the approved mechanics).
 3. `docs/database-schema.md`.
 4. The GitHub issue being worked on.
-5. `docs/Phase *.md` (what is built today).
+5. `docs/Phase *.md` (what is built today, and in Phase 4 the map's plan).
 6. `docs/guides/*.md` (how-to notes only, never a source of decisions).
 
 A document that breaks a hard rule is fixed in the same change.
 
 ## Where things stand
 
-- M4 is finished and on `main` (`0.4.1`, tag `v0.4.1`). M5, the first pixels,
-  is not started. What is built is in `CHANGELOG.md`.
-- 100,000 blocks are enough (2026-12-22), and there are no full syncs before
-  the Mx milestone (2026-12-24).
+- M5, the first map (`0.5.0`, pull request #77), is finished, as decided in
+  `docs/Phase 4.md`. What is built is in `CHANGELOG.md`.
+- 100,000 synced blocks are enough (2026-12-22), with no full syncs before the
+  Mx milestone (2026-12-24). It is no limit to build for: the map works at any
+  height (2026-12-29).
 
 ## Working here
 
@@ -79,6 +80,9 @@ A document that breaks a hard rule is fixed in the same change.
 - Commits carry no Claude attribution: no `Co-Authored-By` naming Claude and
   no session line. Each persona signs its own commits:
   - `Co-Authored-By: Mr. Meeseeks <meeseeks@satoscope.invalid>` for code,
+  - `Co-Authored-By: Necron Ferengi <necron@satoscope.invalid>` for the
+    Necron's code,
+  - `Co-Authored-By: Aun'Vael <aunvael@satoscope.invalid>` for UI code,
   - `Co-Authored-By: The Scribe <scribe@satoscope.invalid>` for docs,
   - `Co-Authored-By: Tech Priest <techpriest@satoscope.invalid>` for reviews.
 - History is not rewritten.

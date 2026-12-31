@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use bitcoin::Network;
 use ingest::command::{
     CommandError, EngineArgs, FromFile, QueryArgs, QueryLimits, Typed, engine_args, query_args,
-    regroup_args,
+    regroup_args, view_args,
 };
 use ingest::config::{self, ConfigError};
 use ingest::multi_fetch::DEFAULT_PEERS;
@@ -420,4 +420,19 @@ fn the_query_limits_come_from_the_file() {
             "{said}"
         );
     }
+}
+
+#[test]
+fn the_window_takes_what_is_typed_before_the_file() {
+    let home = home_with("folder = \"~/none\"\nmemory_gb = 2\n");
+
+    let (folder, memory_gb, from_file) =
+        view_args(options("--memory 3"), Some(home.path())).unwrap();
+
+    assert_eq!((memory_gb, folder.ends_with("none")), (3, true));
+    assert_eq!(from_file.unwrap().names, ["folder"]);
+    assert!(matches!(
+        view_args(options("--memory 3"), None),
+        Err(CommandError::Missing { what: "folder", .. })
+    ));
 }

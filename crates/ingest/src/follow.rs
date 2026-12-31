@@ -30,12 +30,14 @@ use tokio::task::{JoinSet, spawn_blocking};
 use tokio::time::{sleep, timeout};
 
 use crate::block_source::BlockSource;
+use crate::command::EngineArgs;
 use crate::engine_store::EngineStore;
 use crate::fetch::{FetchError, P2pBlockSource};
 use crate::handshake::{self, HandshakeError};
 use crate::header_sync::{HeaderSyncError, sync_headers};
-use crate::memory::{EngineMemory, Memory};
+use crate::memory::{self, EngineMemory, Memory, MemoryError};
 use crate::multi_fetch::{Handle, MultiPeerSource, Replaced, peers_that_fit};
+use crate::peers::{self, PeersError};
 use crate::rollback::{RollbackError, work_of};
 use crate::store::{Store, Writer};
 use crate::sync::{ResumeError, SaveTimes, SyncError, Writing, WritingNow};
@@ -228,10 +230,93 @@ pub struct Config {
     pub min_peers: usize,
     /// Transactions per commit while catching up.
     pub batch_txs: usize,
+    /// A commit is also made once this long has passed since the last one,
+    /// while catching up, if it is given.
+    pub save_every: Option<Duration>,
     /// Height of the last block to index, or `None` to follow the tip.
     pub last_height: Option<usize>,
     /// How much memory the sync is given.
     pub memory: Memory,
+}
+
+/// Why what was asked for makes no [`Config`].
+#[derive(Debug, thiserror::Error)]
+pub enum SettingsError {
+    /// A batch of no transaction was entered.
+    #[error(
+        "the batch must hold at least one transaction: see --batch-txs, or `batch_txs` in the file"
+    )]
+    EmptyBatch,
+    /// No peer was asked for.
+    #[error("there must be at least one peer: see --peers, or `peers` in the file")]
+    NoPeers,
+    /// The memory does not hold what was asked for.
+    #[error(transparent)]
+    Memory(#[from] MemoryError),
+    /// The batch is past what this machine can count.
+    #[error("the batch does not fit in this machine's addresses")]
+    BatchTooBig,
+    /// There is no peer to ask.
+    #[error(transparent)]
+    Peers(#[from] PeersError),
+}
+
+impl Config {
+    /// The sync that `args` ask for in `memory_gb` of memory, which is
+    /// `args.memory_gb` unless something else takes a part of that, saving
+    /// also every `save_every` if it is given. The peers are looked up last,
+    /// and with `seeds` that waits for the DNS.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a setting is wrong, the memory does not hold the
+    /// sync, or there is no peer.
+    pub fn from_args(
+        args: &EngineArgs,
+        memory_gb: u64,
+        save_every: Option<Duration>,
+    ) -> Result<Self, SettingsError> {
+        if args.batch_txs == Some(0) {
+            return Err(SettingsError::EmptyBatch);
+        }
+        if args.peers == 0 {
+            return Err(SettingsError::NoPeers);
+        }
+        // A batch that the memory cannot hold is refused here.
+        let memory = Memory::new(memory_gb, memory::machine(), args.batch_txs)?;
+        let batch_txs = usize::try_from(args.batch_txs.unwrap_or(memory.save_txs()))
+            .map_err(|_| SettingsError::BatchTooBig)?;
+
+        Ok(Self {
+            peers: peers::named(&args.addr, args.network)?,
+            magic: args.network.magic(),
+            genesis: bitcoin::constants::genesis_block(args.network).block_hash(),
+            window: args.window,
+            min_peers: args.peers,
+            batch_txs,
+            save_every,
+            last_height: args.last_height,
+            memory,
+        })
+    }
+}
+
+/// Ends when a sync is asked to stop: Ctrl+C, or `SIGTERM` on Linux. It is
+/// waited for in a tokio runtime, and from the first wait on neither ends the
+/// process by itself.
+pub async fn asked_to_stop() {
+    tokio::select! {
+        () = ctrl_c() => {}
+        () = os::terminated() => {}
+    }
+}
+
+/// Ends when Ctrl+C is pressed.
+async fn ctrl_c() {
+    if tokio::signal::ctrl_c().await.is_err() {
+        // Without a handler, Ctrl+C simply ends the process.
+        std::future::pending::<()>().await;
+    }
 }
 
 /// What the end of a run into the engine did with the clusters.
@@ -611,6 +696,7 @@ impl<S: Store, F: FnMut(Event<'_>) + Send> Follower<S, F> {
             writer.run(
                 &mut source,
                 self.config.batch_txs,
+                self.config.save_every,
                 &self.stop.flag,
                 |bytes| {
                     if let Some(download) = &download {

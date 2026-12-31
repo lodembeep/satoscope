@@ -1,8 +1,8 @@
 # M5 First pixels (phase 4)
 
-> How-to notes, not decisions. `CLAUDE.md`, `docs/database-schema.md` and the GitHub issues win over this file. `OP_RETURN` is never indexed. Amounts and balances are stored from schema v4 on (approved on 2026-12-22, built in M3), see `CLAUDE.md`.
+> How-to notes, not decisions. `CLAUDE.md`, `docs/Phase 4.md` and the GitHub issues win over this file. `OP_RETURN` is never indexed.
 
-Goal of the milestone: a native window showing clusters on a time axis, on one card.
+Goal of the milestone: the 2D map of the whole chain in `satoscope-ui`. What it shows and the order of its steps are in `docs/Phase 4.md`.
 
 The GPU guides (M5 to M7) are written from design, not from tested code. Adjust them when reality disagrees.
 
@@ -10,21 +10,7 @@ The GPU guides (M5 to M7) are written from design, not from tested code. Adjust 
 
 ---
 
-## #37 Decision: WGSL only, or CUDA for heavy kernels
-
-**Suggestion:** WGSL only.
-
-- The 1080 Ti is a Pascal card. Nvidia's current guidance for Pascal is driver branch 580 and CUDA Toolkit 12.9, so CUDA would be a dead end from day one.
-- One language and one API for compute and drawing. No copies between CUDA and Vulkan.
-- Runs on any GPU, so Nvidia is not needed.
-
-**Check now:** that the render machine is on the 580 driver branch and stays there. Newer branches don't support the card.
-
-**Done when** the choice is in the docs.
-
----
-
-## #38 wgpu window with egui
+## #38 The window
 
 **Why.** The empty shell that everything else draws into.
 
@@ -43,32 +29,28 @@ The GPU guides (M5 to M7) are written from design, not from tested code. Adjust 
 - Give egui the events first. If it used a click, the map must not.
 - Nothing redraws unless you ask with `request_redraw()`.
 
-**Done when** the window opens, resizes cleanly and shows an egui panel with the frame time.
-
 ---
 
-## #39 Draw nodes from the rollup DBs
+## #39 Every transaction as a dot
 
 **Why.** First real data on screen.
 
 **Steps**
 
-1. Read one month of cluster rollups (key starts with the bucket, so it's one scan).
-2. Turn each into a `#[repr(C)]` instance: x, y, size, flags. For now y is a hash of the id, spread over the height.
-3. Upload it once into a vertex buffer.
-4. Draw with instancing: 4 corners per node, one instance per cluster. Round it off in the fragment shader.
+1. A loader thread owns the `Reader`, reads block by block and sends the dots over a channel.
+2. Turn each transaction into a `#[repr(C)]` instance. x is its block's time, never earlier than the block before; y is a hash of its place (later replaced by the two time axes of `docs/Phase 4.md`, section 4).
+3. Append to the vertex buffer. Keep the dots already there.
+4. Draw with instancing: 4 corners per dot, rounded off in the fragment shader.
 
 **Traps**
 
 - Don't use the point primitive. Points are always 1 pixel.
-- A cluster that did nothing this month has no rollup row, and a sleeping whale is exactly what you want to see. Find it by its first seen and last active blocks (#23).
-- Load the data before the first frame or on another thread, never inside the frame.
-
-**Done when** a month of clusters is on screen.
+- The window draws what has arrived and never waits for the loader.
+- After a reorg the `Reader` gives an error until it is refreshed: load again.
 
 ---
 
-## #40 Time axis and camera
+## #40 Time axis, zoom and timeline
 
 **Why.** x is time. Without pan and zoom it's just a picture.
 
@@ -76,52 +58,53 @@ The GPU guides (M5 to M7) are written from design, not from tested code. Adjust 
 
 1. Camera = centre and zoom, separate for x and y. Build a matrix with `glam`, put it in a uniform buffer.
 2. Drag pans, wheel zooms.
-3. Draw the axis labels with egui: years, months or days, depending on the zoom.
+3. Draw the axis labels with egui, from years down to hours, depending on the zoom.
+4. The timeline at the bottom marks the part on screen and jumps where clicked.
 
 **Traps**
 
 - Zoom around the mouse, not the centre. Compute the world position under the cursor before and after, then correct.
-- `f32` gets imprecise with big numbers such as timestamps. Store x relative to the window's first bucket.
+- `f32` gets imprecise with big numbers such as timestamps. Send x relative to the view.
 - Multiply by frame time for anything animated.
-
-**Done when** pan and zoom feel smooth and the labels are right at every zoom.
 
 ---
 
-## #41 Node sizing and miner tint
+## #50 Click a dot
+
+Picking is the nearest dot to the mouse, worked out on the processor (`Map::at`). The id buffer in the `#50` section of `M7 Click to trace.md` was not needed.
+
+---
+
+## #41 Size and colour
 
 **Why.** Size is how you spot whales, colour is how you spot miners.
 
-**Steps**
+**Steps** (addresses mode)
 
-1. Upload tx count and link count per node, as `f32`.
-2. A uniform says which one to use. The shader computes the size: `log2(1 + value)`, scaled between a min and a max.
-3. Use the miner bit (#26) to pick the colour.
-4. An egui toggle changes the uniform only.
+1. Upload the tx count per dot, as `f32`.
+2. Make the size grow with `log2(1 + value)`, between a min and a max.
+3. Colour a dot by whether it was paid newly mined coins.
+
+Sizing by link count, with its switch, was dropped (2026-12-30).
 
 **Traps**
 
-- Do the log in the shader. Then switching is instant, with no new upload.
-- Keep a minimum size of about 2 pixels, or small nodes flicker.
+- Keep a minimum size of about 2 pixels, or small dots flicker.
 - Draw big ones first, or they hide everything.
-
-**Done when** the toggle switches live without a hiccup.
 
 ---
 
-## #42 Position cache on disk
+## #42 Saved map
 
-**Why.** Layout takes time, and a map that changes at every launch is useless: you can't learn where things are.
+**Why.** Opening the window should add only what is new, not work everything out again.
 
 **Steps**
 
-1. File = header (magic, format version, fingerprint of the cluster data, count), then `(cluster_id, y)` pairs.
-2. Load at start. If the header doesn't match, throw it away and recompute.
+1. File = header (magic, format version, the last block held and its hash, counts), then the prepared data.
+2. Load at start. If the header doesn't match the index, throw it away and rebuild.
 3. Write to a temp file, then rename it over the old one. A crash never leaves half a file.
 
 **Traps**
 
-- Key by cluster id, never by GPU slot. Slots change.
-- After reclustering some ids vanish. Keep the positions that still exist, and place new clusters near their neighbours.
-
-**Done when** a relaunch shows the same map at once.
+- Never key anything by GPU slot. Slots change.
+- Leave the newest 100 blocks out: a reorg can change them.

@@ -1,0 +1,33 @@
+[lints]
+workspace = true
+
+[package]
+name = "satoscope-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow = "1.0.105"
+bitcoin = "0.32.103"
+bytemuck = { version = "1", features = ["derive"] }
+clap = { version = "4.6.10", features = ["derive"] }
+codec = { path = "../codec" }
+egui = { version = "0.38.1", features = ["default_fonts"] }
+egui-wgpu = { version = "0.38.1", default-features = false }
+egui-winit = { version = "0.38.1", default-features = false, features = ["clipboard", "wayland", "x11"] }
+engine = { path = "../engine" }
+ingest = { path = "../ingest" }
+logs = { path = "../logs" }
+pollster = "0.4"
+query = { path = "../query" }
+sorted = { path = "../sorted" }
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "sync"] }
+wgpu = "30"
+winit = "0.30.13"
+
+[dev-dependencies]
+# The tests write the index they read.
+tempfile = "3"
+thiserror = "2"
+testkit = { path = "../testkit" }

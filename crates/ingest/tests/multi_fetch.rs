@@ -16,7 +16,7 @@ use common::{script, tx};
 use ingest::block_source::BlockSource;
 use ingest::fetch::FetchError;
 use ingest::memory::CEILING;
-use ingest::multi_fetch::{DEFAULT_PEERS, MultiPeerSource, Replaced, peers_that_fit};
+use ingest::multi_fetch::{DEFAULT_PEERS, MultiPeerSource, peers_that_fit};
 
 fn source(peers: &[&FakeNode], blocks: &[Block]) -> MultiPeerSource {
     let peers: Vec<SocketAddr> = peers.iter().map(|node| node.addr).collect();
@@ -29,7 +29,7 @@ fn read_all(source: &mut MultiPeerSource) -> Vec<Block> {
 }
 
 #[test]
-fn blocks_come_in_order_and_every_peer_helps() {
+fn blocks_come_in_order_from_several_peers() {
     // More than are handed out ahead, and not a whole number of chunks.
     let blocks = linked_chain(1005);
     let nodes = [(); 4].map(|()| FakeNode::start(&blocks));
@@ -37,15 +37,15 @@ fn blocks_come_in_order_and_every_peer_helps() {
     let mut source = source(&nodes.each_ref(), &blocks);
     assert_eq!(read_all(&mut source), blocks);
     assert!(source.next_block().unwrap().is_none(), "stays at the end");
-
-    let requests = nodes.map(|node| node.requests.load(Ordering::Relaxed));
-    assert!(requests.iter().all(|&count| count > 0), "{requests:?}");
+    // Which of them got work depends on which were first. That all do is
+    // checked where they are slow enough to make it certain, with 100.
 }
 
 #[test]
 fn bad_peers_are_replaced() {
     let blocks = linked_chain(200);
-    let honest = FakeNode::start(&blocks);
+    // Slow enough that the bad ones are asked before it has all the blocks.
+    let honest = FakeNode::start_as(&blocks, Behavior::Paced(10));
     let drops = FakeNode::start_as(&blocks, Behavior::DropsOnGetData);
     let wrong = FakeNode::start_as(&blocks, Behavior::SendsWrongBlocks);
     let pruned = FakeNode::start_as(&blocks, Behavior::Pruned);
@@ -121,7 +121,7 @@ fn big_chain(len: u32) -> Vec<Block> {
 }
 
 #[test]
-fn fast_peers_make_room_for_more_and_a_slow_one_is_replaced() {
+fn every_block_comes_in_order_with_a_slow_peer_among_them() {
     let blocks = big_chain(200);
     let hashes: Vec<BlockHash> = blocks.iter().map(Block::block_hash).collect();
     let shared = Arc::new(Mutex::new(blocks));
@@ -135,31 +135,13 @@ fn fast_peers_make_room_for_more_and_a_slow_one_is_replaced() {
     // Fewer workers than the 13 chunks of 16 blocks, so that each one gets
     // some of them, the slow one too.
     let mut source = MultiPeerSource::within(peers, Magic::REGTEST, &hashes, CEILING.ahead, 12);
-    let handle = source.handle();
-    assert_eq!(handle.wanted(), 12);
-
-    let mut most = 0;
+    // How many peers it then wants, and which it replaces, depends on how
+    // fast the machine is. The source tests those rules on made-up times.
     for hash in &hashes {
         let block = source.next_block().unwrap().expect("a block");
         assert_eq!(block.block_hash(), *hash, "in order");
-        most = most.max(handle.wanted());
     }
     assert!(source.next_block().unwrap().is_none());
-    assert!(most > 12, "{most}");
-
-    // It learns that it lost once its block is done, which no longer
-    // waits for the slow sending.
-    slow.released.store(true, Ordering::Relaxed);
-    let deadline = Instant::now() + Duration::from_secs(60);
-    let mut replaced = Vec::new();
-    while !replaced
-        .iter()
-        .any(|gone: &Replaced| gone.peer == slow.addr)
-    {
-        assert!(Instant::now() < deadline, "{replaced:?}");
-        thread::sleep(Duration::from_millis(100));
-        replaced.extend(handle.take_replaced());
-    }
 }
 
 #[test]

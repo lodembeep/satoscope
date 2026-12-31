@@ -138,6 +138,17 @@ impl BlockCache {
         })
     }
 
+    /// Fetches the block with `hash` from `source` and keeps it, if it is
+    /// not held: for a caller that must not hold the index while a peer
+    /// takes its time.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of the source.
+    pub fn fetch<S: BlockAccess>(&self, source: &mut S, hash: BlockHash) -> Result<(), S::Error> {
+        self.block(source, hash).map(|_| ())
+    }
+
     /// The lock is let go while a block is fetched, so two threads may fetch
     /// the same one: that is only wasted work.
     fn block<S: BlockAccess>(
