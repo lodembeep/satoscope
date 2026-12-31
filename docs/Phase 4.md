@@ -178,20 +178,20 @@ names the last block it holds and that block's hash. It can always be rebuilt
 from the index, and is not used when its version, checksum or block hash does
 not match.
 
-## 9. Not yet decided
+## 9. Decided while building
 
-Built as proposed, each easy to change, and not yet confirmed:
+Built as proposed, and decided on 2026-12-31. M6 changes the look of the rings
+(#90) and the size of the transaction dots (#84), as their issues say.
 
 - the sync runs in the same process as the window,
 - under the window the sync saves on a full batch, as `satoscope sync` does,
   and also once 5 seconds have passed since the last save,
 - the window takes a quarter of the memory entered, a sixteenth of it for the
   written addresses,
-- the look of the rings, and the zoom levels at which they change,
+- the zoom levels at which the rings change,
 - the spans at which the time axes of the dots change (2 days and 3 hours),
-- the size of a transaction dot by what it pays, on a log scale up to 2.5 times
-  the smallest, green for newly mined coins, and in the addresses mode a dot by
-  each name sized by its transaction count,
+- green for newly mined coins, and in the addresses mode a dot by each name
+  sized by its transaction count,
 - a money tree opens on the second click on a dot or bar, folds straight chains
   from 4 transactions, and stops at 500 transactions,
 - the rows of the addresses mode: the searched address, then those of the pinned
