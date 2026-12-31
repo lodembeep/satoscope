@@ -385,7 +385,8 @@ or OpenGL driver.
 ### Rings, dots and lines
 
 - Zoomed out, the transactions of a month, week, day or hour fold into one ring,
-  bigger the more there are. Point at it for its dates, count, blocks and output
+  whose area follows how many there are, against the busiest period of that
+  length in the whole chain. Point at it for its dates, count, blocks and output
   total (change included), and click it to zoom to it.
 - Single dots show while a day is wide enough to be a column and at most 5,000
   transactions are in view. Across and up follow the zoom: from two days in view,

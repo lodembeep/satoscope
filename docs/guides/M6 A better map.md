@@ -34,7 +34,7 @@ Built: `CHANGELOG.md`, 0.6.0.
 
 ## #90 Rings
 
-`ring_of` in `ui.rs` makes the width follow the fourth root of the count. For the area to follow the count, the width follows the square root.
+Built: `CHANGELOG.md`, 0.6.0.
 
 ---
 

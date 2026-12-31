@@ -71,8 +71,8 @@ screen. Folds are worked out as the map loads. Folding by straight chains or by
 address group can come later.
 
 Step 3 built the folding by time: one ring per period on one middle line,
-bigger the more transactions it has (by the fourth root of the count, so that
-quiet periods are not specks). The period (month, week, day or hour, by UTC) follows the zoom,
+its area following its number of transactions, against the busiest period of the
+same length in the whole chain, and never under 6 points wide (#90). The period (month, week, day or hour, by UTC) follows the zoom,
 pointing at a ring tells its dates, count, blocks and output total (change
 included), and a click zooms to it. Single dots show while a day is at least 24 points wide and at
 most 5,000 transactions are in view. Summing each block's outputs added
@@ -126,8 +126,6 @@ which does nothing else, and the window is as it was left.
 Approved on 2026-12-29, after trying steps 3 and 4, and built:
 
 - The zoom levels stay month, week, day and hour.
-- Ring sizes are closer together, so that a quiet period is not a speck next to
-  a busy one.
 - Every coin line is drawn, also for a transaction with very many coins.
 - Coins that only pass through the view, with neither end on screen, are drawn
   very faint, from the loaded blocks. Those with an end on screen are brighter,

@@ -25,6 +25,11 @@ later number, such as `0.4.1`, fixes a finished one.
   same axes, and rings stay rings of the same period, no further out than can
   be drawn.
 
+### Changed
+
+- A ring's area follows its number of transactions, against the busiest period
+  of the same length in the whole chain.
+
 ## 0.5.0: M5, first pixels (2026-12-30)
 
 Tag `v0.5.0`.
