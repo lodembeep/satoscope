@@ -394,7 +394,7 @@ or OpenGL driver.
 The settings button at the top right opens a panel with five switches, all on at
 first:
 
-- coin lines (a followed path shows either way),
+- coin lines, and the arcs between rings (a followed path shows either way),
 - dots, so you can see the lines alone (a hidden dot can still be pointed at and
   clicked),
 - dot sizes by amount,
