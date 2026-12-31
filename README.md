@@ -62,8 +62,16 @@ You need:
 - Git, to get the source.
 - For the map, a graphics card with a driver for Vulkan or OpenGL (Linux), or
   DirectX 12 or Vulkan (Windows).
-- Memory: at least 1 GB for the sync, and 2 GB to sync in the map. Disk space
-  for the index is not measured yet.
+
+The minimum machine:
+
+- 16 GB of RAM given to Satoscope (`--memory` or `memory_gb`, so the machine
+  itself needs more),
+- a dedicated graphics card. Only a GTX 1080 has been measured so far,
+- the index on an SSD.
+
+The programs still start with less, down to 1 GB for the sync and 2 GB to sync
+in the map. Disk space for the index is not measured yet.
 
 ### 1. System packages
 
@@ -150,7 +158,7 @@ and draws progress bars, and ends by writing the days and grouping the
 addresses. Then open what you synced:
 
 ```bash
-satoscope-ui --folder ~/satoscope-index --memory 8
+satoscope-ui --folder ~/satoscope-index --memory 16
 ```
 
 It shows the map, and says `Map only, no sync` until a last height is in the
@@ -203,7 +211,7 @@ and not days. With a last height, the run stops there and does not follow
 the tip:
 
 ```
-satoscope sync --folder ~/satoscope-index --memory 8 --last-height 10000
+satoscope sync --folder ~/satoscope-index --memory 16 --last-height 10000
 ```
 
 The folder of the index is a new one, or one an earlier run made. The memory,
@@ -213,14 +221,14 @@ open files. The program raises a lower limit where the hard limit allows, and
 else stops and says to check `ulimit -Hn`. To keep a log, pipe it:
 
 ```
-satoscope sync --folder ~/satoscope-index --memory 8 --last-height 10000 2>&1 | tee run.log
+satoscope sync --folder ~/satoscope-index --memory 16 --last-height 10000 2>&1 | tee run.log
 ```
 
 The target is the first 100,000 blocks, which is enough (a full mainnet
 sync is not the goal). That is the same command with last height 100000:
 
 ```
-satoscope sync --folder ~/satoscope-index --memory 8 --last-height 100000
+satoscope sync --folder ~/satoscope-index --memory 16 --last-height 100000
 ```
 
 ### The config file
@@ -234,7 +242,7 @@ For instance:
 
 ```toml
 folder = "~/satoscope-index"
-memory_gb = 8
+memory_gb = 16
 last_height = 100000
 ```
 

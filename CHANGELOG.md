@@ -37,6 +37,8 @@ later number, such as `0.4.1`, fixes a finished one.
 
 ### Changed
 
+- The minimum machine is 16 GB of RAM given to Satoscope, a dedicated graphics
+  card (only a GTX 1080 has been measured) and the index on an SSD.
 - How many dots show follows the memory entered and the speed of the frames.
   Rings come only where a day gets too narrow, no longer past 5,000
   transactions. With no sync to run, the window takes all the memory entered.

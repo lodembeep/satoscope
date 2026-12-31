@@ -29,7 +29,7 @@ cargo install --locked --path crates/satoscope
 ## 1. Download blocks
 
 ```powershell
-satoscope sync --folder "$HOME\satoscope-index" --memory 4 --last-height 100000
+satoscope sync --folder "$HOME\satoscope-index" --memory 16 --last-height 100000
 ```
 
 Every option, and what to expect from a run, is in `README.md`, "Sync
@@ -65,7 +65,7 @@ satoscope query 12higDjoCCNXSA95xZMWUdPvXNmkAduhWv --folder "$HOME\satoscope-ind
 ## 3. Make the address groups again
 
 ```powershell
-satoscope regroup --folder "$HOME\satoscope-index" --memory 4
+satoscope regroup --folder "$HOME\satoscope-index" --memory 16
 ```
 
 Only useful after changing `coinjoin_min` in the config file. Downloads nothing.
@@ -144,7 +144,7 @@ want. For instance:
 
 ```toml
 folder = "~/satoscope-index"
-memory_gb = 4
+memory_gb = 16
 last_height = 100000
 ```
 
