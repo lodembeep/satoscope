@@ -49,6 +49,10 @@ const LEAST_RING: f64 = 6.0;
 /// The least a period is wide to have its count written, in points.
 const LABELLED: f64 = 36.0;
 
+/// The most rings a view locked on them takes in: more would be a solid band,
+/// and each is drawn in every frame.
+const MOST_RINGS: f64 = 1_500.0;
+
 /// The most dots a lit path goes through.
 const MOST_LIT: usize = 500;
 
@@ -153,8 +157,8 @@ pub struct Shown {
     /// The period the map was folded by when it was last drawn: what the lock
     /// takes hold of.
     folded: Option<Level>,
-    /// The times the view was stopped at, where the locked dots go no further
-    /// out.
+    /// The times the view was stopped at, where the locked scope goes no
+    /// further out.
     stopped: Option<(f64, f64)>,
     /// What the sync says, or why there is none.
     pub sync: String,
@@ -414,14 +418,14 @@ impl Shown {
         }
     }
 
-    /// Whether a scope has room for all that would be read for the locked dots
-    /// of a view: always so when no dots are locked.
+    /// Whether the locked scope can take in a view: a scope has room for all
+    /// that would be read for its dots, or its rings are few enough. Always so
+    /// when nothing is locked.
     fn fits(&self, (left, span): (f64, f64)) -> bool {
-        let Some(axes) = self
-            .locked_axes()
-            .filter(|_| self.mode == Mode::Transactions)
-        else {
-            return true;
+        let axes = match self.lock.filter(|_| self.mode == Mode::Transactions) {
+            Some(Lock::Dots(axes)) => axes,
+            Some(Lock::Rings(level)) => return span <= MOST_RINGS * level.nominal(),
+            None => return true,
         };
         let near = f64::from(axes.column());
         let held = self.map.count_before(left + span + near) - self.map.count_before(left - near);
@@ -967,7 +971,16 @@ fn scale(
                 Level::Day => "a day",
                 Level::Hour => "an hour",
             };
-            corner(painter, area, format!("locked: one ring is {ring}"));
+            let stopped = if shown.stopped == Some(view) {
+                ", the rings go no further out"
+            } else {
+                ""
+            };
+            corner(
+                painter,
+                area,
+                format!("locked: one ring is {ring}{stopped}"),
+            );
         }
     } else {
         let note = if !locked {
@@ -1067,9 +1080,9 @@ fn hold(ui: &egui::Ui, shown: &mut Shown, level: Option<Level>, (left, span): (f
     }
 }
 
-/// Locked on dots, the view takes in no more than a scope has room for: a
-/// wider one is drawn in around its middle. Where even the narrowest does not
-/// fit, it is left as it is.
+/// Locked, the view takes in no more than its scope can: a wider one is drawn
+/// in around its middle. Where even the narrowest does not fit, it is left as
+/// it is.
 fn keep_to_scope(shown: &mut Shown) {
     let Some(camera) = shown.camera else {
         return;
@@ -1115,7 +1128,7 @@ fn steer(ui: &egui::Ui, shown: &mut Shown, response: &egui::Response, area: Rect
             let at = mouse - area.min;
             let before = *camera;
             camera.zoom(across, down, f64::from(at.x), f64::from(at.y), size);
-            // Locked dots go no further out than a scope holds.
+            // A locked scope goes no further out than it can take in.
             let after = *camera;
             if across < 1.0 && !shown.fits(after.times()) {
                 shown.camera = Some(before);
@@ -2582,6 +2595,31 @@ mod tests {
         camera.show(middle, middle + 60.0);
         shown.lock = None;
         assert_ne!(shown.fold_level(1280.0), Some(level));
+    }
+
+    #[test]
+    fn locked_rings_go_no_further_out_than_can_be_drawn() {
+        let mut shown = years();
+        let context = egui::Context::default();
+        shown.lock = Some(Lock::Rings(Level::Hour));
+        shown.camera.as_mut().unwrap().fit();
+        frame(&context, &mut shown, Vec::new());
+        frame(&context, &mut shown, Vec::new());
+
+        let (_, span) = shown.camera.unwrap().times();
+        assert!(span <= MOST_RINGS * Level::Hour.nominal());
+        assert!(span > MOST_RINGS * Level::Hour.nominal() - 3_600.0);
+        assert_eq!(shown.fold_level(1280.0), Some(Level::Hour));
+        let stopped = shown.camera.unwrap().times();
+        wheel(
+            &mut shown,
+            &context,
+            pos2(900.0, 300.0),
+            -200.0,
+            egui::Modifiers::NONE,
+        );
+        assert_eq!(shown.camera.unwrap().times(), stopped);
+        assert_eq!(shown.stopped, Some(stopped));
     }
 
     /// Transactions of 1,000 a block, ten minutes apart, for forty blocks.
