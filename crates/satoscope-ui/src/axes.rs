@@ -10,7 +10,7 @@ const HOUR: u32 = 3_600;
 const DAY: u32 = 24 * HOUR;
 
 /// How much of a column the transactions of one block take across.
-const WIDE: f64 = 0.8;
+pub(crate) const WIDE: f64 = 0.8;
 
 /// The height of the earliest, or first, in a column, from 0 at the top of the
 /// map to 1 at its bottom.

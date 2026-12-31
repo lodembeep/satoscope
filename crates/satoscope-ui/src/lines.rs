@@ -36,13 +36,15 @@ pub fn width(amount: u64) -> f32 {
 /// The lines of the coins, for a screen of `scale` pixels to the point.
 /// `on_screen` tells which dots are. The coins that only pass through come
 /// first and faint, then those with a dot on screen, then the `lit` ones,
-/// bright. The others fade while there are any lit.
+/// bright. The others fade while there are any lit, or a path is drawn `over`
+/// the map.
 #[must_use]
 pub fn of(
     coins: &[Coin],
     on_screen: impl Fn(&Dot) -> bool,
     lit: &[Coin],
     gold: &[Gold],
+    over: bool,
     scale: f32,
 ) -> Vec<Line> {
     let line = |coin: &Coin, colour| Line {
@@ -51,7 +53,7 @@ pub fn of(
         width: width(coin.amount) * scale,
         colour,
     };
-    let (passing, rest) = if lit.is_empty() && gold.is_empty() {
+    let (passing, rest) = if lit.is_empty() && gold.is_empty() && !over {
         (PASSING, REST)
     } else {
         (PASSING_FADED, FADED)
@@ -242,12 +244,12 @@ mod tests {
     fn a_coin_that_only_passes_is_faint_and_drawn_under_the_others() {
         let coins = [coin(1, 2), coin(2, 3)];
 
-        let lines = of(&coins, |dot| dot.time == 3, &[], &[], 1.0);
+        let lines = of(&coins, |dot| dot.time == 3, &[], &[], false, 1.0);
 
         assert_eq!(ends(&lines), [(1, 2, false), (2, 3, false)]);
         assert_eq!((lines[0].colour, lines[1].colour), (PASSING, REST));
         // The other way about, the order turns with them.
-        let lines = of(&coins, |dot| dot.time == 1, &[], &[], 1.0);
+        let lines = of(&coins, |dot| dot.time == 1, &[], &[], false, 1.0);
         assert_eq!(ends(&lines), [(2, 3, false), (1, 2, false)]);
     }
 
@@ -255,7 +257,7 @@ mod tests {
     fn lit_coins_are_drawn_last_and_the_others_faded() {
         let coins = [coin(1, 2), coin(2, 3)];
 
-        let lines = of(&coins, |dot| dot.time == 1, &[coin(7, 9)], &[], 1.0);
+        let lines = of(&coins, |dot| dot.time == 1, &[coin(7, 9)], &[], false, 1.0);
 
         assert_eq!(ends(&lines), [(2, 3, false), (1, 2, false), (7, 9, true)]);
         assert_eq!((lines[0].colour, lines[1].colour), (PASSING_FADED, FADED));
@@ -269,7 +271,7 @@ mod tests {
             width: 2.0,
         };
 
-        let lines = of(&[coin(1, 2)], |_| true, &[], &[gold], 2.0);
+        let lines = of(&[coin(1, 2)], |_| true, &[], &[gold], false, 2.0);
 
         assert_eq!(lines[0].colour, FADED);
         assert_eq!(lines[1].colour, GOLDEN);

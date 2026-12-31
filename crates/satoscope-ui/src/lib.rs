@@ -9,6 +9,7 @@ pub mod coins;
 pub mod dots;
 pub mod draw;
 pub mod fold;
+mod follow;
 pub mod lines;
 pub mod load;
 pub mod loading;

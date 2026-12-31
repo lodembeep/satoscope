@@ -12,6 +12,7 @@ use crate::axis::{civil, date, days, ticks};
 use crate::camera::{Camera, Size};
 use crate::coins::{At, Coin};
 use crate::fold::{Fold, Folds, Level, Link, btc, grouped, short};
+use crate::follow::{self, Shape};
 use crate::lines::Gold;
 use crate::load::PATH_TXS;
 use crate::load::Update;
@@ -48,6 +49,10 @@ const LEAST_RING: f64 = 6.0;
 /// The least a period is wide to have its count written, in points.
 const LABELLED: f64 = 36.0;
 
+/// The transactions of the followed path that stand nearer than this, in
+/// points, are one bead.
+const APART: f64 = 8.0;
+
 /// The most dots a lit path goes through.
 const MOST_LIT: usize = 500;
 
@@ -71,12 +76,15 @@ pub struct Pin {
     coins: Vec<Coin>,
     /// How many transactions its ways stop short of at their limit, at least.
     left_out: u32,
+    /// The point of its path looked at, where that is another than itself.
+    chosen: Option<(At, Dot)>,
 }
 
 impl Pin {
-    /// Where the pinned dot stands.
-    pub(crate) fn dot(&self) -> Dot {
-        self.dot
+    /// The transaction looked at and its dot: a point of the path that was
+    /// clicked, or else the pinned one.
+    pub(crate) fn seen(&self) -> (At, Dot) {
+        self.chosen.unwrap_or(((self.block, self.tx), self.dot))
     }
 
     /// The pin of the dot found.
@@ -87,6 +95,7 @@ impl Pin {
             dot: found.dot,
             coins: Vec::new(),
             left_out: 0,
+            chosen: None,
         };
         pin.look(map);
 
@@ -232,7 +241,10 @@ impl Shown {
         });
         // Clicked again, its tree opens.
         if let Some(found) = found
-            && self.pin.as_ref().is_some_and(|pin| pin.is(found))
+            && self
+                .pin
+                .as_ref()
+                .is_some_and(|pin| pin.seen().0 == (found.block, found.tx))
         {
             self.open_tree((found.block, found.tx));
             return;
@@ -542,6 +554,10 @@ pub fn panels(ui: &mut egui::Ui, shown: &mut Shown) -> Rect {
                 (Mode::Addresses, "Addresses"),
             ] {
                 if ui.selectable_value(&mut shown.mode, mode, name).clicked() {
+                    // Points of a path are looked at on the map alone.
+                    if let Some(pin) = &mut shown.pin {
+                        pin.chosen = None;
+                    }
                     shown.tree = None;
                 }
             }
@@ -812,19 +828,102 @@ fn dot_at(map: &Map, camera: &Camera, area: Rect, lay: Lay, mouse: Pos2) -> Opti
     )
 }
 
-/// A click: on a ring it zooms to the ring's period, on a dot it pins the dot,
-/// and on empty space it lets the pin go.
+/// The followed path as it stands in the view, if one is followed.
+fn path_of(shown: &Shown, area: Rect) -> Option<Shape> {
+    let pin = shown.pin.as_ref()?;
+    let camera = shown.camera.as_ref()?;
+    let size = size(area);
+    let view = if let Some(level) = shown.fold_level(size.width) {
+        let (first, last) = shown.map.times().unwrap_or_default();
+        follow::View::Rings {
+            level,
+            first: first.into(),
+            last: last.into(),
+        }
+    } else {
+        follow::View::Dots {
+            lay: shown.lay,
+            wide: APART / size.width * camera.times().1,
+            tall: APART / size.height * camera.heights().1,
+        }
+    };
+
+    #[allow(clippy::cast_possible_truncation)]
+    Some(follow::shape(
+        ((pin.block, pin.tx), pin.dot),
+        &pin.coins,
+        view,
+        |(time, height)| {
+            area.min
+                + vec2(
+                    camera.x(time, size) as f32,
+                    camera.y(f64::from(height), size) as f32,
+                )
+        },
+    ))
+}
+
+/// Zooms in on the transactions of a bead.
+#[allow(clippy::cast_precision_loss)]
+fn closer(camera: &mut Camera, area: Rect, lay: Lay, dots: &[(At, Dot)]) {
+    let size = size(area);
+    let many = dots.len().max(1) as f64;
+    let time = dots
+        .iter()
+        .map(|&(_, dot)| f64::from(dot.time))
+        .sum::<f64>()
+        / many;
+    let height = dots
+        .iter()
+        .map(|&(_, dot)| f64::from(lay.spot(dot).1))
+        .sum::<f64>()
+        / many;
+    camera.go_to(time);
+    let y = camera.y(height, size);
+    camera.zoom(4.0, 4.0, size.width / 2.0, y, size);
+}
+
+/// A click on a bead of the path that holds `txs`: several are zoomed in on,
+/// a lone one is looked at, and the one looked at opens its money tree.
+fn open_bead(shown: &mut Shown, area: Rect, txs: &[At]) {
+    let dots: Vec<(At, Dot)> = txs
+        .iter()
+        .filter_map(|&at| Some((at, shown.map.dot(at.0, at.1)?)))
+        .collect();
+    let (Some(pin), Some(camera)) = (&mut shown.pin, &mut shown.camera) else {
+        return;
+    };
+    match dots[..] {
+        [(at, dot)] if pin.seen().0 != at => {
+            pin.chosen = (at != (pin.block, pin.tx)).then_some((at, dot));
+        }
+        [(at, _)] => shown.open_tree(at),
+        _ => closer(camera, area, shown.lay, &dots),
+    }
+}
+
+/// A click: on a ring it zooms to the ring's period, and on a dot it follows
+/// the dot. While a path is followed, no click drops it or takes another in
+/// its place: a click on one of its points looks at that one.
 #[allow(clippy::cast_precision_loss)]
 fn click(shown: &mut Shown, area: Rect, mouse: Pos2) {
     let level = shown.fold_level(f64::from(area.width()));
+    // A point of the path comes before what is under it. Over rings, a click
+    // is the ring's.
+    if level.is_none()
+        && let Some(path) = path_of(shown, area)
+        && let Some(bead) = path.at(mouse)
+    {
+        open_bead(shown, area, &path.beads[bead].1);
+        return;
+    }
+    let following = shown.pin.is_some();
     let Some(camera) = &mut shown.camera else {
         return;
     };
     if let Some(level) = level {
         if let Some(ring) = ring_at(&rings(&shown.map, camera, level, area), mouse) {
             camera.show(ring.fold.start as f64, ring.fold.end as f64);
-        } else {
-            shown.pin = None;
         }
     } else {
         match dot_at(&shown.map, camera, area, shown.lay, mouse) {
@@ -832,6 +931,7 @@ fn click(shown: &mut Shown, area: Rect, mouse: Pos2) {
             Some(found) if shown.pin.as_ref().is_some_and(|pin| pin.is(found)) => {
                 shown.open_tree((found.block, found.tx));
             }
+            _ if following => {}
             found => {
                 shown.pin = found.map(|found| Pin::new(&shown.map, found));
                 // The way beyond the scope is read from the index.
@@ -864,9 +964,12 @@ fn point(
             .unwrap_or_default();
     }
     let white = Color32::from_rgb(235, 247, 255);
-    for coin in &shown.lit {
-        for dot in [coin.from, coin.to] {
-            painter.circle_filled(place(camera, area, shown.lay, dot), 2.5, white);
+    // A followed path is drawn apart from the dots.
+    if shown.pin.is_none() {
+        for coin in &shown.lit {
+            for dot in [coin.from, coin.to] {
+                painter.circle_filled(place(camera, area, shown.lay, dot), 2.5, white);
+            }
         }
     }
     let found = found?;
@@ -874,10 +977,10 @@ fn point(
         response.ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     mark(painter, place(camera, area, shown.lay, found.dot), white);
-    let click = if shown.pin.as_ref().is_some_and(|pin| pin.is(found)) {
-        "click again: its money tree. Esc lets go"
-    } else {
-        "click: keep its threads lit"
+    let click = match &shown.pin {
+        Some(pin) if pin.is(found) => "click again: its money tree. Esc lets go",
+        Some(_) => "Esc lets go of the path, to follow another",
+        None => "click: follow it",
     };
 
     Some(format!(
@@ -886,6 +989,26 @@ fn point(
         found.block,
         found.tx
     ))
+}
+
+/// What is told of a bead of the path that is pointed at.
+fn told(shown: &Shown, txs: &[At]) -> String {
+    let (Some(pin), [at]) = (&shown.pin, txs) else {
+        return format!("{} transactions of the path\nclick: zoom in", txs.len());
+    };
+    let click = if pin.seen().0 == *at {
+        "click again: its money tree"
+    } else {
+        "click: its line"
+    };
+    let when = shown.map.dot(at.0, at.1).map_or(0, |dot| dot.clock);
+
+    format!(
+        "{}\nblock {}, transaction {}\n{click}",
+        date(i64::from(when)),
+        at.0,
+        at.1
+    )
 }
 
 /// What across and up stand for, while dots show, or why a locked scale
@@ -1023,13 +1146,8 @@ fn map(ui: &mut egui::Ui, shown: &mut Shown, typing: bool) -> Rect {
     if let Some(mouse) = clicked.flatten() {
         click(shown, area, mouse);
     }
-    // Lets the pin go first, and with none goes a step out.
-    if !typing
-        && ui.input(|input| input.key_pressed(egui::Key::Escape))
-        && shown.pin.take().is_none()
-        && let Some(camera) = &mut shown.camera
-    {
-        step_out(camera);
+    if !typing && ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+        escape(shown);
     }
 
     shown.look_up_pin();
@@ -1110,14 +1228,50 @@ fn map(ui: &mut egui::Ui, shown: &mut Shown, typing: bool) -> Rect {
         }
         point(&painter, &response, shown, &camera, area)
     };
-    if let Some(pin) = &shown.pin {
-        mark(&painter, place(&camera, area, shown.lay, pin.dot), PINNED);
-    }
+    let pointed = draw_path(&painter, &response, shown, area).or(pointed);
     if let Some(text) = pointed {
         response.on_hover_text_at_pointer(text);
     }
 
     area
+}
+
+/// Esc lets the line of a point go first, then the path, and with none goes a
+/// step out.
+fn escape(shown: &mut Shown) {
+    let line = shown.pin.as_mut().and_then(|pin| pin.chosen.take());
+    if line.is_none()
+        && shown.pin.take().is_none()
+        && let Some(camera) = &mut shown.camera
+    {
+        step_out(camera);
+    }
+}
+
+/// Draws the followed path, if there is one, and returns what to tell of the
+/// bead of it under the mouse. Over rings a bead tells nothing of its own.
+fn draw_path(
+    painter: &egui::Painter,
+    response: &egui::Response,
+    shown: &Shown,
+    area: Rect,
+) -> Option<String> {
+    let pin = shown.pin.as_ref()?;
+    let path = path_of(shown, area)?;
+    path.draw(
+        painter,
+        &pin.coins,
+        (pin.block, pin.tx),
+        pin.seen().0,
+        PINNED,
+    );
+    if shown.fold_level(f64::from(area.width())).is_some() {
+        return None;
+    }
+    let bead = path.at(response.hover_pos()?)?;
+    response.ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+
+    Some(told(shown, &path.beads[bead].1))
 }
 
 /// How busy each period is, as bars along the timeline. The square root
@@ -1714,7 +1868,7 @@ mod tests {
     }
 
     #[test]
-    fn a_pinned_dot_keeps_its_way_until_another_is_clicked() {
+    fn a_followed_dot_keeps_its_path_until_let_go() {
         let (mut shown, context) = close();
         let first = on_screen(&mut shown, &context, 0);
         let second = on_screen(&mut shown, &context, 1);
@@ -1725,12 +1879,63 @@ mod tests {
         assert_eq!(shown.lit, way);
         assert_eq!(pinned(&shown), Some(1));
 
+        // A click on a point of the path looks at it, and drops nothing.
+        click_at(&mut shown, &context, first);
+        assert_eq!(pinned(&shown), Some(1));
+        assert_eq!(seen(&shown), Some((0, 0)));
+        assert_eq!(shown.ask_card, Some((0, 0)));
+        assert_eq!(shown.lit, way);
+
+        // Esc lets its line go, then the path, and another can be followed.
+        frame(&context, &mut shown, vec![key(egui::Key::Escape)]);
+        assert_eq!(seen(&shown), Some((1, 0)));
+        frame(&context, &mut shown, vec![key(egui::Key::Escape)]);
+        assert_eq!(pinned(&shown), None);
         click_at(&mut shown, &context, first);
         assert_eq!(pinned(&shown), Some(0));
     }
 
+    /// The transaction looked at.
+    fn seen(shown: &Shown) -> Option<At> {
+        shown.pin.as_ref().map(|pin| pin.seen().0)
+    }
+
     #[test]
-    fn escape_and_a_click_on_empty_space_let_go() {
+    fn a_point_clicked_again_opens_its_money_tree() {
+        let (mut shown, context) = close();
+        let first = on_screen(&mut shown, &context, 0);
+        let second = on_screen(&mut shown, &context, 1);
+
+        click_at(&mut shown, &context, second);
+        click_at(&mut shown, &context, first);
+        assert!(shown.tree.is_none());
+        click_at(&mut shown, &context, first);
+        assert!(shown.tree.is_some());
+        assert_eq!(shown.ask_tree, Some((0, 0)));
+        assert_eq!(pinned(&shown), Some(1));
+    }
+
+    #[test]
+    fn a_bead_of_several_is_zoomed_in_on() {
+        let (mut shown, context) = close();
+        let at = on_screen(&mut shown, &context, 1);
+        click_at(&mut shown, &context, at);
+        let before = shown.camera.unwrap();
+
+        open_bead(&mut shown, AREA, &[(1, 0), (2, 0)]);
+
+        let after = shown.camera.unwrap();
+        assert!(after.times().1 < before.times().1 / 2.0);
+        assert!(after.heights().1 < before.heights().1 / 2.0);
+        // Between the times of the two.
+        let middle = after.times().0 + after.times().1 / 2.0;
+        let time = |height| f64::from(shown.map.dot(height, 0).unwrap().time);
+        assert!(middle > time(1) && middle < time(2));
+        assert_eq!(pinned(&shown), Some(1));
+    }
+
+    #[test]
+    fn escape_lets_go_and_a_click_on_empty_space_does_not() {
         let (mut shown, context) = close();
         let at = on_screen(&mut shown, &context, 1);
 
@@ -1748,7 +1953,7 @@ mod tests {
         click_at(&mut shown, &context, at);
         assert_eq!(pinned(&shown), Some(1));
         click_at(&mut shown, &context, at + vec2(0.0, 40.0));
-        assert_eq!(pinned(&shown), None);
+        assert_eq!(pinned(&shown), Some(1));
     }
 
     #[test]

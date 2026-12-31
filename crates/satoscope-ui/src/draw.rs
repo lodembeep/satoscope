@@ -5,7 +5,7 @@ use egui_wgpu::{Renderer, RendererOptions, ScreenDescriptor};
 use crate::dots::{Dots, View};
 use crate::lines::{self, Lines};
 use crate::map::{Dot, MOST_BIG};
-use crate::ui::{self, Shown};
+use crate::ui::{self, Mode, Shown};
 
 /// Half a dot, in points.
 const RADIUS: f32 = 2.0;
@@ -144,7 +144,10 @@ impl Painter {
             shown.map.visible(left - near, left + span + near)
         };
         // The coins of the transactions that show by themselves, and the lit
-        // ones, which stay when the view is folded or far from their dots.
+        // ones, which stay when the view is folded or far from their dots. A
+        // followed path is drawn over the map, apart from the dots.
+        let followed = shown.pin.is_some() && shown.mode == Mode::Transactions;
+        let lit = if followed { &[] } else { &shown.lit[..] };
         let coins = {
             // A scope takes in whole blocks: not all their dots are on screen.
             let tall = part / f64::from(height) * f64::from(RADIUS * MOST_BIG * laid.scale);
@@ -156,8 +159,9 @@ impl Painter {
             lines::of(
                 shown.map.coins(),
                 on_screen,
-                &shown.lit,
+                lit,
                 &shown.gold,
+                followed,
                 laid.scale,
             )
         };
