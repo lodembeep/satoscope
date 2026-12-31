@@ -21,17 +21,17 @@ later number, such as `0.4.1`, fixes a finished one.
   input, the map draws itself in chain order, a day a second, with slower,
   faster and stop. It starts from block 0, and the play button from where the
   view is. Every transaction gets its dot, and a play never turns into rings.
-  Where it is too full, the dots show without sizes or coin lines. A play that
-  started on its own after a quiet while gives the window back as it was, at
-  the first touch.
+  After stop, play goes on from where it was. Where it is too full, the dots
+  show without sizes or coin lines. A play that started on its own after a
+  quiet while gives the window back as it was, at the first touch.
 - The lock scale button holds the scope while zooming: dots stay dots on the
   same axes, and rings stay rings of the same period, no further out than can
   be drawn.
 - A view that is still being read shows its transactions as bare dots instead of
   nothing.
-- A settings panel: coin lines, dot sizes by amount, play at opening, and play
-  after 1 to 120 minutes without input. It also shows the version and commit.
-  The choices are kept in `window.toml`, beside the config file.
+- A settings panel: coin lines, dots, dot sizes by amount, play at opening, and
+  play after 1 to 120 minutes without input. It also shows the version and
+  commit. The choices are kept in `window.toml`, beside the config file.
 
 ### Changed
 

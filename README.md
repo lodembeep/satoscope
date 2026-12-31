@@ -377,7 +377,8 @@ or OpenGL driver.
 - It goes a day a second, with buttons for slower and faster (1 hour to 64 days
   a second) and stop. A drag, the wheel, a click or Esc also stops it and leaves
   the view there. What it showed stays until you zoom: dragged across, it stays
-  in dots, with the whole chain drawn.
+  in dots, with the whole chain drawn. Until you zoom or move, the play button
+  goes on from where it stopped.
 - A play that started after 5 minutes without input ends at any mouse move,
   click, wheel or key, and gives back the window as it was left. That first
   touch does nothing else.
@@ -390,10 +391,12 @@ or OpenGL driver.
 
 ### Settings
 
-The settings button at the top right opens a panel with four switches, all on at
+The settings button at the top right opens a panel with five switches, all on at
 first:
 
 - coin lines (a followed path shows either way),
+- dots, so you can see the lines alone (a hidden dot can still be pointed at and
+  clicked),
 - dot sizes by amount,
 - play at opening,
 - play when left alone, after 1 to 120 minutes (5 at first).
