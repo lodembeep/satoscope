@@ -47,28 +47,146 @@ sync. Commits are signed with the agent's role: Mr. Meeseeks or Necron Ferengi
 for code, Aun'Vael for UI code, The Scribe for docs and Tech Priest for
 reviews. No outside person has reviewed the code.
 
-## Requirements
-
-- Rust, the current stable release, and a C compiler.
-- Linux or Windows. On Windows, Rust with the MSVC toolchain. The tests that
-  crash the engine or fill its disk only run on Linux.
-- On Linux, a hard limit on open files of 2048 or more (`ulimit -Hn`). The
-  program raises a lower soft limit, often 1024, by itself.
-- Disk space for the index: not measured yet.
-
 ## Install
 
-In the project folder:
+Satoscope is built from its source, on Linux or Windows. There is nothing to
+download ready-made yet. Start at step 1 on an empty machine.
 
+You need:
+
+- Rust 1.95 or newer (some libraries it uses ask for it). Step 2 installs the
+  current one.
+- A C compiler and linker: one library, `libsecp256k1`, is written in C and is
+  built with the programs. Only building needs it.
+- Git, to get the source.
+- For the map, a graphics card with a driver for Vulkan or OpenGL (Linux), or
+  DirectX 12 or Vulkan (Windows).
+- Memory: at least 1 GB for the sync, and 2 GB to sync in the map. Disk space
+  for the index is not measured yet.
+
+### 1. System packages
+
+On Ubuntu or Debian:
+
+```bash
+sudo apt update
+sudo apt install build-essential git curl
+sudo apt install libx11-6 libx11-xcb1 libxcursor1 libxi6 libxkbcommon0 libxkbcommon-x11-0 libwayland-client0 libwayland-egl1 libegl1 libvulkan1 mesa-vulkan-drivers
 ```
+
+On Fedora:
+
+```bash
+sudo dnf install gcc git curl
+sudo dnf install libX11 libX11-xcb libXcursor libXi libxkbcommon libxkbcommon-x11 libwayland-client libwayland-egl libglvnd-egl vulkan-loader mesa-vulkan-drivers
+```
+
+On Arch:
+
+```bash
+sudo pacman -S --needed base-devel git curl
+sudo pacman -S --needed libx11 libxcursor libxi libxkbcommon libxkbcommon-x11 wayland libglvnd vulkan-icd-loader
+```
+
+The second line of each is for the map only, and a desktop system has most of it
+already. On Arch also install the Vulkan driver of your card: `vulkan-intel`,
+`vulkan-radeon` or `nvidia-utils`. With an NVIDIA card on the others, use
+NVIDIA's own driver.
+
+On Windows, install [Git](https://git-scm.com/download/win) and keep the driver
+of your graphics card up to date. The C compiler comes with step 2.
+
+### 2. Rust
+
+On Linux, with rustup, then open a new terminal:
+
+```bash
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+```
+
+On Windows, download and run `rustup-init.exe` from
+[rust-lang.org](https://rust-lang.org/tools/install). Accept when it offers to
+install the Visual Studio C++ build tools (by hand: the workload "Desktop
+development with C++"). Then open a new PowerShell.
+
+`rustc --version` shows 1.95 or more. If you already had an older Rust, run
+`rustup update`.
+
+### 3. The source
+
+```bash
+git clone https://github.com/lodembeep/satoscope.git
+cd satoscope
+```
+
+### 4. Build and install
+
+In the `satoscope` folder. The first build compiles many libraries, so it takes
+a while:
+
+```bash
 cargo install --locked --path crates/satoscope
 ```
 
-This builds the program `satoscope` and puts it where Cargo keeps programs
-(`~/.cargo/bin`, which rustup adds to your `PATH`). Run it again after you
-update the code. `satoscope --help` lists the commands, `satoscope <command>
---help` explains one, and `satoscope --version` prints the version and the
-commit it was built from.
+```bash
+cargo install --locked --path crates/satoscope-ui
+```
+
+The first is the program `satoscope`, the second the map `satoscope-ui`. Cargo
+puts both in `~/.cargo/bin`, which rustup adds to your `PATH`. `satoscope
+--help` lists the commands, `satoscope <command> --help` explains one.
+
+### 5. First run
+
+Check that the program answers:
+
+```bash
+satoscope --version
+```
+
+Then sync the first 10,000 blocks (next section). It finds its peers by itself
+and draws progress bars, and ends by writing the days and grouping the
+addresses. Then open what you synced:
+
+```bash
+satoscope-ui --folder ~/satoscope-index --memory 8
+```
+
+It shows the map, and says `Map only, no sync` until a last height is in the
+config file (see "The config file").
+
+On Windows, the same commands for PowerShell are in [COMMANDS.md](COMMANDS.md).
+
+### Update
+
+```bash
+git pull
+```
+
+Then step 4 again. If a new version cannot read your index, it says so, and you
+sync into a new folder.
+
+### Uninstall
+
+```bash
+cargo uninstall satoscope satoscope-ui
+```
+
+Then delete your index folder and `~/.config/satoscope`. `rustup self
+uninstall` removes Rust too, if nothing else uses it.
+
+### When something goes wrong
+
+- `satoscope` is not found: open a new terminal. `~/.cargo/bin` must be on your
+  `PATH`.
+- `linker 'cc' not found`, or `link.exe` on Windows: the C compiler of step 1 or
+  2 is missing.
+- A library asks for a newer `rustc`: run `rustup update`.
+- `the open file limit is ...`: the hard limit, `ulimit -Hn`, has to be 2048 or
+  more. The program raises a lower soft limit, often 1024, by itself.
+- The map's window does not open: install the graphics packages of step 1, and
+  update the driver.
+- No peer is found: the machine must reach the internet, and port 8333 outward.
 
 ## Sync mainnet
 
@@ -107,7 +225,7 @@ satoscope sync --folder ~/satoscope-index --memory 8 --last-height 100000
 ### The config file
 
 Settings can be written once, in `~/.config/satoscope/satoscope.toml`,
-instead of typed. When there is none, `sync`, `regroup` and `query` make it
+instead of typed. When there is none, `sync`, `regroup`, `query` and `satoscope-ui` make it
 with the defaults and print `Made <path> with the defaults`. `folder`,
 `memory_gb` and `last_height` have no default, so they are examples behind a
 `#`: remove the `#` and set them. A file that is there is only ever read.
@@ -220,14 +338,10 @@ is in `docs/Phase 3.md`.
 ## Open the map
 
 ```
-cargo install --locked --path crates/satoscope-ui
-```
-
-```
 satoscope-ui [--folder <dir>] [--memory <GB>]
 ```
 
-It opens a window, starts the sync with the settings of the config file, as
+Installed as in "Install". It opens a window, starts the sync with the settings of the config file, as
 `satoscope sync` does, and draws the transactions placed in time as the blocks
 arrive. A line above the timeline says what the sync is doing. Closing the
 window or Ctrl+C saves first. On Linux it needs a graphics card with a Vulkan
@@ -360,10 +474,14 @@ cargo run -p ingest --example sniff -- <peer-ip>:8333
 
 ## Format and lint checks
 
-They need two components:
+A change is done when these pass. The tests that crash the engine or fill its
+disk only run on Linux.
 
 ```bash
 rustup component add clippy rustfmt
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
 ```
 
 ## Dev tests (regtest fixture)

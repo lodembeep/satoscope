@@ -16,13 +16,14 @@ project folder. Replace what is between `<...>`. On Linux, see `README.md`.
 
 ## Install
 
-From the project folder, and again after updating the code:
+What to install first (Git, Rust and the C++ build tools) is in `README.md`,
+"Install". Then from the project folder, and again after updating the code:
 
 ```powershell
 cargo install --locked --path crates/satoscope
 ```
 
-It needs Rust and a C compiler. `satoscope` alone lists the commands, and
+`satoscope` alone lists the commands, and
 `satoscope <command> --help` explains one.
 
 ## 1. Download blocks
@@ -139,8 +140,8 @@ cargo run -p ingest --example sniff -- <peer-ip>:8333
 ## 8. Type less: the config file
 
 Satoscope reads `~/.config/satoscope/satoscope.toml`. When there is none,
-`sync`, `regroup` and `query` make it with the defaults and say where. They
-never change a file that is there. To edit it:
+`sync`, `regroup`, `query` and `satoscope-ui` make it with the defaults and say
+where. They never change a file that is there. To edit it:
 
 ```powershell
 notepad "$HOME\.config\satoscope\satoscope.toml"
