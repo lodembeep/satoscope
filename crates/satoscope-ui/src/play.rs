@@ -91,6 +91,21 @@ impl Play {
         }
     }
 
+    /// A play that goes on from `at`, on the view of `left` and `span` that
+    /// one left: nothing moves before it does. A view that does not have it
+    /// where a play does, stopped while zooming in, is zoomed in from.
+    pub(crate) fn resume(at: f64, (left, span): (f64, f64), full: bool) -> Self {
+        let mut play = Self {
+            full,
+            ..Self::new(at, (left, span))
+        };
+        if (left + HEAD * span - at).abs() < span * 1e-3 {
+            play.span = span;
+            play.zoomed = 1.0;
+        }
+        play
+    }
+
     /// The left edge of the view and the time across.
     pub(crate) fn view(&self) -> (f64, f64) {
         let middle = self.at + (0.5 - HEAD) * self.span;

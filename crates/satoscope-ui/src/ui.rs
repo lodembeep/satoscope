@@ -688,6 +688,21 @@ impl Shown {
         self.settings_file = Some(path);
     }
 
+    /// The play button: what a play left goes on from its newest point, and
+    /// any other view plays from its left edge.
+    fn play_from_here(&mut self) {
+        let (Some(camera), Some((_, last))) = (self.camera, self.map.times()) else {
+            return;
+        };
+        let view = camera.times();
+        // Moved across since, or all drawn, it has nowhere to go on from.
+        let left = self.kept.filter(|kept| kept.until < f64::from(last));
+        self.start_play(Some(left.map_or(view.0, |kept| kept.until)));
+        if let Some(kept) = left {
+            self.play = Some(Play::resume(kept.until, view, kept.full));
+        }
+    }
+
     /// The axes the dots are locked on, if they are.
     fn locked_axes(&self) -> Option<Axes> {
         match self.lock {
@@ -977,13 +992,12 @@ fn play_buttons(ui: &mut egui::Ui, shown: &mut Shown) {
     let buttons = ui.horizontal(|ui| {
         if shown.play.is_none() {
             if ui.button("play").clicked() {
-                // From where the view is.
-                shown.start_play(shown.camera.map(|camera| camera.times().0));
+                shown.play_from_here();
             }
             return;
         }
         if ui.button("stop").clicked() {
-            shown.play = None;
+            shown.stop_play();
         }
         if ui.button("slower").clicked() {
             shown.speed.slower();
@@ -3366,6 +3380,37 @@ mod tests {
         let button = shown.controls.center();
         click_at(&mut shown, &context, button);
         assert!((shown.until() - 1_000_000.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn play_again_goes_on_from_where_it_stopped() {
+        let mut shown = Shown::new(ROOM);
+        shown.take(Update::Blocks(chain(3_000)));
+        let context = egui::Context::default();
+        let mut time = 0.0;
+        frame_at(&context, &mut shown, time, Vec::new());
+        shown.start_play(None);
+        for _ in 0..60 {
+            time += 0.1;
+            frame_at(&context, &mut shown, time, Vec::new());
+        }
+
+        // The stop button, the first of those shown while it plays.
+        let stop = shown.controls.left_center() + vec2(8.0, 0.0);
+        click_at(&mut shown, &context, stop);
+        assert!(shown.play.is_none());
+        let kept = shown.kept.unwrap();
+
+        // The buttons are laid out anew.
+        frame(&context, &mut shown, Vec::new());
+        let button = shown.controls.center();
+        click_at(&mut shown, &context, button);
+        let play = shown.play.unwrap();
+        assert!((play.at - kept.until).abs() < 1.0);
+        assert!(!play.zooming());
+        let (left, span) = shown.camera.unwrap().times();
+        assert!((left - kept.view.0).abs() < kept.view.1 * 1e-3);
+        assert!((span - kept.view.1).abs() < kept.view.1 * 1e-3);
     }
 
     #[test]
