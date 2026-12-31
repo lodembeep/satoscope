@@ -57,6 +57,10 @@ pub(crate) fn of(shown: &Shown, rows: &[u32]) -> Option<Loading> {
     }
     let (left, span) = shown.camera?.times();
     match shown.mode {
+        // A busy view has its dots at once, and its lines block by block.
+        Mode::Transactions if shown.busy => (shown.reads_busy()
+            && shown.map.busy_lacks(shown.map.blocks_in(left, left + span)))
+        .then(|| Loading::unknown("reading the lines of this view...")),
         Mode::Transactions => shown
             .map
             .lacks(left, left + span)

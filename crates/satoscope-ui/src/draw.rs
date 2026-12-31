@@ -183,17 +183,15 @@ impl Painter {
             (left - spare..=left + span + spare).contains(&time)
                 && (top - tall..=top + part + tall).contains(&f64::from(height))
         };
-        // Without them, a followed thread still shows.
-        let coins = if shown.settings.lines {
-            shown.map.coins()
-        } else {
-            &[]
-        };
+        // Those of the scope, or the biggest of a busy view. Without them, a
+        // followed thread still shows.
+        let (id, coins) = shown.map.drawn_coins();
+        let coins = if shown.settings.lines { coins } else { &[] };
         let over = !shown.lit.is_empty() || !shown.gold.is_empty();
         self.lines.take(
             device,
             queue,
-            shown.map.scope_id(),
+            id,
             coins,
             &lines::over(&shown.lit, &shown.gold, laid.scale),
             Look::of(coins, on_screen, over),

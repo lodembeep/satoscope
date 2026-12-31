@@ -287,6 +287,9 @@ impl ApplicationHandler<Wake> for App {
                     if let Some(blocks) = self.shown.ask.take() {
                         loader.ask(blocks);
                     }
+                    if let Some((blocks, most)) = self.shown.ask_busy.take() {
+                        loader.ask_busy(blocks, most);
+                    }
                     if let Some(at) = self.shown.ask_path.take() {
                         loader.ask_path(at);
                     }

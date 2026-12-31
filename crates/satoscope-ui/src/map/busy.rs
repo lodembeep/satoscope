@@ -157,6 +157,12 @@ impl Map {
         };
     }
 
+    /// Whether some block of `need` has yet to come.
+    #[must_use]
+    pub fn busy_lacks(&self, need: Range<u32>) -> bool {
+        self.busy.blocks.range(need.clone()).count() < need.len()
+    }
+
     /// The lines held, and a number that stays while they are only added to.
     #[must_use]
     pub fn busy_lines(&self) -> (u64, &[Coin]) {

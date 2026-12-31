@@ -144,6 +144,8 @@ pub(crate) struct Bare {
     pub(crate) dots: Vec<Dot>,
     /// Changes whenever they are made anew and not only added to.
     pub(crate) id: u64,
+    /// The [`Map::sized`] they were placed at.
+    sized: u64,
 }
 
 impl Bare {
@@ -164,7 +166,10 @@ impl Bare {
             || map.txs_before(need.start) - map.txs_before(self.blocks.start)
                 > map.txs_before(need.end) - map.txs_before(need.start)
             || map.txs_before(need.end.max(self.blocks.end)) - map.txs_before(self.blocks.start)
-                > most;
+                > most
+            // Sizes came for a busy view, or went.
+            || self.sized != map.sized();
+        self.sized = map.sized();
         // As many as the card is sure to hold.
         if map.txs_before(need.end) - map.txs_before(need.start) > most {
             self.clear();
@@ -305,6 +310,11 @@ pub struct Shown {
     /// The blocks to ask the loader for, as a frame found it has no dots for
     /// them.
     pub ask: Option<Range<u32>>,
+    /// Those of a view too busy for that, and the most coin lines of each:
+    /// see [`Map::busy_wants`].
+    pub ask_busy: Option<(Range<u32>, usize)>,
+    /// Whether the view is such a one.
+    pub(crate) busy: bool,
     /// The transaction whose whole way to ask the loader for.
     pub ask_path: Option<At>,
     /// The bytes of a copy of the map, for the loader to save.
@@ -382,6 +392,8 @@ impl Shown {
             sync: String::new(),
             sync_status: None,
             ask: None,
+            ask_busy: None,
+            busy: false,
             ask_path: None,
             save: None,
             ask_card: None,
@@ -706,6 +718,11 @@ impl Shown {
         }
     }
 
+    /// Whether anything of a busy view shows that is to be read.
+    pub(crate) fn reads_busy(&self) -> bool {
+        self.settings.lines || (self.settings.dots && self.settings.sizes)
+    }
+
     /// The axes the dots are locked on, if they are.
     fn locked_axes(&self) -> Option<Axes> {
         match self.lock {
@@ -773,10 +790,18 @@ impl Shown {
             status.push_str(&date(before));
             status.push_str(" do not fit in memory and are left out");
         }
-        let full = self.play.map(|play| play.full);
-        if self.settings.lines && full.or(self.kept.map(|kept| kept.full)) == Some(true) {
-            // Short: the buttons are beside it.
-            status.push_str(". No lines here");
+        if let Some(camera) = self
+            .camera
+            .filter(|_| self.busy && self.mode == Mode::Transactions && self.settings.lines)
+        {
+            let (left, span) = camera.times();
+            let need = self.map.blocks_in(left, left + span);
+            let (drawn, all) = self.map.busy_shown(need);
+            if drawn < all {
+                // Short: the buttons are beside it. Writing to a String cannot fail.
+                let (drawn, all) = (short(drawn as u64), short(all as u64));
+                let _ = write!(status, ". Lines: the biggest {drawn} of {all}");
+            }
         }
         if let Some(pin) = self.pin.as_ref().filter(|pin| pin.left_out > 0) {
             // Writing to a String cannot fail.
@@ -1437,7 +1462,7 @@ fn scale(
         let note = if !locked {
             ""
         } else if !shown.fits(view) {
-            " (locked: too many transactions here for coin lines, drag away or unlock)"
+            " (locked: only the biggest coin lines here)"
         } else if shown.stopped == Some(view) {
             " (locked: the dots go no further out)"
         } else {
@@ -1568,6 +1593,7 @@ fn hold_bare(shown: &mut Shown, (left, span): (f64, f64), full: bool) {
         if shown.map.held().end <= need.start {
             shown.map.drop_scope();
         }
+        hold_busy(shown, need);
         return;
     }
     // A play reads ahead of itself.
@@ -1581,7 +1607,34 @@ fn hold_bare(shown: &mut Shown, (left, span): (f64, f64), full: bool) {
     }
 }
 
-fn hold(ui: &egui::Ui, shown: &mut Shown, level: Option<Level>, (left, span): (f64, f64)) {
+/// Asks for the sizes and the biggest coin lines of the blocks of `need`, too
+/// busy to read as a scope.
+fn hold_busy(shown: &mut Shown, need: Range<u32>) {
+    shown.busy = true;
+    if shown.reads_busy()
+        && let Some(asked) = shown.map.busy_wants(need)
+    {
+        shown.ask_busy = Some(asked);
+    }
+}
+
+/// Holds what the view at hand draws from, and lets go of the rest.
+fn hold(ui: &egui::Ui, shown: &mut Shown, level: Option<Level>, view: (f64, f64)) {
+    shown.busy = false;
+    hold_view(ui, shown, level, view);
+    if !shown.busy {
+        shown.map.busy_clear();
+    } else if shown.play.is_some() {
+        // The frames of a play follow one another: their time tells how many
+        // lines the card keeps up with.
+        let took = ui.input(|input| input.unstable_dt);
+        shown
+            .map
+            .busy_frame(std::time::Duration::from_secs_f32(took.max(0.0)));
+    }
+}
+
+fn hold_view(ui: &egui::Ui, shown: &mut Shown, level: Option<Level>, (left, span): (f64, f64)) {
     if let Some(play) = shown.play {
         hold_bare(shown, play.held(), play.full);
         return;
@@ -1605,11 +1658,12 @@ fn hold(ui: &egui::Ui, shown: &mut Shown, level: Option<Level>, (left, span): (f
     let near = shown.lay.reach() + span / 100.0;
     let (from, to) = (left - near, left + span + near);
     let need = shown.map.blocks_in(from, to);
-    // Locked where even this view holds too much, nothing is read, and every
-    // dot shows by its place.
+    // Locked where even this view holds too much for a scope: every dot shows
+    // by its place, and what is busy is read.
     if !shown.fits((left, span)) {
         shown.map.drop_scope();
-        shown.bare.cover(&shown.map, need);
+        shown.bare.cover(&shown.map, need.clone());
+        hold_busy(shown, need);
         return;
     }
     if let Some(blocks) = shown.map.wants(from, to) {
@@ -3508,7 +3562,8 @@ mod tests {
         }
         assert!(shown.play.unwrap().full);
         assert!(shown.ask.is_none());
-        assert!(shown.status().ends_with("No lines here"));
+        // Its sizes and biggest lines are read instead.
+        assert!(shown.busy && shown.ask_busy.is_some());
         // Every transaction of the view has its dot, and more.
         let (left, span) = shown.camera.unwrap().times();
         let need = shown.map.blocks_in(left, left + span);
@@ -3516,6 +3571,19 @@ mod tests {
         let count = shown.map.txs_before(need.end) - shown.map.txs_before(need.start);
         assert_eq!((before.len() + after.len()) as u64, count);
         assert!(count > SCOPE_TXS);
+
+        // They come, and their lines are drawn.
+        let (asked, _) = shown.ask_busy.take().unwrap();
+        let blocks = asked.len();
+        shown.take(Update::Busy {
+            start: asked.start,
+            coins: asked.map(|height| spender(height).coins).collect(),
+            outs: vec![vec![0]; blocks],
+            all: vec![3; blocks],
+        });
+        frame_at(&context, &mut shown, time + 0.1, Vec::new());
+        assert_ne!(shown.map.drawn_coins().1.len(), 0);
+        assert!(shown.status().contains(". Lines: the biggest "));
     }
 
     #[test]
