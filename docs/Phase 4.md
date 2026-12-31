@@ -82,7 +82,7 @@ period draw none. At rest each ring shows only its biggest link to a later
 period, and a ring pointed at shows all of its links. Pointing at a dot lights
 the ways its coins came and went, as far as the scope and one step beyond it,
 and a clicked dot lights them through the whole chain. Both stop at 500
-transactions. A thicker line or arc is more money. Coinbases and unspent coins are marked in the money
+transactions, and a clicked one says how many at least are left out. A thicker line or arc is more money. Coinbases and unspent coins are marked in the money
 tree of step 5, not on the map.
 
 So that no height is a limit, the map keeps for the whole chain only each

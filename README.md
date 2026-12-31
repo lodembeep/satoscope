@@ -389,7 +389,8 @@ or OpenGL driver.
 ### A pinned dot
 
 - Click a dot to pin it: all its ways stay lit while you move, through 500
-  transactions at most. Click another to move the pin, or empty space to let go.
+  transactions at most, and it says how many at least are left out. Click
+  another to move the pin, or empty space to let go.
 - The panel on the right shows its transaction id, what it pays in all, and the
   addresses its coins came from and went to, each with its amount and number of
   transactions. Point at a row to light its lines, click it to search it.

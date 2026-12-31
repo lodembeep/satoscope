@@ -20,7 +20,7 @@ to change.
 | `os` | What Linux and Windows do differently |
 | `satoscope` | The command line program |
 | `satoscope-ui` | The map in a window (it started as `map`) |
-| `faults`, `testkit` | For the engine's tests only |
+| `faults`, `testkit` | For tests only |
 
 The first index used LMDB, in an `index` crate. That was removed in M4 (#68):
 the index is kept by the storage engine (#59, `docs/engine-file-formats.md`).
