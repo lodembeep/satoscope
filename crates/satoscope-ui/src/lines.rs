@@ -16,6 +16,23 @@ const LIT: [u8; 4] = [235, 247, 255, 235];
 /// A line of a searched address, or of the address row pointed at.
 const GOLDEN: [u8; 4] = [255, 196, 92, 235];
 
+/// As many lines on screen as show at full strength.
+const CLEAR: usize = 3_000;
+
+/// `colour` among `many` lines on screen: past [`CLEAR`] each is that much
+/// fainter, so that all of them together give no more light and a busy stretch
+/// does not close into a wall.
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss
+)]
+fn fainter([r, g, b, alpha]: [u8; 4], many: usize) -> [u8; 4] {
+    let part = CLEAR as f32 / many.max(CLEAR) as f32;
+
+    [r, g, b, (f32::from(alpha) * part).round().max(1.0) as u8]
+}
+
 /// A line drawn in gold, between two dots.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Gold {
@@ -36,7 +53,8 @@ pub fn width(amount: u64) -> f32 {
 /// The lines of the coins, for a screen of `scale` pixels to the point.
 /// `on_screen` tells which dots are. The coins that only pass through come
 /// first and faint, then those with a dot on screen, then the `lit` ones,
-/// bright. The others fade while there are any lit.
+/// bright. The others fade while there are any lit, and each is fainter the
+/// more lines there are. None is left out.
 #[must_use]
 pub fn of(
     coins: &[Coin],
@@ -57,6 +75,8 @@ pub fn of(
         (PASSING_FADED, FADED)
     };
     let seen = |coin: &&Coin| on_screen(&coin.from) || on_screen(&coin.to);
+    let many = coins.iter().filter(seen).count();
+    let (passing, rest) = (fainter(passing, many), fainter(rest, many));
 
     coins
         .iter()
@@ -236,6 +256,20 @@ mod tests {
             .iter()
             .map(|line| (line.from.time, line.to.time, line.colour == LIT))
             .collect()
+    }
+
+    #[test]
+    fn many_lines_are_each_fainter_and_all_are_drawn() {
+        let coins: Vec<Coin> = (0..6_000).map(|time| coin(time, time + 1)).collect();
+
+        let few = of(&coins[..CLEAR], |_| true, &[], &[], 1.0);
+        assert_eq!(few[0].colour, REST);
+
+        let many = of(&coins, |_| true, &coins[..1], &[], 1.0);
+        assert_eq!(many.len(), coins.len() + 1);
+        assert_eq!(many[0].colour[3], FADED[3] / 2);
+        // A lit line stays as it is.
+        assert_eq!(many[coins.len()].colour, LIT);
     }
 
     #[test]
