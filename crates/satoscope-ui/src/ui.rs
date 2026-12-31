@@ -17,7 +17,7 @@ use crate::lines::Gold;
 use crate::load::PATH_TXS;
 use crate::load::Update;
 use crate::loading;
-use crate::map::{Dot, Found, Map, SCOPE_TXS};
+use crate::map::{Dot, Found, Map, RADIUS, REACH, SCOPE_TXS};
 use crate::play::{Play, Speed};
 use crate::streams::{self, Streams};
 use crate::syncer::Shared;
@@ -35,9 +35,6 @@ const BAR: f32 = 2.0;
 /// How long the dots take to slide from one pair of axes to another, in
 /// seconds.
 const SLIDE: f64 = 0.3;
-
-/// How far from a dot the mouse still points at it, in points.
-const REACH: f64 = 5.0;
 
 /// How much one point of scrolling zooms: a wheel notch of 50 points zooms by
 /// about a quarter.
@@ -1087,10 +1084,15 @@ fn place(camera: &Camera, area: Rect, lay: Lay, dot: Dot) -> Pos2 {
         )
 }
 
-/// Marks a dot, with a ring in `colour`.
-fn mark(painter: &egui::Painter, centre: Pos2, colour: Color32) {
+/// The radius of a ring around a dot `big` times the smallest.
+fn around(big: f32) -> f32 {
+    (RADIUS * big + 2.0).max(6.0)
+}
+
+/// Marks a dot `big` times the smallest, with a ring in `colour`.
+fn mark(painter: &egui::Painter, centre: Pos2, big: f32, colour: Color32) {
     painter.circle_filled(centre, 3.0, colour);
-    painter.circle_stroke(centre, 6.0, Stroke::new(1.5, colour));
+    painter.circle_stroke(centre, around(big), Stroke::new(1.5, colour));
 }
 
 /// The dot under the mouse, when transactions show one by one.
@@ -1178,7 +1180,12 @@ fn point(
     if !response.dragged() {
         response.ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    mark(painter, place(camera, area, shown.lay, found.dot), white);
+    mark(
+        painter,
+        place(camera, area, shown.lay, found.dot),
+        found.dot.big,
+        white,
+    );
     let at = (found.block, found.tx);
     let click = match &shown.pin {
         Some(pin) if pin.seen().0 == at => "click again: its money tree. Esc lets go",
@@ -1572,9 +1579,14 @@ fn mark_path(painter: &egui::Painter, shown: &Shown, camera: &Camera, area: Rect
     } else {
         if at != root.0 {
             let ring = Stroke::new(1.5, Color32::from_rgb(235, 247, 255));
-            painter.circle_stroke(place(camera, area, shown.lay, dot), 6.0, ring);
+            painter.circle_stroke(place(camera, area, shown.lay, dot), around(dot.big), ring);
         }
-        mark(painter, place(camera, area, shown.lay, pin.dot), PINNED);
+        mark(
+            painter,
+            place(camera, area, shown.lay, pin.dot),
+            pin.dot.big,
+            PINNED,
+        );
     }
 }
 

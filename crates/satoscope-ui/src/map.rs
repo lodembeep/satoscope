@@ -39,17 +39,23 @@ pub struct Dot {
     pub mined: u32,
 }
 
+/// Half the smallest dot, in points.
+pub const RADIUS: f32 = 2.0;
 /// The most times the smallest dot that any dot is drawn.
-pub const MOST_BIG: f32 = 2.5;
+pub const MOST_BIG: f32 = 4.0;
+/// How far from the middle of a small dot the mouse still points at it, in
+/// points. A bigger one is pointed at anywhere on it.
+pub(crate) const REACH: f64 = 5.0;
 
-/// How big the dot of a transaction that moves `satoshis` is, in smallest
-/// dots: one, and more with each ten times the money.
+/// How big the dot of a transaction that pays `satoshis` is, in smallest dots:
+/// one up to 0.001 BTC, half of one more with each ten times the money, and
+/// four from 1,000 BTC.
 #[must_use]
 #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
 pub fn big(satoshis: u64) -> f32 {
-    let bitcoins = satoshis as f64 / 1e8;
+    let thousandths = satoshis as f64 / 1e5;
 
-    ((1.0 + 0.4 * (1.0 + bitcoins).log10()) as f32).min(MOST_BIG)
+    ((1.0 + 0.5 * thousandths.max(1.0).log10()) as f32).min(MOST_BIG)
 }
 
 /// The least seconds between where one block stands and the next.
@@ -703,7 +709,9 @@ impl Map {
     /// within `reach`: so many seconds across and so much of the height down.
     #[must_use]
     pub fn at(&self, time: f64, height: f64, reach: (f64, f64), lay: Lay) -> Option<Found> {
-        let spare = reach.0 + lay.reach();
+        // How many times the reach the biggest dot takes.
+        let widest = f64::from(MOST_BIG * RADIUS) / REACH;
+        let spare = reach.0 * widest + lay.reach();
         let (blocks, mut start) = self.shown(time - spare, time + spare)?;
         let mut best: Option<(f64, Found)> = None;
         for block in blocks {
@@ -715,7 +723,8 @@ impl Map {
                 let across = (spot.0 - time) / reach.0;
                 let down = (f64::from(spot.1) - height) / reach.1;
                 let far = across * across + down * down;
-                if far <= 1.0 && best.is_none_or(|(nearest, _)| far < nearest) {
+                let own = (f64::from(dot.big * RADIUS) / REACH).max(1.0);
+                if far <= own * own && best.is_none_or(|(nearest, _)| far < nearest) {
                     let found = Found {
                         block,
                         tx,
@@ -1148,10 +1157,33 @@ mod tests {
     }
 
     #[test]
+    fn a_big_dot_is_pointed_at_anywhere_on_it() {
+        let mut map = scoped(&[block(0, 1_000, 0, 1)], 0..1);
+        map.set_scope(0..1, &[Vec::new()], &[vec![100_000_000_000]]);
+        let lay = Lay::still(Axes::Blocks);
+        let (time, height) = lay.spot(map.dots()[0]);
+        // A second is a point across, and the whole height 100 points.
+        let at = |points: f64| map.at(time + points, height.into(), (REACH, REACH / 100.0), lay);
+
+        // Its radius is 8 points, past the reach of a small one.
+        assert!(at(7.0).is_some());
+        assert!(at(9.0).is_none());
+    }
+
+    #[test]
     fn a_dot_is_bigger_the_more_its_transaction_moves() {
-        assert!((big(0) - 1.0).abs() < 1e-6);
-        assert!(big(100_000_000) > big(0) && big(5_000_000_000) > big(100_000_000));
-        assert!((big(u64::MAX) - MOST_BIG).abs() < 1e-6);
+        // Nothing, 0.001, 0.01, 1, 100 and 1,000 BTC, and more than all.
+        for (satoshis, size) in [
+            (0, 1.0),
+            (100_000, 1.0),
+            (1_000_000, 1.5),
+            (100_000_000, 2.5),
+            (10_000_000_000, 3.5),
+            (100_000_000_000, 4.0),
+            (u64::MAX, MOST_BIG),
+        ] {
+            assert!((big(satoshis) - size).abs() < 1e-6, "{satoshis}");
+        }
 
         let mut map = scoped(&[block(0, 1_000, 0, 2)], 0..1);
         map.set_scope(0..1, &[Vec::new()], &[vec![5_000_000_000, 0]]);

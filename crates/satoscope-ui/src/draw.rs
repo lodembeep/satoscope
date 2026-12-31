@@ -4,11 +4,8 @@ use egui_wgpu::{Renderer, RendererOptions, ScreenDescriptor};
 
 use crate::dots::{Dots, View};
 use crate::lines::{self, Lines};
-use crate::map::{Dot, MOST_BIG};
+use crate::map::{Dot, MOST_BIG, RADIUS};
 use crate::ui::{self, Shown};
-
-/// Half a dot, in points.
-const RADIUS: f32 = 2.0;
 
 /// Behind the map.
 const BACKGROUND: wgpu::Color = wgpu::Color {
