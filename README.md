@@ -403,7 +403,7 @@ first:
 
 A change acts at once and doesn't move the view. Esc or the button closes the
 panel, which also shows the version and commit you are running. The choices are
-kept in `window.toml`, beside the config file, which the window does not write.
+kept in `window.toml`, beside the config file, which the panel leaves alone.
 
 ### Rings, dots and lines
 
