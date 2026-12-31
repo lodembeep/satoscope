@@ -10,12 +10,7 @@ The code is in `crates/satoscope-ui/src`.
 
 ## #88 Zoom on Y
 
-`Camera::zoom` already takes a factor across and one down. `map` in `ui.rs` passes 1.0 for down.
-
-**Traps**
-
-- egui turns Ctrl + wheel into `zoom_delta` and leaves the scroll delta at zero. Read both.
-- The labels up the side come from `axes.rs`. They have to hold for any part of the height, not only the whole.
+Built: `CHANGELOG.md`, 0.6.0.
 
 ---
 

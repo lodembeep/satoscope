@@ -12,9 +12,6 @@ rollups of #23, and the dev tools for the mainnet sync (#17).
 The index was first built on LMDB. That was removed in M4 (#68), and the
 engine is the only index.
 
-A fast and solid sync with minimal data comes first. Range and fast scan modes
-and other toggles come after.
-
 Two rules apply everywhere:
 
 - `OP_RETURN` outputs are not addresses. They get no `addr_id` and appear
@@ -60,8 +57,7 @@ gives back the ids of the blocks it removes, see `docs/database-schema.md`
 and "Reorgs and rollback" in section 6.
 
 **Memory.** The limit entered at the start (the memory argument, or
-`memory_gb`) is the limit of the whole run. It is not a fixed number anywhere:
-42 is only an example value. `engine::ram::split` divides it between the
+`memory_gb`) is the limit of the whole run. It is not a fixed number anywhere. `engine::ram::split` divides it between the
 engine's parts, the queues between the stages, the download and the address
 cache (`docs/engine-file-formats.md`, section 9). The engine shares it again
 at each save, so the queues and the cache are resized while the run goes on.
@@ -386,10 +382,7 @@ With several, `follow_engine` downloads blocks from many at once. The code is in
   before it sends it, and that block then counts at its own size. If it does
   not fit the share, the peer keeps its connection and waits, before the block
   is read, until the indexer has taken blocks and it fits (it looks again at
-  least every second, `ROOM_WAIT`, `fa37078`). Before `fa37078` the peer was
-  dropped (`FetchError::NoRoom`) and asked again half a second later: 1,923
-  requests for 192 blocks, with 100 peers and a share of 500 MB, in a test.
-  The time waited counts neither against the peer's speed nor against the
+  least every second, `ROOM_WAIT`, `fa37078`). The time waited counts neither against the peer's speed nor against the
   slowness of the chunk, and a wait counts as a full queue for the rule that
   steers the number of peers (see "Peer speed"). The connection is closed only
   if the download is closed or another worker has the chunk. The chunk the
@@ -480,18 +473,9 @@ With several, `follow_engine` downloads blocks from many at once. The code is in
     address is not counted as slow. The first connection to each address is
     made at once, and the later ones at most one every 100 ms over all
     workers, so 10 a second (`RECONNECT_GAP`).
-  - **What is measured.** With the same fake peers, 60% at 10 to 50 kB/s, a
-    few fast and some that stop sending, the commit reports that 150 peers
-    went from 0.5 MB/s to 24 to 29 MB/s once settled (16 to 18 over the whole
-    run, with a start of 10 to 16 seconds), 200 from 1.4 to 23 MB/s, and slow
-    peers alone from 1.1 to 2.1 of their 2.7 MB/s. At 1 GB the budget sets the
-    pace, 0.99 to 1.2 MB/s. The copies take under 1% more bytes, and
-    reconnections run at 0.8 to 1.6 a second once settled. These are the
-    commit's figures on fake peers, not reproduced here, and not a measure on
-    real peers. The tests are in `crates/ingest/tests/multi_fetch_mixed.rs`
-    (three long ones, ignored, run with `--include-ignored`, and one normal),
-    which check rules and only print the speeds, and unit tests in
-    `multi_fetch.rs`.
+  - **Tests** are in `crates/ingest/tests/multi_fetch_mixed.rs` (three long
+    ones, ignored, run with `--include-ignored`, and one normal), which check
+    rules and only print speeds, and unit tests in `multi_fetch.rs`.
   - **When the number of peers is judged:** each time the peers have sent 8 MB in
     chunks of at least 0.5 MB (`JUDGE_AFTER`, `MEASURED_CHUNK`), see below.
   - **The number of peers** is steered by the bytes received from all peers
@@ -527,10 +511,7 @@ With several, `follow_engine` downloads blocks from many at once. The code is in
 - **No peer works:** if no block at all arrives from any peer for 2
   minutes (`STALL_LIMIT`, counted from the last block of any peer, or from
   when the reader began to wait if none came since), the download fails.
-  Until `ba311a4` the 2 minutes ran from when the reader began to wait for
-  its next chunk, and with 100 peers on a slow line a chunk of large blocks
-  could take longer than that while blocks kept arriving, so a resumed sync
-  failed and started over. `follow_engine` treats the failure as a lost connection,
+  `follow_engine` treats the failure as a lost connection,
   waits a second and catches up again.
 - **Headers and announcements** come from one peer at a time. If it fails
   to connect, drops, or sends unusable headers, the next peer in the list
@@ -831,7 +812,7 @@ place and removed when the stage ends:
 
 ```
 Headers [=========================>              ] 640,000/981,234 8,102/s 00:00:42 left
-Blocks [=====>                                   ] 1,520/10,000 410/s 0.9 MB/s, 16/16 peers, 00:00:20 left
+Blocks [=====>                                   ] 1,520/10,000 410/s 0.9 MB/s, 100/100 peers, 00:00:20 left
 Indexing block 1,498/10,000 (14.98%): 1,240/2,105 txs
 ```
 
@@ -842,7 +823,7 @@ Connecting, 140 known peer(s)...
 Connected to /Satoshi:30.0.0/, its tip is at height 981234
 Headers: 52000 of 981234, 8100/s 00:01:54 left
 Headers: 981234 of 981234, 8102/s 00:00:00 left
-Blocks: 1520 of 10000, 410/s 0.9 MB/s, 16/16 peers, 00:00:20 left
+Blocks: 1520 of 10000, 410/s 0.9 MB/s, 100/100 peers, 00:00:20 left
 Peer 203.0.113.7:8333 replaced: too slow
 Indexing block 1,800/10,000 (18.00%): 1,240/2,105 txs
 Saving the blocks up to 1,800/10,000 (18.00%)...

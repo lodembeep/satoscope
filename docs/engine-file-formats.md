@@ -1,30 +1,10 @@
 # The storage engine: file formats and rules (issue #59)
 
 Status: the storage engine is on `main` since pull request #61. This document
-describes its code, and was written while the engine was built on a branch of
-its own, first up to commit `d90bb1b` (crates `sorted`, `logs`, `coins` and
-the part of `engine` that is committed). The formats were read at `bef70d2`
-and the changes up to `0c86a5c` were read after that. After it, only the files
-of the grouping of addresses (section 4.1, with `days`), the engine's reader
-(section 6.1), the pauses of the join and `start_save` (section 5.1) and the
-few lines of the join that these touch were read. Since then, the commits
-`bee7528` (what a reader's memory counts, section 6.1) and, in
-`crates/ingest`, `fe08b70`, `8666a30`, `481c6ba`, `17b18f3` and `ac67833` (the
-sync into the engine, section 9.1) were read. After those, `1952e91` (the mark
-of the engine's folder, section 1, reviewed and approved), `ae6e589` (buckets
-read in passes, section 6.1) and `ac8cbc4` and `e80e18f` (the CoinJoin limit
-in the list, which is format 2, and what `prepare_grouping` answers, sections
-2.1, 4.1 and 9.1) were read. Last came `5a5609a` (the queue of closed days,
-section 9) and `d8cbbb0` (the links of a bucket read in passes, and the frames
-of a day's links, sections 2.6 and 6.1). `ac8cbc4` and its fix `e80e18f` are
-reviewed and approved. `ae6e589`, `5a5609a`, `d8cbbb0` and the later commits
-up to `d66b5b2` (the disk and RAM fixes of section 5.1 and 9) are reviewed and
-approved too. Last, the commit "the index keeps where each spent coin was made and who
-spent it" (2026-12-29: `sources.log`, the spends table, list format 3 and
-the wider coin) was read for what it changes here. Commits that this document
-does not name were not read for it.
-Where this document and the code differ, the code wins, and the document is
-wrong. The joining layer (`crates/engine`) is described in section 9.
+describes its code, and was written while the engine was built, so not every
+later commit was read for it. Where this document and the code differ, the code
+wins, and the document is wrong. The joining layer (`crates/engine`) is
+described in section 9.
 
 The examples are worked out from the code by hand (a script that follows the
 encoders). Tests write them with the real code and compare them with bytes
@@ -1231,10 +1211,9 @@ save (the logs' list when it opened) with `addr_id`, `balance`, `history`,
 | What a reader sets aside to read one bucket | an eighth of `ram_bytes`, or three times the largest day (counts and miners) or frame of links plus 5,000,000 bytes (`BIG_ROW_BYTES`, assumed) and 1 MiB (`PASS_MIN`), if that is more |
 | Links of one frame of a day's links, as written (`EDGE_FRAME_LINKS`) | 65,536, older frames may have more |
 
-## 9. Still changing: the joining layer (`crates/engine`)
+## 9. The joining layer (`crates/engine`)
 
-Short, because it moves (read at `0c86a5c`, and for the grouping, the
-reader, the pauses and the days of the join at `d90bb1b`):
+Short, since section 6 and the code say the rest:
 
 - The committed engine opens the folder, appends blocks, saves, cuts back
   for a reorg and answers `addr_id`, `balance`, `coin`, `history`, `block` and
@@ -1330,12 +1309,6 @@ reader, the pauses and the days of the join at `d90bb1b`):
 
 ### 9.1 The sync into the engine (`crates/ingest`)
 
-Read at `ac67833` (the commits `fe08b70`, `8666a30`, `481c6ba`, `17b18f3` and
-`ac67833`). `8666a30`, `481c6ba`, `17b18f3` and `ac67833` (the example
-`engine_sync`) were reviewed and approved. No review of `fe08b70` was
-reported: it only moves what `481c6ba` builds on. None of it was run for this
-document. It moves with the rest of this section.
-
 - **A store behind the follower.** The follower asks
   `crates/ingest/src/engine_store.rs` for the indexed block hashes, for where
   a fork leaves the index, for a rollback and for what writes the blocks of
@@ -1364,8 +1337,8 @@ document. It moves with the rest of this section.
   it is asked about. A catch-up ends with a `save` that is waited for. The
   `Committed` event gets the save's tip, and the save times are the engine's:
   its tables, its coins and its commit, in the places of `threads`, coins and
-  index commit. The coin cache's hits and misses are 0, since the engine has
-  no such cache.
+  index commit. The coin cache's hits and misses are the spent coins the engine
+  found in memory and those it read from its files.
 - **One split of the RAM leads.** The limit entered is split by
   `engine::ram::split`, and the queues between the stages, the download and
   the address cache take their sizes from `Engine::shares()`. Nothing of

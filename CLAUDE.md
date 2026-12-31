@@ -49,8 +49,9 @@ A document that breaks a hard rule is fixed in the same change.
 - Do exactly what was asked. No extra mechanics, knobs or scenarios. Anything
   beyond the issue text needs a decision. Names and commands in issues are
   proposals: plan first.
-- What was approved beyond the issues is in `docs/Phase 2.md`, section 9. What
-  still waits for a yes or no is in `docs/Phase 3.md`, section 8, and is not
+- What was approved beyond the issues is in `docs/Phase 2.md`, section 9, and
+  for the map in `docs/Phase 4.md`. What still waits for a yes or no is in
+  `docs/Phase 3.md`, section 8, and `docs/Phase 4.md`, section 9, and is not
   settled.
 - Every real sync is started by hand by a maintainer. Never sync from or
   benchmark against real peers, not even briefly. Tests use the fake peers and

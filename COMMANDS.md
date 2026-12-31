@@ -32,16 +32,8 @@ cargo install --locked --path crates/satoscope
 satoscope sync --folder "$HOME\satoscope-index" --memory 4 --last-height 100000
 ```
 
-| Option | Meaning | Default |
-|---|---|---|
-| `--folder` | folder of the index | none |
-| `--memory` | most memory to use, in GB | none |
-| `--last-height` | last block, or `tip` to follow the chain without stopping | none |
-| `--network` | chain | `bitcoin` |
-| `--peers` | fewest peers to use at once | `100` |
-| `--batch-txs` | transactions per save | `200000`, or fewer when the memory is small |
-| `--addr` | one peer instead of the public ones, for debugging only | `seeds` |
-| `--window` | blocks asked of that one peer at once | `16` |
+Every option, and what to expect from a run, is in `README.md`, "Sync
+mainnet". `satoscope sync --help` lists them too.
 
 - **Stop**: Ctrl+C. The program says it is stopping and saves what is done.
 - **Resume**: run the same command again, with the same folder.
@@ -119,7 +111,7 @@ satoscope --version
 
 | Command | Effect |
 |---|---|
-| `cargo build --release --workspace` | builds the libraries and `satoscope` |
+| `cargo build --release --workspace` | builds everything, `satoscope` and `satoscope-ui` included |
 | `cargo format` | formats the code (changes the files) |
 | `cargo format-check` | checks the formatting |
 | `cargo run-clippy` | looks for common mistakes |
@@ -166,10 +158,8 @@ satoscope sync
 satoscope query <address or id>
 ```
 
-What is typed wins over the file. The other settings are `network`, `addr`,
-`window`, `batch_txs`, `peers` and `coinjoin_min`, and for `query` the limits
-`query_hops`, `query_fan_out`, `query_txs`, `query_nodes`, `query_dust` and
-`query_rows` (`docs/Phase 3.md`, section 3).
+What is typed wins over the file. The other settings are in `README.md`, "The
+config file" and "Look up an address".
 
 ## 9. Open the map
 

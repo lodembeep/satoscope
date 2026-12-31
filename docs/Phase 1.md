@@ -126,14 +126,4 @@ header-sync test compares the final height against the peer's
 own `start_height`, reported during its `version` message; the fetch
 test fetches the real chain and logs real throughput.
 
-## 9. Current status
-
-Phase 1 covers:
-
-- The `BlockSource` trait and its fixture-backed implementation.
-- A real P2P handshake, with typed magic validation.
-- Header sync up to the peer's tip.
-- Pipelined, windowed block fetch with throughput logging.
-- Offline and live-regtest tests for all of the above.
-
 Turning blocks into index rows is covered in `docs/Phase 2.md`.

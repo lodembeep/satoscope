@@ -516,62 +516,16 @@ transaction likely belong to one owner. Three tables.
 
 ## Changes since the freeze
 
-The entries below up to M3 describe the LMDB index of that time.
-
-- 2026-12-21: the sync state stores the height of its last applied block,
-  for crash resume (#13). The index tables are unchanged, so the version
-  stays 3.
-- 2026-12-22: ids are no longer "never reused". A rollback gives back the ids
-  of the blocks it removes, so ids keep following chain order (a decision,
-  matching the plan in #15). Rollback is built. The index tables are
-  unchanged, so the version stays 3. The undo records it needs live in their
-  own `undo` database in the same environment. They are not part of this
-  schema and are described in `docs/Phase 2.md`, section 6.
-
-- 2026-12-22: schema v4. Storing amounts and balances was approved, lifting
-  the rule that nothing of the kind is stored. `links` entries gain an amount,
-  `threads` rows gain the balance after the transaction, and the coin map
-  gains the coin's value. A v3 index is refused, not migrated. Approved, built
-  on branch `m3` and reviewed.
-- 2026-12-22: issue #20 is decided, the base bucket of the rollups is one
-  day. See "Rollup buckets". No table changes, so the version stays 4.
-- 2026-12-22: `day_rollups` (#23), a derived table of daily activity counts
-  per address, built on branch `m3` and reviewed. It adds a database and
-  a key in `metadata`, and no change to the tables above, so the version
-  stays 4. See "day_rollups".
-- 2026-12-22: weeks, months and years (#24), summed from `day_rollups` on
-  request and not stored, built on branch `m3` and reviewed. No change
-  to the tables, so the version stays 4. See "Weeks, months and years".
-- 2026-12-22: `addr_flags` (#26), a flags byte per address with the miner
-  bit, written with the daily counts, built on branch `m3` and reviewed.
-  It adds a database, and no change to the other tables, so the version
-  stays 4. An index with daily counts but no tags is refused. See
-  "addr_flags".
-- 2026-12-22: `day_edges` and `big_edge_txs` (#25), the links between
-  addresses per day, and a derived version in `metadata` for the tables the
-  sweep writes. Built on branch `m3` and reviewed. It adds two databases and
-  a key, and no change to the other tables, so the layout version stays 4.
-  The sweep now runs after each save, in transactions of its own, and an
-  index with another derived version is refused. See "day_edges and
-  big_edge_txs".
-- 2026-12-22: `addr_clusters` and `cluster_members` (#27), the groups of
-  addresses spent together, and the `clusters` state in `metadata`. Built on
-  branch `m3` and reviewed. It adds two databases and a key, and no change to
-  the other tables, so the layout version stays 4. See "addr_clusters,
-  cluster_members and cluster_day_rollups".
-- 2026-12-23: `cluster_day_rollups` (#29), what each group did each day.
-  Built on branch `m3` and reviewed. It adds a database
-  (`MAX_DBS` 13) and moves the state to the key `clusters_state` with a
-  covered day (13 bytes, was 9). The other tables are unchanged, so the
-  layout version stays 4, and a grouping made before #29 is never read and is
-  deleted by the next one.
-- 2026-12-23: the CoinJoin limit of #22 is stored with the groups. The state
-  grows from 13 to 17 bytes (the limit N, u32 BE, at the end), and a state of
-  13 bytes reads as no grouping. The other tables are unchanged, so the
-  layout version stays 4. Built on branch `m3`.
+- 2026-12-21 and 22, v3: resume from the last applied block (#13). Ids are
+  given back by a rollback, so they keep following chain order (#15).
+- 2026-12-22, v4: amounts and balances are stored, in `links`, `threads` and
+  the coins. A v3 index is refused, not migrated.
+- 2026-12-22 and 23, still v4: the derived tables of the day rollups (#20,
+  #23, weeks to years being summed on request, #24), the miner tags (#26), the
+  links between addresses (#25) and the address groups with their daily
+  activity (#27, #29), with the CoinJoin limit stored beside them (#22).
 - 2026-12-24: the LMDB index is removed, in M4 (#68). The tables and their
-  rules are unchanged. What was said here about LMDB, its environments, its
-  layout version, the sweep's mark and the derived version went with it.
+  rules are unchanged.
 - 2026-12-29: schema v5, for walks that follow coins. New tables `sources`
   and `spends`, and the unspent coins and the coin log gain each coin's
   maker. A v4 index is refused, not migrated. Built on `m4`.
