@@ -9,7 +9,7 @@ use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, pos2, vec2};
 use crate::address::{self, Addresses, GOLD};
 use crate::axes::{Axes, Lay};
 use crate::axis::{civil, date, days, ticks};
-use crate::camera::{Camera, Size};
+use crate::camera::{Camera, LEAST_SPAN, Size};
 use crate::coins::{At, Coin};
 use crate::fold::{Fold, Folds, Level, Link, btc, grouped, short};
 use crate::follow::{self, Shape};
@@ -128,6 +128,15 @@ pub enum Mode {
     Addresses,
 }
 
+/// What the lock holds, whatever the zoom.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lock {
+    /// Dots, on these axes.
+    Dots(Axes),
+    /// Rings of this period.
+    Rings(Level),
+}
+
 /// What the window shows.
 #[derive(Debug)]
 pub struct Shown {
@@ -139,8 +148,14 @@ pub struct Shown {
     pub waiting: Option<String>,
     /// How many blocks the loader has to read, once it said so.
     pub(crate) reading: Option<u32>,
-    /// The axes the dots keep while the scale is locked, whatever the zoom.
-    pub lock: Option<Axes>,
+    /// The scope that stays while the scale is locked, whatever the zoom.
+    pub lock: Option<Lock>,
+    /// The period the map was folded by when it was last drawn: what the lock
+    /// takes hold of.
+    folded: Option<Level>,
+    /// The times the view was stopped at, where the locked dots go no further
+    /// out.
+    stopped: Option<(f64, f64)>,
     /// What the sync says, or why there is none.
     pub sync: String,
     /// Where the sync writes its status, if one runs.
@@ -203,6 +218,8 @@ impl Shown {
             waiting: None,
             reading: None,
             lock: None,
+            folded: None,
+            stopped: None,
             sync: String::new(),
             sync_status: None,
             ask: None,
@@ -387,20 +404,41 @@ impl Shown {
         }
     }
 
+    /// The axes the dots are locked on, if they are.
+    fn locked_axes(&self) -> Option<Axes> {
+        match self.lock {
+            Some(Lock::Dots(axes)) => Some(axes),
+            _ => None,
+        }
+    }
+
+    /// Whether a scope has room for all that would be read for the locked dots
+    /// of a view: always so when no dots are locked.
+    fn fits(&self, (left, span): (f64, f64)) -> bool {
+        let Some(axes) = self
+            .locked_axes()
+            .filter(|_| self.mode == Mode::Transactions)
+        else {
+            return true;
+        };
+        let near = f64::from(axes.column());
+        let held = self.map.count_before(left + span + near) - self.map.count_before(left - near);
+        // A scope takes the blocks of the view alone, however big.
+        let alone = axes.column() == 0 && self.map.blocks_in(left, left + span).len() <= 1;
+
+        held <= SCOPE_TXS || alone
+    }
+
     /// The period the map is folded by when it is `width` points across, or
     /// `None` when transactions show one by one.
     #[must_use]
     pub fn fold_level(&self, width: f64) -> Option<Level> {
         let (left, span) = self.camera.as_ref()?.times();
-        // Locked, the dots stay as far as a scope has room for all that would
-        // be read for them.
-        if let Some(axes) = self.lock.filter(|_| self.mode == Mode::Transactions) {
-            let near = f64::from(axes.column());
-            let held =
-                self.map.count_before(left + span + near) - self.map.count_before(left - near);
-            if held <= SCOPE_TXS {
-                return None;
-            }
+        // Locked, the view stays in its scope. The addresses mode has no lock.
+        match self.lock.filter(|_| self.mode == Mode::Transactions) {
+            Some(Lock::Rings(level)) => return Some(level),
+            Some(Lock::Dots(_)) => return None,
+            None => {}
         }
         let count = self.map.count_before(left + span) - self.map.count_before(left);
 
@@ -900,6 +938,7 @@ fn closer(camera: &mut Camera, lock: Option<Axes>, txs: &[(At, Dot)], held: &[At
 /// A click on a bead of the path that holds `held`: several are zoomed in on,
 /// a lone one is looked at, and the one looked at opens its money tree.
 fn open_bead(shown: &mut Shown, held: &[At]) {
+    let lock = shown.locked_axes();
     let (Some(pin), Some(camera)) = (&mut shown.pin, &mut shown.camera) else {
         return;
     };
@@ -913,7 +952,7 @@ fn open_bead(shown: &mut Shown, held: &[At]) {
         [at] => shown.open_tree(at),
         _ => {
             let txs = follow::path(((pin.block, pin.tx), pin.dot), &pin.coins);
-            closer(camera, shown.lock, &txs, held);
+            closer(camera, lock, &txs, held);
         }
     }
 }
@@ -1027,8 +1066,7 @@ fn told(shown: &Shown, txs: &[At]) -> String {
     )
 }
 
-/// What across and up stand for, while dots show, or why a locked scale
-/// shows none.
+/// What across and up stand for, while dots show, and what the lock holds.
 fn scale(
     painter: &egui::Painter,
     camera: &Camera,
@@ -1036,19 +1074,36 @@ fn scale(
     shown: &Shown,
     level: Option<Level>,
 ) {
+    let view = camera.times();
     let locked = shown.lock.is_some();
-    if level.is_none() {
-        heights(painter, camera, area, shown.lay.to, locked);
-    } else if locked {
-        let why = "scale locked: too many transactions here for dots, zoom in";
-        corner(painter, area, why);
+    if let Some(level) = level {
+        if locked {
+            let ring = match level {
+                Level::Month => "a month",
+                Level::Week => "a week",
+                Level::Day => "a day",
+                Level::Hour => "an hour",
+            };
+            corner(painter, area, format!("locked: one ring is {ring}"));
+        }
+    } else {
+        let note = if !locked {
+            ""
+        } else if !shown.fits(view) {
+            " (locked: too many transactions here for dots, drag away or unlock)"
+        } else if shown.stopped == Some(view) {
+            " (locked: the dots go no further out)"
+        } else {
+            " (locked)"
+        };
+        heights(painter, camera, area, shown.lay.to, note);
     }
 }
 
 /// What up stands for: a faint line at each named height, and at the top
-/// what across and up are. `locked` if the zoom does not change them.
+/// what across and up are, with a `note` on the lock.
 #[allow(clippy::cast_possible_truncation)]
-fn heights(painter: &egui::Painter, camera: &Camera, area: Rect, axes: Axes, locked: bool) {
+fn heights(painter: &egui::Painter, camera: &Camera, area: Rect, axes: Axes, note: &str) {
     let size = size(area);
     let small = FontId::proportional(12.0);
     for (height, name) in axes.marks(camera.heights()) {
@@ -1076,11 +1131,7 @@ fn heights(painter: &egui::Painter, camera: &Camera, area: Rect, axes: Axes, loc
             Color32::GRAY,
         );
     }
-    let mut told = axes.told().to_string();
-    if locked {
-        told.push_str(" (locked)");
-    }
-    corner(painter, area, told);
+    corner(painter, area, format!("{}{note}", axes.told()));
 }
 
 /// Writes at the top left of the map.
@@ -1094,23 +1145,24 @@ fn corner(painter: &egui::Painter, area: Rect, text: impl ToString) {
     );
 }
 
-/// The button that keeps what across and up stand for, whatever the zoom.
+/// The button that keeps the scope of the view, whatever the zoom.
 fn lock_button(ui: &mut egui::Ui, shown: &mut Shown) {
     let mut locked = shown.lock.is_some();
-    let hint = "zoom without changing what across and up stand for";
+    let hint = "zoom without leaving this view: dots stay dots, rings stay rings";
     if ui
         .toggle_value(&mut locked, "lock scale")
         .on_hover_text(hint)
         .changed()
     {
-        shown.lock = locked.then_some(shown.lay.to);
+        let held = shown.folded.map_or(Lock::Dots(shown.lay.to), Lock::Rings);
+        shown.lock = locked.then_some(held);
     }
 }
 
 /// Holds the dots and coins of the view while they show, folded by no
 /// `level`, and lays them out.
 fn hold(ui: &egui::Ui, shown: &mut Shown, level: Option<Level>, (left, span): (f64, f64)) {
-    let axes = shown.lock.unwrap_or(Axes::of(span));
+    let axes = shown.locked_axes().unwrap_or(Axes::of(span));
     if level.is_some() {
         shown.map.drop_scope();
         shown.slid = None;
@@ -1121,9 +1173,43 @@ fn hold(ui: &egui::Ui, shown: &mut Shown, level: Option<Level>, (left, span): (f
     if shown.slide(axes, ui.input(|input| input.time)) {
         ui.ctx().request_repaint();
     }
+    // Locked where even this view holds too much, no dot is read.
+    if !shown.fits((left, span)) {
+        shown.map.drop_scope();
+        return;
+    }
     let near = shown.lay.reach();
     if let Some(blocks) = shown.map.wants(left - near, left + span + near) {
         shown.ask = Some(blocks);
+    }
+}
+
+/// Locked on dots, the view takes in no more than a scope has room for: a
+/// wider one is drawn in around its middle. Where even the narrowest does not
+/// fit, it is left as it is.
+fn keep_to_scope(shown: &mut Shown) {
+    let Some(camera) = shown.camera else {
+        return;
+    };
+    let (left, span) = camera.times();
+    let middle = left + span / 2.0;
+    let around = |wide: f64| (middle - wide / 2.0, wide);
+    if shown.fits((left, span)) || !shown.fits(around(LEAST_SPAN)) {
+        return;
+    }
+    // The widest that fits, halving.
+    let (mut low, mut high) = (LEAST_SPAN, span);
+    for _ in 0..40 {
+        let wide = f64::midpoint(low, high);
+        if shown.fits(around(wide)) {
+            low = wide;
+        } else {
+            high = wide;
+        }
+    }
+    if let Some(camera) = &mut shown.camera {
+        camera.show(middle - low / 2.0, middle + low / 2.0);
+        shown.stopped = Some(camera.times());
     }
 }
 
@@ -1144,7 +1230,14 @@ fn steer(ui: &egui::Ui, shown: &mut Shown, response: &egui::Response, area: Rect
         let down = if dots { f64::from(zoom) } else { 1.0 };
         if scroll != 0.0 || (down - 1.0).abs() > 0.0 {
             let at = mouse - area.min;
+            let before = *camera;
             camera.zoom(across, down, f64::from(at.x), f64::from(at.y), size);
+            // Locked dots go no further out than a scope holds.
+            let after = *camera;
+            if across < 1.0 && !shown.fits(after.times()) {
+                shown.camera = Some(before);
+                shown.stopped = Some(before.times());
+            }
         }
     }
 }
@@ -1167,8 +1260,11 @@ fn map(ui: &mut egui::Ui, shown: &mut Shown, typing: bool) -> Rect {
     }
 
     shown.look_up_pin();
+    // By whatever way the view got wider, or into a busier stretch.
+    keep_to_scope(shown);
 
     let level = shown.fold_level(size.width);
+    shown.folded = level;
     shown.lit.clear();
     if let Some(pin) = &shown.pin {
         shown.lit.clone_from(&pin.coins);
@@ -1785,6 +1881,16 @@ mod tests {
             command: true,
             ..Default::default()
         };
+        wheel(shown, context, pos, points, ctrl);
+    }
+
+    fn wheel(
+        shown: &mut Shown,
+        context: &egui::Context,
+        pos: Pos2,
+        points: f32,
+        modifiers: egui::Modifiers,
+    ) {
         frame(context, shown, vec![egui::Event::PointerMoved(pos)]);
         frame(
             context,
@@ -1794,7 +1900,7 @@ mod tests {
                 delta: vec2(0.0, points),
                 phase: egui::TouchPhase::Move,
                 source: egui::MouseWheelSource::Unknown,
-                modifiers: ctrl,
+                modifiers,
             }],
         );
         for _ in 0..60 {
@@ -2577,8 +2683,8 @@ mod tests {
         let context = egui::Context::default();
         frame(&context, &mut shown, Vec::new());
         frame(&context, &mut shown, Vec::new());
-        shown.lock = Some(shown.lay.to);
-        assert_eq!(shown.lock, Some(Axes::Blocks));
+        shown.lock = Some(Lock::Dots(shown.lay.to));
+        assert_eq!(shown.lay.to, Axes::Blocks);
 
         // Two days across: unlocked, columns would be days.
         shown.camera.as_mut().unwrap().show(1_000.0, 173_800.0);
@@ -2596,5 +2702,111 @@ mod tests {
         shown.lock = None;
         frame(&context, &mut shown, Vec::new());
         assert_eq!(shown.lay.to, Axes::of(shown.camera.unwrap().times().1));
+    }
+
+    #[test]
+    fn locked_rings_stay_rings_of_their_period_at_any_zoom() {
+        let mut shown = years();
+        let context = egui::Context::default();
+        frame(&context, &mut shown, Vec::new());
+        let level = shown.fold_level(1280.0).unwrap();
+        shown.lock = Some(Lock::Rings(level));
+        let (first, last) = shown.map.times().unwrap();
+        let middle = f64::from(first) / 2.0 + f64::from(last) / 2.0;
+
+        // Unlocked, the narrow ones would be finer rings or dots.
+        for span in [LEAST_SPAN, 86_400.0, 1e9] {
+            let camera = shown.camera.as_mut().unwrap();
+            camera.show(middle - span / 2.0, middle + span / 2.0);
+            frame(&context, &mut shown, Vec::new());
+            assert_eq!(shown.fold_level(1280.0), Some(level));
+        }
+        let camera = shown.camera.as_mut().unwrap();
+        camera.show(middle, middle + 60.0);
+        shown.lock = None;
+        assert_ne!(shown.fold_level(1280.0), Some(level));
+    }
+
+    /// Transactions of 1,000 a block, ten minutes apart, for forty blocks.
+    fn busy() -> (Shown, egui::Context) {
+        let blocks: Vec<Block> = (0..40)
+            .map(|height| Block {
+                txs: 1_000,
+                ..spender(height)
+            })
+            .collect();
+        let mut shown = Shown::new(ROOM);
+        shown.take(Update::Blocks(blocks));
+        shown.camera.as_mut().unwrap().show(1_000.0, 4_600.0);
+        let context = egui::Context::default();
+        frame(&context, &mut shown, Vec::new());
+        frame(&context, &mut shown, Vec::new());
+        shown.lock = Some(Lock::Dots(shown.lay.to));
+
+        (shown, context)
+    }
+
+    /// The transactions of the blocks of the view.
+    fn in_view(shown: &Shown) -> u64 {
+        let (left, span) = shown.camera.unwrap().times();
+        shown.map.count_before(left + span) - shown.map.count_before(left)
+    }
+
+    #[test]
+    fn locked_dots_go_no_further_out_than_a_scope_holds() {
+        let (mut shown, context) = busy();
+
+        for _ in 0..8 {
+            wheel(
+                &mut shown,
+                &context,
+                pos2(900.0, 300.0),
+                -200.0,
+                egui::Modifiers::NONE,
+            );
+        }
+
+        assert_eq!(shown.fold_level(1280.0), None);
+        assert!(in_view(&shown) <= SCOPE_TXS);
+        let stopped = shown.camera.unwrap().times();
+        assert_eq!(shown.stopped, Some(stopped));
+        // Further out does nothing, and it still zooms in.
+        wheel(
+            &mut shown,
+            &context,
+            pos2(900.0, 300.0),
+            -200.0,
+            egui::Modifiers::NONE,
+        );
+        assert_eq!(shown.camera.unwrap().times(), stopped);
+        wheel(
+            &mut shown,
+            &context,
+            pos2(900.0, 300.0),
+            200.0,
+            egui::Modifiers::NONE,
+        );
+        assert!(shown.camera.unwrap().times().1 < stopped.1);
+    }
+
+    #[test]
+    fn a_locked_view_made_wider_than_a_scope_is_drawn_in() {
+        let (mut shown, context) = busy();
+
+        // As a step out or the timeline would.
+        shown.camera.as_mut().unwrap().show(0.0, 24_000.0);
+        frame(&context, &mut shown, Vec::new());
+
+        assert_eq!(shown.fold_level(1280.0), None);
+        assert!(in_view(&shown) <= SCOPE_TXS);
+        let (left, span) = shown.camera.unwrap().times();
+        // Around the same middle, and as wide as fits.
+        assert!((left + span / 2.0 - 12_000.0).abs() < 1.0);
+        assert!(in_view(&shown) >= SCOPE_TXS - 1_000);
+
+        shown.lock = None;
+        shown.camera.as_mut().unwrap().show(0.0, 24_000.0);
+        frame(&context, &mut shown, Vec::new());
+        assert!((shown.camera.unwrap().times().1 - 24_000.0).abs() < 1.0);
     }
 }
