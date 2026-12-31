@@ -20,6 +20,7 @@ use winit::window::{Window, WindowId};
 
 use crate::draw::{Painter, lay_out};
 use crate::load::{Loader, Update};
+use crate::machine;
 use crate::status::Status;
 use crate::syncer::{Plan, Syncer};
 use crate::texts::Texts;
@@ -27,6 +28,8 @@ use crate::ui::Shown;
 
 /// The window and what draws into it.
 struct Open {
+    /// The kind of graphics card that draws.
+    card: wgpu::DeviceType,
     window: Arc<Window>,
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
@@ -83,6 +86,7 @@ impl Open {
         );
 
         Ok(Self {
+            card: adapter.get_info().device_type,
             window,
             surface,
             config,
@@ -167,6 +171,9 @@ struct App {
     closing: bool,
     open: Option<Open>,
     failed: Option<anyhow::Error>,
+    /// The memory entered in GB, and whether the index is on a disk that
+    /// turns, where it can be told.
+    entered: Option<(u64, Option<bool>)>,
 }
 
 impl App {
@@ -222,6 +229,9 @@ impl ApplicationHandler<Wake> for App {
         match Open::new(event_loop, self.display.clone(), &self.context) {
             Ok(open) => {
                 open.window.request_redraw();
+                if let Some((memory_gb, turns)) = self.entered {
+                    self.shown.machine = machine::warning(memory_gb, open.card, turns);
+                }
                 self.open = Some(open);
                 // Only now: with no window there is nothing to watch it in.
                 if let (Some(plan), Some(status)) = (self.plan.take(), &self.shown.sync_status) {
@@ -337,6 +347,8 @@ pub enum Source {
     Index {
         folder: PathBuf,
         ram_bytes: u64,
+        /// The memory entered, in GB: for the window and the sync.
+        memory_gb: u64,
         /// The sync to run, or why there is none.
         sync: Result<Box<Plan>, String>,
     },
@@ -379,11 +391,14 @@ pub fn run(source: Source, settings: Option<PathBuf>) -> anyhow::Result<()> {
     let (send, updates) = mpsc::channel();
     let (mut shown, mut loader, mut plan) = (Shown::new(0), None, None);
     let mut texts = None;
+    // The memory entered, and whether the index is on a disk that turns.
+    let mut entered = None;
     match source {
         Source::Missing(why) => shown.waiting = Some(why),
         Source::Index {
             folder,
             ram_bytes,
+            memory_gb,
             sync,
         } => {
             // A sixteenth for the blocks the written addresses are read in,
@@ -394,6 +409,7 @@ pub fn run(source: Source, settings: Option<PathBuf>) -> anyhow::Result<()> {
             let half = ram_bytes / 2 - for_texts - ram_bytes / 8;
             shown = Shown::new(half);
             shown.screensaver = true;
+            entered = Some((memory_gb, machine::turns(&folder)));
             let wake = event_loop.create_proxy();
             let started = Loader::spawn(folder, ram_bytes / 2, send.clone(), move || {
                 // It fails once the window is closed.
@@ -439,6 +455,7 @@ pub fn run(source: Source, settings: Option<PathBuf>) -> anyhow::Result<()> {
         closing: false,
         open: None,
         failed: None,
+        entered,
     };
     app.context.set_visuals(egui::Visuals::dark());
     listen(event_loop.create_proxy())?;

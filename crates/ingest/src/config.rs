@@ -87,7 +87,7 @@ fn defaults() -> String {
 # folder = "~/satoscope-index"
 
 # The memory limit, in GB. No default.
-# memory_gb = 8
+# memory_gb = 16
 
 # The height a sync stops at, or "tip" to follow the chain. No default.
 # last_height = 100000

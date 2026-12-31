@@ -15,6 +15,7 @@ mod kept;
 pub mod lines;
 pub mod load;
 pub mod loading;
+mod machine;
 pub mod map;
 pub mod rows;
 pub mod saved;

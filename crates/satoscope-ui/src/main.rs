@@ -59,6 +59,7 @@ fn source(typed: Typed) -> Source {
             Source::Index {
                 folder,
                 ram_bytes: memory_gb * 1_000_000_000 / part,
+                memory_gb,
                 sync,
             }
         }

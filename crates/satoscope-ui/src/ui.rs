@@ -307,6 +307,8 @@ pub struct Shown {
     pub sync: String,
     /// Where the sync writes its status, if one runs.
     pub sync_status: Option<Shared>,
+    /// Where the machine is below the least asked of it.
+    pub(crate) machine: Option<String>,
     /// The blocks to ask the loader for, as a frame found it has no dots for
     /// them.
     pub ask: Option<Range<u32>>,
@@ -391,6 +393,7 @@ impl Shown {
             settings_panel: Rect::NOTHING,
             sync: String::new(),
             sync_status: None,
+            machine: None,
             ask: None,
             ask_busy: None,
             busy: false,
@@ -1083,6 +1086,10 @@ pub fn panels(ui: &mut egui::Ui, shown: &mut Shown) -> Rect {
         });
     });
     egui::Panel::bottom("timeline").show(ui, |ui| {
+        // On a line of its own: the one at the top has no room for it.
+        if let Some(machine) = &shown.machine {
+            ui.label(machine);
+        }
         if !shown.sync.is_empty() {
             ui.label(&shown.sync);
         }
