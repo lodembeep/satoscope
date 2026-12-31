@@ -46,7 +46,7 @@ impl Map {
             return None;
         }
         let far = need.end - need.start;
-        self.busy_keep(need.start.saturating_sub(far)..need.end.saturating_add(2 * far));
+        self.busy_keep(&need);
         let lacking =
             |from: u32| (from..need.end).find(|height| !self.busy.blocks.contains_key(height));
         let first = lacking(need.start)?;
@@ -129,11 +129,18 @@ impl Map {
         }
     }
 
-    /// Lets the blocks outside `near` go.
-    fn busy_keep(&mut self, near: Range<u32>) {
-        let held = self.busy.blocks.len();
-        self.busy.blocks.retain(|height, _| near.contains(height));
-        if self.busy.blocks.len() < held {
+    /// Lets the blocks far from a view of `need` go, once some are twice as
+    /// far as what stays: the lines are then gathered anew once in a while
+    /// and not at every block a view moves on by.
+    fn busy_keep(&mut self, need: &Range<u32>) {
+        let far = need.end - need.start;
+        let near = |times: u32| {
+            need.start.saturating_sub(times * far)..need.end.saturating_add((times + 1) * far)
+        };
+        let most = near(2);
+        if self.busy.blocks.keys().any(|height| !most.contains(height)) {
+            let near = near(1);
+            self.busy.blocks.retain(|height, _| near.contains(height));
             self.busy.lines = self
                 .busy
                 .blocks
@@ -248,9 +255,13 @@ mod tests {
         map.places(10..11, &mut dots);
         assert!(dots[0].big > dots[1].big);
 
+        // A little behind, nothing is let go yet.
+        let _ = map.busy_wants(22..32);
+        assert_eq!(map.busy_lines().0, id);
+
         // Far on, the first blocks are let go.
         let sized = map.sized();
-        assert!(map.busy_wants(40..50).is_some());
+        assert!(map.busy_wants(60..70).is_some());
         assert_ne!(map.busy_lines().0, id);
         assert_ne!(map.sized(), sized);
         assert_eq!(map.busy_lines().1.len(), 0);
