@@ -623,19 +623,22 @@ impl Shown {
                 tree: self.tree.take(),
             });
         }
-        self.start_play();
+        self.start_play(None);
     }
 
-    /// Starts a play from block 0.
-    fn start_play(&mut self) {
-        let (Some(camera), Some(first)) = (self.camera, self.map.dot(0, 0)) else {
+    /// Starts a play at the time `from`, what came before it drawn already,
+    /// or at block 0 without one.
+    fn start_play(&mut self, from: Option<f64>) {
+        let (Some(camera), Some((first, last))) = (self.camera, self.map.times()) else {
             return;
         };
+        let (first, last) = (f64::from(first), f64::from(last));
+        let start = from.map_or(first, |from| from.clamp(first, last));
         self.mode = Mode::Transactions;
         self.tree = None;
         self.kept = None;
         self.gold.clear();
-        self.play = Some(Play::new(first.clock.into(), camera.times()));
+        self.play = Some(Play::new(start, camera.times()));
     }
 
     /// The axes the dots are locked on, if they are.
@@ -868,7 +871,7 @@ fn play_on(ui: &egui::Ui, shown: &mut Shown) {
         let left = IDLE - (now - touched);
         if !shown.opened {
             shown.opened = true;
-            shown.start_play();
+            shown.start_play(None);
         } else if left <= 0.0 && !any {
             shown.start_away();
         } else {
@@ -910,7 +913,8 @@ fn play_buttons(ui: &mut egui::Ui, shown: &mut Shown) {
     let buttons = ui.horizontal(|ui| {
         if shown.play.is_none() {
             if ui.button("play").clicked() {
-                shown.start_play();
+                // From where the view is.
+                shown.start_play(shown.camera.map(|camera| camera.times().0));
             }
             return;
         }
@@ -3215,6 +3219,29 @@ mod tests {
         assert!(shown.play.is_none());
         assert!(shown.pin.is_none());
         assert!(shown.kept.is_some());
+    }
+
+    #[test]
+    fn the_play_button_starts_at_the_left_edge_of_the_view() {
+        let mut shown = Shown::new(ROOM);
+        shown.take(Update::Blocks(chain(3_000)));
+        let context = egui::Context::default();
+        frame(&context, &mut shown, Vec::new());
+        frame(&context, &mut shown, Vec::new());
+        let first = f64::from(shown.map.times().unwrap().0);
+
+        // With the whole chain in view, that is block 0.
+        let button = shown.controls.center();
+        click_at(&mut shown, &context, button);
+        assert!((shown.until() - first).abs() < 1.0);
+        frame(&context, &mut shown, vec![key(egui::Key::Escape)]);
+
+        let camera = shown.camera.as_mut().unwrap();
+        camera.show(1_000_000.0, 1_100_000.0);
+        frame(&context, &mut shown, Vec::new());
+        let button = shown.controls.center();
+        click_at(&mut shown, &context, button);
+        assert!((shown.until() - 1_000_000.0).abs() < 1.0);
     }
 
     #[test]

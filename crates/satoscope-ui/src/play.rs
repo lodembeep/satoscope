@@ -79,11 +79,11 @@ pub(crate) struct Play {
 }
 
 impl Play {
-    /// A play of a chain that starts at `first`, from a view of `left` and
-    /// `span`.
-    pub(crate) fn new(first: f64, (left, span): (f64, f64)) -> Self {
+    /// A play that draws from the time `start` on, begun from a view of
+    /// `left` and `span`.
+    pub(crate) fn new(start: f64, (left, span): (f64, f64)) -> Self {
         Self {
-            at: first,
+            at: start,
             full: false,
             span: WIDEST,
             from: (left + span / 2.0, span),
