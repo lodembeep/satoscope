@@ -22,9 +22,10 @@ It reads blocks from public Bitcoin peers.
 - You set how much memory it may use, from 1 GB up.
 - `satoscope-ui`, a second program, is the map. It syncs in a window and draws
   the transactions placed in time as the blocks arrive, with the coins between
-  them, folded into rings when zoomed out. A dot can be pinned to see its
-  addresses and follow its money through a tree, an address can be searched,
-  and a second mode shows a row for each address (see "Open the map").
+  them, folded into rings when zoomed out. A click on a dot follows its money
+  over the map and lists its addresses, a tree shows it step by step, an address
+  can be searched, and a second mode shows a row for each address (see "Open the
+  map").
 
 ## What does not work yet
 
@@ -363,8 +364,8 @@ or OpenGL driver.
 - While single dots show, Ctrl and the wheel zoom up and down, around the mouse.
   Going out to rings brings the whole height back.
 - The top left says where the view is: click a part of it to go there. Esc lets
-  go of a pin, and with none goes one step out (not while you type in the search
-  box).
+  go of a followed path, and with none goes one step out (not while you type in
+  the search box).
 
 ### Rings, dots and lines
 
@@ -383,14 +384,23 @@ or OpenGL driver.
   thicker for more money, and very faint when both ends are off screen. Zoomed
   out, a ring shows its biggest link to a later period as an arc, and all its
   links when you point at it.
-- Pointing at a dot lights where its coins came from and went, as far as what is
-  in view goes.
+- With nothing followed, pointing at a dot lights where its coins came from and
+  went, as far as what is in view goes.
 
-### A pinned dot
+### Follow a transaction
 
-- Click a dot to pin it: all its ways stay lit while you move, through 500
-  transactions at most, and it says how many at least are left out. Click
-  another to move the pin, or empty space to let go.
+- In Transactions, click a dot to follow it: everywhere its coins came from and
+  went is drawn over the map at every zoom, through 500 transactions at most,
+  and it says how many at least are left out.
+- The path never runs back. In a column of days or hours its transactions stand
+  side by side in order, closer in at the time of their block, and over rings
+  there is one bead with a count for each period. Transactions that would sit on
+  each other are one bead: click it to zoom in.
+- Click a point of the path to look at it: its line to the followed one is
+  bright, the rest fades and the panel shows it. Over rings a click zooms to the
+  ring.
+- No other click drops the path or follows another. Esc lets go of the line
+  first, then of the path.
 - The panel on the right shows its transaction id, what it pays in all, and the
   addresses its coins came from and went to, each with its amount and number of
   transactions. Point at a row to light its lines, click it to search it.
@@ -418,7 +428,8 @@ has, and green if it was paid newly mined coins.
 
 ### The money tree
 
-Click the pinned dot again, or the pinned bar, to see where its money came from
+Click the followed dot or a point looked at again, or the pinned bar in
+Addresses, to see where its money came from
 (left) and where it went (right), a step for each transaction. The biggest coin
 goes straight on, each with its amount and how long it waited.
 

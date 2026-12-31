@@ -16,12 +16,7 @@ Built: `CHANGELOG.md`, 0.6.0.
 
 ## #87 Follow a transaction
 
-The walk through the whole chain exists: `ask_path` in `load.rs`, 500 transactions at most. `click` in `ui.rs` decides what a click does.
-
-**Traps**
-
-- `dots.wgsl`, `lines.wgsl` and `axes.rs` work out a dot's place the same way. A change in one goes in all three.
-- A header's clock can be earlier than that of the block before. A path that never goes left cannot go by the clock alone.
+Built: `CHANGELOG.md`, 0.6.0.
 
 ---
 

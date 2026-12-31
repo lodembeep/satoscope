@@ -10,8 +10,11 @@ later number, such as `0.4.1`, fixes a finished one.
 
 - Ctrl and the wheel zoom the map up and down, with finer names of the heights
   the closer it goes. Going out to rings brings the whole height back.
-- A lit path that stops at 500 transactions says so, and how many at least are
-  left out.
+- A click on a dot follows its transaction: the path of its coins is drawn over
+  the map at every zoom and never runs back, with what would overlap drawn as
+  one bead. A click on a point of the path looks at it, and only Esc lets the
+  path go. It stops at 500 transactions, and says how many at least are left
+  out.
 
 ## 0.5.0: M5, first pixels (2026-12-30)
 

@@ -81,8 +81,9 @@ lines merge into one arc for each pair of periods, and coins spent within one
 period draw none. At rest each ring shows only its biggest link to a later
 period, and a ring pointed at shows all of its links. Pointing at a dot lights
 the ways its coins came and went, as far as the scope and one step beyond it,
-and a clicked dot lights them through the whole chain. Both stop at 500
-transactions, and a clicked one says how many at least are left out. A thicker line or arc is more money. Coinbases and unspent coins are marked in the money
+and a clicked dot is followed through the whole chain: its path is drawn over
+the map, apart from the dots, so that it never runs back (#87). Both stop at
+500 transactions, and a followed path says how many at least are left out. A thicker line or arc is more money. Coinbases and unspent coins are marked in the money
 tree of step 5, not on the map.
 
 So that no height is a limit, the map keeps for the whole chain only each
@@ -92,9 +93,9 @@ beside the window and dropped when the view leaves. Coins spent after the scope
 arrive after its dots, and the way of a clicked dot is looked up through the whole chain.
 The totals are saved between launches (section 8).
 
-Step 5 built the click. A first click on a dot pins it, keeps its ways lit
-while the view moves, and lists its addresses (section 6). A second click opens
-its branches as a git view in place of the map: the coins it spends go back to
+Step 5 built the click. A first click on a dot follows it (on a bar of the
+addresses mode, pins it), and lists its addresses (section 6). A second click
+opens its branches as a git view in place of the map: the coins it spends go back to
 the left, what it pays goes on to the right, with long straight chains folded.
 A tree stops at 500 transactions and says how many more at least are left out. The walk
 starts from a transaction and is made of the index's own spends, not of
