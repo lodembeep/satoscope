@@ -115,6 +115,12 @@ details of the selected dot are on the right, only when something is selected,
 and the whole chain is a small timeline at the bottom. The sync status is in
 the bottom bar. The map opens on the whole chain, zoomed out.
 
+The play mode (#89) draws the chain from block 0 in chain order, at its own
+time: at opening once the chain is read, from the play button and after 5
+minutes without input. It holds dots in day columns with 2 to 14 days in view,
+and gives way to rings of days where even 2 days hold more than 5,000
+transactions. It waits for the dots to be read and skips nothing.
+
 Approved on 2026-12-29, after trying steps 3 and 4, and built:
 
 - The zoom levels stay month, week, day and hour.

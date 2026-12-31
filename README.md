@@ -24,8 +24,8 @@ It reads blocks from public Bitcoin peers.
   the transactions placed in time as the blocks arrive, with the coins between
   them, folded into rings when zoomed out. A click on a dot follows its money
   over the map and lists its addresses, a tree shows it step by step, an address
-  can be searched, and a second mode shows a row for each address (see "Open the
-  map").
+  can be searched, a second mode shows a row for each address, and a play mode
+  draws the chain from the first block (see "Open the map").
 
 ## What does not work yet
 
@@ -366,6 +366,18 @@ or OpenGL driver.
 - The top left says where the view is: click a part of it to go there. Esc lets
   go of a followed path, and with none goes one step out (not while you type in
   the search box).
+
+### Play
+
+- Once the chain is read, the map draws itself from block 0 in chain order: the
+  dots appear at their time and the lines grow from maker to spender. It does so
+  at every opening, from the play button and after 5 minutes without input.
+- It goes a day a second, with buttons for slower and faster (1 hour to 64 days
+  a second) and stop. A drag, the wheel, a click or Esc also stops it and leaves
+  the view there.
+- Days too full for dots show as rings that grow. Quiet stretches are not
+  skipped, and it waits while the map is still reading.
+- It plays in Transactions, with the side panel and the followed path hidden.
 
 ### Rings, dots and lines
 

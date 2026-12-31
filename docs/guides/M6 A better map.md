@@ -28,11 +28,7 @@ Built: `CHANGELOG.md`, 0.6.0.
 
 ## #89 Play mode
 
-**Traps**
-
-- The window draws again only when something happens. Ask for the next frame while it plays, and for a wake-up while it waits for the idle time.
-- Move by the time the frame took, not by a step per frame.
-- Read ahead of the camera. A frame never waits for the loader.
+Built: `CHANGELOG.md`, 0.6.0.
 
 ---
 

@@ -17,6 +17,9 @@ later number, such as `0.4.1`, fixes a finished one.
   how many at least are left out.
 - On the time axes of the dots a block stands at least 30 seconds after the
   block before, so blocks stand in chain order.
+- Play mode: at opening, from the play button and after 5 minutes without
+  input, the map draws itself from block 0 in chain order, a day a second, with
+  slower, faster and stop.
 - The lock scale button holds the scope while zooming: dots stay dots on the
   same axes, and rings stay rings of the same period, no further out than can
   be drawn.
