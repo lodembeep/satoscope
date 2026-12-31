@@ -14,6 +14,7 @@ pub mod lines;
 pub mod load;
 pub mod loading;
 pub mod map;
+mod play;
 pub mod rows;
 pub mod saved;
 pub mod status;

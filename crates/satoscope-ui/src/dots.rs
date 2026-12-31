@@ -25,7 +25,8 @@ pub struct View {
     pub column_from: u32,
     pub column_to: u32,
     pub done: f32,
-    pub unused: f32,
+    /// The chain is drawn up to here, in Unix seconds.
+    pub until: u32,
 }
 
 /// The most dots: what fits in the largest buffer every card must take,

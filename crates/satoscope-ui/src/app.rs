@@ -388,6 +388,7 @@ pub fn run(source: Source) -> anyhow::Result<()> {
             let for_texts = ram_bytes / 16;
             let half = ram_bytes / 2 - for_texts;
             shown = Shown::new(half);
+            shown.screensaver = true;
             let wake = event_loop.create_proxy();
             let started = Loader::spawn(folder, ram_bytes / 2, send.clone(), move || {
                 // It fails once the window is closed.

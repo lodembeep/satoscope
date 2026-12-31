@@ -130,7 +130,8 @@ impl Painter {
                 column_from: shown.lay.from.column(),
                 column_to: shown.lay.to.column(),
                 done: shown.lay.done,
-                unused: 0.0,
+                // All of it, outside a play.
+                until: shown.until() as u32,
             },
         );
         // A dot just outside still shows in part.

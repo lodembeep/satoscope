@@ -18,6 +18,7 @@ use crate::load::PATH_TXS;
 use crate::load::Update;
 use crate::loading;
 use crate::map::{Dot, Found, Map, SCOPE_TXS};
+use crate::play::{Play, Speed};
 use crate::streams::{self, Streams};
 use crate::syncer::Shared;
 use crate::treeview::{self, TreeView};
@@ -52,6 +53,9 @@ const LABELLED: f64 = 36.0;
 /// The most rings a view locked on them takes in: more would be a solid band,
 /// and each is drawn in every frame.
 const MOST_RINGS: f64 = 1_500.0;
+
+/// The seconds without input after which a play starts by itself.
+const IDLE: f64 = 300.0;
 
 /// The most dots a lit path goes through.
 const MOST_LIT: usize = 500;
@@ -160,6 +164,24 @@ pub struct Shown {
     /// The times the view was stopped at, where the locked scope goes no
     /// further out.
     stopped: Option<(f64, f64)>,
+    /// The play under way, if one is.
+    play: Option<Play>,
+    /// How fast a play goes, kept from one to the next.
+    speed: Speed,
+    /// Whether a play starts by itself: at opening, and when no input came for
+    /// a while.
+    pub screensaver: bool,
+    /// Set once the play of this opening has started, or input came first.
+    opened: bool,
+    /// When input last came and when the frame before was drawn, in seconds of
+    /// the window's clock.
+    touched: Option<f64>,
+    drawn_at: f64,
+    /// Set from the input that stops a play until it is over, so that it does
+    /// nothing else.
+    swallow: bool,
+    /// Where the play buttons are.
+    controls: Rect,
     /// What the sync says, or why there is none.
     pub sync: String,
     /// Where the sync writes its status, if one runs.
@@ -224,6 +246,14 @@ impl Shown {
             lock: None,
             folded: None,
             stopped: None,
+            play: None,
+            speed: Speed::default(),
+            screensaver: false,
+            opened: false,
+            touched: None,
+            drawn_at: 0.0,
+            swallow: false,
+            controls: Rect::NOTHING,
             sync: String::new(),
             sync_status: None,
             ask: None,
@@ -410,6 +440,22 @@ impl Shown {
         }
     }
 
+    /// The time the chain is drawn up to: all of it, outside a play.
+    pub(crate) fn until(&self) -> f64 {
+        self.play.map_or(f64::INFINITY, |play| play.at)
+    }
+
+    /// Starts a play from block 0.
+    fn start_play(&mut self) {
+        let (Some(camera), Some(first)) = (self.camera, self.map.dot(0, 0)) else {
+            return;
+        };
+        self.mode = Mode::Transactions;
+        self.tree = None;
+        self.gold.clear();
+        self.play = Some(Play::new(first.clock.into(), camera.times()));
+    }
+
     /// The axes the dots are locked on, if they are.
     fn locked_axes(&self) -> Option<Axes> {
         match self.lock {
@@ -422,6 +468,10 @@ impl Shown {
     /// that would be read for its dots, or its rings are few enough. Always so
     /// when nothing is locked.
     fn fits(&self, (left, span): (f64, f64)) -> bool {
+        // A play has a view of its own.
+        if self.play.is_some() {
+            return true;
+        }
         let axes = match self.lock.filter(|_| self.mode == Mode::Transactions) {
             Some(Lock::Dots(axes)) => axes,
             Some(Lock::Rings(level)) => return span <= MOST_RINGS * level.nominal(),
@@ -440,6 +490,10 @@ impl Shown {
     #[must_use]
     pub fn fold_level(&self, width: f64) -> Option<Level> {
         let (left, span) = self.camera.as_ref()?.times();
+        // A play shows dots, and rings of days where those are too many.
+        if let Some(play) = &self.play {
+            return play.rings.then_some(Level::Day);
+        }
         // Locked, the view stays in its scope. The addresses mode has no lock.
         match self.lock.filter(|_| self.mode == Mode::Transactions) {
             Some(Lock::Rings(level)) => return Some(level),
@@ -586,8 +640,113 @@ fn trail(ui: &mut egui::Ui, shown: &mut Shown) {
     }
 }
 
+/// What the input of a frame and its time do to the play: stop it, start it,
+/// or move it on.
+fn play_on(ui: &egui::Ui, shown: &mut Shown) {
+    let (now, any, press, held, wheel, escape) = ui.input(|input| {
+        let press = input.events.iter().find_map(|event| match event {
+            egui::Event::PointerButton {
+                pos, pressed: true, ..
+            } => Some(*pos),
+            _ => None,
+        });
+        let wheel = input
+            .events
+            .iter()
+            .any(|event| matches!(event, egui::Event::MouseWheel { .. } | egui::Event::Zoom(_)));
+        // What is left of an input in the frames after it.
+        let held = input.pointer.any_down()
+            || input.pointer.any_released()
+            || input.smooth_scroll_delta.y != 0.0
+            || (input.zoom_delta() - 1.0).abs() > 0.0;
+        let any = !input.events.is_empty() || input.pointer.any_down();
+        let escape = input.key_pressed(egui::Key::Escape);
+        (input.time, any, press, held, wheel, escape)
+    });
+    let touched = *shown.touched.get_or_insert(now);
+    if any {
+        shown.touched = Some(now);
+    }
+    shown.opened |= press.is_some() || wheel;
+    shown.swallow &= held;
+    let outside = press.is_some_and(|press| !shown.controls.contains(press));
+    if shown.play.is_some() && (outside || wheel || escape) {
+        shown.play = None;
+        shown.swallow = true;
+    }
+
+    let blocks = shown.map.blocks();
+    let read = shown.reading.is_none_or(|total| blocks >= total as usize);
+    if shown.screensaver && shown.play.is_none() && blocks > 0 && read {
+        let left = IDLE - (now - touched);
+        if !shown.opened || (left <= 0.0 && !any) {
+            shown.opened = true;
+            shown.start_play();
+        } else {
+            let left = std::time::Duration::from_secs_f64(left.max(1.0));
+            ui.ctx().request_repaint_after(left);
+        }
+    }
+
+    // A stall does not make it jump.
+    let dt = (now - shown.drawn_at).clamp(0.0, 0.1);
+    shown.drawn_at = now;
+    let last = u32::try_from(blocks)
+        .ok()
+        .and_then(|blocks| shown.map.dot(blocks.checked_sub(1)?, 0));
+    let (Some(play), Some(last)) = (&mut shown.play, last) else {
+        shown.play = None;
+        return;
+    };
+    let map = &shown.map;
+    let (left, span) = play.held();
+    // It waits for the dots to be read, and skips nothing.
+    let near = Lay::still(Axes::Days).reach();
+    let mut done = false;
+    if play.rings || play.zooming() || map.ready(left - near, left + span + near) {
+        done = play.step(dt, shown.speed, last.clock.into(), |from, to| {
+            map.count_before(to) - map.count_before(from)
+        });
+    }
+    let (left, span) = play.view();
+    if let Some(camera) = &mut shown.camera {
+        camera.show(left, left + span);
+        camera.whole_height();
+    }
+    if done {
+        // All is drawn: it stays, for as long again before another.
+        shown.play = None;
+        shown.touched = Some(now);
+    }
+    ui.ctx().request_repaint();
+}
+
+/// Play, or stop and the speed.
+fn play_buttons(ui: &mut egui::Ui, shown: &mut Shown) {
+    let buttons = ui.horizontal(|ui| {
+        if shown.play.is_none() {
+            if ui.button("play").clicked() {
+                shown.start_play();
+            }
+            return;
+        }
+        if ui.button("stop").clicked() {
+            shown.play = None;
+        }
+        if ui.button("slower").clicked() {
+            shown.speed.slower();
+        }
+        ui.label(shown.speed.name());
+        if ui.button("faster").clicked() {
+            shown.speed.faster();
+        }
+    });
+    shown.controls = buttons.response.rect;
+}
+
 /// The panels of one frame. Returns where the map goes, in points.
 pub fn panels(ui: &mut egui::Ui, shown: &mut Shown) -> Rect {
+    play_on(ui, shown);
     let mut typing = false;
     egui::Panel::top("top").show(ui, |ui| {
         ui.horizontal(|ui| {
@@ -608,6 +767,7 @@ pub fn panels(ui: &mut egui::Ui, shown: &mut Shown) -> Rect {
             if shown.mode == Mode::Transactions {
                 lock_button(ui, shown);
             }
+            play_buttons(ui, shown);
             ui.separator();
             trail(ui, shown);
             let right = egui::Layout::right_to_left(egui::Align::Center);
@@ -644,7 +804,10 @@ pub fn panels(ui: &mut egui::Ui, shown: &mut Shown) -> Rect {
                 }
             };
             loading::over(ui, shown, area, &rows);
-            address::over(ui, shown, area, folded, rows);
+            // A play draws the chain alone.
+            if shown.play.is_none() {
+                address::over(ui, shown, area, folded, rows);
+            }
         });
 
     area
@@ -680,9 +843,10 @@ fn ring_of(map: &Map, camera: &Camera, level: Level, area: Rect, fold: Fold) -> 
     }
 }
 
-/// The rings in view. Their size depends on the zoom alone, not on where the
-/// view stands.
-fn rings(map: &Map, camera: &Camera, level: Level, area: Rect) -> Vec<Ring> {
+/// The rings in view of a chain drawn up to `until`, each with what has come
+/// of it. Their size depends on the zoom alone, not on where the view stands.
+#[allow(clippy::cast_precision_loss)]
+fn rings(map: &Map, camera: &Camera, level: Level, area: Rect, until: f64) -> Vec<Ring> {
     let (left, span) = camera.times();
     // A ring just outside still shows in part.
     let spare = span / size(area).width * MOST_RING;
@@ -690,7 +854,14 @@ fn rings(map: &Map, camera: &Camera, level: Level, area: Rect) -> Vec<Ring> {
     map.folds()
         .between(level, left - spare, left + span + spare)
         .iter()
-        .map(|&fold| ring_of(map, camera, level, area, fold))
+        .filter(|fold| fold.start as f64 <= until)
+        .map(|&fold| {
+            let mut fold = fold;
+            if until < fold.end as f64 {
+                fold.txs = map.count_before(until + 1.0) - map.count_before(fold.start as f64);
+            }
+            ring_of(map, camera, level, area, fold)
+        })
         .collect()
 }
 
@@ -882,7 +1053,10 @@ fn click(shown: &mut Shown, area: Rect, mouse: Pos2) {
         return;
     };
     if let Some(level) = level {
-        if let Some(ring) = ring_at(&rings(&shown.map, camera, level, area), mouse) {
+        if let Some(ring) = ring_at(
+            &rings(&shown.map, camera, level, area, f64::INFINITY),
+            mouse,
+        ) {
             camera.show(ring.fold.start as f64, ring.fold.end as f64);
         }
         return;
@@ -962,7 +1136,7 @@ fn scale(
     level: Option<Level>,
 ) {
     let view = camera.times();
-    let locked = shown.lock.is_some();
+    let locked = shown.lock.is_some() && shown.play.is_none();
     if let Some(level) = level {
         if locked {
             let ring = match level {
@@ -1057,7 +1231,27 @@ fn lock_button(ui: &mut egui::Ui, shown: &mut Shown) {
 
 /// Holds the dots and coins of the view while they show, folded by no
 /// `level`, and lays them out.
+/// As [`hold`] for a play: the dots stay in the columns of days, and what
+/// comes next is read before the play gets there.
+fn hold_ahead(shown: &mut Shown, level: Option<Level>, play: Play) {
+    shown.lay = Lay::still(Axes::Days);
+    shown.slid = None;
+    if level.is_some() {
+        shown.map.drop_scope();
+        return;
+    }
+    let (left, span) = play.held();
+    let near = shown.lay.reach();
+    if let Some(blocks) = shown.map.play_ahead(left - near, left + span + near) {
+        shown.ask = Some(blocks);
+    }
+}
+
 fn hold(ui: &egui::Ui, shown: &mut Shown, level: Option<Level>, (left, span): (f64, f64)) {
+    if let Some(play) = shown.play {
+        hold_ahead(shown, level, play);
+        return;
+    }
     let axes = shown.locked_axes().unwrap_or(Axes::of(span));
     if level.is_some() {
         shown.map.drop_scope();
@@ -1119,7 +1313,9 @@ fn steer(ui: &egui::Ui, shown: &mut Shown, response: &egui::Response, area: Rect
     };
     let drag = response.drag_delta();
     camera.pan(f64::from(drag.x), f64::from(drag.y), size);
-    if let Some(mouse) = response.hover_pos() {
+    if let Some(mouse) = response.hover_pos()
+        && !shown.swallow
+    {
         // With Ctrl held, egui tells the wheel as a zoom, not a scroll.
         let (scroll, zoom) = ui.input(|input| (input.smooth_scroll_delta.y, input.zoom_delta()));
         let across = f64::from((scroll * ZOOM_PER_POINT).exp());
@@ -1148,10 +1344,14 @@ fn map(ui: &mut egui::Ui, shown: &mut Shown, typing: bool) -> Rect {
     steer(ui, shown, &response, area);
     // Before anything is drawn, so that the frame shows where a click leads.
     let clicked = response.clicked().then(|| response.interact_pointer_pos());
-    if let Some(mouse) = clicked.flatten() {
+    let playing = shown.play.is_some();
+    if let Some(mouse) = clicked.flatten()
+        && !playing
+        && !shown.swallow
+    {
         click(shown, area, mouse);
     }
-    if !typing && ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+    if !typing && !shown.swallow && ui.input(|input| input.key_pressed(egui::Key::Escape)) {
         escape(shown);
     }
 
@@ -1162,7 +1362,8 @@ fn map(ui: &mut egui::Ui, shown: &mut Shown, typing: bool) -> Rect {
     let level = shown.fold_level(size.width);
     shown.folded = level;
     shown.lit.clear();
-    if let Some(pin) = &shown.pin {
+    // What is followed comes back when the play is over.
+    if let Some(pin) = shown.pin.as_ref().filter(|_| shown.play.is_none()) {
         shown.lit.clone_from(&pin.coins);
     }
     // By whatever way the view came to rings, their line is in it.
@@ -1200,32 +1401,9 @@ fn map(ui: &mut egui::Ui, shown: &mut Shown, typing: bool) -> Rect {
     }
 
     let pointed = if let Some(level) = level {
-        let rings = rings(&shown.map, &camera, level, area);
-        let hovered = response
-            .hover_pos()
-            .and_then(|mouse| ring_at(&rings, mouse));
-        let line = area.min.y + camera.y(0.5, size) as f32;
-        let labelled = level.nominal() / span * size.width >= LABELLED;
-        let (faint, lit) = arcs(shown.map.folds(), level, &rings, hovered);
-        // Fainter still while others are lit.
-        let alpha = if lit.is_empty() { 70 } else { 30 };
-        let colour = Color32::from_rgba_unmultiplied(122, 196, 242, alpha);
-        draw_arcs(&painter, &shown.map, &camera, level, area, &faint, colour);
-        let colour = Color32::from_rgba_unmultiplied(235, 247, 255, 190);
-        draw_arcs(&painter, &shown.map, &camera, level, area, &lit, colour);
-        draw_rings(&painter, &rings, line, labelled, hovered);
-        // The rings that hold the searched address.
-        for ring in &rings {
-            if shown.addresses.holds(&ring.fold) {
-                painter.circle_stroke(ring.centre, ring.radius + 2.0, Stroke::new(2.0, GOLD));
-            }
-        }
-        // A ring takes a click.
-        if hovered.is_some() && !response.dragged() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        }
-
-        hovered.map(|ring| about(level, &ring.fold))
+        over_rings(&painter, &response, shown, &camera, area, level)
+    } else if shown.play.is_some() {
+        None
     } else {
         let near = shown.lay.reach();
         for &dot in shown
@@ -1236,12 +1414,63 @@ fn map(ui: &mut egui::Ui, shown: &mut Shown, typing: bool) -> Rect {
         }
         point(&painter, &response, shown, &camera, area)
     };
-    mark_path(&painter, shown, &camera, area);
+    if shown.play.is_none() {
+        mark_path(&painter, shown, &camera, area);
+    }
     if let Some(text) = pointed {
         response.on_hover_text_at_pointer(text);
     }
 
     area
+}
+
+/// Draws the rings and the arcs between them. Returns what to say of the one
+/// pointed at.
+#[allow(clippy::cast_possible_truncation)]
+fn over_rings(
+    painter: &egui::Painter,
+    response: &egui::Response,
+    shown: &Shown,
+    camera: &Camera,
+    area: Rect,
+    level: Level,
+) -> Option<String> {
+    let size = size(area);
+    let span = camera.times().1;
+    let rings = rings(&shown.map, camera, level, area, shown.until());
+    let hovered = response
+        .hover_pos()
+        .filter(|_| shown.play.is_none())
+        .and_then(|mouse| ring_at(&rings, mouse));
+    let line = area.min.y + camera.y(0.5, size) as f32;
+    let labelled = level.nominal() / span * size.width >= LABELLED;
+    let (mut faint, mut lit) = arcs(shown.map.folds(), level, &rings, hovered);
+    let until = shown.until();
+    #[allow(clippy::cast_precision_loss)]
+    for links in [&mut faint, &mut lit] {
+        links.retain(|link| link.to as f64 <= until);
+    }
+    // Fainter still while others are lit.
+    let alpha = if lit.is_empty() { 70 } else { 30 };
+    let colour = Color32::from_rgba_unmultiplied(122, 196, 242, alpha);
+    draw_arcs(painter, &shown.map, camera, level, area, &faint, colour);
+    let colour = Color32::from_rgba_unmultiplied(235, 247, 255, 190);
+    draw_arcs(painter, &shown.map, camera, level, area, &lit, colour);
+    draw_rings(painter, &rings, line, labelled, hovered);
+    // The rings that hold the searched address.
+    for ring in &rings {
+        if shown.play.is_none() && shown.addresses.holds(&ring.fold) {
+            painter.circle_stroke(ring.centre, ring.radius + 2.0, Stroke::new(2.0, GOLD));
+        }
+    }
+    // A ring takes a click.
+    if hovered.is_some() && !response.dragged() {
+        painter
+            .ctx()
+            .set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+
+    hovered.map(|ring| about(level, &ring.fold))
 }
 
 /// Esc lets the line of a point go first, then the path, and with none goes a
@@ -1455,7 +1684,7 @@ mod tests {
         assert_eq!(shown.fold_level(1280.0), Some(Level::Month));
 
         let camera = shown.camera.unwrap();
-        let rings = rings(&shown.map, &camera, Level::Month, AREA);
+        let rings = rings(&shown.map, &camera, Level::Month, AREA, f64::INFINITY);
 
         // 3 January 2009 to 1 January 2011 touches 25 months.
         assert_eq!(rings.len(), 25);
@@ -1468,9 +1697,9 @@ mod tests {
     fn a_rings_size_stays_as_the_view_moves() {
         let shown = years();
         let mut camera = shown.camera.unwrap();
-        let before = rings(&shown.map, &camera, Level::Month, AREA);
+        let before = rings(&shown.map, &camera, Level::Month, AREA, f64::INFINITY);
         camera.pan(300.0, 0.0, size(AREA));
-        let after = rings(&shown.map, &camera, Level::Month, AREA);
+        let after = rings(&shown.map, &camera, Level::Month, AREA, f64::INFINITY);
 
         let same = after
             .iter()
@@ -1554,7 +1783,7 @@ mod tests {
     fn a_ring_shows_its_period_then_single_dots() {
         let mut shown = years();
         let camera = shown.camera.as_mut().unwrap();
-        let month = rings(&shown.map, camera, Level::Month, AREA)[5];
+        let month = rings(&shown.map, camera, Level::Month, AREA, f64::INFINITY)[5];
         assert_eq!(ring_at(&[month], month.centre).unwrap().fold, month.fold);
         assert!(ring_at(&[month], month.centre + vec2(30.0, 0.0)).is_none());
 
@@ -1619,7 +1848,7 @@ mod tests {
         frame(&context, &mut shown, Vec::new());
         let (area, _) = frame(&context, &mut shown, Vec::new());
         let camera = shown.camera.unwrap();
-        let ring = rings(&shown.map, &camera, Level::Month, area)[5];
+        let ring = rings(&shown.map, &camera, Level::Month, area, f64::INFINITY)[5];
         let button = |pressed| egui::Event::PointerButton {
             pos: ring.centre,
             button: egui::PointerButton::Primary,
@@ -1686,7 +1915,7 @@ mod tests {
     fn a_ring_shows_its_biggest_link_and_all_of_them_when_pointed_at() {
         let shown = paid();
         let camera = shown.camera.unwrap();
-        let rings = rings(&shown.map, &camera, Level::Month, AREA);
+        let rings = rings(&shown.map, &camera, Level::Month, AREA, f64::INFINITY);
         assert_eq!(rings.len(), 3);
 
         let (faint, lit) = arcs(shown.map.folds(), Level::Month, &rings, None);
@@ -2703,5 +2932,150 @@ mod tests {
         shown.camera.as_mut().unwrap().show(0.0, 24_000.0);
         frame(&context, &mut shown, Vec::new());
         assert!((shown.camera.unwrap().times().1 - 24_000.0).abs() < 1.0);
+    }
+
+    /// A frame of a window that has been open for `time` seconds.
+    fn frame_at(context: &egui::Context, shown: &mut Shown, time: f64, events: Vec<egui::Event>) {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0))),
+            time: Some(time),
+            events,
+            ..Default::default()
+        };
+        let (mut laid, _) = lay_out(context, input, shown);
+        laid.textures.clear();
+    }
+
+    /// As [`answer`], with the coins spent later too.
+    fn answer_whole(shown: &mut Shown, blocks: &[Block]) {
+        let asked = shown.ask.clone();
+        answer(shown, blocks);
+        if let Some(asked) = asked {
+            shown.take(Update::Outgoing {
+                blocks: asked,
+                coins: Vec::new(),
+            });
+        }
+    }
+
+    /// An opened window that plays by itself, with `blocks` read.
+    fn opened(blocks: Vec<Block>) -> (Shown, egui::Context) {
+        let mut shown = Shown::new(ROOM);
+        shown.screensaver = true;
+        shown.take(Update::Blocks(blocks));
+        let context = egui::Context::default();
+        frame_at(&context, &mut shown, 0.0, Vec::new());
+
+        (shown, context)
+    }
+
+    #[test]
+    fn at_opening_the_map_draws_itself_from_the_first_block_and_skips_nothing() {
+        // Three weeks of blocks.
+        let blocks = chain(3_000);
+        let (mut shown, context) = opened(blocks.clone());
+        assert!((shown.until() - 1_000.0).abs() < 1.0);
+
+        // It zooms in, and then waits for the dots.
+        let mut time = 0.0;
+        for _ in 0..30 {
+            time += 0.1;
+            frame_at(&context, &mut shown, time, Vec::new());
+        }
+        assert!((shown.until() - 1_000.0).abs() < 1.0);
+
+        let mut drawn = shown.until();
+        while shown.play.is_some() {
+            time += 0.1;
+            assert!(time < 60.0);
+            answer_whole(&mut shown, &blocks);
+            frame_at(&context, &mut shown, time, Vec::new());
+            if shown.play.is_some() {
+                // A tenth of a second is a tenth of a day at most.
+                assert!(shown.until() >= drawn && shown.until() - drawn < 8_641.0);
+                drawn = shown.until();
+            }
+        }
+        let last = f64::from(shown.map.dot(2_999, 0).unwrap().clock);
+        assert!(last - drawn < 8_641.0);
+    }
+
+    #[test]
+    fn a_click_stops_a_play_and_does_nothing_else() {
+        let mut shown = Shown::new(ROOM);
+        shown.take(Update::Blocks(chain(3)));
+        let context = egui::Context::default();
+        frame(&context, &mut shown, Vec::new());
+        frame(&context, &mut shown, Vec::new());
+        assert!(shown.play.is_none());
+
+        let button = shown.controls.center();
+        click_at(&mut shown, &context, button);
+        assert!(shown.play.is_some());
+
+        click_at(&mut shown, &context, pos2(600.0, 300.0));
+        assert!(shown.play.is_none());
+        assert!(shown.pin.is_none());
+        assert!(shown.until().is_infinite());
+    }
+
+    #[test]
+    fn five_minutes_without_input_start_a_play() {
+        let (mut shown, context) = opened(chain(3));
+        assert!(shown.play.is_some());
+        frame_at(&context, &mut shown, 1.0, vec![key(egui::Key::Escape)]);
+        assert!(shown.play.is_none());
+
+        frame_at(&context, &mut shown, 250.0, Vec::new());
+        assert!(shown.play.is_none());
+        frame_at(&context, &mut shown, 302.0, Vec::new());
+        assert!(shown.play.is_some());
+    }
+
+    #[test]
+    fn a_play_waits_for_the_whole_chain() {
+        let mut shown = Shown::new(ROOM);
+        shown.screensaver = true;
+        shown.take(Update::Reading { total: 10 });
+        shown.take(Update::Blocks(chain(3)));
+        let context = egui::Context::default();
+        frame_at(&context, &mut shown, 0.0, Vec::new());
+        assert!(shown.play.is_none());
+
+        shown.take(Update::Blocks(chain(10).split_off(3)));
+        frame_at(&context, &mut shown, 0.1, Vec::new());
+        assert!(shown.play.is_some());
+    }
+
+    #[test]
+    fn days_too_full_for_dots_are_rings_that_grow() {
+        // Thirty days of 1,000 transactions every ten minutes.
+        let blocks = (0..4_320)
+            .map(|height| Block {
+                txs: 1_000,
+                coins: Vec::new(),
+                ..spender(height)
+            })
+            .collect();
+        let (mut shown, context) = opened(blocks);
+        let mut time = 0.0;
+        for _ in 0..40 {
+            time += 0.1;
+            frame_at(&context, &mut shown, time, Vec::new());
+        }
+        assert_eq!(shown.fold_level(1280.0), Some(Level::Day));
+        assert!(shown.ask.is_none());
+
+        let camera = shown.camera.unwrap();
+        let newest = |shown: &Shown| {
+            let rings = rings(&shown.map, &camera, Level::Day, AREA, shown.until());
+            rings.last().unwrap().fold
+        };
+        let before = newest(&shown);
+        time += 0.1;
+        frame_at(&context, &mut shown, time, Vec::new());
+        let after = newest(&shown);
+        assert_eq!(before.start, after.start);
+        assert!(before.txs < after.txs && after.txs < 144_000);
     }
 }
