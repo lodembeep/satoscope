@@ -71,7 +71,9 @@ The minimum machine:
 - the index on an SSD.
 
 The programs still start with less, down to 1 GB for the sync and 2 GB to sync
-in the map. Disk space for the index is not measured yet.
+in the map, and the window then says above the timeline that the machine is
+below the minimum (the disk is only checked on Linux). Disk space for the index
+is not measured yet.
 
 ### 1. System packages
 

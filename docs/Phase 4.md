@@ -142,6 +142,10 @@ dots off, and a hidden dot can still be pointed at and clicked. The switches
 are kept in a file of the window's own, `window.toml`, beside the config file,
 which the panel does not write.
 
+A line above the timeline says when the machine is below the minimum: less than
+16 GB entered, an integrated or software graphics card, or, told on Linux only,
+an index on a turning disk. Nothing is refused.
+
 Approved on 2026-12-29, after trying steps 3 and 4, and built:
 
 - The zoom levels stay month, week, day and hour.
