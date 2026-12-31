@@ -80,7 +80,8 @@ about 1% to loading at most (measured).
 
 Step 4 built the coin lines. All that one transaction spends of another's coins
 is one line, drawn between single dots, very faint when neither end is on
-screen. Between rings the
+screen. Past 3,000 lines on screen each is that much fainter, and none is left
+out (#83). Between rings the
 lines merge into one arc for each pair of periods, and coins spent within one
 period draw none. At rest each ring shows only its biggest link to a later
 period, and a ring pointed at shows all of its links. Pointing at a dot lights

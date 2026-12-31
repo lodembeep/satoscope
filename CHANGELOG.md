@@ -29,6 +29,8 @@ later number, such as `0.4.1`, fixes a finished one.
 
 - A ring's area follows its number of transactions, against the busiest period
   of the same length in the whole chain.
+- Past 3,000 lines on screen each is that much fainter, so busy hours don't
+  close into a solid wall. All are still drawn.
 
 ## 0.5.0: M5, first pixels (2026-12-30)
 

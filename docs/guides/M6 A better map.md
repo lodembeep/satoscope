@@ -40,11 +40,7 @@ Built: `CHANGELOG.md`, 0.6.0.
 
 ## #83 Busy hours
 
-The lines are drawn by `lines.rs` and `lines.wgsl`.
-
-**Trap.** On an 8-bit surface a very faint line can round to nothing.
-
-**Check** with pictures of three busy hours of 2013, before and after.
+Built: `CHANGELOG.md`, 0.6.0.
 
 ---
 

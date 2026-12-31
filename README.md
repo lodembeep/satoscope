@@ -405,6 +405,8 @@ or OpenGL driver.
   thicker for more money, and very faint when both ends are off screen. Zoomed
   out, a ring shows its biggest link to a later period as an arc, and all its
   links when you point at it.
+- Past 3,000 lines on screen each gets fainter the more there are, so a busy
+  stretch doesn't close into a wall. All are still drawn.
 - With nothing followed, pointing at a dot lights where its coins came from and
   went, as far as what is in view goes.
 
