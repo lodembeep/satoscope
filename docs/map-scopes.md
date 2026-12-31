@@ -75,7 +75,9 @@ coin lines of each block arrive.
 - **Across and up:** as above. In day columns each block is one row of dots, so
   with few lines a day reads like a barcode: a full row is a full block, a
   dotted one a nearly empty block, a gap a stretch with no block. Coin lines
-  and dot sizes switched off in the settings leave the barcode alone.
+  and dot sizes switched off in the settings leave the barcode alone. In the
+  early years, with few transactions in a block, the picture reads more like a
+  QR code.
 - **A dot and a line:** as above.
 - **Good for:** when blocks came and how full they were, day against day.
 - **Not drawn:** the smaller coin lines. As many are drawn as frames stay quick
