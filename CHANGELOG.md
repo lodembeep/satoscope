@@ -4,6 +4,13 @@ One section per milestone, newest first. Version `0.<milestone>.0`
 is a finished milestone, `-dev` marks a build of one still being made, and a
 later number, such as `0.4.1`, fixes a finished one.
 
+## 0.6.0-dev: M6, a better map (being built)
+
+### Added
+
+- Ctrl and the wheel zoom the map up and down, with finer names of the heights
+  the closer it goes. Going out to rings brings the whole height back.
+
 ## 0.5.0: M5, first pixels (2026-12-30)
 
 Tag `v0.5.0`.

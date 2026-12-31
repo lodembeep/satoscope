@@ -333,7 +333,9 @@ index folder, so the next launch reads only the newer blocks. You can delete it:
 the map is then read from the index again.
 
 Drag to move, turn the wheel to zoom in time, point at a dot for its date and
-block, and click or drag the timeline to go elsewhere.
+block, and click or drag the timeline to go elsewhere. While single dots show,
+Ctrl and the wheel zoom up and down, around the mouse. Going out to rings brings
+the whole height back.
 
 On Linux it needs a graphics card with a Vulkan or OpenGL driver.
 
