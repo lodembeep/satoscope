@@ -86,6 +86,8 @@ struct Scope {
     coins: Coins,
     /// The first block whose outgoing coins have not arrived.
     outgoing: u32,
+    /// True if the rest of them will not come: another scope was asked for.
+    cut: bool,
 }
 
 /// A dot as pointed at.
@@ -406,8 +408,9 @@ impl Map {
         if self.pending_ahead().is_some_and(|pending| !has(pending)) {
             self.drop_ahead();
         }
-        let held = self.scope.as_ref().map(|scope| &scope.blocks);
-        if held.is_some_and(has)
+        // One cut short does not count, so that it is asked for again.
+        let held = self.scope.as_ref().filter(|scope| !scope.cut);
+        if held.is_some_and(|scope| has(&scope.blocks))
             || self.asked.as_ref().is_some_and(has)
             || self.pending_ahead().is_some_and(has)
         {
@@ -439,7 +442,7 @@ impl Map {
         let held = self
             .scope
             .as_ref()
-            .filter(|scope| has(&scope.blocks))
+            .filter(|scope| !scope.cut && has(&scope.blocks))
             .map(|scope| (scope.blocks.end, scope.outgoing));
         if let Some((end, outgoing)) = held {
             // Asking now would cut off the coins still to come. And with a
@@ -482,6 +485,12 @@ impl Map {
 
     /// Lets the next scope go.
     fn drop_ahead(&mut self) {
+        // The loader answers the newest ask alone: what a held scope still
+        // lacked when another was asked for will not come.
+        let left = self.ahead || self.next.is_some();
+        if let Some(scope) = &mut self.scope {
+            scope.cut |= left && scope.outgoing < scope.blocks.end;
+        }
         self.next = None;
         if self.ahead {
             self.ahead = false;
@@ -554,6 +563,7 @@ impl Map {
         }
         let scope = Scope {
             outgoing: blocks.start,
+            cut: false,
             blocks,
             dots,
             coins: held,
@@ -826,6 +836,24 @@ mod tests {
         give(&mut map, next.clone(), next.end);
         assert_eq!(map.scope.as_ref().unwrap().blocks, 0..15);
         assert_eq!(map.wants(600.0, 2_400.0), None);
+    }
+
+    #[test]
+    fn a_scope_cut_short_by_the_next_is_asked_for_again() {
+        let blocks: Vec<_> = (0..40)
+            .map(|height| block(height, 600 * (height + 1), 600, 1_000))
+            .collect();
+        let mut map = Map::new(ROOM);
+        map.add(&blocks);
+        // The coins of blocks 7 to 14 are still to come.
+        give(&mut map, 0..15, 7);
+        assert!(map.play_ahead(12_000.0, 13_800.0).is_some());
+
+        // Back before it came: the rest of the held scope is lost.
+        let again = map.wants(600.0, 2_400.0).unwrap();
+        assert_eq!(map.wants(600.0, 2_400.0), None);
+        give(&mut map, again.clone(), again.end);
+        assert!(map.ready(600.0, 2_400.0));
     }
 
     fn places(dots: &[Dot]) -> Vec<f64> {
