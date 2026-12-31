@@ -6,8 +6,8 @@ use clap::Parser;
 use ingest::command::{CommandError, Typed, engine_args, view_args};
 use ingest::config;
 use ingest::memory::{self, Memory};
-use satoscope_ui::Source;
 use satoscope_ui::syncer::Plan;
+use satoscope_ui::{SETTINGS_NAME, Source};
 
 /// The window takes one part in this many of the memory entered, and the
 /// sync the rest.
@@ -29,10 +29,14 @@ struct Cli {
     memory: Option<String>,
 }
 
+fn home() -> Option<PathBuf> {
+    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" });
+    home.map(PathBuf::from)
+}
+
 /// Reads the settings. What is wrong with them is shown in the window.
 fn source(typed: Typed) -> Source {
-    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" });
-    let home = home.map(PathBuf::from);
+    let home = home();
     if let Some(created) = config::create(home.as_deref()) {
         eprintln!("{created}");
     }
@@ -92,9 +96,14 @@ fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
-    satoscope_ui::run(source(Typed {
+    // Beside the config file.
+    let switches = home()
+        .filter(|home| home.is_absolute())
+        .map(|home| config::path(&home).with_file_name(SETTINGS_NAME));
+    let source = source(Typed {
         folder: cli.folder,
         memory: cli.memory,
         ..Typed::default()
-    }))
+    });
+    satoscope_ui::run(source, switches)
 }

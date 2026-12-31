@@ -27,6 +27,10 @@ pub struct View {
     pub done: f32,
     /// The chain is drawn up to here, in Unix seconds.
     pub until: u32,
+    /// Not 0: all dots are one size.
+    pub flat: u32,
+    /// The size of the whole is a multiple of 8 bytes, as the shader has it.
+    pub pad: u32,
 }
 
 /// The most dots: what fits in the largest buffer every card must take,

@@ -363,12 +363,13 @@ fn listen(proxy: EventLoopProxy<Wake>) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Opens the window and runs until it is closed.
+/// Opens the window and runs until it is closed. What is switched in it is
+/// kept in the file `settings`, if there is a place for one.
 ///
 /// # Errors
 ///
 /// Returns an error if there is no screen or no graphics card to draw on.
-pub fn run(source: Source) -> anyhow::Result<()> {
+pub fn run(source: Source, settings: Option<PathBuf>) -> anyhow::Result<()> {
     let event_loop = EventLoop::<Wake>::with_user_event()
         .build()
         .context("no screen to open a window on")?;
@@ -418,6 +419,9 @@ pub fn run(source: Source) -> anyhow::Result<()> {
                 Err(why) => shown.sync = why,
             }
         }
+    }
+    if let Some(path) = settings {
+        shown.keep_settings_in(path);
     }
     let mut app = App {
         display: event_loop.owned_display_handle(),

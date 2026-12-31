@@ -146,6 +146,8 @@ impl Painter {
             done: shown.lay.done,
             // All of it, outside a play.
             until: shown.until() as u32,
+            flat: u32::from(!shown.settings.sizes),
+            pad: 0,
         };
         self.dots.look(queue, &seen);
         // A dot just outside still shows in part.
@@ -180,7 +182,12 @@ impl Painter {
             (left - spare..=left + span + spare).contains(&time)
                 && (top - tall..=top + part + tall).contains(&f64::from(height))
         };
-        let coins = shown.map.coins();
+        // Without them, a followed thread still shows.
+        let coins = if shown.settings.lines {
+            shown.map.coins()
+        } else {
+            &[]
+        };
         let over = !shown.lit.is_empty() || !shown.gold.is_empty();
         self.lines.take(
             device,

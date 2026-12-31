@@ -2,6 +2,7 @@
 
 use std::fmt::Write as _;
 use std::ops::Range;
+use std::path::PathBuf;
 
 use egui::epaint::CubicBezierShape;
 use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, pos2, vec2};
@@ -20,6 +21,7 @@ use crate::load::Update;
 use crate::loading;
 use crate::map::{Dot, Found, Map, RADIUS, REACH, SCOPE_TXS};
 use crate::play::{FULL, Play, Speed};
+use crate::settings::{IDLE_MINUTES, Settings};
 use crate::streams::{self, Streams};
 use crate::syncer::Shared;
 use crate::treeview::{self, TreeView};
@@ -51,9 +53,6 @@ const LABELLED: f64 = 36.0;
 /// The most rings a view locked on them takes in: more would be a solid band,
 /// and each is drawn in every frame.
 const MOST_RINGS: f64 = 1_500.0;
-
-/// The seconds without input after which a play starts by itself.
-const IDLE: f64 = 300.0;
 
 /// The window as it was before a play that started by itself.
 #[derive(Debug)]
@@ -244,6 +243,7 @@ pub enum Lock {
 
 /// What the window shows.
 #[derive(Debug)]
+#[allow(clippy::struct_excessive_bools)] // Each says a thing of its own.
 pub struct Shown {
     /// The dots.
     pub map: Map,
@@ -286,6 +286,15 @@ pub struct Shown {
     swallow: bool,
     /// Where the play buttons are.
     controls: Rect,
+    /// What is switched in the settings panel.
+    pub settings: Settings,
+    /// Where that is kept, if anywhere, and why it was not.
+    settings_file: Option<PathBuf>,
+    settings_error: Option<String>,
+    /// Whether the panel is open, and where its button and it are.
+    settings_open: bool,
+    settings_button: Rect,
+    settings_panel: Rect,
     /// What the sync says, or why there is none.
     pub sync: String,
     /// Where the sync writes its status, if one runs.
@@ -361,6 +370,12 @@ impl Shown {
             drawn_at: 0.0,
             swallow: false,
             controls: Rect::NOTHING,
+            settings: Settings::default(),
+            settings_file: None,
+            settings_error: None,
+            settings_open: false,
+            settings_button: Rect::NOTHING,
+            settings_panel: Rect::NOTHING,
             sync: String::new(),
             sync_status: None,
             ask: None,
@@ -661,6 +676,12 @@ impl Shown {
         self.play = Some(Play::new(start, camera.times()));
     }
 
+    /// Takes the switches from the file at `path`, and keeps them there.
+    pub(crate) fn keep_settings_in(&mut self, path: PathBuf) {
+        self.settings = Settings::read(&path);
+        self.settings_file = Some(path);
+    }
+
     /// The axes the dots are locked on, if they are.
     fn locked_axes(&self) -> Option<Axes> {
         match self.lock {
@@ -729,7 +750,7 @@ impl Shown {
             status.push_str(" do not fit in memory and are left out");
         }
         let full = self.play.map(|play| play.full);
-        if full.or(self.kept.map(|kept| kept.full)) == Some(true) {
+        if self.settings.lines && full.or(self.kept.map(|kept| kept.full)) == Some(true) {
             // Short: the buttons are beside it.
             status.push_str(". No lines here");
         }
@@ -853,7 +874,13 @@ fn trail(ui: &mut egui::Ui, shown: &mut Shown) {
 /// What the input of a frame and its time do to the play: stop it, start it,
 /// or move it on.
 fn play_on(ui: &egui::Ui, shown: &mut Shown) {
-    let (now, any, press, held, wheel, escape) = ui.input(|input| {
+    // Escape closes the settings, and does nothing else then.
+    if shown.settings_open
+        && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+    {
+        shown.settings_open = false;
+    }
+    let (now, any, press, held, wheel, escape, pointer) = ui.input(|input| {
         let press = input.events.iter().find_map(|event| match event {
             egui::Event::PointerButton {
                 pos, pressed: true, ..
@@ -871,7 +898,8 @@ fn play_on(ui: &egui::Ui, shown: &mut Shown) {
             || (input.zoom_delta() - 1.0).abs() > 0.0;
         let any = !input.events.is_empty() || input.pointer.any_down();
         let escape = input.key_pressed(egui::Key::Escape);
-        (input.time, any, press, held, wheel, escape)
+        let pointer = input.pointer.latest_pos();
+        (input.time, any, press, held, wheel, escape, pointer)
     });
     let touched = *shown.touched.get_or_insert(now);
     if any {
@@ -879,8 +907,14 @@ fn play_on(ui: &egui::Ui, shown: &mut Shown) {
     }
     shown.opened |= press.is_some() || wheel;
     shown.swallow &= held;
-    let outside = press.is_some_and(|press| !shown.controls.contains(press));
-    if shown.play.is_some() && (outside || wheel || escape) {
+    // The settings are used without stopping a play.
+    let on_settings = |at: Pos2| {
+        shown.settings_button.contains(at)
+            || (shown.settings_open && shown.settings_panel.contains(at))
+    };
+    let outside = press.is_some_and(|press| !shown.controls.contains(press) && !on_settings(press));
+    let wheel_on_map = wheel && !pointer.is_some_and(on_settings);
+    if shown.play.is_some() && (outside || wheel_on_map || escape) {
         shown.stop_play();
         shown.swallow = true;
     }
@@ -888,15 +922,19 @@ fn play_on(ui: &egui::Ui, shown: &mut Shown) {
     let blocks = shown.map.blocks();
     let read = shown.reading.is_none_or(|total| blocks >= total as usize);
     if shown.screensaver && shown.play.is_none() && blocks > 0 && read {
-        let left = IDLE - (now - touched);
-        if !shown.opened {
-            shown.opened = true;
+        let idle = f64::from(shown.settings.idle_minutes) * 60.0;
+        let left = idle - (now - touched);
+        let first = !shown.opened;
+        shown.opened = true;
+        if first && shown.settings.play_at_opening {
             shown.start_play(None);
-        } else if left <= 0.0 && !any {
-            shown.start_away();
-        } else {
-            let left = std::time::Duration::from_secs_f64(left.max(1.0));
-            ui.ctx().request_repaint_after(left);
+        } else if shown.settings.play_when_idle {
+            if left <= 0.0 && !any && !first {
+                shown.start_away();
+            } else {
+                let left = std::time::Duration::from_secs_f64(left.max(1.0));
+                ui.ctx().request_repaint_after(left);
+            }
         }
     }
 
@@ -979,7 +1017,14 @@ pub fn panels(ui: &mut egui::Ui, shown: &mut Shown) -> Rect {
             ui.separator();
             trail(ui, shown);
             let right = egui::Layout::right_to_left(egui::Align::Center);
-            ui.with_layout(right, |ui| ui.label(shown.status()));
+            ui.with_layout(right, |ui| {
+                let button = ui.selectable_label(shown.settings_open, "settings");
+                if button.clicked() {
+                    shown.settings_open = !shown.settings_open;
+                }
+                shown.settings_button = button.rect;
+                ui.label(shown.status());
+            });
         });
     });
     egui::Panel::bottom("timeline").show(ui, |ui| {
@@ -1016,6 +1061,7 @@ pub fn panels(ui: &mut egui::Ui, shown: &mut Shown) -> Rect {
             if shown.play.is_none() {
                 address::over(ui, shown, area, folded, rows);
             }
+            settings_panel(ui, shown, area);
         });
 
     area
@@ -1421,6 +1467,47 @@ fn corner(painter: &egui::Painter, area: Rect, text: impl ToString) {
         FontId::proportional(12.0),
         Color32::GRAY,
     );
+}
+
+/// The settings, over the top right of the view at `area` while they are open:
+/// a switch acts at once, and is kept for the next opening.
+fn settings_panel(ui: &egui::Ui, shown: &mut Shown, area: Rect) {
+    if !shown.settings_open {
+        return;
+    }
+    let before = shown.settings;
+    let panel = egui::Area::new(egui::Id::unique("settings"))
+        .order(egui::Order::Foreground)
+        .pivot(Align2::RIGHT_TOP)
+        .fixed_pos(area.right_top() + vec2(-8.0, 8.0))
+        .fade_in(false)
+        .show(ui.ctx(), |ui| {
+            egui::Frame::popup(ui.style()).show(ui, |ui| {
+                let settings = &mut shown.settings;
+                ui.checkbox(&mut settings.lines, "coin lines");
+                ui.checkbox(&mut settings.sizes, "dot sizes by amount");
+                ui.checkbox(&mut settings.play_at_opening, "play at opening");
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut settings.play_when_idle, "play when left alone for");
+                    let minutes = egui::DragValue::new(&mut settings.idle_minutes)
+                        .range(IDLE_MINUTES)
+                        .suffix(" min");
+                    ui.add_enabled(settings.play_when_idle, minutes);
+                });
+                if let Some(error) = &shown.settings_error {
+                    ui.label(format!("not kept: {error}"));
+                }
+                ui.separator();
+                ui.weak(ingest::version::LINE);
+            });
+        });
+    shown.settings_panel = panel.response.rect;
+    if shown.settings != before
+        && let Some(path) = &shown.settings_file
+    {
+        let written = shown.settings.write(path);
+        shown.settings_error = written.err().map(|error| error.to_string());
+    }
 }
 
 /// The button that keeps the scope of the view, whatever the zoom.
@@ -3414,6 +3501,80 @@ mod tests {
         // A view that alone has more gets none.
         bare.cover_within(map, 0..30, most);
         assert_eq!(bare.dots.len(), 0);
+    }
+
+    /// Opens the settings, and gives the panel's place.
+    fn open_settings(shown: &mut Shown, context: &egui::Context) -> Rect {
+        frame(context, shown, Vec::new());
+        let button = shown.settings_button.center();
+        click_at(shown, context, button);
+        frame(context, shown, Vec::new());
+        assert!(shown.settings_open);
+
+        shown.settings_panel
+    }
+
+    #[test]
+    fn the_settings_are_used_without_stopping_a_play() {
+        let mut shown = Shown::new(ROOM);
+        shown.take(Update::Blocks(chain(3_000)));
+        let context = egui::Context::default();
+        frame(&context, &mut shown, Vec::new());
+        shown.start_play(None);
+
+        let panel = open_settings(&mut shown, &context);
+        // The first row is the coin lines.
+        click_at(&mut shown, &context, panel.left_top() + vec2(14.0, 14.0));
+        assert!(!shown.settings.lines);
+        assert!(shown.play.is_some());
+
+        // Escape closes them, and a second one stops the play.
+        frame(&context, &mut shown, vec![key(egui::Key::Escape)]);
+        assert!(!shown.settings_open && shown.play.is_some());
+        frame(&context, &mut shown, vec![key(egui::Key::Escape)]);
+        assert!(shown.play.is_none());
+    }
+
+    #[test]
+    fn a_switch_is_kept_for_the_next_opening() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("window.toml");
+        let mut shown = Shown::new(ROOM);
+        shown.keep_settings_in(path.clone());
+        shown.take(Update::Blocks(chain(3)));
+        let context = egui::Context::default();
+        let panel = open_settings(&mut shown, &context);
+        assert!(!path.exists());
+        click_at(&mut shown, &context, panel.left_top() + vec2(14.0, 14.0));
+
+        let mut next = Shown::new(ROOM);
+        next.keep_settings_in(path);
+        assert!(!next.settings.lines && next.settings.sizes);
+    }
+
+    #[test]
+    fn a_play_by_itself_is_as_the_settings_say() {
+        let mut shown = Shown::new(ROOM);
+        shown.screensaver = true;
+        shown.settings.play_at_opening = false;
+        shown.settings.idle_minutes = 2;
+        shown.take(Update::Blocks(chain(3)));
+        let context = egui::Context::default();
+        frame_at(&context, &mut shown, 0.0, Vec::new());
+        frame_at(&context, &mut shown, 100.0, Vec::new());
+        assert!(shown.play.is_none());
+        frame_at(&context, &mut shown, 121.0, Vec::new());
+        assert!(shown.play.is_some());
+
+        let mut shown = Shown::new(ROOM);
+        shown.screensaver = true;
+        shown.settings.play_at_opening = false;
+        shown.settings.play_when_idle = false;
+        shown.take(Update::Blocks(chain(3)));
+        let context = egui::Context::default();
+        frame_at(&context, &mut shown, 0.0, Vec::new());
+        frame_at(&context, &mut shown, 100_000.0, Vec::new());
+        assert!(shown.play.is_none());
     }
 
     #[test]

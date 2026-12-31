@@ -18,6 +18,7 @@ pub mod map;
 mod play;
 pub mod rows;
 pub mod saved;
+mod settings;
 pub mod status;
 pub mod streams;
 pub mod syncer;
@@ -27,3 +28,4 @@ pub mod treeview;
 pub mod ui;
 
 pub use app::{Source, run};
+pub use settings::{NAME as SETTINGS_NAME, Settings};
