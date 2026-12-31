@@ -399,7 +399,9 @@ or OpenGL driver.
   no further out than it can draw, and the map says so: as many dots as the
   window holds at once, or 1,500 rings. Where even the narrowest view holds too
   many dots, none is drawn.
-- A dot is bigger the more its transaction pays, and newly mined coins are
+- A dot is bigger the more its transaction pays: the smallest up to 0.001 BTC,
+  half a smallest dot more with each ten times the money, and four times the
+  smallest from 1,000 BTC. Newly mined coins are
   green. Point at it for its date and block.
 - A line goes from the transaction that made coins to the one that spends them,
   thicker for more money, and very faint when both ends are off screen. Zoomed

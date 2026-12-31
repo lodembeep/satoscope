@@ -31,6 +31,8 @@ later number, such as `0.4.1`, fixes a finished one.
   of the same length in the whole chain.
 - Past 3,000 lines on screen each is that much fainter, so busy hours don't
   close into a solid wall. All are still drawn.
+- Dot sizes differ more: the smallest up to 0.001 BTC, half a smallest dot more
+  with each ten times the money, and four times the smallest from 1,000 BTC.
 
 ## 0.5.0: M5, first pixels (2026-12-30)
 

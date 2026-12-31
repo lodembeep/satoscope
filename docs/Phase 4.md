@@ -76,7 +76,9 @@ same length in the whole chain, and never under 6 points wide (#90). The period 
 pointing at a ring tells its dates, count, blocks and output total (change
 included), and a click zooms to it. Single dots show while a day is at least 24 points wide and at
 most 5,000 transactions are in view. Summing each block's outputs added
-about 1% to loading at most (measured).
+about 1% to loading at most (measured). A dot's size follows what its transaction pays: the smallest up to 0.001 BTC,
+half a smallest dot more with each ten times the money, and four times the
+smallest from 1,000 BTC (#84).
 
 Step 4 built the coin lines. All that one transaction spends of another's coins
 is one line, drawn between single dots, very faint when neither end is on

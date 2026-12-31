@@ -2,48 +2,6 @@
 
 > How-to notes, not decisions. `CLAUDE.md`, `docs/Phase 4.md` and the GitHub issues win over this file. `OP_RETURN` is never indexed.
 
-Goal of the milestone: a map that is easier to read and to follow. What each step does is in its issue: #88, #87, #80, #89, #90, #83, #84, built in that order.
+Goal of the milestone: a map that is easier to read and to follow. What each step does is in its issue: #88, #87, #80, #89, #90, #83, #84.
 
-The code is in `crates/satoscope-ui/src`.
-
----
-
-## #88 Zoom on Y
-
-Built: `CHANGELOG.md`, 0.6.0.
-
----
-
-## #87 Follow a transaction
-
-Built: `CHANGELOG.md`, 0.6.0.
-
----
-
-## #80 Lock the scope
-
-Built: `CHANGELOG.md`, 0.6.0.
-
----
-
-## #89 Play mode
-
-Built: `CHANGELOG.md`, 0.6.0.
-
----
-
-## #90 Rings
-
-Built: `CHANGELOG.md`, 0.6.0.
-
----
-
-## #83 Busy hours
-
-Built: `CHANGELOG.md`, 0.6.0.
-
----
-
-## #84 Dot sizes
-
-With `a` in satoshi and `s` the smallest size: `s * (1 + 0.5 * clamp(log10(a / 100_000), 0, 6))`. That is `s` up to 0.001 BTC and `4 s` from 1,000 BTC.
+All of them are built (`CHANGELOG.md`, 0.6.0). The code is in `crates/satoscope-ui/src`.
