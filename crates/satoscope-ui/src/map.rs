@@ -59,6 +59,7 @@ const APART: u32 = 30;
 /// more.
 pub(crate) const SCOPE_TXS: u64 = 15_000;
 /// The bytes set aside for a scope: its dots, and some three coins each.
+/// Playing holds two, the one shown and the next.
 const SCOPE_BYTES: u64 = 16 << 20;
 
 /// What is kept of a block.
@@ -109,10 +110,21 @@ pub struct Map {
     scope: Option<Scope>,
     /// The blocks asked for that have not arrived.
     asked: Option<Range<u32>>,
+    /// True if `asked` is for the scope after the one held.
+    ahead: bool,
+    /// That scope, until it is whole and takes the place of the one held.
+    next: Option<Scope>,
+    /// The next scope let go before it came.
+    dropped: Option<Range<u32>>,
     /// Counts the changes of the scope.
     scope_id: u64,
     /// The bytes all it holds may take.
     room: u64,
+}
+
+/// True if `held` has all of `need`.
+fn covers(held: &Range<u32>, need: &Range<u32>) -> bool {
+    held.start <= need.start && need.end <= held.end
 }
 
 /// The coins spent in the block at `height`: all that one transaction spends
@@ -174,6 +186,9 @@ impl Map {
             folds: Folds::default(),
             scope: None,
             asked: None,
+            ahead: false,
+            next: None,
+            dropped: None,
             scope_id: 0,
             room,
         }
@@ -205,7 +220,7 @@ impl Map {
 
     /// Lets the oldest arcs go if they no longer fit.
     fn trim(&mut self) {
-        let taken = (self.spans.len() * size_of::<Span>()) as u64 + SCOPE_BYTES;
+        let taken = (self.spans.len() * size_of::<Span>()) as u64 + 2 * SCOPE_BYTES;
         self.folds.trim(self.room.saturating_sub(taken));
     }
 
@@ -385,15 +400,106 @@ impl Map {
         if need.is_empty() {
             return None;
         }
-        let has = |held: &Range<u32>| held.start <= need.start && need.end <= held.end;
+        let has = |held: &Range<u32>| covers(held, &need);
+        // A next scope that the view has left must not take the place of one
+        // that has the view.
+        if self.pending_ahead().is_some_and(|pending| !has(pending)) {
+            self.drop_ahead();
+        }
         let held = self.scope.as_ref().map(|scope| &scope.blocks);
-        if held.is_some_and(has) || self.asked.as_ref().is_some_and(has) {
+        if held.is_some_and(has)
+            || self.asked.as_ref().is_some_and(has)
+            || self.pending_ahead().is_some_and(has)
+        {
             return None;
         }
+        self.drop_ahead();
         let wanted = self.around(need);
         self.asked = Some(wanted.clone());
+        self.dropped = None;
 
         Some(wanted)
+    }
+
+    /// As [`Map::wants`] for a view that only moves on in time: the blocks
+    /// after those held are asked for before the view gets to them, starting
+    /// with those in view. Their scope is built beside the one held and takes
+    /// its place once it is whole. Call it on every frame, and move the view
+    /// on only where [`Map::ready`].
+    pub fn play_ahead(&mut self, from: f64, to: f64) -> Option<Range<u32>> {
+        let need = self.blocks_in(from, to);
+        if need.is_empty() {
+            return None;
+        }
+        let has = |held: &Range<u32>| covers(held, &need);
+        let coming = self.pending_ahead().or(self.asked.as_ref());
+        if coming.is_some_and(has) {
+            return None;
+        }
+        let held = self
+            .scope
+            .as_ref()
+            .filter(|scope| has(&scope.blocks))
+            .map(|scope| (scope.blocks.end, scope.outgoing));
+        if let Some((end, outgoing)) = held {
+            // Asking now would cut off the coins still to come. And with a
+            // whole view of blocks ahead there is time.
+            let lead = need.end - need.start;
+            if outgoing < end || need.end.saturating_add(lead) <= end {
+                return None;
+            }
+        }
+        let wanted = self.onward(need);
+        if held.is_some_and(|(end, _)| wanted.end <= end) {
+            return None;
+        }
+        self.next = None;
+        self.ahead = true;
+        self.asked = Some(wanted.clone());
+        self.dropped = None;
+
+        Some(wanted)
+    }
+
+    /// True if all the dots and coins between two times are held.
+    #[must_use]
+    pub fn ready(&self, from: f64, to: f64) -> bool {
+        let need = self.blocks_in(from, to);
+
+        need.is_empty()
+            || self.scope.as_ref().is_some_and(|scope| {
+                covers(&scope.blocks, &need) && scope.outgoing == scope.blocks.end
+            })
+    }
+
+    /// The blocks of the next scope, asked for or being built.
+    fn pending_ahead(&self) -> Option<&Range<u32>> {
+        match &self.next {
+            Some(next) => Some(&next.blocks),
+            None => self.asked.as_ref().filter(|_| self.ahead),
+        }
+    }
+
+    /// Lets the next scope go.
+    fn drop_ahead(&mut self) {
+        self.next = None;
+        if self.ahead {
+            self.ahead = false;
+            self.dropped = self.asked.take();
+        }
+    }
+
+    /// `blocks` and those after them, as far as a scope has room.
+    fn onward(&self, blocks: Range<u32>) -> Range<u32> {
+        let txs = |height: u32| u64::from(self.spans[height as usize].txs);
+        let mut held: u64 = blocks.clone().map(txs).sum();
+        let mut wide = blocks;
+        while (wide.end as usize) < self.spans.len() && held + txs(wide.end) <= SCOPE_TXS {
+            held += txs(wide.end);
+            wide.end += 1;
+        }
+
+        wide
     }
 
     /// `blocks` and as many again on each side, as far as a scope has room.
@@ -418,8 +524,14 @@ impl Map {
     /// Takes in the coins spent in `blocks`, one list for each, and holds
     /// their dots in place of the scope before.
     pub fn set_scope(&mut self, blocks: Range<u32>, coins: &[Vec<load::Coin>], outs: &[Vec<u64>]) {
+        if self.dropped.as_ref() == Some(&blocks) {
+            self.dropped = None;
+            return;
+        }
+        let ahead = self.ahead && self.asked.as_ref() == Some(&blocks);
         if self.asked.as_ref() == Some(&blocks) {
             self.asked = None;
+            self.ahead = false;
         }
         // Asked before a reorg emptied the map.
         let each = [coins.len(), outs.len()];
@@ -440,13 +552,18 @@ impl Map {
                 }
             }
         }
-        self.scope = Some(Scope {
+        let scope = Scope {
             outgoing: blocks.start,
             blocks,
             dots,
             coins: held,
-        });
-        self.scope_id += 1;
+        };
+        if ahead {
+            self.next = Some(scope);
+        } else {
+            self.scope = Some(scope);
+            self.scope_id += 1;
+        }
     }
 
     /// A coin with its ends placed, if the map has both.
@@ -474,7 +591,9 @@ impl Map {
     /// after it. They arrive in order.
     pub fn add_outgoing(&mut self, blocks: Range<u32>, spends: &[Spend]) {
         let coins = self.placed(spends);
-        let Some(scope) = &mut self.scope else {
+        // Once the next scope has come, what follows is of it.
+        let building = self.next.is_some();
+        let Some(scope) = self.next.as_mut().or(self.scope.as_mut()) else {
             return;
         };
         if blocks.start != scope.outgoing || blocks.end > scope.blocks.end {
@@ -484,11 +603,17 @@ impl Map {
         for coin in coins {
             scope.coins.add(coin);
         }
+        if building && scope.outgoing == scope.blocks.end {
+            self.scope = self.next.take();
+            self.scope_id += 1;
+        }
     }
 
     /// Lets the dots and coins go, as none show.
     pub fn drop_scope(&mut self) {
         self.asked = None;
+        self.ahead = false;
+        self.next = None;
         if self.scope.take().is_some() {
             self.scope_id += 1;
         }
@@ -635,6 +760,72 @@ mod tests {
         map.set_scope(held, &coins, &outs);
 
         map
+    }
+
+    /// Gives the map the scope of `blocks`, with no coins, and its outgoing
+    /// ones up to `outgoing`.
+    fn give(map: &mut Map, blocks: Range<u32>, outgoing: u32) {
+        let coins = vec![Vec::new(); blocks.len()];
+        let outs = vec![Vec::new(); blocks.len()];
+        map.set_scope(blocks.clone(), &coins, &outs);
+        map.add_outgoing(blocks.start..outgoing, &[]);
+    }
+
+    #[test]
+    fn playing_loads_ahead_and_swaps_only_a_whole_scope() {
+        // 40 blocks of 1,000 transactions, ten minutes apart: a scope holds 15.
+        let blocks: Vec<_> = (0..40)
+            .map(|height| block(height, 600 * (height + 1), 600, 1_000))
+            .collect();
+        let mut map = Map::new(ROOM);
+        map.add(&blocks);
+        let view = |map: &Map, at: f64| map.blocks_in(at, at + 1_800.0);
+
+        // Nothing is held: the view waits until the first scope is whole.
+        let first = map.play_ahead(600.0, 2_400.0).unwrap();
+        assert_eq!(first, 0..15);
+        assert_eq!(map.play_ahead(600.0, 2_400.0), None);
+        give(&mut map, first.clone(), 7);
+        assert!(!map.ready(600.0, 2_400.0));
+        map.add_outgoing(7..15, &[]);
+        assert!(map.ready(600.0, 2_400.0));
+        assert_eq!(map.play_ahead(600.0, 2_400.0), None);
+
+        // Less than a view of blocks is left ahead: the next are asked for.
+        let at = 6_600.0;
+        let next = map.play_ahead(at, at + 1_800.0).unwrap();
+        assert_eq!(next.start, view(&map, at).start);
+        assert!(next.end > first.end);
+        let id = map.scope_id;
+        give(&mut map, next.clone(), next.start + 1);
+        assert_eq!(map.play_ahead(at, at + 1_800.0), None);
+        assert_eq!(map.scope.as_ref().unwrap().blocks, first);
+        assert_eq!(map.scope_id, id);
+        // Past what is held, the view waits.
+        assert!(map.ready(at, at + 1_800.0));
+        assert!(!map.ready(9_000.0, 10_800.0));
+
+        map.add_outgoing(next.start + 1..next.end, &[]);
+        assert_eq!(map.scope.as_ref().unwrap().blocks, next);
+        assert_ne!(map.scope_id, id);
+        assert!(map.ready(9_000.0, 10_800.0));
+    }
+
+    #[test]
+    fn a_view_that_jumps_away_lets_the_next_scope_go() {
+        let blocks: Vec<_> = (0..40)
+            .map(|height| block(height, 600 * (height + 1), 600, 1_000))
+            .collect();
+        let mut map = Map::new(ROOM);
+        map.add(&blocks);
+        give(&mut map, 0..15, 15);
+        let next = map.play_ahead(6_600.0, 8_400.0).unwrap();
+
+        // Back where the held scope has the view: what comes late is not used.
+        assert_eq!(map.wants(600.0, 2_400.0), None);
+        give(&mut map, next.clone(), next.end);
+        assert_eq!(map.scope.as_ref().unwrap().blocks, 0..15);
+        assert_eq!(map.wants(600.0, 2_400.0), None);
     }
 
     fn places(dots: &[Dot]) -> Vec<f64> {
