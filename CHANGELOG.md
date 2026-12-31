@@ -6,6 +6,8 @@ later number, such as `0.4.1`, fixes a finished one.
 
 ## 0.5.0: M5, first pixels (2026-12-30)
 
+Tag `v0.5.0`.
+
 ### Added
 
 - `satoscope-ui`, a program of its own for the 2D map (`docs/Phase 4.md`), in

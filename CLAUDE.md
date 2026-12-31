@@ -37,8 +37,9 @@ A document that breaks a hard rule is fixed in the same change.
 
 ## Where things stand
 
-- M5, the first map (`0.5.0`, pull request #77), is finished, as decided in
-  `docs/Phase 4.md`. What is built is in `CHANGELOG.md`.
+- M5, the first map, is finished and on `main` (`0.5.0`, tag `v0.5.0`).
+- M6, a better map, is being built on `m6` from the issues of its milestone.
+  What is built is in `CHANGELOG.md`.
 - 100,000 synced blocks are enough (2026-12-22), with no full syncs before the
   Mx milestone (2026-12-24). It is no limit to build for: the map works at any
   height (2026-12-29).
