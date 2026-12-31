@@ -18,7 +18,7 @@ use crate::load::PATH_TXS;
 use crate::load::Update;
 use crate::loading;
 use crate::map::{Dot, Found, Map, RADIUS, REACH, SCOPE_TXS};
-use crate::play::{Play, Speed};
+use crate::play::{FULL, Play, Speed};
 use crate::streams::{self, Streams};
 use crate::syncer::Shared;
 use crate::treeview::{self, TreeView};
@@ -59,6 +59,7 @@ const IDLE: f64 = 300.0;
 struct Away {
     camera: Camera,
     mode: Mode,
+    kept: Option<Kept>,
     tree: Option<TreeView>,
 }
 
@@ -195,6 +196,18 @@ impl Bare {
     }
 }
 
+/// What a play showed when it ended, held on screen until the view is zoomed
+/// or changed: ending one changes nothing to look at.
+#[derive(Debug, Clone, Copy)]
+struct Kept {
+    /// The view it ended on, its left edge and the time across.
+    view: (f64, f64),
+    /// The chain stays drawn up to here until the view moves.
+    until: f64,
+    /// Too much is in view to read: the dots show bare.
+    full: bool,
+}
+
 /// What a dot or a row stands for.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Mode {
@@ -237,6 +250,8 @@ pub struct Shown {
     play: Option<Play>,
     /// The places of its dots.
     pub(crate) bare: Bare,
+    /// What is left of it on screen once it has ended.
+    kept: Option<Kept>,
     /// What to come back to, while a play that started by itself has the
     /// window.
     away: Option<Away>,
@@ -322,6 +337,7 @@ impl Shown {
             stopped: None,
             play: None,
             bare: Bare::default(),
+            kept: None,
             away: None,
             speed: Speed::default(),
             screensaver: false,
@@ -517,14 +533,45 @@ impl Shown {
         }
     }
 
-    /// Whether a play is under way.
+    /// Whether the dots are a play's: one under way, or what one left.
     pub(crate) fn playing(&self) -> bool {
-        self.play.is_some()
+        self.play.is_some() || self.kept.is_some()
+    }
+
+    /// Ends the play where it stands, and keeps what it shows.
+    fn stop_play(&mut self) {
+        if let (Some(play), Some(camera)) = (self.play.take(), self.camera) {
+            self.kept = Some(Kept {
+                view: camera.times(),
+                until: play.at,
+                full: play.full,
+            });
+        }
+    }
+
+    /// Lets go of what a play left once the view is another one. Moved
+    /// across, it stays in dots and all the chain is drawn.
+    fn let_go(&mut self) {
+        let (Some(kept), Some(camera)) = (&mut self.kept, self.camera) else {
+            return;
+        };
+        let (left, span) = camera.times();
+        let zoomed = (span - kept.view.1).abs() > kept.view.1 * 1e-9;
+        if zoomed || self.mode != Mode::Transactions || self.tree.is_some() {
+            self.kept = None;
+        } else if (left - kept.view.0).abs() > 1e-3 {
+            kept.view.0 = left;
+            kept.until = f64::INFINITY;
+            kept.full = self.map.count_before(left + span) - self.map.count_before(left) > FULL;
+        }
     }
 
     /// The time the chain is drawn up to: all of it, outside a play.
     pub(crate) fn until(&self) -> f64 {
-        self.play.map_or(f64::INFINITY, |play| play.at)
+        self.play
+            .map(|play| play.at)
+            .or(self.kept.map(|kept| kept.until))
+            .unwrap_or(f64::INFINITY)
     }
 
     /// A play that started by itself ends at the first touch, of the mouse or
@@ -550,6 +597,7 @@ impl Shown {
             return;
         };
         self.play = None;
+        self.kept = away.kept;
         self.mode = away.mode;
         self.tree = away.tree;
         let mut camera = away.camera;
@@ -571,6 +619,7 @@ impl Shown {
             self.away = Some(Away {
                 camera,
                 mode: self.mode,
+                kept: self.kept,
                 tree: self.tree.take(),
             });
         }
@@ -584,6 +633,7 @@ impl Shown {
         };
         self.mode = Mode::Transactions;
         self.tree = None;
+        self.kept = None;
         self.gold.clear();
         self.play = Some(Play::new(first.clock.into(), camera.times()));
     }
@@ -600,8 +650,8 @@ impl Shown {
     /// that would be read for its dots, or its rings are few enough. Always so
     /// when nothing is locked.
     fn fits(&self, (left, span): (f64, f64)) -> bool {
-        // A play has a view of its own.
-        if self.play.is_some() {
+        // A play has a view of its own, and what it left stays until zoomed.
+        if self.playing() {
             return true;
         }
         let axes = match self.lock.filter(|_| self.mode == Mode::Transactions) {
@@ -622,8 +672,8 @@ impl Shown {
     #[must_use]
     pub fn fold_level(&self, width: f64) -> Option<Level> {
         let (left, span) = self.camera.as_ref()?.times();
-        // A play is in dots from its first frame to its last.
-        if self.play.is_some() {
+        // A play is in dots from its first frame on, and so is what it left.
+        if self.playing() {
             return None;
         }
         // Locked, the view stays in its scope. The addresses mode has no lock.
@@ -655,7 +705,8 @@ impl Shown {
             status.push_str(&date(before));
             status.push_str(" do not fit in memory and are left out");
         }
-        if self.play.is_some_and(|play| play.full) {
+        let full = self.play.map(|play| play.full);
+        if full.or(self.kept.map(|kept| kept.full)) == Some(true) {
             // Short: the buttons are beside it.
             status.push_str(". No lines here");
         }
@@ -807,7 +858,7 @@ fn play_on(ui: &egui::Ui, shown: &mut Shown) {
     shown.swallow &= held;
     let outside = press.is_some_and(|press| !shown.controls.contains(press));
     if shown.play.is_some() && (outside || wheel || escape) {
-        shown.play = None;
+        shown.stop_play();
         shown.swallow = true;
     }
 
@@ -848,7 +899,7 @@ fn play_on(ui: &egui::Ui, shown: &mut Shown) {
     }
     if done {
         // All is drawn: it stays, for as long again before another.
-        shown.play = None;
+        shown.stop_play();
         shown.touched = Some(now);
     }
     ui.ctx().request_repaint();
@@ -1364,31 +1415,42 @@ fn lock_button(ui: &mut egui::Ui, shown: &mut Shown) {
 
 /// Holds the dots and coins of the view while they show, folded by no
 /// `level`, and lays them out.
-/// As [`hold`] for a play: the dots stay in the columns of days, and what
-/// comes next is read before the play gets there.
-fn hold_ahead(shown: &mut Shown, play: Play) {
+/// As [`hold`] for a play and what it left: the dots stay in the columns of
+/// days, each with its place from the first frame, and what is read gives
+/// them their sizes and coin lines. A `full` view is too much to read.
+fn hold_bare(shown: &mut Shown, (left, span): (f64, f64), full: bool) {
     shown.lay = Lay::still(Axes::Days);
     shown.slid = None;
-    let (left, span) = play.held();
     // A little more than the view: a dot just outside shows in part.
     let near = shown.lay.reach() + span / 100.0;
-    let need = shown.map.blocks_in(left - near, left + span + near);
+    let (from, to) = (left - near, left + span + near);
+    let need = shown.map.blocks_in(from, to);
     shown.bare.cover(&shown.map, need.clone());
-    if play.full {
-        // Too much to read. What was read goes once the view has left it.
+    if full {
+        // What was read goes once the view has left it.
         if shown.map.held().end <= need.start {
             shown.map.drop_scope();
         }
         return;
     }
-    if let Some(blocks) = shown.map.play_ahead(left - near, left + span + near) {
+    // A play reads ahead of itself.
+    let asked = if shown.play.is_some() {
+        shown.map.play_ahead(from, to)
+    } else {
+        shown.map.wants(from, to)
+    };
+    if let Some(blocks) = asked {
         shown.ask = Some(blocks);
     }
 }
 
 fn hold(ui: &egui::Ui, shown: &mut Shown, level: Option<Level>, (left, span): (f64, f64)) {
     if let Some(play) = shown.play {
-        hold_ahead(shown, play);
+        hold_bare(shown, play.held(), play.full);
+        return;
+    }
+    if let Some(kept) = shown.kept {
+        hold_bare(shown, (left, span), kept.full);
         return;
     }
     shown.bare.clear();
@@ -1496,6 +1558,7 @@ fn map(ui: &mut egui::Ui, shown: &mut Shown, typing: bool) -> Rect {
     }
 
     shown.look_up_pin();
+    shown.let_go();
     // By whatever way the view got wider, or into a busier stretch.
     keep_to_scope(shown);
 
@@ -3151,7 +3214,7 @@ mod tests {
         click_at(&mut shown, &context, pos2(600.0, 300.0));
         assert!(shown.play.is_none());
         assert!(shown.pin.is_none());
-        assert!(shown.until().is_infinite());
+        assert!(shown.kept.is_some());
     }
 
     #[test]
@@ -3232,6 +3295,47 @@ mod tests {
         let count = shown.map.txs_before(need.end) - shown.map.txs_before(need.start);
         assert_eq!((before.len() + after.len()) as u64, count);
         assert!(count > SCOPE_TXS);
+    }
+
+    #[test]
+    fn a_stopped_play_stays_as_it_was_until_the_view_is_zoomed() {
+        // Thirty days of 1,000 transactions every ten minutes.
+        let blocks = (0..4_320)
+            .map(|height| Block {
+                txs: 1_000,
+                coins: Vec::new(),
+                ..spender(height)
+            })
+            .collect();
+        let (mut shown, context) = opened(blocks);
+        let mut time = 0.0;
+        for _ in 0..40 {
+            time += 0.1;
+            frame_at(&context, &mut shown, time, Vec::new());
+        }
+        let (view, until) = (shown.camera.unwrap().times(), shown.until());
+
+        frame_at(&context, &mut shown, 5.0, vec![key(egui::Key::Escape)]);
+        frame_at(&context, &mut shown, 5.1, Vec::new());
+        assert!(shown.play.is_none() && shown.playing());
+        assert_eq!(shown.camera.unwrap().times(), view);
+        assert!((shown.until() - until).abs() < 1.0);
+        assert_eq!(shown.fold_level(1280.0), None);
+        assert_ne!(shown.bare.dots.len(), 0);
+
+        // Moved across, it is still in dots, and all the chain is drawn.
+        let camera = shown.camera.as_mut().unwrap();
+        camera.show(view.0 - 3_600.0, view.0 - 3_600.0 + view.1);
+        frame_at(&context, &mut shown, 5.2, Vec::new());
+        assert!(shown.playing() && shown.until().is_infinite());
+        assert_eq!(shown.fold_level(1280.0), None);
+
+        // Zoomed, the map is as ever.
+        let camera = shown.camera.as_mut().unwrap();
+        camera.show(view.0, view.0 + view.1 * 2.0);
+        frame_at(&context, &mut shown, 5.3, Vec::new());
+        assert!(!shown.playing() && shown.bare.dots.is_empty());
+        assert!(shown.fold_level(1280.0).is_some());
     }
 
     #[test]

@@ -26,7 +26,7 @@ const NARROWEST: f64 = 2.0 * DAY;
 const HEAD: f64 = 0.8;
 /// The most transactions of a view whose dots are read, with their sizes and
 /// coin lines: with more in even the narrowest, they show bare.
-const FULL: u64 = 5_000;
+pub(crate) const FULL: u64 = 5_000;
 /// And how few bring the reading back.
 const THINNED: u64 = 4_000;
 /// The seconds the zoom in takes at the start.
