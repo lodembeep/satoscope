@@ -785,12 +785,31 @@ impl Map {
         // How many times the reach the biggest dot takes.
         let widest = f64::from(MOST_BIG * RADIUS) / REACH;
         let spare = reach.0 * widest + lay.reach();
-        let (blocks, mut start) = self.shown(time - spare, time + spare)?;
+        // Read or not, every dot can be pointed at: its place is known.
+        let held = self.held();
+        let first = self.txs_before(held.start);
+        let mut placed = Vec::new();
         let mut best: Option<(f64, Found)> = None;
-        for block in blocks {
+        for block in self.blocks_in(time - spare, time + spare) {
             let span = self.spans[block as usize];
-            let dots = self.dots().get(start..start + span.txs as usize)?;
-            start += span.txs as usize;
+            // A block's dots go one way across: with both ends off to one
+            // side, so are all.
+            let side = |tx: u32| {
+                let across = (lay.spot(place(span, tx)).0 - time) / reach.0;
+                (across.abs() > widest).then(|| across.signum())
+            };
+            let ends = (side(0), side(span.txs.saturating_sub(1)));
+            if ends.0.is_some() && ends.0 == ends.1 {
+                continue;
+            }
+            let dots = if held.contains(&block) {
+                let start = usize::try_from(span.before - first).ok()?;
+                self.dots().get(start..start + span.txs as usize)?
+            } else {
+                placed.clear();
+                self.places(block..block + 1, &mut placed);
+                &placed[..]
+            };
             for (tx, &dot) in (0..).zip(dots) {
                 let spot = lay.spot(dot);
                 let across = (spot.0 - time) / reach.0;
@@ -1179,7 +1198,7 @@ mod tests {
     }
 
     #[test]
-    fn pointing_finds_the_dot_of_the_scope_under_the_mouse() {
+    fn pointing_finds_the_dot_under_the_mouse_read_or_not() {
         let map = scoped(&[block(0, 1000, 0, 1), block(1, 1600, 600, 2)], 0..2);
         let dot = map.dots()[1];
 
@@ -1198,6 +1217,13 @@ mod tests {
             })
         );
         assert_eq!(map.at(1450.0, height, (5.0, 0.01), lay, true), None);
+
+        // With nothing read, and so no scope, it is found all the same.
+        let mut unread = Map::new(ROOM);
+        unread.add(&[block(0, 1000, 0, 1), block(1, 1600, 600, 2)]);
+        assert!(unread.dots().is_empty());
+        let found = unread.at(1600.0, height, (5.0, 0.01), lay, true);
+        assert_eq!(found.map(|found| (found.block, found.tx)), Some((1, 0)));
     }
 
     #[test]
