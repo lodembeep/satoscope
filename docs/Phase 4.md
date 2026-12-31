@@ -120,21 +120,21 @@ details of the selected dot are on the right, only when something is selected,
 and the whole chain is a small timeline at the bottom. The sync status is in
 the bottom bar. The map opens on the whole chain, zoomed out.
 
-The play mode (#89) draws the chain in chain order, at its own time: at opening
+The warp mode (#89) draws the chain in chain order, at its own time: at opening
 once the chain is read and after 5 minutes without input from block 0, and from
-the play button from the left edge of the view. Every transaction has its dot,
-in day columns with 2 to 14 days in view: a play never turns into rings or
+the warp button from the left edge of the view. Every transaction has its dot,
+in day columns with 2 to 14 days in view: a warp never turns into rings or
 waits for the index. Where even 2 days hold more than 5,000 transactions the
 sizes and the biggest coin lines of each block are read, block by block: as many
 lines as frames stay quick with, and the map says how many of all. A stopped or
-ended play keeps its view and dots until zoomed, and until then or a move the
-play button goes on from there. A play that started after the 5 quiet minutes
+ended warp keeps its view and dots until zoomed, and until then or a move the
+warp button goes on from there. A warp that started after the 5 quiet minutes
 ends at the first touch of the mouse or a key, which does nothing else, and the
 window is as it was left.
 
 The settings panel (#93) switches coin lines, dots, dot sizes by amount, the
-play at opening and the play after some minutes without input. A change acts at
-once, also in a play, and moves no view. A followed path shows with lines or
+warp at opening and the warp after some minutes without input. A change acts at
+once, also in a warp, and moves no view. A followed path shows with lines or
 dots off, and a hidden dot can still be pointed at and clicked. The switches
 are kept in a file of the window's own, `window.toml`, beside the config file,
 which the window does not write.

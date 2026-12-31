@@ -17,22 +17,22 @@ later number, such as `0.4.1`, fixes a finished one.
   how many at least are left out.
 - On the time axes of the dots a block stands at least 30 seconds after the
   block before, so blocks stand in chain order.
-- Play mode: at opening, from the play button and after 5 minutes without
+- Warp mode: at opening, from the warp button and after 5 minutes without
   input, the map draws itself in chain order, a day a second, with slower,
-  faster and stop. It starts from block 0, and the play button from where the
-  view is. Every transaction gets its dot, and a play never turns into rings.
-  After stop, play goes on from where it was. Where it is too full to read in
+  faster and stop. It starts from block 0, and the warp button from where the
+  view is. Every transaction gets its dot, and a warp never turns into rings.
+  After stop, warp goes on from where it was. Where it is too full to read in
   full, as in a locked view that holds too much, the biggest coin lines of each
   block are drawn, as many as frames stay quick with, and the map says how
-  many. A play that started on its own after a quiet while gives the window
+  many. A warp that started on its own after a quiet while gives the window
   back as it was, at the first touch.
 - The lock scale button holds the scope while zooming: dots stay dots on the
   same axes, and rings stay rings of the same period, no further out than can
   be drawn.
 - A view that is still being read shows its transactions as bare dots instead of
   nothing.
-- A settings panel: coin lines, dots, dot sizes by amount, play at opening, and
-  play after 1 to 120 minutes without input. It also shows the version and
+- A settings panel: coin lines, dots, dot sizes by amount, warp at opening, and
+  warp after 1 to 120 minutes without input. It also shows the version and
   commit. The choices are kept in `window.toml`, beside the config file.
 
 ### Changed

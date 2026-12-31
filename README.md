@@ -24,7 +24,7 @@ It reads blocks from public Bitcoin peers.
   the transactions placed in time as the blocks arrive, with the coins between
   them, folded into rings when zoomed out. A click on a dot follows its money
   over the map and lists its addresses, a tree shows it step by step, an address
-  can be searched, a second mode shows a row for each address, and a play mode
+  can be searched, a second mode shows a row for each address, and a warp mode
   draws the chain from the first block (see "Open the map").
 
 ## What does not work yet
@@ -367,27 +367,27 @@ or OpenGL driver.
   go of a followed path, and with none goes one step out (not while you type in
   the search box).
 
-### Play
+### Warp
 
 - Once the chain is read, the map draws itself from block 0 in chain order: the
   dots appear at their time and the lines grow from maker to spender. It does so
-  at every opening and after 5 minutes without input (see "Settings"). The play
+  at every opening and after 5 minutes without input (see "Settings"). The warp
   button starts from the left edge of the view instead, with what came before
   already drawn.
 - It goes a day a second, with buttons for slower and faster (1 hour to 64 days
   a second) and stop. A drag, the wheel, a click or Esc also stops it and leaves
   the view there. What it showed stays until you zoom: dragged across, it stays
-  in dots, with the whole chain drawn. Until you zoom or move, the play button
+  in dots, with the whole chain drawn. Until you zoom or move, the warp button
   goes on from where it stopped.
-- A play that started after 5 minutes without input ends at any mouse move,
+- A warp that started after 5 minutes without input ends at any mouse move,
   click, wheel or key, and gives back the window as it was left. That first
   touch does nothing else.
-- Every transaction gets its dot: a play never turns into rings and never stops
+- Every transaction gets its dot: a warp never turns into rings and never stops
   to wait. Where even 2 days hold more than 5,000 transactions, the sizes and
   the biggest coin lines of each block arrive block by block, as many lines as
   stay smooth, and the map says how many of them it draws. A stretch still being
   read shows bare dots until it arrives. Quiet stretches are not skipped.
-- It plays in Transactions, with the side panel and the followed path hidden.
+- It runs in Transactions, with the side panel and the followed path hidden.
 
 ### Settings
 
@@ -398,8 +398,8 @@ first:
 - dots, so you can see the lines alone (a hidden dot can still be pointed at and
   clicked),
 - dot sizes by amount,
-- play at opening,
-- play when left alone, after 1 to 120 minutes (5 at first).
+- warp at opening,
+- warp when left alone, after 1 to 120 minutes (5 at first).
 
 A change acts at once and doesn't move the view. Esc or the button closes the
 panel, which also shows the version and commit you are running. The choices are
