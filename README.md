@@ -375,6 +375,9 @@ or OpenGL driver.
 - It goes a day a second, with buttons for slower and faster (1 hour to 64 days
   a second) and stop. A drag, the wheel, a click or Esc also stops it and leaves
   the view there.
+- A play that started after 5 minutes without input ends at any mouse move,
+  click, wheel or key, and gives back the window as it was left. That first
+  touch does nothing else.
 - Days too full for dots show as rings that grow. Quiet stretches are not
   skipped, and it waits while the map is still reading.
 - It plays in Transactions, with the side panel and the followed path hidden.

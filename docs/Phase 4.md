@@ -119,7 +119,9 @@ The play mode (#89) draws the chain from block 0 in chain order, at its own
 time: at opening once the chain is read, from the play button and after 5
 minutes without input. It holds dots in day columns with 2 to 14 days in view,
 and gives way to rings of days where even 2 days hold more than 5,000
-transactions. It waits for the dots to be read and skips nothing.
+transactions. It waits for the dots to be read and skips nothing. A play that
+started after the 5 quiet minutes ends at the first touch of the mouse or a key,
+which does nothing else, and the window is as it was left.
 
 Approved on 2026-12-29, after trying steps 3 and 4, and built:
 
