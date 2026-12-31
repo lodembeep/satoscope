@@ -235,8 +235,19 @@ pub(crate) struct Shape {
     rings: bool,
 }
 
-/// The path of `coins` through the followed transaction `root`, which is on it
-/// even with no coin. `screen` tells where a spot is.
+/// The transactions of the path of `coins` through the followed one, `root`,
+/// which is on it even with no coin, each with its dot, in chain order.
+pub(crate) fn path(root: (At, Dot), coins: &[Coin]) -> Vec<(At, Dot)> {
+    let mut txs = txs(coins);
+    if let Err(place) = txs.binary_search_by_key(&root.0, |&(at, _)| at) {
+        txs.insert(place, root);
+    }
+
+    txs
+}
+
+/// The path of `coins` through `root`, as [`path`] has it, on screen. `screen`
+/// tells where a spot is.
 #[allow(
     clippy::cast_possible_truncation,
     clippy::cast_precision_loss,
@@ -248,10 +259,7 @@ pub(crate) fn shape(
     view: View,
     screen: impl Fn(Spot) -> Pos2,
 ) -> Shape {
-    let mut txs = txs(coins);
-    if let Err(place) = txs.binary_search_by_key(&root.0, |&(at, _)| at) {
-        txs.insert(place, root);
-    }
+    let txs = path(root, coins);
     let (beads, of) = match view {
         View::Dots { lay, wide, tall } => beads(&spots(&txs, lay), grid(wide, tall)),
         View::Rings { level, first, last } => {

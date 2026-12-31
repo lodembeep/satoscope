@@ -863,42 +863,58 @@ fn path_of(shown: &Shown, area: Rect) -> Option<Shape> {
     ))
 }
 
-/// Zooms in on the transactions of a bead.
-#[allow(clippy::cast_precision_loss)]
-fn closer(camera: &mut Camera, area: Rect, lay: Lay, dots: &[(At, Dot)]) {
-    let size = size(area);
-    let many = dots.len().max(1) as f64;
-    let time = dots
-        .iter()
-        .map(|&(_, dot)| f64::from(dot.time))
-        .sum::<f64>()
-        / many;
-    let height = dots
-        .iter()
-        .map(|&(_, dot)| f64::from(lay.spot(dot).1))
-        .sum::<f64>()
-        / many;
-    camera.go_to(time);
-    let y = camera.y(height, size);
-    camera.zoom(4.0, 4.0, size.width / 2.0, y, size);
+/// Zooms in on the transactions `held` of the path `txs`, to where they will
+/// stand: the axes, `lock` or else those of the new view, may change with the
+/// zoom.
+fn closer(camera: &mut Camera, lock: Option<Axes>, txs: &[(At, Dot)], held: &[At]) {
+    let ends = |all: &mut dyn Iterator<Item = f64>| {
+        all.fold((f64::MAX, f64::MIN), |(low, high), at| {
+            (low.min(at), high.max(at))
+        })
+    };
+    let ((_, span), (_, height)) = (camera.times(), camera.heights());
+    // A quarter of the view, or what it takes to hold them all. A wider one
+    // may stand them on other axes, so it is worked out again.
+    let mut wide = span / 4.0;
+    let mut times = (0.0, 0.0);
+    let mut heights = (0.0, 0.0);
+    for _ in 0..3 {
+        let axes = lock.unwrap_or(Axes::of(wide));
+        let spots: Vec<follow::Spot> = txs
+            .iter()
+            .zip(follow::spots(txs, Lay::still(axes)))
+            .filter(|((at, _), _)| held.contains(at))
+            .map(|(_, spot)| spot)
+            .collect();
+        times = ends(&mut spots.iter().map(|spot| spot.0));
+        heights = ends(&mut spots.iter().map(|spot| f64::from(spot.1)));
+        wide = ((times.1 - times.0) * 1.25).clamp(span / 4.0, span);
+    }
+    let middle = f64::midpoint(times.0, times.1);
+    camera.show(middle - wide / 2.0, middle + wide / 2.0);
+    let tall = ((heights.1 - heights.0) * 1.25).max(height / 4.0);
+    let middle = f64::midpoint(heights.0, heights.1);
+    camera.show_heights(middle - tall / 2.0, middle + tall / 2.0);
 }
 
-/// A click on a bead of the path that holds `txs`: several are zoomed in on,
+/// A click on a bead of the path that holds `held`: several are zoomed in on,
 /// a lone one is looked at, and the one looked at opens its money tree.
-fn open_bead(shown: &mut Shown, area: Rect, txs: &[At]) {
-    let dots: Vec<(At, Dot)> = txs
-        .iter()
-        .filter_map(|&at| Some((at, shown.map.dot(at.0, at.1)?)))
-        .collect();
+fn open_bead(shown: &mut Shown, held: &[At]) {
     let (Some(pin), Some(camera)) = (&mut shown.pin, &mut shown.camera) else {
         return;
     };
-    match dots[..] {
-        [(at, dot)] if pin.seen().0 != at => {
-            pin.chosen = (at != (pin.block, pin.tx)).then_some((at, dot));
+    match *held {
+        [at] if pin.seen().0 != at => {
+            let dot = shown.map.dot(at.0, at.1);
+            pin.chosen = dot
+                .map(|dot| (at, dot))
+                .filter(|_| at != (pin.block, pin.tx));
         }
-        [(at, _)] => shown.open_tree(at),
-        _ => closer(camera, area, shown.lay, &dots),
+        [at] => shown.open_tree(at),
+        _ => {
+            let txs = follow::path(((pin.block, pin.tx), pin.dot), &pin.coins);
+            closer(camera, shown.lock, &txs, held);
+        }
     }
 }
 
@@ -914,7 +930,7 @@ fn click(shown: &mut Shown, area: Rect, mouse: Pos2) {
         && let Some(path) = path_of(shown, area)
         && let Some(bead) = path.at(mouse)
     {
-        open_bead(shown, area, &path.beads[bead].1);
+        open_bead(shown, &path.beads[bead].1);
         return;
     }
     let following = shown.pin.is_some();
@@ -1868,6 +1884,78 @@ mod tests {
     }
 
     #[test]
+    fn a_bead_of_several_is_zoomed_in_on_and_stays_on_screen_on_new_axes() {
+        // Hops two seconds apart from a noon, in a chain of some days.
+        let noon = 10 * 86_400 + 43_200;
+        let time = |height: u32| match height {
+            0..200 => noon + height * 2,
+            _ => noon + (height - 199) * 86_400,
+        };
+        let blocks: Vec<Block> = (0..206)
+            .map(|height| Block {
+                height,
+                time: time(height),
+                clock: time(height),
+                gap: 2,
+                txs: 1,
+                out: 0,
+                coins: Vec::new(),
+            })
+            .collect();
+        let mut shown = Shown::new(ROOM);
+        shown.take(Update::Blocks(blocks));
+        shown.pin_at(Some((0, 0)));
+        shown.take(Update::Path {
+            at: (0, 0),
+            coins: (1..200)
+                .map(|spender| load::Spend {
+                    maker: (spender - 1, 0),
+                    spender: (spender, 0),
+                    amount: 1,
+                })
+                .collect(),
+            left_out: 0,
+        });
+        // Six days across: a column is a day.
+        let camera = shown.camera.as_mut().unwrap();
+        camera.show(
+            f64::from(noon) - 3.0 * 86_400.0,
+            f64::from(noon) + 3.0 * 86_400.0,
+        );
+        shown.lay = Lay::still(Axes::Days);
+        let path = path_of(&shown, AREA).unwrap();
+        let held = path
+            .beads
+            .iter()
+            .map(|bead| bead.1.clone())
+            .find(|held| held.len() > 1)
+            .unwrap();
+
+        let before = shown.camera.unwrap();
+        open_bead(&mut shown, &held);
+
+        let camera = shown.camera.unwrap();
+        assert!(camera.times().1 < before.times().1 / 2.0);
+        assert!(camera.heights().1 < before.heights().1 / 2.0);
+        assert_eq!(pinned(&shown), Some(0));
+        let axes = Axes::of(camera.times().1);
+        assert_ne!(axes, Axes::Days);
+        shown.lay = Lay::still(axes);
+        let pin = shown.pin.as_ref().unwrap();
+        let txs = follow::path(((0, 0), pin.dot), &pin.coins);
+        for (&(at, _), (time, height)) in txs.iter().zip(follow::spots(&txs, shown.lay)) {
+            if held.contains(&at) {
+                let x = camera.x(time, size(AREA));
+                let y = camera.y(f64::from(height), size(AREA));
+                assert!(
+                    (0.0..=1280.0).contains(&x) && (0.0..=600.0).contains(&y),
+                    "{x} {y}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn a_followed_dot_keeps_its_path_until_let_go() {
         let (mut shown, context) = close();
         let first = on_screen(&mut shown, &context, 0);
@@ -1912,25 +2000,6 @@ mod tests {
         click_at(&mut shown, &context, first);
         assert!(shown.tree.is_some());
         assert_eq!(shown.ask_tree, Some((0, 0)));
-        assert_eq!(pinned(&shown), Some(1));
-    }
-
-    #[test]
-    fn a_bead_of_several_is_zoomed_in_on() {
-        let (mut shown, context) = close();
-        let at = on_screen(&mut shown, &context, 1);
-        click_at(&mut shown, &context, at);
-        let before = shown.camera.unwrap();
-
-        open_bead(&mut shown, AREA, &[(1, 0), (2, 0)]);
-
-        let after = shown.camera.unwrap();
-        assert!(after.times().1 < before.times().1 / 2.0);
-        assert!(after.heights().1 < before.heights().1 / 2.0);
-        // Between the times of the two.
-        let middle = after.times().0 + after.times().1 / 2.0;
-        let time = |height| f64::from(shown.map.dot(height, 0).unwrap().time);
-        assert!(middle > time(1) && middle < time(2));
         assert_eq!(pinned(&shown), Some(1));
     }
 

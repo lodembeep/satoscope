@@ -166,6 +166,14 @@ impl Camera {
         self.moved = true;
     }
 
+    /// Shows exactly the heights from `from` to `to`, as far as the zoom
+    /// limits allow.
+    pub fn show_heights(&mut self, from: f64, to: f64) {
+        self.height = (to - from).clamp(LEAST_HEIGHT, MARGIN);
+        self.middle = f64::midpoint(from, to).clamp(0.0, 1.0);
+        self.moved = true;
+    }
+
     /// Puts a time in the middle.
     pub fn go_to(&mut self, time: f64) {
         self.time = time;
