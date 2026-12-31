@@ -9,8 +9,8 @@ use ingest::memory::{self, Memory};
 use satoscope_ui::syncer::Plan;
 use satoscope_ui::{SETTINGS_NAME, Source};
 
-/// The window takes one part in this many of the memory entered, and the
-/// sync the rest.
+/// Beside a sync, the window takes one part in this many of the memory
+/// entered, and the sync the rest.
 const WINDOW_PART: u64 = 4;
 
 /// The map of a Satoscope index, in a window. What is not typed comes from the
@@ -23,8 +23,8 @@ struct Cli {
     /// The index folder.
     #[arg(long)]
     folder: Option<String>,
-    /// The memory limit, in GB. The window takes a quarter of it, the sync
-    /// the rest.
+    /// The memory limit, in GB. Beside a sync the window takes a quarter of
+    /// it, the sync the rest.
     #[arg(long, value_name = "GB")]
     memory: Option<String>,
 }
@@ -52,11 +52,16 @@ fn source(typed: Typed) -> Source {
         });
 
     match settings {
-        Ok((folder, memory_gb)) => Source::Index {
-            folder,
-            ram_bytes: memory_gb * 1_000_000_000 / WINDOW_PART,
-            sync: sync(typed, home.as_deref(), memory_gb),
-        },
+        Ok((folder, memory_gb)) => {
+            let sync = sync(typed, home.as_deref(), memory_gb);
+            // With no sync to share with, the window has all of it.
+            let part = if sync.is_ok() { WINDOW_PART } else { 1 };
+            Source::Index {
+                folder,
+                ram_bytes: memory_gb * 1_000_000_000 / part,
+                sync,
+            }
+        }
         Err(error) => Source::Missing(error.to_string()),
     }
 }

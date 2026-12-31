@@ -19,7 +19,7 @@ use crate::lines::Gold;
 use crate::load::PATH_TXS;
 use crate::load::Update;
 use crate::loading;
-use crate::map::{Dot, Found, Map, RADIUS, REACH, SCOPE_TXS};
+use crate::map::{Dot, Found, Map, RADIUS, REACH};
 use crate::settings::{IDLE_MINUTES, Settings};
 use crate::streams::{self, Streams};
 use crate::syncer::Shared;
@@ -749,7 +749,7 @@ impl Shown {
         // A scope takes the blocks of the view alone, however big.
         let alone = axes.column() == 0 && self.map.blocks_in(left, left + span).len() <= 1;
 
-        held <= SCOPE_TXS || alone
+        held <= self.map.scope_txs() || alone
     }
 
     /// The period the map is folded by when it is `width` points across, or
@@ -769,7 +769,9 @@ impl Shown {
         }
         let count = self.map.count_before(left + span) - self.map.count_before(left);
 
-        Level::of(span, width, usize::try_from(count).unwrap_or(usize::MAX))
+        let count = usize::try_from(count).unwrap_or(usize::MAX);
+
+        Level::of(span, width, count, self.map.most_dots())
     }
 
     /// The line at the top.
@@ -1658,9 +1660,11 @@ fn hold_view(ui: &egui::Ui, shown: &mut Shown, level: Option<Level>, (left, span
     let near = shown.lay.reach() + span / 100.0;
     let (from, to) = (left - near, left + span + near);
     let need = shown.map.blocks_in(from, to);
-    // Locked where even this view holds too much for a scope: every dot shows
-    // by its place, and what is busy is read.
-    if !shown.fits((left, span)) {
+    // Where the view holds too much for a scope: every dot shows by its
+    // place, and what is busy is read.
+    let in_view = shown.map.count_before(left + span) - shown.map.count_before(left);
+    let busy = in_view > shown.map.scope_txs() && shown.map.blocks_in(left, left + span).len() > 1;
+    if busy || !shown.fits((left, span)) {
         shown.map.drop_scope();
         shown.bare.cover(&shown.map, need.clone());
         hold_busy(shown, need);
@@ -3309,7 +3313,7 @@ mod tests {
         }
 
         assert_eq!(shown.fold_level(1280.0), None);
-        assert!(in_view(&shown) <= SCOPE_TXS);
+        assert!(in_view(&shown) <= shown.map.scope_txs());
         let stopped = shown.camera.unwrap().times();
         assert_eq!(shown.stopped, Some(stopped));
         // Further out does nothing, and it still zooms in.
@@ -3340,11 +3344,11 @@ mod tests {
         frame(&context, &mut shown, Vec::new());
 
         assert_eq!(shown.fold_level(1280.0), None);
-        assert!(in_view(&shown) <= SCOPE_TXS);
+        assert!(in_view(&shown) <= shown.map.scope_txs());
         let (left, span) = shown.camera.unwrap().times();
         // Around the same middle, and as wide as fits.
         assert!((left + span / 2.0 - 12_000.0).abs() < 1.0);
-        assert!(in_view(&shown) >= SCOPE_TXS - 1_000);
+        assert!(in_view(&shown) >= shown.map.scope_txs() - 1_000);
 
         shown.lock = None;
         shown.camera.as_mut().unwrap().show(0.0, 24_000.0);
@@ -3570,7 +3574,7 @@ mod tests {
         let [before, after] = shown.bare.around(&shown.map, need.clone(), 0..0);
         let count = shown.map.txs_before(need.end) - shown.map.txs_before(need.start);
         assert_eq!((before.len() + after.len()) as u64, count);
-        assert!(count > SCOPE_TXS);
+        assert!(count > shown.map.scope_txs());
 
         // They come, and their lines are drawn.
         let (asked, _) = shown.ask_busy.take().unwrap();
@@ -3624,7 +3628,9 @@ mod tests {
         camera.show(view.0, view.0 + view.1 * 2.0);
         frame_at(&context, &mut shown, 5.3, Vec::new());
         assert!(!shown.warping());
-        assert!(shown.fold_level(1280.0).is_some());
+        // Rings come where days are too narrow, and not for the many dots.
+        assert_eq!(shown.fold_level(1280.0), None);
+        assert!(shown.fold_level(40.0).is_some());
     }
 
     #[test]

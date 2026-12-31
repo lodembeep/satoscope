@@ -48,8 +48,9 @@ const PIECE: usize = 50_000;
 const BUSY_PIECE: u32 = 16;
 /// The most threads that read a scope at once.
 const READERS: usize = 8;
-/// The transactions read ahead of the newest scope while nothing is asked.
-const AHEAD_TXS: u64 = 4 * crate::map::SCOPE_TXS;
+/// While nothing is asked, as many scopes as this are read ahead of the newest
+/// one.
+const AHEAD_SCOPES: u64 = 4;
 /// A scope that took longer than this to read is told of.
 const SLOW: Duration = Duration::from_millis(500);
 
@@ -339,6 +340,7 @@ impl Loader {
             scope: None,
             busy: None,
             outgoing: None,
+            scoped: 0,
             cache: Cache::new(ram_bytes / 4),
             ahead: None,
             timed: None,
@@ -495,6 +497,8 @@ struct Follow<W> {
     busy: Option<(Range<u32>, usize)>,
     /// The blocks of the scope sent last whose outgoing coins are to come.
     outgoing: Option<Range<u32>>,
+    /// The transactions of the scope sent last.
+    scoped: u64,
     /// What has been read of blocks: by default a quarter of what the reader
     /// may take.
     cache: Cache,
@@ -706,6 +710,7 @@ impl<W: Fn()> Follow<W> {
             coins.push(kept.coins.clone());
             outs.push(kept.outs.clone());
         }
+        self.scoped = outs.iter().map(|txs| txs.len() as u64).sum();
         self.send(Update::Scope {
             blocks: blocks.clone(),
             coins,
@@ -801,7 +806,7 @@ impl<W: Fn()> Follow<W> {
             }
             self.ahead = Some(Ahead {
                 next: rest.end,
-                left: AHEAD_TXS,
+                left: AHEAD_SCOPES * self.scoped,
                 bytes: 0,
             });
         }

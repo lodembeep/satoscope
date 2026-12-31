@@ -5,7 +5,8 @@ use std::time::Duration;
 
 /// The lines it starts with, the fewest it goes down to and the most: what
 /// the card is sure to hold.
-const FIRST: usize = 100_000;
+// Tests start smaller: their blocks are made to overflow it.
+const FIRST: usize = if cfg!(test) { 30_000 } else { 100_000 };
 const FEWEST: usize = 10_000;
 const MOST: usize = crate::lines::MOST;
 /// Frames slower than this draw fewer, and quicker ones than that draw more.
@@ -36,6 +37,11 @@ impl Budget {
         } else if took < QUICK {
             self.lines = (self.lines + self.lines / 100).min(MOST);
         }
+    }
+
+    /// The lines a frame may draw in all.
+    pub(crate) fn lines(self) -> usize {
+        self.lines
     }
 
     /// The most lines of each block, when `blocks` are in view. It holds for

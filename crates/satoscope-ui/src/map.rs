@@ -10,6 +10,7 @@ use std::ops::Range;
 
 use crate::axes::Lay;
 use crate::coins::{Coin, Coins};
+use crate::dots;
 use crate::fold::Folds;
 use crate::load::{self, Block, Spend};
 use crate::saved::{self, Kept, Saved};
@@ -63,12 +64,10 @@ pub fn big(satoshis: u64) -> f32 {
 /// The least seconds between where one block stands and the next.
 const APART: u32 = 30;
 
-/// The most transactions of a scope, unless the blocks in view alone hold
-/// more.
-pub(crate) const SCOPE_TXS: u64 = 15_000;
-/// The bytes set aside for a scope: its dots, and some three coins each.
-/// Warping holds two, the one shown and the next.
-const SCOPE_BYTES: u64 = 16 << 20;
+/// The bytes a transaction of a scope takes: its dot, and some three coins
+/// each with their places in the lists. Warping holds two scopes, the one
+/// shown and the next.
+const TX_BYTES: u64 = 400;
 
 /// What is kept of a block.
 #[derive(Debug, Clone, Copy)]
@@ -233,7 +232,7 @@ impl Map {
 
     /// Lets the oldest arcs go if they no longer fit.
     fn trim(&mut self) {
-        let taken = (self.spans.len() * size_of::<Span>()) as u64 + 2 * SCOPE_BYTES;
+        let taken = (self.spans.len() * size_of::<Span>()) as u64 + 2 * TX_BYTES * self.scope_txs();
         self.folds.trim(self.room.saturating_sub(taken));
     }
 
@@ -512,12 +511,33 @@ impl Map {
         }
     }
 
+    /// The most transactions of a scope, unless the blocks in view alone hold
+    /// more: as many as a quarter of the room holds two of, and as have no
+    /// more coins than a frame draws lines of, at two each.
+    #[must_use]
+    pub fn scope_txs(&self) -> u64 {
+        let held = self.room / 4 / (2 * TX_BYTES);
+        let drawn = self.busy.lines_drawn() as u64 / 2;
+
+        held.min(drawn).max(1)
+    }
+
+    /// The most dots a view shows one by one: what the card is sure to hold,
+    /// and a quarter of the room.
+    #[must_use]
+    pub fn most_dots(&self) -> usize {
+        let held = self.room / 4 / size_of::<Dot>() as u64;
+
+        usize::try_from(held).map_or(dots::MOST, |held| held.min(dots::MOST))
+    }
+
     /// `blocks` and those after them, as far as a scope has room.
     fn onward(&self, blocks: Range<u32>) -> Range<u32> {
         let txs = |height: u32| u64::from(self.spans[height as usize].txs);
         let mut held: u64 = blocks.clone().map(txs).sum();
+        let most = self.scope_txs();
         let mut wide = blocks;
-        while (wide.end as usize) < self.spans.len() && held + txs(wide.end) <= SCOPE_TXS {
+        while (wide.end as usize) < self.spans.len() && held + txs(wide.end) <= most {
             held += txs(wide.end);
             wide.end += 1;
         }
@@ -530,12 +550,13 @@ impl Map {
         let txs = |height: u32| u64::from(self.spans[height as usize].txs);
         let mut held: u64 = blocks.clone().map(txs).sum();
         let mut wide = blocks.clone();
+        let most = self.scope_txs();
         for _ in 0..blocks.len() {
-            if wide.start > 0 && held + txs(wide.start - 1) <= SCOPE_TXS {
+            if wide.start > 0 && held + txs(wide.start - 1) <= most {
                 wide.start -= 1;
                 held += txs(wide.start);
             }
-            if (wide.end as usize) < self.spans.len() && held + txs(wide.end) <= SCOPE_TXS {
+            if (wide.end as usize) < self.spans.len() && held + txs(wide.end) <= most {
                 held += txs(wide.end);
                 wide.end += 1;
             }
@@ -992,7 +1013,7 @@ mod tests {
     #[test]
     fn a_scope_holds_its_blocks_even_when_they_are_too_many_for_its_room() {
         let mut map = Map::new(ROOM);
-        let busy = u32::try_from(SCOPE_TXS).unwrap();
+        let busy = u32::try_from(map.scope_txs()).unwrap();
         map.add(&[
             block(0, 1000, 0, 1),
             block(1, 2000, 1000, busy),

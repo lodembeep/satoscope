@@ -13,8 +13,6 @@ const DAY: i64 = 24 * HOUR;
 
 /// The least a period is wide on screen, in points, to be the one shown.
 const LEAST_WIDTH: f64 = 24.0;
-/// The most single transactions in view.
-const MOST_DOTS: usize = 5_000;
 
 const MONTHS: [&str; 12] = [
     "January",
@@ -60,12 +58,13 @@ impl Level {
     }
 
     /// The period to fold by when `span` seconds are `width` points across and
-    /// hold `count` transactions, or `None` to show them one by one.
+    /// hold `count` transactions, or `None` to show them one by one: as dots,
+    /// of which the machine shows `most`.
     #[must_use]
-    pub fn of(span: f64, width: f64, count: usize) -> Option<Self> {
+    pub fn of(span: f64, width: f64, count: usize, most: usize) -> Option<Self> {
         let day = Self::Day.nominal() / span * width;
         // A column of the widest view of dots is a day.
-        if day >= LEAST_WIDTH && count <= MOST_DOTS {
+        if day >= LEAST_WIDTH && count <= most {
             return None;
         }
         let fits = |level: &Self| level.nominal() / span * width >= LEAST_WIDTH;
@@ -503,7 +502,7 @@ mod tests {
 
     #[test]
     fn the_zoom_picks_the_finest_period_that_is_wide_enough() {
-        let level = |days: f64| Level::of(days * 86_400.0, 1280.0, 100_000);
+        let level = |days: f64| Level::of(days * 86_400.0, 1280.0, 100_000, 5_000);
         assert_eq!(level(730.0), Some(Level::Month));
         assert_eq!(level(200.0), Some(Level::Week));
         assert_eq!(level(30.0), Some(Level::Day));
@@ -513,12 +512,12 @@ mod tests {
     }
 
     #[test]
-    fn single_dots_need_a_short_and_quiet_view() {
+    fn single_dots_need_a_short_view_that_the_machine_can_show() {
         // As long as a day is wide enough to be a column.
         let most = 86_400.0 * 1280.0 / LEAST_WIDTH;
-        assert_eq!(Level::of(most, 1280.0, MOST_DOTS), None);
-        assert_eq!(Level::of(most, 1280.0, MOST_DOTS + 1), Some(Level::Day));
-        assert_eq!(Level::of(most * 2.0, 1280.0, 1), Some(Level::Week));
+        assert_eq!(Level::of(most, 1280.0, 5_000, 5_000), None);
+        assert_eq!(Level::of(most, 1280.0, 5_001, 5_000), Some(Level::Day));
+        assert_eq!(Level::of(most * 2.0, 1280.0, 1, 5_000), Some(Level::Week));
     }
 
     #[test]

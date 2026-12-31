@@ -36,6 +36,13 @@ pub(super) struct Busy {
     budget: Budget,
 }
 
+impl Busy {
+    /// The lines a frame may draw in all.
+    pub(super) fn lines_drawn(&self) -> usize {
+        self.budget.lines()
+    }
+}
+
 impl Map {
     /// The blocks to ask for so that a view of `need` has its sizes and
     /// lines, as many again ahead, and the most lines of each: given once,
@@ -237,7 +244,7 @@ mod tests {
         map.add(&blocks);
 
         let asked = map.busy_wants(10..20).unwrap();
-        assert_eq!(asked, (10..30, 10_000));
+        assert_eq!(asked, (10..30, 3_000));
         assert_eq!(map.busy_wants(10..20), None);
         give(&mut map, 10..15);
         let (id, lines) = map.busy_lines();
